@@ -66,19 +66,20 @@ export class ServerUpdates {
     renameSync(`${this.file}.tmp`, this.file);
   }
 
-  private requestForView(): ServerUpdateRequest | null {
+  private requestForView(available: boolean): ServerUpdateRequest | null {
     const request = this.request;
     if (
       request?.status === "error" &&
       (compareOutcomeGoVersions(request.targetVersion, this.currentVersion) ?? 1) <= 0
     )
       return null;
+    if (request?.status === "complete" && !available) return null;
     return request;
   }
 
   view(): ServerUpdateView {
     const available = this.heartbeatAt > 0 && this.now() - this.heartbeatAt < AGENT_TIMEOUT;
-    const request = this.requestForView();
+    const request = this.requestForView(available);
     const active = request?.status === "queued" || request?.status === "running";
     return {
       updaterAvailable: available,
