@@ -2292,6 +2292,7 @@ export const sourceTranslations: Record<string, string> = {
   "Save credentials and continue": "保存凭据并继续",
   "Continue to authorization": "继续授权",
   "{name} is connected": "{name} 已连接",
+  "Open console": "打开控制台",
   "Setup guide": "设置指南",
   "{count} tools are available from this account.": "此账户有 {count} 个工具可用。",
   "This provider requires an HTTPS OutcomeGo address. Configure Tailscale Serve or your own HTTPS domain before signing in. Callback paste is not supported.":
