@@ -109,16 +109,25 @@ const lockOwner = (paths: InstallationPaths): number | null => {
 // A claim whose PID never appears belongs to an agent that died while starting.
 const ABANDONED_CLAIM_MS = 30_000;
 
+export interface ProcessInspection {
+  currentPid?: number;
+  isAlive?: (pid: number) => boolean;
+  readFile?: (path: string, encoding: BufferEncoding) => string;
+}
+
 /**
- * Whether `pid` is this installation's agent. After a reboot the recorded PID can belong to an
- * unrelated process, which must not keep the agent off.
+ * Whether `pid` is another update agent for this installation. After a reboot the recorded PID
+ * can belong to an unrelated process, this process itself, or (on Linux) one of its own threads.
  */
 export const isUpdateAgentProcess = (
   pid: number,
   directory: string,
-  platform = process.platform
+  platform = process.platform,
+  inspect: ProcessInspection = {}
 ): boolean => {
-  if (!alive(pid)) return false;
+  const currentPid = inspect.currentPid ?? process.pid;
+  if (pid === currentPid) return false;
+  if (!(inspect.isAlive ?? alive)(pid)) return false;
   try {
     if (platform === "darwin") {
       const ps = spawnSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], {
@@ -129,7 +138,13 @@ export const isUpdateAgentProcess = (
       return ps.status === 0 && / status /.test(ps.stdout) && ps.stdout.includes(` ${directory}`);
     }
     if (platform !== "linux") return true;
-    const args = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+    const read = inspect.readFile ?? readFileSync;
+    // On Linux, /proc/<tid>/cmdline mirrors the owning process and kill(tid, 0) succeeds, so
+    // reject non-leader threads (Tgid !== Pid) and any thread belonging to this process.
+    const status = read(`/proc/${pid}/status`, "utf8");
+    const tgid = Number(/^Tgid:\s*(\d+)/m.exec(status)?.[1]);
+    if (!tgid || tgid !== pid || tgid === currentPid) return false;
+    const args = read(`/proc/${pid}/cmdline`, "utf8").split("\0");
     return args.includes("status") && args.includes(directory);
   } catch {
     return false;
@@ -438,15 +453,36 @@ export const runUpdateAgent = async (paths: InstallationPaths): Promise<void> =>
     throw error;
   }
   writeFileSync(join(lockPath(paths), "pid"), String(process.pid), { mode: 0o600 });
+  let stopped = false;
+  let wake: (() => void) | null = null;
+  const stop = () => {
+    stopped = true;
+    wake?.();
+  };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
   try {
     const agent = new UpdateAgent(paths);
-    while (true) {
+    while (!stopped) {
       const manifest = readManifest(paths);
       if (!manifest || manifest.uninstalledAt) return;
       await agent.tick().catch(() => undefined); // Reconnect through server restarts and rollback.
-      await new Promise((resolve) => setTimeout(resolve, interval));
+      if (stopped) break;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          wake = null;
+          resolve();
+        }, interval);
+        wake = () => {
+          clearTimeout(timer);
+          wake = null;
+          resolve();
+        };
+      });
     }
   } finally {
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
     if (lockOwner(paths) === process.pid) rmSync(lockPath(paths), { recursive: true, force: true });
   }
 };

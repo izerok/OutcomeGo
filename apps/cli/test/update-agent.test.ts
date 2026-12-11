@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SpawnOptions, spawn } from "node:child_process";
@@ -200,6 +200,7 @@ test("CLI daemon entrypoint authenticates to its installation without a desktop 
     await child.exited;
     server.stop(true);
   }
+  expect(existsSync(join(f.paths.directory, "update-agent.lock"))).toBe(false);
 });
 
 test("a staged CLI starts its daemon from the promoted installation, and private daemons invoke that CLI", () => {

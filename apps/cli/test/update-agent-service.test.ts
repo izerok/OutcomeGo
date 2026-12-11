@@ -294,3 +294,60 @@ test("a claim left without a PID only holds off other agents briefly", async () 
   writeManifest(paths, { ...readManifest(paths)!, uninstalledAt: "now" });
   await agent;
 });
+
+test("Linux lock detection ignores the current process and worker threads that share its cmdline", () => {
+  const dir = "/home/ubuntu/outcomego";
+  const matchingCmdline = `/usr/local/bin/outcomego\0status\0--dir\0${dir}\0`;
+  const procFiles = (files: Record<string, string>) => (path: string) => {
+    if (!(path in files)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    return files[path]!;
+  };
+
+  // Own worker thread (main PID 264, thread TID 265) shares /proc/265/cmdline with PID 264.
+  expect(
+    isUpdateAgentProcess(265, dir, "linux", {
+      currentPid: 264,
+      isAlive: () => true,
+      readFile: procFiles({
+        "/proc/265/status": "Name:\toutcomego\nTgid:\t264\nPid:\t265\n",
+        "/proc/265/cmdline": matchingCmdline,
+      }),
+    })
+  ).toBe(false);
+
+  // Stale lock whose PID matches the newly booted agent itself.
+  expect(
+    isUpdateAgentProcess(265, dir, "linux", {
+      currentPid: 265,
+      isAlive: () => true,
+      readFile: procFiles({
+        "/proc/265/status": "Name:\toutcomego\nTgid:\t265\nPid:\t265\n",
+        "/proc/265/cmdline": matchingCmdline,
+      }),
+    })
+  ).toBe(false);
+
+  // Non-leader thread of another process is also rejected.
+  expect(
+    isUpdateAgentProcess(5001, dir, "linux", {
+      currentPid: 264,
+      isAlive: () => true,
+      readFile: procFiles({
+        "/proc/5001/status": "Name:\toutcomego\nTgid:\t5000\nPid:\t5001\n",
+        "/proc/5001/cmdline": matchingCmdline,
+      }),
+    })
+  ).toBe(false);
+
+  // Another real thread-group leader running the same installation's agent is recognized.
+  expect(
+    isUpdateAgentProcess(5000, dir, "linux", {
+      currentPid: 264,
+      isAlive: () => true,
+      readFile: procFiles({
+        "/proc/5000/status": "Name:\toutcomego\nTgid:\t5000\nPid:\t5000\n",
+        "/proc/5000/cmdline": matchingCmdline,
+      }),
+    })
+  ).toBe(true);
+});
