@@ -1115,9 +1115,15 @@ enum HomeLayout: Equatable {
   static func sidebarWidth(for width: CGFloat) -> CGFloat { min(360, max(280, (width * 0.36).rounded())) }
   /// The fold's band while iPhone Duo is partly folded, when it divides the inner display.
   static func fold(in geometry: GeometryProxy) -> CGRect? {
+    #if compiler(>=6.4)
     guard #available(iOS 27.1, *) else { return nil }
     return geometry.reservedRegions(kind: .division)
       .first { $0.isActive && $0.frame.height > $0.frame.width }?.frame
+    #else
+    // reservedRegions is absent from SDKs before Xcode 27, where the #available
+    // check cannot make the symbol resolve; no fold band is reported there.
+    return nil
+    #endif
   }
   /// How far the list can be dragged: never under 240 pt, never over half the window.
   static func sidebarRange(for width: CGFloat) -> ClosedRange<CGFloat> {
