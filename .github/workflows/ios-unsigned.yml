@@ -36,29 +36,14 @@ jobs:
       - name: Patch for Xcode 26 SDK
         # Runner Xcode is 26.6 (iOS 26.5 SDK); upstream targets Xcode 27.2.
         # Adaptations, build-time only:
-        # 1. Share-extension target compiles Models.swift without
-        #    InferenceSettings.swift, so stub its three model types there.
-        # 2. BarRegions.swift uses iOS 27.1 toolbar environment/layout-region
+        # 1. BarRegions.swift uses iOS 27.1 toolbar environment/layout-region
         #    APIs absent from this SDK; keep the data type, drop the probes
         #    (readers become no-ops, matching pre-27.1 behaviour).
-        # 3. SiriMessaging.swift (iOS 27 AssistantSchemas) is excluded via
+        # 2. SiriMessaging.swift (iOS 27 AssistantSchemas) is excluded via
         #    EXCLUDED_SOURCE_FILE_NAMES on the xcodebuild line below.
         run: |
           grep -rn 'TeamSiri\|SendTeamSiri\|DraftTeamSiri' apps/ios/Sources --include='*.swift' | grep -v SiriMessaging.swift || echo "no external SiriMessaging references"
           python3 - <<'PYEOF'
-          path = 'apps/ios/Sources/Core/Models.swift'
-          src = open(path).read()
-          stub = (
-              '#if SHARE_EXTENSION\n'
-              'public struct BotModelSelection: Codable, Sendable, Hashable {}\n'
-              'public struct InferenceSelection: Codable, Sendable, Hashable {}\n'
-              'public struct InferenceFallbackRecord: Codable, Sendable, Hashable {}\n'
-              '#endif\n'
-          )
-          assert 'import Foundation' in src
-          src = src.replace('import Foundation\n', 'import Foundation\n\n' + stub, 1)
-          open(path, 'w').write(src)
-
           path = 'apps/ios/Sources/App/BarRegions.swift'
           src = open(path).read()
           src = src.replace('content.modifier(VerticalBarEdgeObserver(isVertical: $isVertical))', 'content')

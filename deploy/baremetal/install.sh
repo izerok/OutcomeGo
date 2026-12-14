@@ -6,7 +6,7 @@
 # Idempotent: re-running upgrades in place; secrets and data are preserved.
 set -euo pipefail
 
-OG_VERSION="${OUTCOMEGO_VERSION:-0.1.8}"
+OG_VERSION="${OUTCOMEGO_VERSION:-0.1.9}"
 REPO_URL="${OUTCOMEGO_REPO_URL:-https://github.com/jingyi0605/OutcomeGo.git}"
 BUN_VERSION="1.4.2"          # packageManager in upstream package.json
 NODE_VERSION="22.14.0"       # worker image is node:22-bookworm-slim
@@ -130,12 +130,19 @@ bun --filter @outcomego/db db:generate
 bun --filter @outcomego/server build
 bun --filter @outcomego/worker build
 bun --filter @outcomego/computer build
+# v0.1.9: server hosts the web UI on 8787 when OUTCOMEGO_WEB_ROOT points at
+# the desktop renderer build (docker/app.Dockerfile web-build stage).
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 bun install --frozen-lockfile --filter @outcomego/desktop
+bun packages/plugins/scripts/generate.ts
+bun --filter @outcomego/desktop build:web
+rm -f apps/desktop/dist/manifest.json apps/desktop/dist/screenbot.html apps/desktop/dist/botdock.html
 
 log "Assembling release $OG_VERSION"
 rm -rf "$RELEASE_DIR.new"
 install -d "$RELEASE_DIR.new/server" "$RELEASE_DIR.new/worker" \
   "$RELEASE_DIR.new/apps/computer/dist"
 cp apps/server/dist/main.js "$RELEASE_DIR.new/server/main.js"
+cp -a apps/desktop/dist "$RELEASE_DIR.new/server/web"
 cp apps/worker/dist/main.js apps/worker/dist/healthcheck.js "$RELEASE_DIR.new/worker/"
 # computer bundle keeps pi-coding-agent/pi-ai/playwright-core external
 # (apps/computer/package.json build script), so node_modules ships with it.
@@ -233,6 +240,7 @@ OUTCOMEGO_PUBLIC_HOST=$PUBLIC_HOST
 OUTCOMEGO_PUBLIC_URL=http://$PUBLIC_HOST:8787
 OUTCOMEGO_AUTH_URL=http://$PUBLIC_HOST:8787
 OUTCOMEGO_PORT=8787
+OUTCOMEGO_WEB_ROOT=/opt/outcomego/current/server/web
 OUTCOMEGO_SERVER_HOST=0.0.0.0
 OUTCOMEGO_SERVER_URL=http://127.0.0.1:8787
 OUTCOMEGO_COMPUTER_URL=http://127.0.0.1:8790

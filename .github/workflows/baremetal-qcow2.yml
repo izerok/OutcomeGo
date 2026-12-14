@@ -11,7 +11,7 @@ on:
     inputs:
       version:
         description: OutcomeGo version to preinstall
-        default: "0.1.8"
+        default: "0.1.9"
         required: true
 
 permissions:
@@ -192,6 +192,7 @@ jobs:
           echo ACCOUNT_CREATED
           EOS
           curl -fsS http://127.0.0.1:18787/api/v0/health; echo
+          curl -fsS http://127.0.0.1:18787/ | grep -qi '<html' && echo WEB_UI_SERVED
           $SSH 'systemctl poweroff' || true
           for i in $(seq 1 60); do kill -0 "$(cat smoke.pid)" 2>/dev/null || break; sleep 5; done
           rm -f smoke.qcow2
