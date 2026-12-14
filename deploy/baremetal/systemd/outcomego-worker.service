@@ -1,0 +1,23 @@
+[Unit]
+Description=OutcomeGo worker (tasks and routines)
+After=network.target postgresql.service outcomego-computer.service outcomego-server.service
+Requires=postgresql.service
+Wants=outcomego-computer.service
+
+[Service]
+Type=simple
+User=box
+Group=box
+WorkingDirectory=/opt/outcomego/current/worker
+EnvironmentFile=/etc/outcomego/outcomego.env
+Environment=NODE_ENV=production
+ExecStart=/usr/lib/outcomego/bin/node /opt/outcomego/current/worker/main.js
+Restart=on-failure
+RestartSec=3
+# pg-boss waits up to 30 s for running jobs (compose stop_grace_period 45s).
+TimeoutStopSec=45
+MemoryMax=2G
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
