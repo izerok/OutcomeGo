@@ -1,0 +1,111 @@
+name: Desktop unsigned (macOS)
+
+# Fork-only workflow: upstream release.yml builds the macOS desktop app only
+# with a Developer ID certificate + notarization (RELEASE_MACOS). This builds
+# the same Electron app ad-hoc signed ("-"), unnotarized, for self-use.
+# Gatekeeper: right-click > Open, or xattr -dr com.apple.quarantine.
+# The embedded update feed is repointed from the upstream repo to this fork
+# so fork builds never pull official updates.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { architecture: arm64, runner: macos-26 }
+          - { architecture: x64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - run: bun run db:generate
+      - run: bun run prepare:plugins
+
+      - name: Build desktop app
+        working-directory: apps/desktop
+        env:
+          OUTCOMEGO_MAC_HELPER_ARCH: ${{ matrix.architecture }}
+        run: |
+          bun run clean:release
+          bun run build
+
+      - name: Package unsigned dmg + zip
+        working-directory: apps/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          ./node_modules/.bin/electron-builder --mac dmg zip --${{ matrix.architecture }} --publish never \
+            -c.forceCodeSigning=true \
+            -c.mac.identity=- \
+            -c.mac.hardenedRuntime=false \
+            -c.mac.notarize=false \
+            -c.publish.provider=github \
+            -c.publish.owner=izerok \
+            -c.publish.repo=OutcomeGo
+          ls -lh release/
+
+      - name: Verify bundle
+        working-directory: apps/desktop
+        run: |
+          app="$(find release -maxdepth 2 -name 'OutcomeGo.app' | head -n 1)"
+          echo "App: $app"
+          test -n "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+          codesign -dv "$app" 2>&1 | head -5 || true
+          # update feed must point at the fork, never upstream
+          cat "$app/Contents/Resources/app-update.yml"
+          grep -q 'owner: izerok' "$app/Contents/Resources/app-update.yml"
+          # server-switching code must be inside the asar
+          grep -a -c 'saved-servers\|Saved servers' "$app/Contents/Resources/app.asar" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-${{ matrix.architecture }}
+          path: |
+            apps/desktop/release/OutcomeGo-*.dmg
+            apps/desktop/release/OutcomeGo-*.zip
+          retention-days: 14
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-macos-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh dist/
+          version="$(ls dist | sed -n 's/OutcomeGo-\([0-9.]*\)-mac-.*/\1/p' | head -n 1)"
+          echo "version=$version"
+          test -n "$version"
+          cd dist && sha256sum OutcomeGo-* > SHA256SUMS && cat SHA256SUMS && cd ..
+          tag="outcomego-desktop-v$version-unsigned"
+          gh release delete "$tag" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+          gh release create "$tag" dist/OutcomeGo-* dist/SHA256SUMS \
+            -R "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --title "OutcomeGo $version desktop unsigned (macOS arm64 + x64)" \
+            --notes "Unsigned (ad-hoc) macOS desktop build from this fork, including multi-server saving/switching. NOT notarized: Gatekeeper will block first launch - right-click the app > Open, or run: xattr -dr com.apple.quarantine /Applications/OutcomeGo.app . Update feed points at this fork, not upstream. Pick arm64 for Apple Silicon, x64 for Intel."
