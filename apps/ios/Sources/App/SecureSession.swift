@@ -71,6 +71,9 @@ enum SecureSession {
     try delete(account: nil)
   }
 
+  // The share extension compiles this file for the current session only;
+  // the saved-server list is main-app state.
+  #if !SHARE_EXTENSION
   static func readServers() throws -> [SavedServer] {
     guard let data = try readData(account: serversAccount) else { return [] }
     return try JSONDecoder().decode([SavedServer].self, from: data)
@@ -83,4 +86,5 @@ enum SecureSession {
       try writeData(try JSONEncoder().encode(servers), account: serversAccount)
     }
   }
+  #endif
 }
