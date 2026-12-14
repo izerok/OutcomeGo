@@ -402,7 +402,7 @@ final class AppStore {
   private func persistSavedServers() {
     guard !testing else { return }
     do { try SecureSession.saveServers(savedServers) } catch {
-      error = UserFacingError.message(error)
+      authError = UserFacingError.message(error)
     }
   }
 
