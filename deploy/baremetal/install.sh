@@ -6,15 +6,15 @@
 # Idempotent: re-running upgrades in place; secrets and data are preserved.
 set -euo pipefail
 
-VERSION="${OUTCOMEGO_VERSION:-0.1.8}"
+OG_VERSION="${OUTCOMEGO_VERSION:-0.1.8}"
 REPO_URL="${OUTCOMEGO_REPO_URL:-https://github.com/jingyi0605/OutcomeGo.git}"
 BUN_VERSION="1.4.2"          # packageManager in upstream package.json
 NODE_VERSION="22.14.0"       # worker image is node:22-bookworm-slim
 PREFIX=/opt/outcomego
 ETC=/etc/outcomego
 ENV_FILE="$ETC/outcomego.env"
-RELEASE_DIR="$PREFIX/releases/$VERSION"
-SRC_DIR="$PREFIX/src-$VERSION"
+RELEASE_DIR="$PREFIX/releases/$OG_VERSION"
+SRC_DIR="$PREFIX/src-$OG_VERSION"
 PUBLIC_HOST="${OUTCOMEGO_PUBLIC_HOST:-}"
 WITH_OFFICE=0
 RESET_ACCOUNT=0
@@ -112,10 +112,10 @@ fi
 
 # ------------------------------------------------------------------ source
 if [ ! -d "$SRC_DIR/.git" ]; then
-  log "Cloning OutcomeGo v$VERSION"
-  git clone --depth 1 --branch "v$VERSION" "$REPO_URL" "$SRC_DIR"
+  log "Cloning OutcomeGo v$OG_VERSION"
+  git clone --depth 1 --branch "v$OG_VERSION" "$REPO_URL" "$SRC_DIR"
 else
-  log "Source tree for v$VERSION already present"
+  log "Source tree for v$OG_VERSION already present"
 fi
 
 # ------------------------------------------------------------------- build
@@ -131,7 +131,7 @@ bun --filter @outcomego/server build
 bun --filter @outcomego/worker build
 bun --filter @outcomego/computer build
 
-log "Assembling release $VERSION"
+log "Assembling release $OG_VERSION"
 rm -rf "$RELEASE_DIR.new"
 install -d "$RELEASE_DIR.new/server" "$RELEASE_DIR.new/worker" \
   "$RELEASE_DIR.new/apps/computer/dist"
@@ -218,7 +218,7 @@ PROXY_SECRET=$(get_env OUTCOMEGO_PROXY_SECRET);     [ -n "$PROXY_SECRET" ] || PR
 
 umask 077
 cat > "$ENV_FILE" <<EOF
-OUTCOMEGO_VERSION=$VERSION
+OUTCOMEGO_VERSION=$OG_VERSION
 OUTCOMEGO_POSTGRES_PASSWORD=$PG_PASSWORD
 DATABASE_URL=postgresql://outcomego:$PG_PASSWORD@127.0.0.1:5432/outcomego
 OUTCOMEGO_CONTROL_TOKEN=$CONTROL_TOKEN
@@ -329,7 +329,7 @@ if [ "$DEFER_PROVISION" -eq 1 ]; then
   exit 0
 fi
 cat <<EOF
-OutcomeGo $VERSION is running bare-metal (no Docker).
+OutcomeGo $OG_VERSION is running bare-metal (no Docker).
   App server : http://$PUBLIC_HOST:8787
   Bot screens: http://$PUBLIC_HOST:6200-6299 (per-bot noVNC, password protected)
   Services   : systemctl status outcomego-{computer,server,worker}
