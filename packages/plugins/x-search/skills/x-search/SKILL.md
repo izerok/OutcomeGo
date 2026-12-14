@@ -1,11 +1,8 @@
 ---
 name: x-search
-description: >-
-  Read before using X Public Search tools: reading individual public X post
-  links for free via oEmbed, searching X with keyword and popularity filters
-  via xAI x_search, tracking trending topics, and setting up periodic
-  deduplicated X digest pushes with watch rules and UpdateRoutine.
+description: Search public X posts, read public post links for free via oEmbed, filter by keywords and popularity, track trends, and configure periodic deduplicated X digest Routines.
 ---
+
 # X Public Search
 
 This plugin reads **public X (Twitter) content** legally without an X Developer Console app or OAuth login:

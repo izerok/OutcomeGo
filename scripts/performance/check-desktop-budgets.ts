@@ -125,7 +125,8 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // measured workspace startup closure is 1,457,413 bytes.
 // v0.1.3 adds +224 translation strings and macOS local-network diagnostics while keeping Schema and IdentityHistoryDialog lazy: 1,611,595 bytes measured.
 // v0.1.8 adds CalDAV and Google AI Ultra localization strings: 1,617,509 bytes measured.
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_625_000);
+// v0.1.9 adds Web hosted mode, browser Notification controls, and plugin clickable links: 1,625,271 bytes measured.
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_635_000);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -173,7 +174,8 @@ atMost("startup CSS bytes", startupCssBytes, 230_000);
 // v0.1.6 adds the CodexHost and SiYuan plugin UI, the Windows fixed-partition selector and
 // plugin Agent icon badges: 19,166,873 bytes measured on the release build.
 // v0.1.8 adds CalDAV sync & ICS subscription UI plus Google AI Ultra onboarding/model settings: 19,186,274 bytes measured.
-atMost("renderer bytes", result.renderer.bytes, 19_220_000);
+// v0.1.9 adds Web hosted mode, browser Notification settings, upcoming schedule merge, and plugin clickable links: 19,203,439 bytes measured.
+atMost("renderer bytes", result.renderer.bytes, 19_250_000);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -192,7 +194,8 @@ atMost("renderer bytes", result.renderer.bytes, 19_220_000);
 // v0.1.0-beta.17's plugin translation catalog and ScreenBot support measure 4,709,063 gzip bytes.
 // v0.1.3 measured renderer gzip bytes: 5,044,280.
 // The v0.1.6 plugin and Windows deployment additions measure 5,070,160 gzip bytes.
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 5_090_000);
+// v0.1.9 measures 5,083,692 gzip bytes.
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 5_100_000);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -243,7 +246,8 @@ if (result.renderer.violations.wasm.length > 0) {
 }
 
 const lazyBudgets: Record<string, number> = {
-  workspace: 800_000,
+  // v0.1.9 adds Web hosted mode, browser Notification integration, and upcoming schedule merge: 803,229 bytes measured.
+  workspace: 810_000,
   workspaceApi: 100,
   botAvatar: 100,
   botMemory: 32_000,
@@ -297,9 +301,10 @@ const lazyBudgets: Record<string, number> = {
   // 214,523 and 179,946 bytes measured.
   // Spec 005.10 Home Assistant plugin translation catalog adds ~6.5 KB:
   // 221,296 and 186,429 bytes measured.
-  pluginDetail: 226_000,
+  // v0.1.9 adds clickable setup/doc links and dashboardUrl shortcut in plugin details: 228,505 and 192,199 bytes measured.
+  pluginDetail: 234_000,
   dingtalkSetup: 10_000,
-  pluginConnection: 191_000,
+  pluginConnection: 197_000,
   pluginNotificationSettings: 40_000,
   // Beta.19's external account diagnostics and delivery settings are loaded only when a
   // connection declares messaging; the complete measured closure, including plugin controls,
@@ -382,7 +387,8 @@ const lazyBudgets: Record<string, number> = {
   // external messaging boundary changes the shared plugin graph to 167,241 bytes.
   // v0.1.6 plugin Agent icons and the new plugin catalogs measure 178,407 bytes.
   // Spec 005.10 Home Assistant plugin translation catalog brings it to 184,861 bytes measured.
-  pluginSettings: 189_000,
+  // v0.1.9 adds clickable links and dashboardUrl shortcut in plugin settings: 190,577 bytes measured.
+  pluginSettings: 196_000,
   pluginThisMac: 6_000,
   pluginSettingsDetail: 30_000,
   pluginManagement: 40_000,
@@ -392,7 +398,8 @@ const lazyBudgets: Record<string, number> = {
   imageGenerationActivity: 5_000,
   // Model and Voice notes navigation with the shared Radix chunks: 42,789 bytes;
   // 46,297 with the Timezone page.
-  settingsInitial: 53_000,
+  // v0.1.9 adds Web hosted settings gating and browser notification permission controls: 54,130 bytes measured.
+  settingsInitial: 58_000,
   // The Voice notes entry and microphone icon bring the settings shell to 10,728;
   // 11,132 with the Messages entry and the Settings cleanup.
   // Shared SettingsLink navigation (#199/#201) brings the closure to 11,557.
@@ -402,7 +409,8 @@ const lazyBudgets: Record<string, number> = {
   settingsRealtimeVoice: 100_000,
   voiceSelect: 100_000,
   // Main already measures 33,930 with auto-review rules; 37,276 with Timezone.
-  settingsGeneral: 41_000,
+  // v0.1.9 adds browser notification permission controls: 41,239 bytes measured.
+  settingsGeneral: 45_000,
   settingsComputer: 31_000,
   // Dedicated network priority controls, including their on-demand stylesheet.
   settingsNetwork: 25_000,
