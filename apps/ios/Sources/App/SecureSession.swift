@@ -3,10 +3,13 @@ import Security
 
 enum SecureSession {
   static let service = "dev.outcomego.mobile.swift.session"
-  static func read() throws -> SessionRecord? {
+  private static let currentAccount = "current"
+  private static let serversAccount = "servers"
+
+  private static func readData(account: String) throws -> Data? {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-      kSecAttrAccount as String: "current", kSecReturnData as String: true,
+      kSecAttrAccount as String: account, kSecReturnData as String: true,
     ]
     var result: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &result)
@@ -14,14 +17,14 @@ enum SecureSession {
     guard status == errSecSuccess, let data = result as? Data else {
       throw APIError(L10n.text("Could not read your saved session from Keychain."))
     }
-    return try JSONDecoder().decode(SessionRecord.self, from: data)
+    return data
   }
-  static func save(_ record: SessionRecord) throws {
+
+  private static func writeData(_ data: Data, account: String) throws {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-      kSecAttrAccount as String: "current",
+      kSecAttrAccount as String: account,
     ]
-    let data = try JSONEncoder().encode(record)
     let attributes: [String: Any] = [
       kSecValueData as String: data,
       kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
@@ -36,12 +39,48 @@ enum SecureSession {
       throw APIError(L10n.text("Could not update your saved session."))
     }
   }
-  static func clear() throws {
-    let status = SecItemDelete(
-      [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
-        as CFDictionary)
+
+  private static func delete(account: String?) throws {
+    var query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+    ]
+    if let account { query[kSecAttrAccount as String] = account }
+    let status = SecItemDelete(query as CFDictionary)
     guard status == errSecSuccess || status == errSecItemNotFound else {
       throw APIError(L10n.text("Could not clear your saved session."))
+    }
+  }
+
+  static func read() throws -> SessionRecord? {
+    guard let data = try readData(account: currentAccount) else { return nil }
+    return try JSONDecoder().decode(SessionRecord.self, from: data)
+  }
+
+  static func save(_ record: SessionRecord) throws {
+    try writeData(try JSONEncoder().encode(record), account: currentAccount)
+  }
+
+  /// Clears only the current session. Saved servers survive sign-out and
+  /// session expiry so switching back stays one tap; `clearAll` is the wipe.
+  static func clear() throws {
+    try delete(account: currentAccount)
+  }
+
+  /// Full local wipe (Re-auth): current session and every saved server.
+  static func clearAll() throws {
+    try delete(account: nil)
+  }
+
+  static func readServers() throws -> [SavedServer] {
+    guard let data = try readData(account: serversAccount) else { return [] }
+    return try JSONDecoder().decode([SavedServer].self, from: data)
+  }
+
+  static func saveServers(_ servers: [SavedServer]) throws {
+    if servers.isEmpty {
+      try delete(account: serversAccount)
+    } else {
+      try writeData(try JSONEncoder().encode(servers), account: serversAccount)
     }
   }
 }

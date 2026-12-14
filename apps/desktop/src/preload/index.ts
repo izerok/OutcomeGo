@@ -219,13 +219,18 @@ contextBridge.exposeInMainWorld("outcomego", {
     openLocalNetworkSettings: request("local-network:open-settings"),
     signIn: request<[serverUrl: string, username: string, password: string]>("auth:sign-in"),
     signOut: request<[serverUrl: string, token: string]>("auth:sign-out"),
+    listServers: request<[current?: unknown]>("servers:list"),
+    rememberServer: request<[meta: unknown]>("servers:remember"),
+    activateServer: request<[id: string]>("servers:activate"),
+    renameServer: request<[id: string, name: string]>("servers:rename"),
+    removeServer: request<[id: string]>("servers:remove"),
     readToken: async () =>
       authTokenStorageResult(await invoke("auth-token:read")),
-    writeToken: async (token: string) => {
+    writeToken: async (token: string, meta?: unknown) => {
       if (typeof token !== "string" || !token.trim() || token.length > 16 * 1024) {
         throw new Error("Authentication token is invalid");
       }
-      return authTokenStorageResult(await invoke("auth-token:write", token));
+      return authTokenStorageResult(await invoke("auth-token:write", token, meta));
     },
     clearToken: async () =>
       authTokenStorageResult(await invoke("auth-token:clear")),

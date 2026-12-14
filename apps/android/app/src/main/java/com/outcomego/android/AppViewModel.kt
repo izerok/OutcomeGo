@@ -122,6 +122,8 @@ import java.net.URLDecoder
 
 data class AppState(
     val session: MobileSession? = null,
+    val savedServers: List<com.outcomego.android.data.SavedServer> = emptyList(),
+    val savedServers: List<com.outcomego.android.data.SavedServer> = emptyList(),
     /** True until the saved session has been read, so the UI does not flash the sign-in screen. */
     val restoringSession: Boolean = true,
     val conversations: List<Conversation> = emptyList(),
@@ -329,6 +331,7 @@ class AppViewModel @JvmOverloads constructor(
                     outbox = outboxStore.read(accountScope(restored)),
                 )
             }
+            refreshSavedServers()
             loadDirectory()
             loadFeatureData()
             refreshServerUpdate()
@@ -1625,6 +1628,114 @@ class AppViewModel @JvmOverloads constructor(
             state.copy(messages = state.messages.map { message ->
                 if (message.id != messageId) message else message.copy(attachments = message.attachments.map { attachment -> if (attachment.id == attachmentId) update(attachment) else attachment })
             })
+        }
+    }
+
+    fun refreshSavedServers() {
+        viewModelScope.launch {
+            val servers = runCatching { gateway.savedServers() }.getOrDefault(emptyList())
+            mutableState.update { it.copy(savedServers = servers) }
+        }
+    }
+
+    fun switchServer(accountKey: String) {
+        mutableState.update { it.copy(loading = true, error = null) }
+        viewModelScope.launch {
+            gateway.switchServer(accountKey).fold(
+                onSuccess = { session ->
+                    syncJob?.cancel()
+                    outboxJob?.cancel()
+                    indexedAccount?.takeIf { it != accountScope(session) }?.let { previous ->
+                        runLocalIndexUpdate("SQLite search") { systemSearch.clear(previous) }
+                    }
+                    indexedAccount = accountScope(session)
+                    activeGateway = gateway
+                    routineOwnerId = null
+                    confirmedSidebarVersion = SidebarVersion()
+                    mutableState.update {
+                        it.copy(
+                            session = session,
+                            loading = false,
+                            conversations = emptyList(),
+                            activeConversationId = null,
+                            messages = emptyList(),
+                            memoryRefresh = emptyMap(),
+                            unseenMemoryBots = emptySet(),
+                        )
+                    }
+                    refreshSavedServers()
+                    loadDirectory()
+                    loadFeatureData()
+                    refreshServerUpdate()
+                    mutableState.update { it.copy(outbox = outboxStore.read(accountScope(session))) }
+                    startLiveSync()
+                    flushOutbox()
+                },
+                onFailure = { error ->
+                    mutableState.update { it.copy(loading = false, error = error.message) }
+                },
+            )
+        }
+    }
+
+    fun removeSavedServer(accountKey: String) {
+        viewModelScope.launch {
+            runCatching { gateway.removeSavedServer(accountKey) }
+            refreshSavedServers()
+        }
+    }
+
+    fun refreshSavedServers() {
+        viewModelScope.launch {
+            val servers = runCatching { gateway.savedServers() }.getOrDefault(emptyList())
+            mutableState.update { it.copy(savedServers = servers) }
+        }
+    }
+
+    fun switchServer(accountKey: String) {
+        mutableState.update { it.copy(loading = true, error = null) }
+        viewModelScope.launch {
+            gateway.switchServer(accountKey).fold(
+                onSuccess = { session ->
+                    syncJob?.cancel()
+                    outboxJob?.cancel()
+                    indexedAccount?.takeIf { it != accountScope(session) }?.let { previous ->
+                        runLocalIndexUpdate("SQLite search") { systemSearch.clear(previous) }
+                    }
+                    indexedAccount = accountScope(session)
+                    activeGateway = gateway
+                    routineOwnerId = null
+                    confirmedSidebarVersion = SidebarVersion()
+                    mutableState.update {
+                        it.copy(
+                            session = session,
+                            loading = false,
+                            conversations = emptyList(),
+                            activeConversationId = null,
+                            messages = emptyList(),
+                            memoryRefresh = emptyMap(),
+                            unseenMemoryBots = emptySet(),
+                        )
+                    }
+                    refreshSavedServers()
+                    loadDirectory()
+                    loadFeatureData()
+                    refreshServerUpdate()
+                    mutableState.update { it.copy(outbox = outboxStore.read(accountScope(session))) }
+                    startLiveSync()
+                    flushOutbox()
+                },
+                onFailure = { error ->
+                    mutableState.update { it.copy(loading = false, error = error.message) }
+                },
+            )
+        }
+    }
+
+    fun removeSavedServer(accountKey: String) {
+        viewModelScope.launch {
+            runCatching { gateway.removeSavedServer(accountKey) }
+            refreshSavedServers()
         }
     }
 

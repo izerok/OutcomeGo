@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { lazy, Suspense, useEffect, useState } from "react";
-import { refreshAuthSession } from "../../client/auth";
+import { isAddingServer, refreshAuthSession } from "../../client/auth";
 import { useAuthSession } from "../../hooks/use-auth-session";
 import { useI18n } from "../../lib/i18n";
 import { LoadingOrb } from "../ui/loading-orb";
@@ -40,7 +40,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
     if (auth.status === "signed-out") setSigningIn(true);
   }, [auth.status]);
 
-  if (auth.status === "authenticated") return children;
+  if (auth.status === "authenticated" && !isAddingServer()) return children;
   if (!signingIn) return <Checking signedIn={Boolean(auth.user)} />;
   return (
     <Suspense fallback={<Checking />}>
