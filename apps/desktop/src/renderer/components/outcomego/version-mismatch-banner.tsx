@@ -2,6 +2,7 @@ import { outcomeGoCompatibility } from "@outcomego/contracts/version-compatibili
 import { clientErrorMessage } from "@outcomego/product-core/redaction";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { isHostedWebMode } from "../../client/runtime-url";
 import { useServerUpdateStatus } from "../../hooks/use-server-update-status";
 import { OUTCOMEGO_DEEP_LINK_EVENT } from "../../lib/app-deep-links";
 import { useI18n } from "../../lib/i18n";
@@ -9,7 +10,12 @@ import { requestDesktopUpdateRestart } from "../../lib/desktop-update";
 
 export const VERSION_MISMATCH_TOAST_ID = "outcomego-version-mismatch";
 
-export function VersionMismatchBanner({ showReview = true }: { showReview?: boolean }) {
+export function VersionMismatchBanner(props: { showReview?: boolean }) {
+  if (isHostedWebMode()) return null;
+  return <DesktopVersionMismatchBanner {...props} />;
+}
+
+function DesktopVersionMismatchBanner({ showReview = true }: { showReview?: boolean }) {
   const { t } = useI18n();
   const clientVersion = window.outcomego?.versions.app ?? "0.0.0";
   const { status, loading, refresh, updateServer } = useServerUpdateStatus(clientVersion);

@@ -1,5 +1,10 @@
+import { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import appIcon from "../../../assets/outcomego-icon.png?url";
+import { API_BASE } from "../../../client/http";
+import { api } from "../../../client/outcomego-api";
+import { isHostedWebMode } from "../../../client/runtime-url";
+import { readServerUpdateSnapshot } from "../../../lib/server-update-cache";
 import { useI18n } from "../../../lib/i18n";
 import {
   Dialog,
@@ -28,10 +33,31 @@ export default function AboutPanel({
   open: boolean;
 }) {
   const { t } = useI18n();
-  const version = window.outcomego?.versions.app ?? "0.0.0";
+  const hostedWeb = isHostedWebMode();
+  const [webVersion, setWebVersion] = useState<string | null>(() =>
+    hostedWeb ? (readServerUpdateSnapshot(API_BASE, localStorage)?.status.currentVersion ?? null) : null
+  );
+  useEffect(() => {
+    if (!hostedWeb || !open) return;
+    let active = true;
+    void api
+      .systemVersion()
+      .then((release) => {
+        if (active && release.releaseVersion) setWebVersion(release.releaseVersion);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [hostedWeb, open]);
+  const version = hostedWeb
+    ? (webVersion ?? "Web")
+    : (window.outcomego?.versions.app ?? "0.0.0");
   const copyVersion = () =>
     void navigator.clipboard?.writeText(
-      `OutcomeGo ${version}\nElectron ${window.outcomego?.versions.electron ?? "unknown"}\nChrome ${window.outcomego?.versions.chrome ?? "unknown"}`
+      hostedWeb
+        ? `OutcomeGo Web ${version}`
+        : `OutcomeGo ${version}\nElectron ${window.outcomego?.versions.electron ?? "unknown"}\nChrome ${window.outcomego?.versions.chrome ?? "unknown"}`
     );
   return (
     <Dialog onOpenChange={onOpenChange} open={open}>

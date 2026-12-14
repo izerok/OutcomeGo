@@ -4,6 +4,7 @@ import { Toaster } from "sonner";
 import { AuthGate } from "./components/outcomego/auth-gate";
 import { DesktopUpdateDialog } from "./components/outcomego/desktop-update-dialog";
 import { FirstRunShell, isFirstRun } from "./components/outcomego/first-run-shell";
+import { installRandomUuidPolyfill } from "./lib/uuid-polyfill";
 import { installPerformanceMonitoring } from "./lib/performance";
 import { initializeTheme } from "./lib/theme";
 import { installWindowVisibility } from "./lib/window-visibility";
@@ -56,6 +57,7 @@ function Workspace() {
   return <App />;
 }
 
+installRandomUuidPolyfill();
 installPerformanceMonitoring();
 initializeTheme();
 const disposeVisibility = installWindowVisibility();

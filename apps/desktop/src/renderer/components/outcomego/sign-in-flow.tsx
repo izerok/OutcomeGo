@@ -15,7 +15,11 @@ import {
   testServerConnection,
 } from "../../client/auth";
 import { API_BASE } from "../../client/http";
-import { CONFIGURED_API_BASE_KEY, saveConfiguredApiBase } from "../../client/runtime-url";
+import {
+  CONFIGURED_API_BASE_KEY,
+  isHostedWebMode,
+  saveConfiguredApiBase,
+} from "../../client/runtime-url";
 import type { useAuthSession } from "../../hooks/use-auth-session";
 import { authErrorMessage } from "../../lib/auth-error-message";
 import { serverAddressProblem } from "../../lib/server-address";
@@ -63,11 +67,16 @@ const serverVersion = async (baseUrl: string): Promise<string | null> => {
 /** Welcome, server address, and sign-in: the first stage of setup, before an account exists here. */
 export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSession> }) {
   const { t } = useI18n();
-  const canDeploy = Boolean(window.outcomego?.localDeploy && ["darwin", "win32"].includes(window.outcomego.platform));
+  const hostedWeb = isHostedWebMode();
+  const canDeploy = Boolean(
+    !hostedWeb &&
+      window.outcomego?.localDeploy &&
+      ["darwin", "win32"].includes(window.outcomego.platform)
+  );
   // When the server signed this device out (for example, the sign-in expired partway through
   // setup), the account step opens for the same server and account and says why.
   const [signedOut] = useState(getServerSignOut);
-  const [stage, setStage] = useState<Stage>(signedOut ? "credentials" : "welcome");
+  const [stage, setStage] = useState<Stage>(hostedWeb || signedOut ? "credentials" : "welcome");
   const [direction, setDirection] = useState<"forward" | "back">("forward");
   // A server chosen before is offered again; otherwise the field starts empty with its example.
   const [serverUrl, setServerUrl] = useState(() =>
@@ -110,11 +119,18 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
     goTo("welcome", true);
   };
   const leaveCredentials = () => {
+    if (hostedWeb) return;
     setPassword("");
     goTo("endpoint", true);
   };
   useSetupKeyboard(
-    stage === "credentials" ? leaveCredentials : stage === "endpoint" ? leaveEndpoint : undefined
+    stage === "credentials"
+      ? hostedWeb
+        ? undefined
+        : leaveCredentials
+      : stage === "endpoint"
+        ? leaveEndpoint
+        : undefined
   );
 
   useEffect(() => {
@@ -441,7 +457,7 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
           {t("Sign in")}
         </SetupPrimary>
       }
-      onBack={leaveCredentials}
+      onBack={hostedWeb ? undefined : leaveCredentials}
       onSubmit={() => void submit()}
       screenKey="credentials"
       stage={0}
