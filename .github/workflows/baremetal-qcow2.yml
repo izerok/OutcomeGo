@@ -3,8 +3,11 @@ name: baremetal qcow2
 # Builds a preinstalled OutcomeGo bare-metal qcow2 (Debian 13, systemd,
 # no Docker) for import into Proxmox VE. The image contains no secrets,
 # no database and no account: first boot provisions the machine
-# (outcomego-firstboot.service), then the operator runs
-# outcomego-create-account. See deploy/baremetal/README.md.
+# (outcomego-firstboot.service) and shows a one-time setup code on the
+# console banner; the operator creates the owner account in the browser.
+# The app is built from the fork at the exact commit this workflow runs
+# from (OUTCOMEGO_REF), so branch builds contain the branch's changes.
+# See deploy/baremetal/README.md.
 
 on:
   workflow_dispatch:
@@ -12,6 +15,11 @@ on:
       version:
         description: OutcomeGo version to preinstall
         default: "0.1.9"
+        required: true
+      publish:
+        description: Publish a prerelease (off = build + smoke + artifact only)
+        type: boolean
+        default: false
         required: true
 
 permissions:
@@ -84,8 +92,8 @@ jobs:
           scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -i builder_key -P 2222 -r deploy/baremetal root@127.0.0.1:/root/baremetal
           set -o pipefail
-          $SSH "OUTCOMEGO_VERSION=$VERSION /root/baremetal/install.sh --defer-provision" 2>&1 | tee provision.log
-          $SSH 'test -e /opt/outcomego/current/server/main.js && systemctl is-enabled outcomego-firstboot outcomego-server outcomego-worker outcomego-computer' 
+          $SSH "OUTCOMEGO_VERSION=$VERSION OUTCOMEGO_REPO_URL=https://github.com/izerok/OutcomeGo.git OUTCOMEGO_REF=${{ github.sha }} /root/baremetal/install.sh --defer-provision" 2>&1 | tee provision.log
+          $SSH 'test -e /opt/outcomego/current/server/main.js && systemctl is-enabled outcomego-firstboot outcomego-banner outcomego-server outcomego-worker outcomego-computer'
           $SSH 'apt-get install -y --no-install-recommends qemu-guest-agent cloud-init'
 
       - name: Create console login user and sysprep
@@ -93,17 +101,24 @@ jobs:
           SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i builder_key -p 2222 root@127.0.0.1"
           $SSH 'bash -s' <<'EOS'
           set -eux
-          # Console login for PVE (no cloud-init drive needed). Password is
-          # expired: first login forces a change. Documented in release notes.
+          # Console login for PVE (no cloud-init drive needed). The default
+          # password does NOT expire: an expired password traps the operator
+          # in a PAM change loop on the VNC console before they can do
+          # anything. The banner tells them to change it with passwd, and
+          # SSH password login is disabled below so the known default is
+          # only usable at the physical/virtual console.
           if ! id outcomego >/dev/null 2>&1; then
             useradd --uid 1001 --create-home --shell /bin/bash --groups sudo outcomego
           fi
           echo 'outcomego:outcomego' | chpasswd
-          chage -d 0 outcomego
-          # No baked secrets/account/database may ship.
+          install -d -m 0755 /etc/ssh/sshd_config.d
+          printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' \
+            > /etc/ssh/sshd_config.d/99-outcomego.conf
+          # No baked secrets/account/database/setup code may ship.
           test ! -e /etc/outcomego/outcomego.env
           test ! -e /etc/outcomego/.provisioned
           test ! -e /etc/outcomego/.account-created
+          test ! -e /etc/issue.d/outcomego.issue
           systemctl stop postgresql || true
           pg_dropcluster --stop 17 main || true
           # cloud-init on the target must not create a uid-1000 "debian" user
@@ -180,19 +195,84 @@ jobs:
           $SSH 'systemctl --no-pager --plain list-units --all "outcomego-*" || true'
           $SSH 'ss -tlnp | grep -E "8787|8790" || true'
           [ "$healthy" -eq 1 ] || { $SSH 'journalctl -u outcomego-firstboot --no-pager -n 200; journalctl -u outcomego-server --no-pager -n 40' || true; exit 1; }
-          # Account creation path (throwaway smoke copy only).
-          $SSH 'bash -s' <<'EOS'
-          set -eu
-          set -a; . /etc/outcomego/outcomego.env; set +a
-          python3 -c 'import json; print(json.dumps({"operation":"setup","username":"smoketest","password":"smoke-test-password-1"}))' | \
-          runuser -u box -- env DATABASE_URL="$DATABASE_URL" \
-            OUTCOMEGO_AUTH_SECRET="$OUTCOMEGO_AUTH_SECRET" OUTCOMEGO_AUTH_URL="$OUTCOMEGO_AUTH_URL" \
-            HOME=/home/box PATH="/usr/lib/outcomego/bin:/usr/bin:/bin" \
-            bun /opt/outcomego/current/server/main.js owner-credentials
-          echo ACCOUNT_CREATED
-          EOS
-          curl -fsS http://127.0.0.1:18787/api/v0/health; echo
-          curl -fsS http://127.0.0.1:18787/ | grep -qi '<html' && echo WEB_UI_SERVED
+          # First-boot owner setup journey over HTTP (throwaway smoke copy).
+          BASE=http://127.0.0.1:18787
+          ORIGIN=http://127.0.0.1:18787
+          wait_health() {
+            for i in $(seq 1 60); do
+              curl -fsS "$BASE/api/v0/health" 2>/dev/null | grep -q '"ready"' && return 0
+              sleep 5
+            done
+            echo "server did not become healthy"; return 1
+          }
+          setup_required() {
+            curl -fsS "$BASE/api/auth/config" | python3 -c \
+              'import json,sys; print(json.load(sys.stdin).get("setupRequired"))'
+          }
+          post_status() { # path body [origin]
+            curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE$1" \
+              -H 'content-type: application/json' -H "origin: ${3:-$ORIGIN}" -d "$2"
+          }
+          login_status() { # password
+            curl -s -o /dev/null -D /tmp/login-headers -w '%{http_code}' \
+              -X POST "$BASE/api/auth/login" \
+              -H 'content-type: application/json' -H "origin: $ORIGIN" \
+              -d "{\"username\":\"smoketest\",\"password\":\"$1\"}"
+          }
+          # Console banner carries the URL and the one-time setup code;
+          # the code itself must not appear in the journal.
+          $SSH 'grep -q "http://" /etc/issue.d/outcomego.issue && grep -q ":8787" /etc/issue.d/outcomego.issue && grep -q "First-time setup code" /etc/issue.d/outcomego.issue && echo BANNER_OK'
+          TOKEN=$($SSH "sed -n 's/^OUTCOMEGO_SETUP_TOKEN=//p' /etc/outcomego/outcomego.env")
+          test -n "$TOKEN"
+          $SSH "grep -qF '$TOKEN' /etc/issue.d/outcomego.issue" && echo BANNER_CODE_OK
+          if $SSH "journalctl --no-pager | grep -qF '$TOKEN'"; then
+            echo TOKEN_LEAKED_TO_JOURNAL; exit 1
+          fi
+          echo TOKEN_NOT_IN_JOURNAL
+          test "$(setup_required)" = "True" && echo SETUP_REQUIRED_TRUE
+          # Wrong code is refused; cross-origin is refused even with the
+          # right code (same origin rule as sign-in).
+          test "$(post_status /api/auth/setup-owner '{"username":"smoketest","password":"smoke-test-password-1","setupToken":"ZZZZ-ZZZZ-ZZZZ-ZZZZ"}')" = 401 \
+            && echo WRONG_TOKEN_REJECTED
+          test "$(post_status /api/auth/setup-owner "{\"username\":\"smoketest\",\"password\":\"smoke-test-password-1\",\"setupToken\":\"$TOKEN\"}" http://evil.example.test)" = 403 \
+            && echo CROSS_ORIGIN_REJECTED
+          # Concurrent correct attempts (code typed lowercase, no dashes):
+          # exactly one creates the owner, the other gets 409.
+          NORM_TOKEN=$(printf '%s' "$TOKEN" | tr 'A-Z' 'a-z' | tr -d '-')
+          BODY="{\"username\":\"smoketest\",\"password\":\"smoke-test-password-1\",\"setupToken\":\"$NORM_TOKEN\"}"
+          post_status /api/auth/setup-owner "$BODY" > /tmp/s1 & p1=$!
+          post_status /api/auth/setup-owner "$BODY" > /tmp/s2 & p2=$!
+          wait $p1; wait $p2
+          test "$(printf '%s\n%s\n' "$(cat /tmp/s1)" "$(cat /tmp/s2)" | sort | tr '\n' ' ')" = "201 409 " \
+            && echo CONCURRENT_SETUP_ONE_WINS
+          # Setup is permanently closed afterwards.
+          test "$(post_status /api/auth/setup-owner "$BODY")" = 409 && echo SETUP_CLOSED_409
+          test "$(login_status smoke-test-password-1)" = 200
+          grep -qi '^set-auth-token:' /tmp/login-headers && echo LOGIN_OK
+          test "$(setup_required)" = "False" && echo SETUP_REQUIRED_FALSE
+          curl -fsS "$BASE/" | grep -qi '<html' && echo WEB_UI_SERVED
+          # CLI reset keeps the username on Enter and kills the old password.
+          printf '\nsmoke-test-password-2\nsmoke-test-password-2\n' \
+            | $SSH 'outcomego-reset-password' | grep -q 'smoketest' && echo CLI_RESET_OK
+          wait_health
+          test "$(login_status smoke-test-password-1)" = 401 && echo OLD_PASSWORD_DEAD
+          test "$(login_status smoke-test-password-2)" = 200 && echo NEW_PASSWORD_OK
+          # Console account is not expired; SSH password login is off.
+          $SSH 'chage -l outcomego' > /tmp/chage.txt; cat /tmp/chage.txt
+          ! grep -qi 'must be changed' /tmp/chage.txt && echo CONSOLE_PASSWORD_NOT_EXPIRED
+          $SSH 'mkdir -p /run/sshd; /usr/sbin/sshd -T -C user=outcomego,host=localhost,addr=127.0.0.1' \
+            | grep -qi '^passwordauthentication no' && echo SSH_PASSWORD_AUTH_OFF
+          # Reboot: banner and env no longer carry the spent setup code,
+          # the setup endpoint is gone, and login still works.
+          $SSH 'systemctl reboot' || true
+          sleep 10
+          for i in $(seq 1 90); do $SSH true 2>/dev/null && break; sleep 5; done
+          wait_health
+          $SSH "! grep -qF '$TOKEN' /etc/issue.d/outcomego.issue && ! grep -qi 'setup code' /etc/issue.d/outcomego.issue && grep -q 'http://' /etc/issue.d/outcomego.issue && ! grep -q '^OUTCOMEGO_SETUP_TOKEN=' /etc/outcomego/outcomego.env" \
+            && echo TOKEN_CLEARED_AFTER_REBOOT
+          test "$(setup_required)" = "False"
+          test "$(post_status /api/auth/setup-owner "$BODY")" = 404 && echo SETUP_ENDPOINT_GONE
+          test "$(login_status smoke-test-password-2)" = 200 && echo LOGIN_AFTER_REBOOT_OK
           $SSH 'systemctl poweroff' || true
           for i in $(seq 1 60); do kill -0 "$(cat smoke.pid)" 2>/dev/null || break; sleep 5; done
           rm -f smoke.qcow2
@@ -220,6 +300,7 @@ jobs:
           retention-days: 14
 
       - name: Publish prerelease
+        if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -239,17 +320,26 @@ jobs:
           2. Upload to PVE storage, create VM (4 vCPU / 12 GB RAM),
              attach the disk (virtio-scsi), resize disk to 40 GB.
           3. Start the VM. First boot takes a few minutes (provisioning).
-          4. Log in on the console: user \`outcomego\`, password \`outcomego\`
-             (expired - you must set a new password at first login),
-             or use a PVE cloud-init drive for SSH keys.
-          5. Create the owner account: \`sudo outcomego-create-account\`
-          6. Connect the app to http://<VM IP>:8787
+             No console login is needed to get started.
+          4. Open http://<VM IP>:8787 in a browser and create the owner
+             account with the one-time setup code shown on the VM console
+             banner (above the login prompt). The code is generated on
+             first boot, works once, and disappears after setup.
+             Lost it? Console login (below), then \`sudo outcomego-setup-token\`.
+          5. Console account: user \`outcomego\`, password \`outcomego\`
+             (not expired; change it with \`passwd\`). SSH password login
+             is disabled - use a PVE cloud-init drive or add your key
+             from the console. Reset the owner password any time with
+             \`sudo outcomego-reset-password\`.
 
           Keep 8787 and 6200-6299 on LAN/Tailscale only.
 
           ## Verification status
           CI smoke-booted a copy of this image: first-boot provisioning,
-          systemd services, 8787 health and account creation passed.
+          systemd services, 8787 health, browser owner setup with the
+          console code (wrong-code, cross-origin, concurrent and repeat
+          attempts refused), login, CLI password reset, and setup-code
+          cleanup after reboot passed.
           Not yet verified on a real PVE host or with the mobile app
           end-to-end (bot desktop session, noVNC) - treat as prerelease.
           EOF

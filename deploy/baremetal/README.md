@@ -15,10 +15,37 @@
 脚本幂等：重跑即升级，密钥、数据库、bot 数据都保留。首次运行会在最后
 交互创建 owner 账号（用户名 + 密码），之后 App 连 `http://<VM IP>:8787` 登录。
 
-升级到新版：`OUTCOMEGO_VERSION=<新版本> ./install.sh`（须是上游存在的
-release tag；构建失败时旧版服务不受影响，`current` 软链只在构建成功后切换）。
+构建来源是 fork `izerok/OutcomeGo`（裸机与首启改动在 fork 里，不在上游）。
+`OUTCOMEGO_REF` 钉住要构建的 commit/tag/分支，默认跟 fork 默认分支
+`OutcomeGo`；qcow2 workflow 传它正在构建的 commit SHA，镜像可复现。
+手动安装要可复现就显式钉版：`OUTCOMEGO_REF=<commit 或 tag> ./install.sh`。
 
-改账号：`./install.sh --reset-account`。
+升级到新版：`OUTCOMEGO_VERSION=<新版本> ./install.sh`（构建失败时旧版服务
+不受影响，`current` 软链只在构建成功后切换）。
+
+改账号：`sudo outcomego-reset-password`（显示当前用户名，回车保留），
+或 `./install.sh --reset-account`。
+
+## 首启建账号（qcow2 镜像）
+
+预装镜像不含任何密钥、数据库和账号。开机后：
+
+1. 首启自动生成密钥、建库、跑 schema（`outcomego-firstboot.service`），
+   几分钟后服务就绪。**不需要先登录控制台。**
+2. 浏览器打开 `http://<VM IP>:8787`，页面会显示创建 owner 账号的表单。
+3. Setup 码在 VM 控制台 banner 上（登录提示上方，含 URL 和控制台账号）：
+   一次性码，首启在本机生成，只存 0600 的 env 文件，不进 journal、不入镜像。
+   输错限流（每 IP 5 次/10 分钟）；建号成功后码即作废，再次 setup 永久 409，
+   下次开机 banner 与 env 里的码自动清除。
+4. 码丢了/没看清：控制台登录后 `sudo outcomego-setup-token` 重签（旧码失效）；
+   也可以 `sudo outcomego-create-account` 直接在控制台建号。
+5. 控制台账号 `outcomego` / `outcomego`（默认密码不过期，登录后用 `passwd`
+   改掉）。SSH 密码登录在镜像里显式禁用，只接受密钥；要用 SSH 先在控制台
+   或 PVE cloud-init 里放公钥。
+
+`OUTCOMEGO_AUTH_MODE=disabled` 可以关掉登录（env 文件里改后重启 server），
+但这意味着局域网里任何人打开 8787 就是 owner 全权限，只适合完全隔离的
+可信网络，默认不要开；开了它首启 setup 码也不再需要。
 
 ## 形态
 
