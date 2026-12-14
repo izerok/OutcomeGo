@@ -398,6 +398,14 @@ enum class Delivery { SENDING, SENT, FAILED }
 
 data class MobileSession(val server: String, val accountName: String)
 
+/** A saved server for one-tap switching; never carries the token. */
+data class SavedServer(
+    val accountKey: String,
+    val server: String,
+    val accountName: String,
+    val active: Boolean,
+)
+
 data class ServerValidation(
     val server: String,
     val authenticationRequired: Boolean,
@@ -479,6 +487,10 @@ private fun String.toBigIntegerOrNullCompat() =
 interface MobileGateway {
     suspend fun restoreSession(): MobileSession? = null
     suspend fun signOut() = Unit
+    suspend fun savedServers(): List<SavedServer> = emptyList()
+    suspend fun switchServer(accountKey: String): Result<MobileSession> =
+        Result.failure(UnsupportedOperationException("Server switching is unavailable"))
+    suspend fun removeSavedServer(accountKey: String) = Unit
     suspend fun signIn(server: String, username: String, credential: String): Result<MobileSession>
     suspend fun conversations(): List<Conversation>
     suspend fun hiddenConversations(): List<Conversation> = emptyList()

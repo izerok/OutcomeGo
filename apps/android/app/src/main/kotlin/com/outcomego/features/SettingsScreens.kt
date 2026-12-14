@@ -106,6 +106,9 @@ fun SettingsScreen(
     /** True when this server offers calendar subscriptions; an older server keeps the entry hidden. */
     calendarSupported: suspend () -> Boolean = { false },
     onCalendar: () -> Unit = {},
+    savedServers: List<com.outcomego.android.data.SavedServer> = emptyList(),
+    onSwitchServer: (String) -> Unit = {},
+    onRemoveSavedServer: (String) -> Unit = {},
 ) {
     val haptic = LocalAppHaptics.current
     val settingsScope = rememberCoroutineScope()
@@ -177,7 +180,34 @@ fun SettingsScreen(
                     }
                 }
 
-                item { SettingsSectionTitle(text("Appearance", "外观")) }
+                                if (savedServers.isNotEmpty()) {
+                    item { SettingsSectionTitle(text("Saved servers", "已保存的服务器")) }
+                    item {
+                        SettingsGroup {
+                            savedServers.forEach { saved ->
+                                SettingsRow(
+                                    saved.server,
+                                    when {
+                                        saved.active -> text("Current server", "当前服务器")
+                                        saved.accountName.isNotBlank() -> saved.accountName
+                                        else -> ""
+                                    },
+                                ) {
+                                    if (!saved.active) {
+                                        TextButton(onClick = { onSwitchServer(saved.accountKey) }) {
+                                            Text(text("Switch", "切换"))
+                                        }
+                                        TextButton(onClick = { onRemoveSavedServer(saved.accountKey) }) {
+                                            Text(text("Remove", "移除"))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+item { SettingsSectionTitle(text("Appearance", "外观")) }
                 item {
                     SettingsGroup {
                         SettingsRow(

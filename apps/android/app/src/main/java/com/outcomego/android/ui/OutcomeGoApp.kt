@@ -828,6 +828,12 @@ fun OutcomeGoApp(
                         onSidebar = { navController.navigate(SIDEBAR) },
                         calendarSupported = appViewModel::calendarSupported,
                         onCalendar = { navController.navigate(CALENDAR_SETTINGS) },
+                        savedServers = state.savedServers,
+                        onSwitchServer = { key ->
+                            appViewModel.switchServer(key)
+                            navController.popBackStack()
+                        },
+                        onRemoveSavedServer = appViewModel::removeSavedServer,
                     )
                 }
                 spatialComposable(CALENDAR_SETTINGS) {

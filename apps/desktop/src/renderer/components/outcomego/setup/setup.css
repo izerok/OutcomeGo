@@ -2752,3 +2752,37 @@
   font-size: 13px;
   animation: setup-fade-in 280ms ease-out 200ms both;
 }
+.setup-saved-servers {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.setup-saved-server {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border: 1px solid var(--setup-field);
+  border-radius: 12px;
+  background: transparent;
+  padding: 10px 12px;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+}
+.setup-saved-server:hover:not(:disabled) {
+  background: var(--setup-field);
+}
+.setup-saved-server:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.setup-saved-server strong {
+  display: block;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+.setup-saved-server small {
+  color: var(--setup-muted);
+  font-size: 13px;
+}

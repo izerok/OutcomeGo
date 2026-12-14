@@ -155,6 +155,42 @@ class HttpMobileGateway(context: Context) :
         bots = emptyMap()
     }
 
+    override suspend fun savedServers(): List<SavedServer> {
+        val activeKey = sessions.activeAccountKey()
+        return sessions.listSessions()
+            .map { (key, saved) ->
+                SavedServer(
+                    accountKey = key,
+                    server = saved.server,
+                    accountName = saved.userId,
+                    active = key == activeKey,
+                )
+            }
+            .sortedWith(compareByDescending<SavedServer> { it.active }.thenBy { it.server })
+    }
+
+    /**
+     * Switches to a saved sign-in. Bootstrap verifies the token before any
+     * live state changes, so a dead token leaves the current session intact.
+     */
+    override suspend fun switchServer(accountKey: String): Result<MobileSession> =
+        runCatching {
+            val saved = sessions.read(accountKey)
+                ?: throw IllegalStateException("Saved server was not found.")
+            val bootstrap = jsonRequest(saved.server, "/api/v0/client-bootstrap", token = saved.token).body
+            applyBootstrap(saved.server, saved.token, bootstrap)
+            sessions.setActive(accountKey)
+            session = saved
+            server = saved.server
+            token = saved.token
+            accountName = saved.userId
+            MobileSession(saved.server, saved.userId)
+        }
+
+    override suspend fun removeSavedServer(accountKey: String) {
+        if (accountKey != sessions.activeAccountKey()) sessions.clear(accountKey)
+    }
+
     override suspend fun signIn(server: String, username: String, credential: String): Result<MobileSession> =
         runCatching {
             val normalizedServer = normalizeServer(server)

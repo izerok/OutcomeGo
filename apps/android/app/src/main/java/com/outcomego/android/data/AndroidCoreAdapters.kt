@@ -47,6 +47,22 @@ class AndroidSecureSessionStore(context: Context) : SecureSessionStore {
         return read(accountKey)
     }
 
+    fun activeAccountKey(): String? = preferences.getString(ACTIVE_ACCOUNT_KEY, null)
+
+    /** Every saved sign-in, for the server switcher. Tokens stay in the store. */
+    fun listSessions(): List<Pair<String, Session>> =
+        preferences.all.entries
+            .filter { it.key != ACTIVE_ACCOUNT_KEY }
+            .mapNotNull { (key, value) ->
+                (value as? String)?.let {
+                    runCatching { mobileJson.decodeFromString<Session>(it) }.getOrNull()
+                }?.let { key to it }
+            }
+
+    fun setActive(accountKey: String) {
+        preferences.edit().putString(ACTIVE_ACCOUNT_KEY, accountKey).apply()
+    }
+
     companion object {
         private const val ACTIVE_ACCOUNT_KEY = "__active_account_key__"
     }

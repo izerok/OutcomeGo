@@ -22,7 +22,7 @@ describe("desktop file session storage", () => {
   test("persists a session across restart with owner-only permissions", async () => {
     const { path, store } = fixture();
     await store.write("session-token");
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ version: 1, token: "session-token" });
+    expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ version: 2, legacyToken: "session-token" });
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect((await new DesktopAuthTokenStore(path).read()).token).toBe("session-token");
     expect(readdirSync(join(path, ".."))).toEqual(["auth-session.json"]);
@@ -46,7 +46,7 @@ describe("desktop file session storage", () => {
   test("invalid or legacy bytes are never accepted as credentials", async () => {
     const { path } = fixture();
     mkdirSync(join(path, ".."), { recursive: true });
-    for (const bytes of ["v10-encrypted", "{", "null", '{"version":2,"token":"x"}', '{"version":1,"token":3}', JSON.stringify({version:1,token:"x".repeat(17000)})]) {
+    for (const bytes of ["v10-encrypted", "{", "null", '{"version":3,"token":"x"}', '{"version":1,"token":3}', JSON.stringify({version:1,token:"x".repeat(17000)})]) {
       writeFileSync(path, bytes);
       expect((await new DesktopAuthTokenStore(path).read()).token).toBeNull();
     }

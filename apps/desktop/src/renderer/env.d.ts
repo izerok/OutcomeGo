@@ -1,3 +1,22 @@
+interface SavedServerMeta {
+  baseUrl: string;
+  username?: string;
+  userId?: string;
+  mode?: "required" | "disabled";
+}
+
+interface SavedServerView {
+  id: string;
+  name: string;
+  baseUrl: string;
+  username: string;
+  userId: string;
+  mode: "required" | "disabled";
+  lastUsedAt: number;
+  hasToken: boolean;
+  active: boolean;
+}
+
 type ScreenBotShortcutView =
   | { kind: "chord"; modifier: "command" | "option" | "shift" | "control" }
   | { kind: "accelerator"; accelerator: string };
@@ -122,8 +141,16 @@ interface Window {
       ) => Promise<import("@outcomego/client-core").OutcomeGoSignInResult>;
       signOut: (serverUrl: string, token: string) => Promise<void>;
       readToken: () => Promise<OutcomeGoAuthTokenStorageResult>;
-      writeToken: (token: string) => Promise<OutcomeGoAuthTokenStorageResult>;
+      writeToken: (
+        token: string,
+        meta?: SavedServerMeta
+      ) => Promise<OutcomeGoAuthTokenStorageResult>;
       clearToken: () => Promise<OutcomeGoAuthTokenStorageResult>;
+      listServers: (current?: SavedServerMeta) => Promise<SavedServerView[]>;
+      rememberServer: (meta: SavedServerMeta) => Promise<SavedServerView[]>;
+      activateServer: (id: string) => Promise<SavedServerView>;
+      renameServer: (id: string, name: string) => Promise<SavedServerView[]>;
+      removeServer: (id: string) => Promise<SavedServerView[]>;
     };
     pluginOAuth?: {
       start(

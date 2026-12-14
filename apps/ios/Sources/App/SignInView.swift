@@ -134,6 +134,29 @@ struct SignInView: View {
       }
       errorNotice
     } actions: {
+      if store.canReturnToSession {
+        WizardLink(
+          title: L10n.text("Back to \(store.currentServerName)"),
+          identifier: "back-to-session",
+          label: L10n.text("Back to \(store.currentServerName)")
+        ) {
+          store.returnToSession()
+        }
+      }
+      ForEach(store.savedServers) { entry in
+        WizardLink(
+          title: entry.name,
+          identifier: "saved-server-" + entry.server,
+          detail: entry.server,
+          label: L10n.text("Connect to \(entry.name)")
+        ) {
+          if entry.mode == "required", entry.token == nil {
+            store.beginServerReauthentication(entry)
+          } else {
+            Task { await store.switchServer(entry) }
+          }
+        }
+      }
       WizardPrimaryButton(title: L10n.text("Get started"), identifier: "get-started") {
         store.clearAuthenticationError()
         NativeHaptics.play(.light, source: "auth.get-started")
