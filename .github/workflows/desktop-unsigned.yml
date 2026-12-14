@@ -62,7 +62,9 @@ jobs:
       - name: Verify bundle
         working-directory: apps/desktop
         run: |
-          app="$(find release -maxdepth 2 -name 'OutcomeGo.app' | head -n 1)"
+          rm -rf /tmp/og-verify && mkdir -p /tmp/og-verify
+          unzip -q release/OutcomeGo-*-mac-*.zip -d /tmp/og-verify
+          app="$(find /tmp/og-verify -maxdepth 1 -name '*.app' | head -n 1)"
           echo "App: $app"
           test -n "$app"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist"
