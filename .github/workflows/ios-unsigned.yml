@@ -33,6 +33,29 @@ jobs:
       - name: Generate iOS project resources
         run: bun --filter @outcomego/ios generate
 
+      - name: Patch share-extension model stubs
+        # Models.swift references BotModelSelection/InferenceSelection/
+        # InferenceFallbackRecord (defined in InferenceSettings.swift), but the
+        # share-extension target does not compile that file, so it cannot build
+        # as-is. Provide empty Codable stubs for that target only; unknown JSON
+        # keys are ignored when decoding.
+        run: |
+          python3 - <<'PYEOF'
+          path = 'apps/ios/Sources/Core/Models.swift'
+          src = open(path).read()
+          stub = (
+              '#if SHARE_EXTENSION\n'
+              'public struct BotModelSelection: Codable, Sendable, Hashable {}\n'
+              'public struct InferenceSelection: Codable, Sendable, Hashable {}\n'
+              'public struct InferenceFallbackRecord: Codable, Sendable, Hashable {}\n'
+              '#endif\n'
+          )
+          assert 'import Foundation' in src
+          src = src.replace('import Foundation\n', 'import Foundation\n\n' + stub, 1)
+          open(path, 'w').write(src)
+          print('patched', path)
+          PYEOF
+
       - name: Metal toolchain (best effort)
         run: xcodebuild -downloadComponent MetalToolchain || true
 
