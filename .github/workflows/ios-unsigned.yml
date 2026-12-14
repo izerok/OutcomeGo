@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -158,3 +158,20 @@ jobs:
           path: OutcomeGo-unsigned.ipa
           retention-days: 14
           if-no-files-found: error
+
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          app="$(find Payload -maxdepth 1 -name '*.app' | head -n 1)"
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")"
+          build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")"
+          mv OutcomeGo-unsigned.ipa "OutcomeGo-$version-unsigned.ipa"
+          shasum -a 256 "OutcomeGo-$version-unsigned.ipa" > SHA256SUMS
+          cat SHA256SUMS
+          tag="outcomego-ios-v$version-unsigned"
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" "OutcomeGo-$version-unsigned.ipa" SHA256SUMS \
+            --prerelease \
+            --title "OutcomeGo $version unsigned IPA (build $build)" \
+            --notes "Unsigned iOS IPA built by GitHub Actions (Xcode 26.6 adaptations in ios-unsigned.yml). Bundle dev.outcomego.mobile, minimum iOS 18. Re-sign before installing; push entitlement likely unavailable under self-signing, share extension needs the same App Group as the main app."
