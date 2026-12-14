@@ -150,6 +150,9 @@ cp -a apps/computer/node_modules "$RELEASE_DIR.new/apps/computer/node_modules"
 install -d "$RELEASE_DIR.new/db/packages/db"
 cp -a packages/db/prisma packages/db/scripts packages/db/prisma.config.ts \
       packages/db/package.json "$RELEASE_DIR.new/db/packages/db/"
+# Bun's isolated workspace layout puts db-only deps (dotenv, prisma, pg) in
+# packages/db/node_modules, not the root one (migrate image copies all /app).
+[ -d packages/db/node_modules ] && cp -a packages/db/node_modules "$RELEASE_DIR.new/db/packages/db/node_modules"
 cp package.json bun.lock "$RELEASE_DIR.new/db/"
 # bun --filter needs every workspace manifest present (the upstream migrate
 # image copies them all for the same reason).
