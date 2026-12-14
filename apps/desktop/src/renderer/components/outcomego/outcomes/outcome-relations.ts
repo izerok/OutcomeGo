@@ -51,6 +51,7 @@ export const todoUpcomingReasonLabels: Record<OutcomeTodoUpcomingReason, string>
   due_soon: "Due soon",
   follow_up_soon: "Follow-up soon",
   scheduled_soon: "Scheduled soon",
+  auto_run: "Runs automatically",
 };
 
 export type RelativeDayHint =
