@@ -1,0 +1,78 @@
+name: iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          latest="$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          echo "Selected: $latest"
+          echo "DEVELOPER_DIR=$latest/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$latest/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Generate iOS project resources
+        run: bun --filter @outcomego/ios generate
+
+      - name: Metal toolchain (best effort)
+        run: xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Build unsigned device app
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project apps/ios/OutcomeGoNative.xcodeproj \
+            -scheme OutcomeGoNative \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath apps/ios/.build-device \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            build 2>&1 | tee build.log | tail -n 100
+
+      - name: Package IPA
+        run: |
+          app="$(find apps/ios/.build-device/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          echo "App: $app"
+          test -n "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist" || true
+          ls "$app/PlugIns" || true
+          codesign -dv "$app" || echo "codesign: unsigned (expected)"
+          rm -rf Payload OutcomeGo-unsigned.ipa
+          mkdir Payload
+          cp -R "$app" Payload/
+          zip -qry OutcomeGo-unsigned.ipa Payload
+          ls -lh OutcomeGo-unsigned.ipa
+          shasum -a 256 OutcomeGo-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: outcomego-unsigned-ipa
+          path: OutcomeGo-unsigned.ipa
+          retention-days: 14
+          if-no-files-found: error
