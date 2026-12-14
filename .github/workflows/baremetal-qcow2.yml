@@ -1,0 +1,255 @@
+name: baremetal qcow2
+
+# Builds a preinstalled OutcomeGo bare-metal qcow2 (Debian 13, systemd,
+# no Docker) for import into Proxmox VE. The image contains no secrets,
+# no database and no account: first boot provisions the machine
+# (outcomego-firstboot.service), then the operator runs
+# outcomego-create-account. See deploy/baremetal/README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: OutcomeGo version to preinstall
+        default: "0.1.8"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      VERSION: ${{ inputs.version }}
+      DEBIAN_IMG: debian-13-genericcloud-amd64.qcow2
+      DEBIAN_BASE: https://cloud.debian.org/images/cloud/trixie/latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU and enable KVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils cloud-image-utils
+          ls -l /dev/kvm || true
+          sudo chmod 666 /dev/kvm
+          df -h .
+
+      - name: Download Debian 13 genericcloud image (checksum-verified)
+        run: |
+          curl -fsSL -O "$DEBIAN_BASE/$DEBIAN_IMG"
+          curl -fsSL -O "$DEBIAN_BASE/SHA512SUMS"
+          grep " $DEBIAN_IMG\$" SHA512SUMS | sha512sum -c -
+          cp "$DEBIAN_IMG" build.qcow2
+          qemu-img resize build.qcow2 20G
+
+      - name: Make cloud-init seed and SSH key
+        run: |
+          ssh-keygen -t ed25519 -N '' -f builder_key -q
+          cat > user-data <<EOF
+          #cloud-config
+          hostname: outcomego
+          users:
+            - name: root
+              ssh_authorized_keys:
+                - $(cat builder_key.pub)
+          ssh_pwauth: false
+          disable_root: false
+          EOF
+          printf 'instance-id: outcomego-build\nlocal-hostname: outcomego\n' > meta-data
+          cloud-localds seed.iso user-data meta-data
+
+      - name: Boot build VM
+        run: |
+          qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 10240 \
+            -drive file=build.qcow2,if=virtio,format=qcow2 \
+            -drive file=seed.iso,if=virtio,format=raw,readonly=on \
+            -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+            -device virtio-net-pci,netdev=net0 \
+            -display none -serial file:build-serial.log \
+            -pidfile build.pid -daemonize
+          for i in $(seq 1 60); do
+            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ConnectTimeout=5 -i builder_key -p 2222 root@127.0.0.1 true 2>/dev/null && break
+            sleep 5
+          done
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -i builder_key -p 2222 root@127.0.0.1 'uname -a; df -h /; free -h | head -2'
+
+      - name: Provision bare-metal install (deferred: no secrets/account)
+        run: |
+          SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -i builder_key -p 2222 root@127.0.0.1"
+          scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -i builder_key -P 2222 -r deploy/baremetal root@127.0.0.1:/root/baremetal
+          $SSH "OUTCOMEGO_VERSION=$VERSION /root/baremetal/install.sh --defer-provision" 2>&1 | tee provision.log
+          $SSH 'apt-get install -y --no-install-recommends qemu-guest-agent cloud-init'
+
+      - name: Create console login user and sysprep
+        run: |
+          SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i builder_key -p 2222 root@127.0.0.1"
+          $SSH 'bash -s' <<'EOS'
+          set -eux
+          # Console login for PVE (no cloud-init drive needed). Password is
+          # expired: first login forces a change. Documented in release notes.
+          if ! id outcomego >/dev/null 2>&1; then
+            useradd --uid 1001 --create-home --shell /bin/bash --groups sudo outcomego
+          fi
+          echo 'outcomego:outcomego' | chpasswd
+          chage -d 0 outcomego
+          # No baked secrets/account/database may ship.
+          test ! -e /etc/outcomego/outcomego.env
+          test ! -e /etc/outcomego/.provisioned
+          test ! -e /etc/outcomego/.account-created
+          systemctl stop postgresql || true
+          pg_dropcluster --stop 17 main || true
+          # cloud-init on the target must not create a uid-1000 "debian" user
+          # (box owns uid 1000) and must not hang without a datasource.
+          cat > /etc/cloud/cloud.cfg.d/99-outcomego.cfg <<'EOF'
+          datasource_list: [ NoCloud, ConfigDrive, None ]
+          system_info:
+            default_user:
+              name: box
+              lock_passwd: true
+              gecos: OutcomeGo
+              groups: [sudo]
+              shell: /bin/bash
+          EOF
+          rm -rf /root/baremetal /root/.ssh /home/debian
+          userdel debian 2>/dev/null || true
+          apt-get clean
+          rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
+          journalctl --vacuum-time=1s || true
+          rm -rf /var/log/journal/* /var/log/*.log /var/log/*/*.log
+          cloud-init clean --logs --seed || true
+          rm -rf /var/lib/cloud/instances /var/lib/cloud/instance
+          rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+          truncate -s 0 /etc/machine-id
+          rm -f /var/lib/dbus/machine-id
+          ln -s /etc/machine-id /var/lib/dbus/machine-id
+          history -c || true
+          fstrim -av || true
+          sync
+          EOS
+          $SSH 'systemctl poweroff' || true
+          for i in $(seq 1 60); do
+            kill -0 "$(cat build.pid)" 2>/dev/null || break
+            sleep 5
+          done
+          kill -0 "$(cat build.pid)" 2>/dev/null && { echo "build VM did not power off"; exit 1; } || true
+          tail -n 30 build-serial.log || true
+
+      - name: Compress image and checksum
+        run: |
+          qemu-img convert -c -O qcow2 build.qcow2 "outcomego-baremetal-$VERSION.qcow2"
+          qemu-img info "outcomego-baremetal-$VERSION.qcow2"
+          sha256sum "outcomego-baremetal-$VERSION.qcow2" | tee SHA256SUMS
+          ls -lh outcomego-baremetal-*.qcow2
+
+      - name: Smoke test - boot the shipped image copy
+        run: |
+          cp "outcomego-baremetal-$VERSION.qcow2" smoke.qcow2
+          qemu-img resize smoke.qcow2 24G
+          printf 'instance-id: outcomego-smoke\nlocal-hostname: outcomego\n' > meta-data
+          cloud-localds seed-smoke.iso user-data meta-data
+          qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 10240 \
+            -drive file=smoke.qcow2,if=virtio,format=qcow2 \
+            -drive file=seed-smoke.iso,if=virtio,format=raw,readonly=on \
+            -netdev user,id=net0,hostfwd=tcp::2223-:22,hostfwd=tcp::18787-:8787 \
+            -device virtio-net-pci,netdev=net0 \
+            -display none -serial file:smoke-serial.log \
+            -pidfile smoke.pid -daemonize
+          SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i builder_key -p 2223 root@127.0.0.1"
+          for i in $(seq 1 90); do $SSH true 2>/dev/null && break; sleep 5; done
+          # First boot provisions secrets/DB/schema, then services start.
+          healthy=0
+          for i in $(seq 1 90); do
+            if $SSH 'curl -fsS http://127.0.0.1:8787/api/v0/health' 2>/dev/null | grep -q '"ready"'; then
+              healthy=1; break
+            fi
+            sleep 10
+          done
+          $SSH 'systemctl --no-pager --plain list-units "outcomego-*" "postgresql*" || true'
+          $SSH 'test -f /etc/outcomego/.provisioned && test -f /etc/outcomego/outcomego.env && echo PROVISIONED'
+          $SSH 'sha256sum /etc/outcomego/outcomego.env'
+          $SSH 'ss -tlnp | grep -E "8787|8790" || true'
+          [ "$healthy" -eq 1 ] || { $SSH 'journalctl -u outcomego-firstboot -u outcomego-server -n 120 --no-pager' || true; exit 1; }
+          # Account creation path (throwaway smoke copy only).
+          $SSH 'bash -s' <<'EOS'
+          set -eu
+          set -a; . /etc/outcomego/outcomego.env; set +a
+          python3 -c 'import json; print(json.dumps({"operation":"setup","username":"smoketest","password":"smoke-test-password-1"}))' | \
+          runuser -u box -- env DATABASE_URL="$DATABASE_URL" \
+            OUTCOMEGO_AUTH_SECRET="$OUTCOMEGO_AUTH_SECRET" OUTCOMEGO_AUTH_URL="$OUTCOMEGO_AUTH_URL" \
+            HOME=/home/box PATH="/usr/lib/outcomego/bin:/usr/bin:/bin" \
+            bun /opt/outcomego/current/server/main.js owner-credentials
+          echo ACCOUNT_CREATED
+          EOS
+          curl -fsS http://127.0.0.1:18787/api/v0/health; echo
+          $SSH 'systemctl poweroff' || true
+          for i in $(seq 1 60); do kill -0 "$(cat smoke.pid)" 2>/dev/null || break; sleep 5; done
+          rm -f smoke.qcow2
+
+      - name: Split if over the 2 GB release-asset limit
+        run: |
+          img="outcomego-baremetal-$VERSION.qcow2"
+          size=$(stat -c %s "$img")
+          echo "image bytes: $size"
+          if [ "$size" -gt 1900000000 ]; then
+            split -b 1900M -d "$img" "$img.part"
+            rm "$img"
+          fi
+          sha256sum outcomego-baremetal-* > SHA256SUMS.parts
+          cat SHA256SUMS SHA256SUMS.parts
+          ls -lh outcomego-baremetal-*
+
+      - name: Upload artifact (backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomego-baremetal-qcow2
+          path: |
+            outcomego-baremetal-*
+            SHA256SUMS*
+          retention-days: 14
+
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<EOF
+          OutcomeGo $VERSION bare-metal preinstalled qcow2 for Proxmox VE
+          (Debian 13, native systemd, no Docker). Built by GitHub Actions
+          from deploy/baremetal/install.sh --defer-provision.
+
+          The image contains NO secrets, NO database and NO account.
+          First boot generates secrets, creates the database and runs
+          schema deploy (outcomego-firstboot.service).
+
+          ## PVE import
+          1. Download the asset(s). If split into .partNN, reassemble:
+             cat outcomego-baremetal-$VERSION.qcow2.part* > outcomego-baremetal-$VERSION.qcow2
+             Verify against SHA256SUMS.
+          2. Upload to PVE storage, create VM (4 vCPU / 12 GB RAM),
+             attach the disk (virtio-scsi), resize disk to 40 GB.
+          3. Start the VM. First boot takes a few minutes (provisioning).
+          4. Log in on the console: user \`outcomego\`, password \`outcomego\`
+             (expired - you must set a new password at first login),
+             or use a PVE cloud-init drive for SSH keys.
+          5. Create the owner account: \`sudo outcomego-create-account\`
+          6. Connect the app to http://<VM IP>:8787
+
+          Keep 8787 and 6200-6299 on LAN/Tailscale only.
+
+          ## Verification status
+          CI smoke-booted a copy of this image: first-boot provisioning,
+          systemd services, 8787 health and account creation passed.
+          Not yet verified on a real PVE host or with the mobile app
+          end-to-end (bot desktop session, noVNC) - treat as prerelease.
+          EOF
+          tag="outcomego-baremetal-v$VERSION"
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" outcomego-baremetal-* SHA256SUMS SHA256SUMS.parts \
+            --prerelease \
+            --title "OutcomeGo $VERSION bare-metal qcow2 (PVE)" \
+            --notes-file release-notes.md
