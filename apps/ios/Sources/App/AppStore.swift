@@ -38,6 +38,16 @@ final class AppStore {
   var userName = ""
   var accountDisplayName: String { record?.displayName ?? "OutcomeGo owner" }
   var accountServer: String { record?.server ?? server }
+  /// Servers this device has signed in to, newest first, for one-tap switching.
+  private(set) var savedServers: [SavedServer] = []
+  var currentServerID: String? { record.map { $0.server + "\n" + $0.userID } }
+  var currentServerName: String {
+    savedServers.first { $0.id == currentServerID }?.name
+      ?? SavedServer.defaultName(for: accountServer)
+  }
+  /// True while the sign-in screens are adding/reauthenticating a server on
+  /// top of a live session the user can still return to.
+  var canReturnToSession: Bool { record != nil && phase == .signedOut }
   var state = SavedState()
   private(set) var sidebarPluginsVerified = false
   @ObservationIgnored private var sidebarPluginsRefresh: (id: UUID, epoch: UUID, task: Task<Void, Never>)?
@@ -352,10 +362,12 @@ final class AppStore {
         return
       }
       server = UserDefaults.standard.string(forKey: "server") ?? server
+      loadSavedServers()
       guard let saved = try SecureSession.read() else {
         phase = .signedOut
         return
       }
+      migrateSavedServer(for: saved)
       // Restore the established account and its disk cache before doing any
       // networking. Slow identity/bootstrap/settings requests and outbox retries
       // must not trap the user behind the launch robot or hide Re-auth.
@@ -382,6 +394,134 @@ final class AppStore {
     authError = UserDefaults.standard.bool(forKey: LocalDataReset.pendingKey)
       ? "Couldn't finish clearing local data. Tap Connect to retry, or restart the app." : nil
   }
+  private func loadSavedServers() {
+    guard !testing else { return }
+    savedServers = (try? SecureSession.readServers()) ?? []
+  }
+
+  private func persistSavedServers() {
+    guard !testing else { return }
+    do { try SecureSession.saveServers(savedServers) } catch {
+      authError = UserFacingError.message(error)
+    }
+  }
+
+  /// Upgrade path: the pre-multi-server single session becomes list entry one.
+  private func migrateSavedServer(for saved: SessionRecord) {
+    let id = saved.server + "\n" + saved.userID
+    guard !savedServers.contains(where: { $0.id == id }) else { return }
+    savedServers = SavedServer.upserting(
+      SavedServer(record: saved, username: lastUsername(for: saved.server)),
+      into: savedServers)
+    persistSavedServers()
+  }
+
+  private func rememberServer(_ record: SessionRecord, username: String) {
+    guard !testing else { return }
+    let known = savedServers.first { $0.id == record.server + "\n" + record.userID }
+    savedServers = SavedServer.upserting(
+      SavedServer(
+        record: record,
+        username: username.isEmpty ? (known?.username ?? "") : username),
+      into: savedServers)
+    persistSavedServers()
+  }
+
+  func renameServer(_ entry: SavedServer, name: String) {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+      let index = savedServers.firstIndex(where: { $0.id == entry.id })
+    else { return }
+    savedServers[index].name = trimmed
+    persistSavedServers()
+  }
+
+  /// Removes the saved entry and its token. The server's scoped disk cache is
+  /// erased too, unless it is the live session (sign out first for that).
+  func removeServer(_ entry: SavedServer) {
+    guard entry.id != currentServerID else { return }
+    savedServers.removeAll { $0.id == entry.id }
+    persistSavedServers()
+    guard !testing else { return }
+    let scope = SHA256.hash(data: Data((entry.server + "\n" + entry.userID).utf8)).map {
+      String(format: "%02x", $0)
+    }.joined()
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+      .appendingPathComponent("OutcomeGo", isDirectory: true)
+    if let store = try? DiskStore(directory: base, scope: scope) {
+      try? store.clear()
+    }
+  }
+
+  /// One-tap switch: verify the saved token against bootstrap before touching
+  /// the live session, so a dead token or unreachable server changes nothing.
+  func switchServer(_ entry: SavedServer) async {
+    guard entry.id != currentServerID, !connecting else { return }
+    guard entry.mode != "required" || entry.token != nil else {
+      beginServerReauthentication(entry)
+      return
+    }
+    connecting = true
+    let epoch = UUID()
+    authGeneration = epoch
+    defer { if authGeneration == epoch { connecting = false } }
+    do {
+      let next = entry.sessionRecord()
+      let bootstrap = try await API(server: next.server, token: next.token).get(
+        "/api/v0/client-bootstrap", as: Bootstrap.self)
+      guard authGeneration == epoch, !Task.isCancelled else { return }
+      try await activateVerified(next, bootstrap: bootstrap, epoch: epoch)
+      rememberServer(next, username: entry.username)
+    } catch {
+      guard authGeneration == epoch, !UserFacingError.isCancelled(error) else { return }
+      if let failure = error as? APIError, [401, 403].contains(failure.status) {
+        // The saved token is dead; keep the entry, drop the token, and let
+        // the list offer sign-in again with address and username prefilled.
+        if let index = savedServers.firstIndex(where: { $0.id == entry.id }) {
+          savedServers[index].token = nil
+          persistSavedServers()
+        }
+        self.error = L10n.text(
+          "Your saved sign-in for \(entry.name) expired. Sign in again to reconnect.")
+      } else {
+        self.error = UserFacingError.message(error)
+      }
+    }
+  }
+
+  /// Opens the existing sign-in flow to add another server. The live session
+  /// stays intact until the new connection verifies; the user can go back.
+  func beginAddServer() {
+    authError = nil
+    validatedServer = nil
+    server = ""
+    authPath = [.endpoint]
+    phase = .signedOut
+  }
+
+  /// Sign-in again for a saved server whose token expired, prefilled.
+  func beginServerReauthentication(_ entry: SavedServer) {
+    authError = nil
+    server = entry.server
+    validatedServer = entry.server
+    if !entry.username.isEmpty, !testing {
+      UserDefaults.standard.set(entry.username, forKey: "last-username:" + entry.server)
+    }
+    authPath = [.endpoint, .credentials]
+    phase = .signedOut
+  }
+
+  func returnToSession() {
+    guard let record else { return }
+    cancelAuthentication()
+    server = record.server
+    authPath = []
+    authError = nil
+    phase = .ready
+    // The events loop exits while phase is signedOut; restart it.
+    startEvents()
+  }
+
   func checkServer(feedback: Bool = false) async {
     guard !connecting else { return }
     #if canImport(UIKit)
@@ -500,6 +640,15 @@ final class AppStore {
     let bootstrap = try await API(server: next.server, token: next.token).get(
       "/api/v0/client-bootstrap", as: Bootstrap.self)
     guard authGeneration == epoch, !Task.isCancelled else { return }
+    try await activateVerified(next, bootstrap: bootstrap, epoch: epoch)
+    rememberServer(next, username: username)
+  }
+
+  /// Shared tail of sign-in and server switching: retire the old account's
+  /// push registration, activate the verified session, resume events.
+  private func activateVerified(
+    _ next: SessionRecord, bootstrap: Bootstrap, epoch: UUID
+  ) async throws {
     #if canImport(UIKit)
       if let previous = record,
         previous.server != next.server || previous.userID != next.userID
@@ -1061,6 +1210,12 @@ final class AppStore {
         record = updated
         userName = updated.displayName
         needsIdentityRefresh = false
+        if let index = savedServers.firstIndex(where: { $0.id == currentServerID }),
+          savedServers[index].userName != updated.userName
+        {
+          savedServers[index].userName = updated.userName
+          persistSavedServers()
+        }
       } catch {
         guard epoch == generation, !Task.isCancelled else { return false }
         handle(APIError(L10n.text("Your session expired. Sign in again."), status: 401))
@@ -2380,6 +2535,10 @@ final class AppStore {
         }
       }
       if !testing { try SecureSession.clear() }
+      if let currentServerID {
+        savedServers.removeAll { $0.id == currentServerID }
+        persistSavedServers()
+      }
       clearSystemContent()
       #if canImport(UIKit)
         NativeNotifications.shared.reset()
@@ -2479,7 +2638,8 @@ final class AppStore {
     let defaults = UserDefaults.standard
     guard defaults.bool(forKey: LocalDataReset.pendingKey) else { return }
     do {
-      if !testing { try SecureSession.clear() }
+      if !testing { try SecureSession.clearAll() }
+      savedServers = []
       var directories = [testDirectory]
       #if canImport(UIKit)
         if !testing {
@@ -2529,6 +2689,11 @@ final class AppStore {
       awaitingInitialSync = false
       navigation = []
       landing = nil
+      // Keep the saved entry for prefill, but its token is dead.
+      if let index = savedServers.firstIndex(where: { $0.id == currentServerID }) {
+        savedServers[index].token = nil
+        persistSavedServers()
+      }
       try? SecureSession.clear()
       validatedServer = server
       authPath = [.endpoint, .credentials]

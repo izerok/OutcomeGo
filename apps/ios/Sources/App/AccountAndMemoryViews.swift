@@ -2,6 +2,10 @@ import SwiftUI
 
 struct AccountConnectionView: View {
   @Environment(AppStore.self) private var store
+  @Environment(\.dismiss) private var dismiss
+  @State private var renaming: SavedServer?
+  @State private var renameText = ""
+  @State private var removing: SavedServer?
   var body: some View {
     NativeForm {
       Section("Account") {
@@ -15,6 +19,22 @@ struct AccountConnectionView: View {
           .accessibilityElement(children: .ignore).accessibilityLabel("Connection")
           .accessibilityValue(store.online ? L10n.text("Connected") : L10n.text("Offline")).accessibilityIdentifier(
             "account-connection-status")
+      }
+      Section {
+        ForEach(store.savedServers) { entry in
+          serverRow(entry)
+        }
+        Button {
+          NativeHaptics.play(.light, source: "settings.add-server")
+          dismiss()
+          store.beginAddServer()
+        } label: {
+          Label("Add server", systemImage: "plus")
+        }.accessibilityIdentifier("add-server")
+      } header: {
+        Text("Servers")
+      } footer: {
+        Text("Tap a saved server to switch. Your sign-in is kept on this iPhone for each server.")
       }
       Section {
         Button("Re-auth", role: .destructive) {
@@ -35,6 +55,85 @@ struct AccountConnectionView: View {
         }
       }
     }.navigationTitle("Account").navigationBarTitleDisplayMode(.inline)
+      .alert(
+        "Rename server", isPresented: Binding(
+          get: { renaming != nil }, set: { if !$0 { renaming = nil } })
+      ) {
+        TextField("Name", text: $renameText)
+        Button("Cancel", role: .cancel) { renaming = nil }
+        Button("Save") {
+          if let renaming { store.renameServer(renaming, name: renameText) }
+          renaming = nil
+        }
+      }
+      .confirmationDialog(
+        "Remove this saved server?",
+        isPresented: Binding(
+          get: { removing != nil }, set: { if !$0 { removing = nil } }),
+        titleVisibility: .visible
+      ) {
+        Button("Remove server", role: .destructive) {
+          if let removing { store.removeServer(removing) }
+          removing = nil
+        }
+        Button("Cancel", role: .cancel) { removing = nil }
+      } message: {
+        Text("Its saved sign-in and cached data will be removed from this iPhone.")
+      }
+  }
+
+  @ViewBuilder private func serverRow(_ entry: SavedServer) -> some View {
+    let isCurrent = entry.id == store.currentServerID
+    let expired = entry.mode == "required" && entry.token == nil
+    Button {
+      guard !isCurrent else { return }
+      NativeHaptics.play(.light, source: "settings.switch-server")
+      if expired {
+        dismiss()
+        store.beginServerReauthentication(entry)
+      } else {
+        Task { await store.switchServer(entry) }
+      }
+    } label: {
+      HStack(spacing: 10) {
+        Image(systemName: isCurrent ? "checkmark.circle.fill" : "server.rack")
+          .foregroundStyle(isCurrent ? NativePalette.toggle : NativePalette.muted)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(entry.name).font(.body).foregroundStyle(NativePalette.text)
+          Text(entry.server).font(.system(size: 13)).foregroundStyle(NativePalette.muted)
+            .lineLimit(1).truncationMode(.middle)
+          if isCurrent {
+            Text("Current server").font(.system(size: 13)).foregroundStyle(NativePalette.muted)
+          } else if expired {
+            Text("Sign-in expired — tap to sign in again")
+              .font(.system(size: 13)).foregroundStyle(NativePalette.destructive)
+          } else if !entry.username.isEmpty {
+            Text(entry.username).font(.system(size: 13)).foregroundStyle(NativePalette.muted)
+          }
+        }
+        Spacer()
+        if store.connecting && !isCurrent {
+          ProgressView()
+        }
+      }.contentShape(Rectangle())
+    }.buttonStyle(.plain)
+      .disabled(store.connecting)
+      .accessibilityIdentifier("saved-server-" + entry.server)
+      .contextMenu {
+        Button {
+          renameText = entry.name
+          renaming = entry
+        } label: {
+          Label("Rename", systemImage: "pencil")
+        }
+        if !isCurrent {
+          Button(role: .destructive) {
+            removing = entry
+          } label: {
+            Label("Remove server", systemImage: "trash")
+          }
+        }
+      }
   }
 }
 

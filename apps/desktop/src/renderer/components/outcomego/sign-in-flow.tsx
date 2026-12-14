@@ -4,8 +4,12 @@ import { Bot, Check, Copy, Server, Sparkles } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   canOpenLocalNetworkSettings,
-  clearAuthCredentialsForServerChange,
+  cancelAddServer,
   getServerSignOut,
+  isAddingServer,
+  listSavedServers,
+  rememberCurrentServer,
+  switchToSavedServer,
   isLocalNetworkDeniedError,
   openLocalNetworkSettings,
   refreshAuthSession,
@@ -76,7 +80,10 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
   // When the server signed this device out (for example, the sign-in expired partway through
   // setup), the account step opens for the same server and account and says why.
   const [signedOut] = useState(getServerSignOut);
-  const [stage, setStage] = useState<Stage>(hostedWeb || signedOut ? "credentials" : "welcome");
+  const [adding] = useState(isAddingServer);
+  const [stage, setStage] = useState<Stage>(
+    hostedWeb || signedOut ? "credentials" : adding ? "endpoint" : "welcome"
+  );
   const [direction, setDirection] = useState<"forward" | "back">("forward");
   // A server chosen before is offered again; otherwise the field starts empty with its example.
   const [serverUrl, setServerUrl] = useState(() =>
@@ -90,6 +97,11 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
   const [connecting, setConnecting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [localServer, setLocalServer] = useState<LocalServer | null>(null);
+  const [savedServers, setSavedServers] = useState<SavedServerView[]>([]);
+  useEffect(() => {
+    if (hostedWeb) return;
+    void listSavedServers().then(setSavedServers).catch(() => undefined);
+  }, [hostedWeb]);
   const [showInstall, setShowInstall] = useState(false);
   const [stillTrying, setStillTrying] = useState(false);
   const [found, setFound] = useState<string | null>(null);
@@ -203,11 +215,13 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
       // Back or Esc during the attempt cancelled it.
       if (!current()) return;
       const serverChanged = connection.baseUrl !== API_BASE;
-      if (serverChanged) await clearAuthCredentialsForServerChange();
+      // Saved servers keep their sign-ins; connecting elsewhere no longer
+      // forgets the previous server.
       saveConfiguredApiBase(localStorage, connection.baseUrl);
       setServerUrl(connection.baseUrl);
       setConnectedApiBase(connection.baseUrl);
       if (connection.mode === "disabled") {
+        await rememberCurrentServer("disabled").catch(() => undefined);
         if (serverChanged) reloadInto(connection.baseUrl);
         else await refreshAuthSession();
         return;
@@ -239,7 +253,6 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
     return <Suspense fallback={null}>
       <LocalDeployFlow onBack={() => goTo("welcome", true)} onConnect={async (result, secret) => {
         const connection = await testServerConnection(result.url);
-        if (connection.baseUrl !== API_BASE) await clearAuthCredentialsForServerChange();
         await signInToServer(connection.baseUrl, result.username, secret);
         saveConfiguredApiBase(localStorage, connection.baseUrl);
         reloadInto(connection.baseUrl);
@@ -352,9 +365,16 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
         body={t("Paste the address your terminal printed at the end of setup.")}
         direction={direction}
         footer={
-          <SetupPrimary busy={connecting} disabled={!serverUrl.trim()}>
-            {t("Connect")}
-          </SetupPrimary>
+          <>
+            <SetupPrimary busy={connecting} disabled={!serverUrl.trim()}>
+              {t("Connect")}
+            </SetupPrimary>
+            {adding ? (
+              <SetupLink onClick={() => cancelAddServer()}>
+                {t("Back to current server")}
+              </SetupLink>
+            ) : null}
+          </>
         }
         onBack={leaveEndpoint}
         onSubmit={() => void connectTo(serverUrl)}
@@ -363,6 +383,56 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
         title={t("Where's your server?")}
         visual={<TerminalVisual highlight="server" />}
       >
+        {savedServers.length > 0 ? (
+          <>
+            <p className="setup-label">{t("Saved servers")}</p>
+            <div className="setup-saved-servers">
+              {savedServers.map((server) => (
+                <button
+                  className="setup-saved-server"
+                  disabled={connecting}
+                  key={server.id}
+                  onClick={() => {
+                    if (server.hasToken || server.mode === "disabled") {
+                      setConnecting(true);
+                      void switchToSavedServer(server).catch((cause: unknown) => {
+                        setConnecting(false);
+                        if (
+                          cause instanceof Error &&
+                          cause.message.includes("saved-sign-in-expired")
+                        ) {
+                          setError(
+                            t("Your saved sign-in expired. Sign in again to reconnect.")
+                          );
+                          void connectTo(server.baseUrl, server.username);
+                        } else {
+                          setError(
+                            authErrorMessage(
+                              cause,
+                              t("Could not connect to this OutcomeGo server")
+                            )
+                          );
+                        }
+                      });
+                    } else {
+                      void connectTo(server.baseUrl, server.username);
+                    }
+                  }}
+                  type="button"
+                >
+                  <Server aria-hidden="true" className="size-4" />
+                  <span>
+                    <strong>{server.name}</strong>
+                    <small>
+                      {server.baseUrl}
+                      {server.username ? ` · ${server.username}` : ""}
+                    </small>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </>
+        ) : null}
         <label className="setup-label" htmlFor="server-url">
           {t("Server address")}
         </label>

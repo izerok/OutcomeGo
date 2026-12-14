@@ -35,7 +35,9 @@ import type { AppUpdater } from "electron-updater";
 import { withBotDockToggle, applicationMenuTemplate, type ApplicationMenuLocale } from "./application-menu";
 import { DesktopScreenBot } from "./screenbot";
 import { ScreenBotShortcutController, requestInputMonitoring } from "./screenbot-shortcut";
-import { desktopSignIn, desktopSignOut, desktopTestServerConnection } from "./auth-client";
+import { desktopSignIn, desktopSignOut, desktopTestServerConnection,
+  desktopVerifyBootstrap,
+} from "./auth-client";
 import {
   LOCAL_NETWORK_SETTINGS_URL,
   requestLocalNetworkAccess,
@@ -636,22 +638,74 @@ const requireAuthTokenStore = (event: Electron.IpcMainInvokeEvent) => {
 };
 
 ipcMain.handle("outcomego:auth-token:read", (event) => requireAuthTokenStore(event).read());
-ipcMain.handle("outcomego:auth-token:write", (event, value: unknown) => {
+ipcMain.handle("outcomego:auth-token:write", (event, value: unknown, meta: unknown) => {
   if (typeof value !== "string" || !value.trim() || value.length > 16 * 1024) {
     throw new Error("Authentication token is invalid");
   }
   const store = requireAuthTokenStore(event);
   pluginOAuth.closeAll();
-  return store.write(value);
+  return store.write(value, savedServerMeta(meta));
 });
-ipcMain.handle("outcomego:auth-token:clear", async (event) => {
-  const store = requireAuthTokenStore(event);
+const retireAuthSideEffects = async () => {
   pluginOAuth.closeAll();
   providerSignIn.cancel();
   enrollmentServerUrl = null;
   backgroundTray?.refresh();
   await machineEnrollment?.stop();
+};
+
+ipcMain.handle("outcomego:auth-token:clear", async (event) => {
+  const store = requireAuthTokenStore(event);
+  await retireAuthSideEffects();
   return store.clear();
+});
+
+const savedServerMeta = (value: unknown) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.baseUrl !== "string" || !raw.baseUrl.trim() || raw.baseUrl.length > 8192) {
+    return undefined;
+  }
+  return {
+    baseUrl: raw.baseUrl,
+    username: typeof raw.username === "string" ? raw.username : undefined,
+    userId: typeof raw.userId === "string" ? raw.userId : undefined,
+    mode: raw.mode === "disabled" ? ("disabled" as const) : ("required" as const),
+  };
+};
+
+ipcMain.handle("outcomego:servers:list", (event, current: unknown) =>
+  requireAuthTokenStore(event).listServers(savedServerMeta(current))
+);
+ipcMain.handle("outcomego:servers:remember", (event, meta: unknown) => {
+  const parsed = savedServerMeta(meta);
+  if (!parsed) throw new Error("Saved server is invalid");
+  return requireAuthTokenStore(event).rememberServer(parsed);
+});
+ipcMain.handle("outcomego:servers:activate", async (event, id: unknown) => {
+  if (typeof id !== "string" || !id) throw new Error("Saved server is invalid");
+  const store = requireAuthTokenStore(event);
+  const entry = await store.peekServer(id);
+  if (!entry) throw new Error("Saved server was not found.");
+  // Verify before replacing the live session: a dead token or unreachable
+  // server must leave the current sign-in untouched.
+  const check = await desktopVerifyBootstrap(entry.baseUrl, entry.token);
+  if (!check.ok) {
+    if (check.expired) await store.expireServer(id);
+    throw new Error(check.expired ? "saved-sign-in-expired" : check.message);
+  }
+  await retireAuthSideEffects();
+  return store.activateServer(id);
+});
+ipcMain.handle("outcomego:servers:rename", (event, id: unknown, name: unknown) => {
+  if (typeof id !== "string" || typeof name !== "string") {
+    throw new Error("Saved server is invalid");
+  }
+  return requireAuthTokenStore(event).renameServer(id, name);
+});
+ipcMain.handle("outcomego:servers:remove", (event, id: unknown) => {
+  if (typeof id !== "string" || !id) throw new Error("Saved server is invalid");
+  return requireAuthTokenStore(event).removeServer(id);
 });
 
 const requireAuthSender = (event: Electron.IpcMainInvokeEvent) => {

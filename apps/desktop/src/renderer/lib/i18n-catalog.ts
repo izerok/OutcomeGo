@@ -11,6 +11,17 @@ import { localServiceTranslations } from "./local-service-catalog";
 export type TranslationValues = Record<string, string | number | null | undefined>;
 
 export const sourceTranslations: Record<string, string> = {
+  "Saved servers": "已保存的服务器",
+  "Current server": "当前服务器",
+  "Sign in to another server; saved servers keep their sign-ins.": "登录另一台服务器；已保存服务器的登录态会保留。",
+  "Switch to this server": "切换到这台服务器",
+  "Rename server": "重命名服务器",
+  "Server name": "服务器名称",
+  "Remove server": "移除服务器",
+  "Confirm remove server": "确认移除服务器",
+  "Your saved sign-in expired. Sign in again to reconnect.": "保存的登录已过期，请重新登录。",
+  "Your saved sign-in for {name} expired. Use Add server to sign in again; the address and username will be prefilled.": "{name} 的保存登录已过期。用「添加服务器」重新登录，地址和用户名会自动填好。",
+  "Back to current server": "返回当前服务器",
   "Connect to an existing server": "连接已有服务器",
   "Deploy on this computer": "在这台电脑部署",
   "Existing engine": "已有引擎",

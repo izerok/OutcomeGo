@@ -35,9 +35,10 @@ struct SettingsView: View {
               AccountMark(name: store.accountDisplayName, size: 40, initialsScale: 0.42)
               VStack(alignment: .leading, spacing: 3) {
                 Text(store.accountDisplayName).font(.body)
+                Text(store.currentServerName).font(.system(size: 13))
+                  .foregroundStyle(NativePalette.muted).lineLimit(1)
                 Text(store.server).font(.system(size: 13)).foregroundStyle(NativePalette.muted)
                   .lineLimit(1)
-                Text("Self-hosted").font(.system(size: 13)).foregroundStyle(NativePalette.muted)
               }
             }.padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading)
               .contentShape(Rectangle())

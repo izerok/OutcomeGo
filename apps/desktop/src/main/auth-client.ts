@@ -127,3 +127,38 @@ export const desktopSignOut = (serverUrl: unknown, token: unknown) => {
   }
   return authClient(serverUrl).signOut(token);
 };
+
+export type DesktopBootstrapCheck =
+  | { ok: true }
+  | { ok: false; expired: boolean; message: string };
+
+/** Verifies a saved sign-in before switching to it, so a dead token changes nothing. */
+export const desktopVerifyBootstrap = async (
+  serverUrl: unknown,
+  token: string | null
+): Promise<DesktopBootstrapCheck> => {
+  const baseUrl = normalizeDesktopServerUrl(serverUrl);
+  try {
+    const response = await fetch(`${baseUrl}/api/v0/client-bootstrap`, {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+      credentials: "omit",
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (response.ok) return { ok: true };
+    if (response.status === 401 || response.status === 403) {
+      return { ok: false, expired: true, message: "Saved sign-in expired." };
+    }
+    return {
+      ok: false,
+      expired: false,
+      message: `Server answered ${response.status}.`,
+    };
+  } catch {
+    return {
+      ok: false,
+      expired: false,
+      message: "Could not reach this OutcomeGo server.",
+    };
+  }
+};

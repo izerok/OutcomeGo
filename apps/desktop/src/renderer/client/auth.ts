@@ -10,7 +10,11 @@ import {
 } from "@outcomego/client-core";
 import { authErrorMessage } from "@outcomego/product-core/auth-feedback";
 import { translateCurrent } from "../lib/i18n-catalog";
-import { CONFIGURED_API_BASE_KEY, resolveRendererApiBase } from "./runtime-url";
+import {
+  CONFIGURED_API_BASE_KEY,
+  resolveRendererApiBase,
+  saveConfiguredApiBase,
+} from "./runtime-url";
 import { readNativeAuthWithDeadline } from "./native-auth-deadline";
 
 export type {
@@ -144,7 +148,10 @@ export const serverSignOutNote = (): string =>
 /** Whether the server signed this device out, and the account it was signed in as. */
 export const getServerSignOut = () => serverSignOut;
 
-const persistAuthToken = async (next: string | null): Promise<void> => {
+const persistAuthToken = async (
+  next: string | null,
+  meta?: SavedServerMeta
+): Promise<void> => {
   if (next) serverSignOut = null;
   if (!next) desktopMachineId = undefined;
   const generation = ++credentialGeneration;
@@ -152,7 +159,7 @@ const persistAuthToken = async (next: string | null): Promise<void> => {
   const bridge = authBridge();
   if (!next) token = null;
   if (bridge) {
-    if (next) await bridge.writeToken(next);
+    if (next) await bridge.writeToken(next, meta);
     else await bridge.clearToken().catch(() => undefined);
   } else {
     writeWebAuthToken(next);
@@ -264,7 +271,13 @@ export const refreshAuthSession = (): Promise<OutcomeGoAuthSnapshot> => {
 
 export const signIn = async (username: string, password: string): Promise<OutcomeGoAuthSnapshot> => {
   const result = await requestSignIn(API_BASE, username, password);
-  await persistAuthToken(result.token);
+  await persistAuthToken(result.token, {
+    baseUrl: API_BASE,
+    username,
+    userId: result.user?.id,
+    mode: "required",
+  });
+  clearAddServerFlag();
   cacheUser(result.user);
   const session = await refreshAuthSession();
   if (session.status !== "authenticated") {
@@ -380,9 +393,111 @@ export const signInToServer = async (
   username: string,
   password: string
 ): Promise<void> => {
-  const result = await requestSignIn(normalizeBaseUrl(serverUrl), username, password);
-  await persistAuthToken(result.token);
+  const baseUrl = normalizeBaseUrl(serverUrl);
+  const result = await requestSignIn(baseUrl, username, password);
+  await persistAuthToken(result.token, {
+    baseUrl,
+    username,
+    userId: result.user?.id,
+    mode: "required",
+  });
+  clearAddServerFlag();
   cacheUser(result.user);
+};
+
+/** Saved servers for one-tap switching; empty in hosted-web mode. */
+export const listSavedServers = async (): Promise<SavedServerView[]> => {
+  const bridge = authBridge();
+  if (!bridge?.listServers) return [];
+  const user = readCachedUser();
+  return bridge.listServers({
+    baseUrl: API_BASE,
+    username: user?.username ?? undefined,
+    userId: user?.id,
+    mode: "required",
+  });
+};
+
+export const rememberCurrentServer = async (
+  mode: "required" | "disabled"
+): Promise<void> => {
+  const bridge = authBridge();
+  if (!bridge?.rememberServer) return;
+  const user = readCachedUser();
+  await bridge.rememberServer({
+    baseUrl: API_BASE,
+    username: user?.username ?? undefined,
+    userId: user?.id,
+    mode,
+  });
+};
+
+export const renameSavedServer = async (id: string, name: string) =>
+  authBridge()?.renameServer(id, name) ?? [];
+
+export const removeSavedServer = async (id: string) =>
+  authBridge()?.removeServer(id) ?? [];
+
+/**
+ * Switches to a saved server. Main verifies the saved sign-in first; on
+ * success the configured base mirrors the new active server and the app
+ * reloads into it. Throws "saved-sign-in-expired" for a dead token.
+ */
+export const switchToSavedServer = async (server: SavedServerView): Promise<void> => {
+  const bridge = authBridge();
+  if (!bridge?.activateServer) throw new Error("Server switching is unavailable.");
+  clearAddServerFlag();
+  await bridge.activateServer(server.id);
+  saveConfiguredApiBase(localStorage, server.baseUrl);
+  cacheUser(
+    server.userId
+      ? {
+          id: server.userId,
+          username: server.username || null,
+          name: server.username,
+          email: "",
+          image: null,
+        }
+      : null
+  );
+  window.location.reload();
+};
+
+const ADD_SERVER_KEY = "outcomego:add-server";
+
+/** Reloads into the sign-in screens to add a server, keeping the live session. */
+export const beginAddServer = (): void => {
+  try {
+    sessionStorage.setItem(ADD_SERVER_KEY, "1");
+  } catch {
+    // Without storage the reload still lands on the current session.
+  }
+  window.location.reload();
+};
+
+export const isAddingServer = (): boolean => {
+  try {
+    return sessionStorage.getItem(ADD_SERVER_KEY) === "1";
+  } catch {
+    return false;
+  }
+};
+
+export const cancelAddServer = (): void => {
+  try {
+    sessionStorage.removeItem(ADD_SERVER_KEY);
+  } catch {
+    // Nothing to clear.
+  }
+  window.location.reload();
+};
+
+const clearAddServerFlag = (): void => {
+  try {
+    sessionStorage.removeItem(ADD_SERVER_KEY);
+  } catch {
+    // Nothing to clear.
+  }
 };
 
 export const signOut = async (): Promise<void> => {
