@@ -1,0 +1,15 @@
+[Unit]
+Description=OutcomeGo first-boot provisioning (secrets, database, schema)
+After=network-online.target postgresql.service
+Wants=network-online.target
+Before=outcomego-computer.service outcomego-server.service outcomego-worker.service
+ConditionPathExists=!/etc/outcomego/.provisioned
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/outcomego/bin/outcomego-firstboot
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

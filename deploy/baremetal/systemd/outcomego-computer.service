@@ -1,6 +1,6 @@
 [Unit]
 Description=OutcomeGo computer (bot desktops supervisor)
-After=network.target
+After=network.target outcomego-firstboot.service
 # Upstream runs this as root in a privileged container; the supervisor drops
 # bot processes to uid 1000 itself (apps/computer/src/agent-process.ts).
 # Per-desktop cgroup memory limits (OUTCOMEGO_DESKTOP_MEMORY_LIMIT) stay off

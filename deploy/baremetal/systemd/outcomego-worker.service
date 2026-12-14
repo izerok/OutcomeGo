@@ -1,6 +1,6 @@
 [Unit]
 Description=OutcomeGo worker (tasks and routines)
-After=network.target postgresql.service outcomego-computer.service outcomego-server.service
+After=network.target postgresql.service outcomego-firstboot.service outcomego-computer.service outcomego-server.service
 Requires=postgresql.service
 Wants=outcomego-computer.service
 

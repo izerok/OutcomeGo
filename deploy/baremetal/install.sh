@@ -18,11 +18,19 @@ SRC_DIR="$PREFIX/src-$VERSION"
 PUBLIC_HOST="${OUTCOMEGO_PUBLIC_HOST:-}"
 WITH_OFFICE=0
 RESET_ACCOUNT=0
+NO_ACCOUNT=0
+DEFER_PROVISION=0
 
 for arg in "$@"; do
   case "$arg" in
     --with-office) WITH_OFFICE=1 ;;
     --reset-account) RESET_ACCOUNT=1 ;;
+    # Skip the interactive owner-account step (automation / image builds).
+    --no-account) NO_ACCOUNT=1 ;;
+    # Image-build mode: install everything but generate no secrets, create
+    # no database and start no services. First boot provisions the machine
+    # (outcomego-firstboot.service); see firstboot.sh.
+    --defer-provision) DEFER_PROVISION=1; NO_ACCOUNT=1 ;;
     --host=*) PUBLIC_HOST="${arg#--host=}" ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
@@ -195,6 +203,7 @@ fi
 # ------------------------------------------------------------ env + secrets
 # Variable names mirror deploy/compose.yaml; secrets are 32 random bytes hex,
 # the same shape apps/cli/src/config.ts generates. Existing values are kept.
+if [ "$DEFER_PROVISION" -eq 0 ]; then
 log "Generating environment and secrets"
 if [ -z "$PUBLIC_HOST" ]; then
   PUBLIC_HOST=$(hostname -I | awk '{print $1}')
@@ -256,15 +265,21 @@ set -a; . "$ENV_FILE"; set +a
 runuser -u box -- env DATABASE_URL="$DATABASE_URL" HOME=/home/box \
   PATH="/usr/lib/outcomego/bin:/usr/bin:/bin" \
   sh -c 'cd /opt/outcomego/current/db && bun --filter @outcomego/db db:deploy'
+fi
 
 # ----------------------------------------------------------------- systemd
 log "Installing systemd units"
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-for unit in outcomego-computer outcomego-server outcomego-worker; do
+for unit in outcomego-firstboot outcomego-computer outcomego-server outcomego-worker; do
   install -m 0644 "$SCRIPT_DIR/systemd/$unit.service" "/etc/systemd/system/$unit.service"
 done
+install -m 0755 "$SCRIPT_DIR/firstboot.sh" /usr/lib/outcomego/bin/outcomego-firstboot
+install -m 0755 "$SCRIPT_DIR/create-account.sh" /usr/local/bin/outcomego-create-account
 systemctl daemon-reload
-systemctl enable outcomego-computer outcomego-server outcomego-worker
+systemctl enable outcomego-firstboot outcomego-computer outcomego-server outcomego-worker
+if [ "$DEFER_PROVISION" -eq 1 ]; then
+  log "Deferred provisioning: services enabled, first boot will provision"
+else
 systemctl restart outcomego-computer
 for _ in $(seq 1 30); do
   curl -fsS http://127.0.0.1:8790/health >/dev/null 2>&1 && break
@@ -281,12 +296,13 @@ for _ in $(seq 1 45); do
   sleep 2
 done
 [ "$healthy" -eq 1 ] || { echo "server not healthy; see: journalctl -u outcomego-server -n 100" >&2; exit 1; }
+fi
 
 # ----------------------------------------------------------------- account
 # First account is created through the server bundle's owner-credentials
 # subcommand (apps/server/src/owner-credentials.ts), JSON on stdin - the same
 # path apps/cli/src/setup.ts uses inside the container.
-if [ "$RESET_ACCOUNT" -eq 1 ] || [ ! -f "$ETC/.account-created" ]; then
+if [ "$NO_ACCOUNT" -eq 0 ] && { [ "$RESET_ACCOUNT" -eq 1 ] || [ ! -f "$ETC/.account-created" ]; }; then
   log "Creating the owner account"
   printf 'OutcomeGo username: '
   read -r OWNER_USERNAME
@@ -307,6 +323,11 @@ if [ "$RESET_ACCOUNT" -eq 1 ] || [ ! -f "$ETC/.account-created" ]; then
 fi
 
 log "Done"
+if [ "$DEFER_PROVISION" -eq 1 ]; then
+  echo "Image mode: no secrets, database or account baked in."
+  echo "First boot runs outcomego-firstboot, then: sudo outcomego-create-account"
+  exit 0
+fi
 cat <<EOF
 OutcomeGo $VERSION is running bare-metal (no Docker).
   App server : http://$PUBLIC_HOST:8787

@@ -1,6 +1,6 @@
 [Unit]
 Description=OutcomeGo server (API, auth, app connections)
-After=network.target postgresql.service outcomego-computer.service
+After=network.target postgresql.service outcomego-firstboot.service outcomego-computer.service
 Requires=postgresql.service
 Wants=outcomego-computer.service
 
