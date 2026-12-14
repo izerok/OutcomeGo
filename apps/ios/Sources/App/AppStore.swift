@@ -518,6 +518,8 @@ final class AppStore {
     authPath = []
     authError = nil
     phase = .ready
+    // The events loop exits while phase is signedOut; restart it.
+    startEvents()
   }
 
   func checkServer(feedback: Bool = false) async {
@@ -1208,6 +1210,12 @@ final class AppStore {
         record = updated
         userName = updated.displayName
         needsIdentityRefresh = false
+        if let index = savedServers.firstIndex(where: { $0.id == currentServerID }),
+          savedServers[index].userName != updated.userName
+        {
+          savedServers[index].userName = updated.userName
+          persistSavedServers()
+        }
       } catch {
         guard epoch == generation, !Task.isCancelled else { return false }
         handle(APIError(L10n.text("Your session expired. Sign in again."), status: 401))
@@ -2681,6 +2689,11 @@ final class AppStore {
       awaitingInitialSync = false
       navigation = []
       landing = nil
+      // Keep the saved entry for prefill, but its token is dead.
+      if let index = savedServers.firstIndex(where: { $0.id == currentServerID }) {
+        savedServers[index].token = nil
+        persistSavedServers()
+      }
       try? SecureSession.clear()
       validatedServer = server
       authPath = [.endpoint, .credentials]
