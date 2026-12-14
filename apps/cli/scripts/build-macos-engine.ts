@@ -15,8 +15,8 @@ const limaInputs = {
       sha256: "475c9dbcda16ebbae239c57758c487d5c255aa13d9e6db437dae964d03f9414c",
     },
     image: {
-      url: "https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-arm64.img",
-      sha256: "e429865ad84a083a84fdbd51bf6fd6e4174bbb1610ba0d72ca01014c656d45bc",
+      url: "https://cloud-images.ubuntu.com/jammy/20261213/jammy-server-cloudimg-arm64.img",
+      sha256: "da58081ede3524e4807735659f93c34e5ca15a329a382f720bbc4ea0b7d3b0fb",
     },
   },
   x64: {
@@ -29,8 +29,8 @@ const limaInputs = {
       sha256: "c36676c01551a4057bcd3586989fe068f9b408c6be3ae6e86cd8e95cc4032781",
     },
     image: {
-      url: "https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img",
-      sha256: "77d19e53656f87c95f1f6c6be59c789083b3f77fa08f9d88011ee04085c61f87",
+      url: "https://cloud-images.ubuntu.com/jammy/20261213/jammy-server-cloudimg-amd64.img",
+      sha256: "3b788f8261b332ecda073aae2d3eed458b54a824479c045a4902bc4861932143",
     },
   },
 } as const;

@@ -15,9 +15,9 @@
   },
   {
     "name": "ubuntu-jammy-cloud-image",
-    "version": "20261109",
+    "version": "20261213",
     "license": "GPL-2.0-only and other Ubuntu component licenses",
-    "source": "https://cloud-images.ubuntu.com/jammy/current/SHA256SUMS",
+    "source": "https://cloud-images.ubuntu.com/jammy/20261213/SHA256SUMS",
     "notice": "Guest image package copyright files and Ubuntu license manifest"
   }
 ]
