@@ -412,7 +412,7 @@ export const listSavedServers = async (): Promise<SavedServerView[]> => {
   const user = readCachedUser();
   return bridge.listServers({
     baseUrl: API_BASE,
-    username: user?.username,
+    username: user?.username ?? undefined,
     userId: user?.id,
     mode: "required",
   });
@@ -426,7 +426,7 @@ export const rememberCurrentServer = async (
   const user = readCachedUser();
   await bridge.rememberServer({
     baseUrl: API_BASE,
-    username: user?.username,
+    username: user?.username ?? undefined,
     userId: user?.id,
     mode,
   });
