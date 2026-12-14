@@ -102,10 +102,10 @@ if [ ! -x /usr/lib/outcomego/bin/node ] || \
    [ "$(/usr/lib/outcomego/bin/node --version 2>/dev/null)" != "v$NODE_VERSION" ]; then
   log "Installing Node $NODE_VERSION"
   tmp=$(mktemp -d)
-  curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.xz" -o "$tmp/node.tar.xz"
+  curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.xz" -o "$tmp/node-v$NODE_VERSION-linux-x64.tar.xz"
   curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/SHASUMS256.txt" -o "$tmp/SHASUMS256.txt"
   (cd "$tmp" && grep " node-v$NODE_VERSION-linux-x64.tar.xz\$" SHASUMS256.txt | sha256sum -c -)
-  tar -xJf "$tmp/node.tar.xz" -C "$tmp"
+  tar -xJf "$tmp/node-v$NODE_VERSION-linux-x64.tar.xz" -C "$tmp"
   install -m 0755 "$tmp/node-v$NODE_VERSION-linux-x64/bin/node" /usr/lib/outcomego/bin/node
   rm -rf "$tmp"
 fi

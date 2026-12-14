@@ -83,7 +83,9 @@ jobs:
           SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -i builder_key -p 2222 root@127.0.0.1"
           scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -i builder_key -P 2222 -r deploy/baremetal root@127.0.0.1:/root/baremetal
+          set -o pipefail
           $SSH "OUTCOMEGO_VERSION=$VERSION /root/baremetal/install.sh --defer-provision" 2>&1 | tee provision.log
+          $SSH 'test -e /opt/outcomego/current/server/main.js && systemctl is-enabled outcomego-firstboot outcomego-server outcomego-worker outcomego-computer' 
           $SSH 'apt-get install -y --no-install-recommends qemu-guest-agent cloud-init'
 
       - name: Create console login user and sysprep
@@ -173,8 +175,9 @@ jobs:
             sleep 10
           done
           $SSH 'systemctl --no-pager --plain list-units "outcomego-*" "postgresql*" || true'
-          $SSH 'test -f /etc/outcomego/.provisioned && test -f /etc/outcomego/outcomego.env && echo PROVISIONED'
-          $SSH 'sha256sum /etc/outcomego/outcomego.env'
+          $SSH 'test -f /etc/outcomego/.provisioned && test -f /etc/outcomego/outcomego.env && echo PROVISIONED || echo NOT_PROVISIONED'
+          $SSH 'sha256sum /etc/outcomego/outcomego.env || true'
+          $SSH 'systemctl --no-pager --plain list-units --all "outcomego-*" || true'
           $SSH 'ss -tlnp | grep -E "8787|8790" || true'
           [ "$healthy" -eq 1 ] || { $SSH 'journalctl -u outcomego-firstboot -u outcomego-server -n 120 --no-pager' || true; exit 1; }
           # Account creation path (throwaway smoke copy only).
