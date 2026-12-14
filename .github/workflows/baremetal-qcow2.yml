@@ -168,7 +168,7 @@ jobs:
           for i in $(seq 1 90); do $SSH true 2>/dev/null && break; sleep 5; done
           # First boot provisions secrets/DB/schema, then services start.
           healthy=0
-          for i in $(seq 1 90); do
+          for i in $(seq 1 60); do
             if $SSH 'curl -fsS http://127.0.0.1:8787/api/v0/health' 2>/dev/null | grep -q '"ready"'; then
               healthy=1; break
             fi
@@ -179,7 +179,7 @@ jobs:
           $SSH 'sha256sum /etc/outcomego/outcomego.env || true'
           $SSH 'systemctl --no-pager --plain list-units --all "outcomego-*" || true'
           $SSH 'ss -tlnp | grep -E "8787|8790" || true'
-          [ "$healthy" -eq 1 ] || { $SSH 'journalctl -u outcomego-firstboot -u outcomego-server -n 120 --no-pager' || true; exit 1; }
+          [ "$healthy" -eq 1 ] || { $SSH 'journalctl -u outcomego-firstboot --no-pager -n 200; journalctl -u outcomego-server --no-pager -n 40' || true; exit 1; }
           # Account creation path (throwaway smoke copy only).
           $SSH 'bash -s' <<'EOS'
           set -eu

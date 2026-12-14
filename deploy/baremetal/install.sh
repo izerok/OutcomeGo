@@ -157,7 +157,7 @@ for manifest in apps/*/package.json packages/*/package.json; do
   install -d "$RELEASE_DIR.new/db/$(dirname "$manifest")"
   cp "$manifest" "$RELEASE_DIR.new/db/$manifest"
 done
-ln -sfn ../../node_modules "$RELEASE_DIR.new/db/node_modules"
+ln -sfn ../node_modules "$RELEASE_DIR.new/db/node_modules"
 chown -R box:box "$RELEASE_DIR.new"
 rm -rf "$RELEASE_DIR.old"
 [ -d "$RELEASE_DIR" ] && mv "$RELEASE_DIR" "$RELEASE_DIR.old"
