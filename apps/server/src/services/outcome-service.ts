@@ -63,7 +63,7 @@ import { assertEditableOutcome, assertOutcomeAccess, assertOutcomeConversion, as
   todoPolicy, validateOutcomeBot, validateOutcomeFields, type OutcomeActorContext, type OutcomeLifecycleOptions } from "./outcome-lifecycle";
 import { autoAcceptRuleView, lockTodoRules, requireAutoAcceptBinding } from "./outcome-todo";
 
-import { appendOutcomeEvent, enqueueUrgentTodoPush, publishGoalScheduleChanged, recomputeOutcomeStatus, transitionWorkItem, enqueueOutcomeTurn, readOutcomeTranscript, isReviewBatchEvidence, outcomeReviewBatchKey, outcomeReviewDecisionFilter, syncOutcomeNoteMemory, indexLibraryOutcome, liveTodoSuggestionWhere, todoAttentionWhere, todoUpcomingWhere, readFeatureSettings, readTodoDigest, readUserTimeZone, PRIORITY, type AgentMessaging, type ActorRef } from "@outcomego/messaging";
+import { appendOutcomeEvent, enqueueUrgentTodoPush, publishGoalScheduleChanged, recomputeOutcomeStatus, transitionWorkItem, enqueueOutcomeTurn, readOutcomeTranscript, isReviewBatchEvidence, outcomeReviewBatchKey, outcomeReviewDecisionFilter, syncOutcomeNoteMemory, indexLibraryOutcome, liveTodoSuggestionWhere, scheduledOnceUpcomingWhere, todoAttentionWhere, todoUpcomingHorizonEnd, todoUpcomingWhere, readFeatureSettings, readTodoDigest, readUserTimeZone, PRIORITY, type AgentMessaging, type ActorRef } from "@outcomego/messaging";
 import { topologicalPlanOrder } from "./outcome-plan-service";
 export type { ActorRef } from "@outcomego/messaging";
 export type { OutcomeActorContext, OutcomeLifecycleOptions } from "./outcome-lifecycle";
@@ -1074,11 +1074,22 @@ export class OutcomeService {
     const policy = resolveTaskPolicy(settings.taskPolicy);
     const upcomingDays = Number(policy["todo.upcomingDays"]);
     const timeZone = await readUserTimeZone(this.prisma);
-    const rows = await this.prisma.outcome.findMany({
-      where: await todoUpcomingWhere(this.prisma, ownerId, now, timeZone, upcomingDays),
-      include: summaryRelationInclude,
-    });
-    return rows.flatMap((row) => {
+    const horizonEnd = await todoUpcomingHorizonEnd(this.prisma, now, timeZone, upcomingDays);
+    // The owner's own to-dos and the bots' one-off scheduled tasks share one window and one list; the reason tells
+    // the owner who acts when the time comes.
+    const [rows, scheduled] = await Promise.all([
+      this.prisma.outcome.findMany({
+        where: todoUpcomingWhere(ownerId, now, horizonEnd),
+        include: summaryRelationInclude,
+      }),
+      this.prisma.outcome.findMany({
+        where: scheduledOnceUpcomingWhere(ownerId, horizonEnd),
+        include: summaryRelationInclude,
+        orderBy: [{ scheduledAt: "asc" }, { id: "asc" }],
+        take: 200,
+      }),
+    ]);
+    const todos = rows.flatMap((row): OutcomeTodoUpcomingItem[] => {
       if (row.status !== "open" && row.status !== "waiting") return [];
       const upcoming = deriveOutcomeTodoUpcoming({ ...row, status: row.status }, now, timeZone, upcomingDays);
       if (!upcoming) return [];
@@ -1089,7 +1100,15 @@ export class OutcomeService {
         urgency: row.urgency,
         outcome: outcomeSummary(row, null, { parentOutcome: row.parentOutcome, childCount: row._count.childOutcomes }),
       }];
-    }).sort(compareOutcomeTodoUpcoming).slice(0, 200);
+    });
+    const runs = scheduled.map((row): OutcomeTodoUpcomingItem => ({
+      key: `scheduled_once:${row.id}`,
+      reason: "auto_run",
+      targetAt: row.scheduledAt!.toISOString(),
+      urgency: row.urgency,
+      outcome: outcomeSummary(row, null, { parentOutcome: row.parentOutcome, childCount: row._count.childOutcomes }),
+    }));
+    return [...todos, ...runs].sort(compareOutcomeTodoUpcoming).slice(0, 200);
   }
 
   digest = (ownerId: string, now = new Date()) => readTodoDigest(this.prisma, ownerId, now);
