@@ -15,6 +15,13 @@ apps/cli/**
 !apps/cli/package.json
 apps/desktop/**
 !apps/desktop/package.json
+!apps/desktop/index.html
+!apps/desktop/screenbot.html
+!apps/desktop/botdock.html
+!apps/desktop/vite.config.ts
+!apps/desktop/tsconfig.json
+!apps/desktop/public/**
+!apps/desktop/src/renderer/**
 apps/ios/**
 !apps/ios/package.json
 **/Pods

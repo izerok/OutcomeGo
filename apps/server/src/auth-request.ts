@@ -26,6 +26,55 @@ const isPrivateAddress = (address: string): boolean => {
   );
 };
 
+export const SERVER_ORIGIN_HEADER = "x-outcomego-server-origin";
+
+const forwarderTrust = (
+  request: Request,
+  requestServer: RequestIpSource,
+  proxySecret: string,
+  trustPrivateForwarder?: boolean
+): { direct: string; trusted: boolean } => {
+  const proxyAuthenticated =
+    proxySecret.length >= 32 &&
+    equalSecret(request.headers.get("x-outcomego-proxy") ?? "", proxySecret);
+  const direct = requestServer.requestIP(request)?.address ?? "";
+  const trusted = proxyAuthenticated || (Boolean(trustPrivateForwarder) && isPrivateAddress(direct));
+  return { direct, trusted };
+};
+
+export const resolveRequestOrigin = (
+  request: Request,
+  requestServer: RequestIpSource,
+  proxySecret: string,
+  options: { trustPrivateForwarder?: boolean } = {}
+): string => {
+  const requestUrl = new URL(request.url);
+  const fallback = requestUrl.origin;
+  const { trusted } = forwarderTrust(
+    request,
+    requestServer,
+    proxySecret,
+    options.trustPrivateForwarder
+  );
+  if (!trusted) return fallback;
+
+  const rawProto =
+    request.headers.get("x-forwarded-proto")?.split(",").at(-1)?.trim().toLowerCase() ?? "";
+  const proto =
+    rawProto === "http" || rawProto === "https" ? rawProto : requestUrl.protocol.replace(/:$/, "");
+  const rawHost =
+    request.headers.get("x-forwarded-host")?.split(",").at(-1)?.trim() ||
+    request.headers.get("host")?.trim() ||
+    requestUrl.host;
+
+  if (!rawHost || /[\s/@\\]/.test(rawHost)) return fallback;
+  try {
+    return new URL(`${proto}://${rawHost}`).origin;
+  } catch {
+    return fallback;
+  }
+};
+
 export const loginOriginAllowed = (request: Request, expectedOrigin: string): boolean => {
   const supplied = request.headers.get("origin")?.trim();
   if (!supplied || supplied === "null") return true;
@@ -45,20 +94,25 @@ export const authRequestWithClientIp = (
   options: { trustPrivateForwarder?: boolean; fallbackOrigin?: string; stripCookies?: boolean } = {}
 ): Request => {
   const headers = new Headers(request.headers);
-  const proxyAuthenticated =
-    proxySecret.length >= 32 &&
-    equalSecret(request.headers.get("x-outcomego-proxy") ?? "", proxySecret);
+  const { direct, trusted: trustedForwarder } = forwarderTrust(
+    request,
+    requestServer,
+    proxySecret,
+    options.trustPrivateForwarder
+  );
+  const effectiveOrigin = resolveRequestOrigin(request, requestServer, proxySecret, {
+    trustPrivateForwarder: options.trustPrivateForwarder,
+  });
   // Trust only the hop nearest the directly connected proxy. A client can prepend
   // arbitrary X-Forwarded-For values when a custom proxy appends instead of replaces.
   const forwarded = request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() ?? "";
-  const direct = requestServer.requestIP(request)?.address ?? "";
-  const trustedForwarder =
-    proxyAuthenticated || (options.trustPrivateForwarder && isPrivateAddress(direct));
   const clientIp = trustedForwarder && isIP(forwarded) ? forwarded : direct;
   headers.delete("x-outcomego-proxy");
   headers.delete("x-forwarded-for");
   headers.delete("x-forwarded-host");
   headers.delete("x-forwarded-proto");
+  headers.delete(SERVER_ORIGIN_HEADER);
+  headers.set(SERVER_ORIGIN_HEADER, effectiveOrigin);
   const origin = headers.get("origin")?.trim();
   if ((!origin || origin === "null") && options.fallbackOrigin) {
     headers.set("origin", options.fallbackOrigin);

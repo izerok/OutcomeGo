@@ -10,7 +10,7 @@ import { AppService } from "./app-service";
 import { assetResponse } from "./asset-http";
 import { auth, authPrisma } from "./auth";
 import { parseAuthMode } from "./auth-mode";
-import { authRequestWithClientIp, loginOriginAllowed } from "./auth-request";
+import { authRequestWithClientIp, loginOriginAllowed, resolveRequestOrigin } from "./auth-request";
 import { corsHeaders, errorResponse, json, parseBody, withCors } from "./http";
 import { runOwnerCredentialCommand } from "./owner-credentials";
 import { botRoutes } from "./routes/bot";
@@ -40,6 +40,7 @@ import { BrowserNetworkService, networkStore, type NetworkConnection } from "./s
 import { isVoiceStreamPath, voiceRoutes } from "./routes/voice";
 import type { VoiceConnectionData } from "./services/voice-session";
 import { PluginWebhookReceiver } from "./services/plugin/work-webhook";
+import { createWebStaticHandler } from "./web-static";
 
 const port = Number(process.env.OUTCOMEGO_PORT ?? 8787);
 
@@ -50,6 +51,8 @@ const proxySecret = process.env.OUTCOMEGO_PROXY_SECRET ?? "";
 const trustPrivateForwarder = ["proxy", "tailscale"].includes(process.env.OUTCOMEGO_ACCESS_MODE ?? "");
 
 const authMode = parseAuthMode(process.env.OUTCOMEGO_AUTH_MODE);
+
+const webStatic = createWebStaticHandler(process.env.OUTCOMEGO_WEB_ROOT);
 
 const release = systemVersion();
 
@@ -132,6 +135,10 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       return await caldavResponse({ service: app.caldav, auth: app.caldavAuth, find: (id) => app.calendarSyncAccounts.find(id), writer: app.caldavWriter }, request, url, requestServer.requestIP(request)?.address ?? "unknown");
     if (request.method === "OPTIONS")
       return new Response(null, { status: 204, headers: corsHeaders });
+    if (webStatic) {
+      const staticResponse = await webStatic.serve(request, url);
+      if (staticResponse) return staticResponse;
+    }
     const path = url.pathname.replace(/^\/api\/v0(?=\/|$)/, "/api");
     const networkRequest=request;
     const requestIpServer={requestIP:()=>requestServer.requestIP(networkRequest)};
@@ -195,7 +202,10 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         return json({ ...release, updateChannel: serverUpdates.updateChannel });
       }
       if (request.method === "POST" && url.pathname === "/api/auth/login") {
-        if (!loginOriginAllowed(request, url.origin)) {
+        const effectiveOrigin = resolveRequestOrigin(request, requestIpServer, proxySecret, {
+          trustPrivateForwarder,
+        });
+        if (!loginOriginAllowed(request, effectiveOrigin)) {
           return json(
             { error: { code: "invalid_origin", message: "Origin does not match this server" } },
             403
@@ -207,7 +217,7 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
           proxySecret,
           new URL("/api/auth/sign-in/username", request.url),
           await request.text(),
-          { trustPrivateForwarder, fallbackOrigin: url.origin, stripCookies: true }
+          { trustPrivateForwarder, fallbackOrigin: effectiveOrigin, stripCookies: true }
         );
         return withCors(await auth.handler(loginRequest));
       }
@@ -427,5 +437,8 @@ process.once("SIGINT", shutdown);
 process.once("SIGTERM", shutdown);
 
 console.log(`OutcomeGo server listening on ${server.url}`);
+if (webStatic) {
+  console.log(`OutcomeGo web UI enabled from ${webStatic.root}`);
+}
 void app.materials.startBackfill()
   .catch(error => console.warn("library.backfill.failed", { code: (error as { code?: string })?.code ?? "unexpected_error" }));
