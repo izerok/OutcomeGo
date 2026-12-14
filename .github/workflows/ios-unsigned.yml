@@ -75,6 +75,32 @@ jobs:
               '}\n'
           )
           open(path, 'w').write(head)
+
+          # SystemDiscovery.swift: drop the iOS 27 Siri-schema branch,
+          # keep the pre-27 entity branch.
+          path = 'apps/ios/Sources/App/SystemDiscovery.swift'
+          src = open(path).read()
+          start = src.index('    if #available(iOS 27.0, *) {')
+          else_marker = '    } else {\n'
+          else_at = src.index(else_marker, start)
+          body_start = else_at + len(else_marker)
+          end_marker = '\n    }\n  }\n'
+          end_at = src.index(end_marker, body_start)
+          src = src[:start] + src[body_start:end_at] + '\n  }\n' + src[end_at + len(end_marker):]
+          src = src.replace(
+              '      if #available(iOS 27.0, *) {\n'
+              '        content.appEntityIdentifier(EntityIdentifier(for: TeamSiriConversation.self, identifier: id))\n'
+              '      } else if #available(iOS 18.4, *) {',
+              '      if #available(iOS 18.4, *) {')
+          src = src.replace(
+              '      if #available(iOS 27.0, *) {\n'
+              '        content.appEntityIdentifier(EntityIdentifier(for: TeamSiriMessage.self,\n'
+              '          identifier: SystemEntityID(scope: scope, kind: .message,\n'
+              '            channelID: channel.id, localID: message.id).value))\n'
+              '      } else if #available(iOS 18.4, *) {',
+              '      if #available(iOS 18.4, *) {')
+          assert 'TeamSiri' not in src, 'TeamSiri references remain'
+          open(path, 'w').write(src)
           print('patched for Xcode 26 SDK')
           PYEOF
 
