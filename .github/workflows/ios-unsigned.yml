@@ -33,13 +33,18 @@ jobs:
       - name: Generate iOS project resources
         run: bun --filter @outcomego/ios generate
 
-      - name: Patch share-extension model stubs
-        # Models.swift references BotModelSelection/InferenceSelection/
-        # InferenceFallbackRecord (defined in InferenceSettings.swift), but the
-        # share-extension target does not compile that file, so it cannot build
-        # as-is. Provide empty Codable stubs for that target only; unknown JSON
-        # keys are ignored when decoding.
+      - name: Patch for Xcode 26 SDK
+        # Runner Xcode is 26.6 (iOS 26.5 SDK); upstream targets Xcode 27.2.
+        # Adaptations, build-time only:
+        # 1. Share-extension target compiles Models.swift without
+        #    InferenceSettings.swift, so stub its three model types there.
+        # 2. BarRegions.swift uses iOS 27.1 toolbar environment/layout-region
+        #    APIs absent from this SDK; keep the data type, drop the probes
+        #    (readers become no-ops, matching pre-27.1 behaviour).
+        # 3. SiriMessaging.swift (iOS 27 AssistantSchemas) is excluded via
+        #    EXCLUDED_SOURCE_FILE_NAMES on the xcodebuild line below.
         run: |
+          grep -rn 'TeamSiri\|SendTeamSiri\|DraftTeamSiri' apps/ios/Sources --include='*.swift' | grep -v SiriMessaging.swift || echo "no external SiriMessaging references"
           python3 - <<'PYEOF'
           path = 'apps/ios/Sources/Core/Models.swift'
           src = open(path).read()
@@ -53,7 +58,24 @@ jobs:
           assert 'import Foundation' in src
           src = src.replace('import Foundation\n', 'import Foundation\n\n' + stub, 1)
           open(path, 'w').write(src)
-          print('patched', path)
+
+          path = 'apps/ios/Sources/App/BarRegions.swift'
+          src = open(path).read()
+          src = src.replace('content.modifier(VerticalBarEdgeObserver(isVertical: $isVertical))', 'content')
+          src = src.replace('content.modifier(VerticalBarEdgeReader(update: update))', 'content')
+          cut = src.index('@available(iOS 27.1, *)\nprivate struct VerticalBarEdgeObserver')
+          # keep everything before the first 27.1-only observer, but that also
+          # drops BarRegionsReader which sits between the two observers;
+          # re-add a no-op reader.
+          head = src[:cut]
+          head += (
+              'private struct BarRegionsReader: ViewModifier {\n'
+              '  var update: (BarRegions) -> Void\n'
+              '  func body(content: Content) -> some View { content }\n'
+              '}\n'
+          )
+          open(path, 'w').write(head)
+          print('patched for Xcode 26 SDK')
           PYEOF
 
       - name: Metal toolchain (best effort)
@@ -73,6 +95,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY= \
             DEVELOPMENT_TEAM= \
+            EXCLUDED_SOURCE_FILE_NAMES='Skills.skillsbundle SiriMessaging.swift' \
             build > build.log 2>&1
           code=$?
           echo "xcodebuild exit: $code"
