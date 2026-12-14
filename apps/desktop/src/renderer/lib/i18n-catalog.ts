@@ -3312,6 +3312,14 @@ export const sourceTranslations: Record<string, string> = {
   "Drag chats here": "将聊天拖到这里",
   "Durable instructions": "常驻指令",
   "Enable microphone": "启用麦克风",
+  "Allow notifications in your browser’s site settings.": "请在浏览器的网站设置中允许通知权限。",
+  "Allow this browser to show notifications for new Bot messages and decisions.":
+    "允许当前浏览器推送机器人新消息和决策通知。",
+  "Browser notifications": "浏览器通知",
+  "Browser notifications are unavailable in this browser.": "当前浏览器不支持桌面通知。",
+  "Browser notifications require HTTPS or localhost.": "浏览器通知需要通过 HTTPS 或 localhost 访问。",
+  "Receive notifications in this browser for new Bot messages and decisions.":
+    "在当前浏览器中接收机器人新消息和决策通知。",
   "Enable notifications": "启用通知",
   "Enable realtime voice": "启用实时语音",
   "Enable voice notes": "启用语音消息",

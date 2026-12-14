@@ -2,6 +2,7 @@ import { startNotificationPresence } from "./lib/notification-presence";
 import { startTimeZoneReporting } from "./lib/time-zone";
 import { useI18n } from "./lib/i18n";
 import { authHeaders, changeServer } from "./client/auth";
+import { isHostedWebMode } from "./client/runtime-url";
 import { API_BASE } from "./client/http";
 import type { PromptDraft } from "./components/ai-elements/prompt-input";
 import { BotAvatarActivityProvider } from "./components/outcomego/bot-avatar-activity";
@@ -20,6 +21,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { api } from "./client/outcomego-api";
 import type { DesktopOutcomeTarget } from "./lib/outcome-target";
 import { startOutcomeNotificationSync } from "./lib/notifications";
+import { webNotifications } from "./lib/web-notifications";
 import { preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/outcomego/chat-pane";
 import { DesktopHeader } from "./components/outcomego/desktop-header";
@@ -486,14 +488,18 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    if (!appReady || !featureSettingsLoaded || !window.outcomego?.outcomes) return;
+    const nativeOutcomes = window.outcomego?.outcomes;
+    const hostedWeb = !nativeOutcomes && isHostedWebMode();
+    if (!appReady || !featureSettingsLoaded || (!nativeOutcomes && !hostedWeb)) return;
     if (!outcomesEnabled) {
-      window.outcomego.outcomes.syncNotifications([]);
+      nativeOutcomes?.syncNotifications([]);
+      if (hostedWeb) webNotifications.syncOutcomeNotifications([]);
       return;
     }
-    return startOutcomeNotificationSync(api.outcomeNotificationState, (items) =>
-      window.outcomego?.outcomes?.syncNotifications(items)
-    );
+    return startOutcomeNotificationSync(api.outcomeNotificationState, (items) => {
+      if (nativeOutcomes) nativeOutcomes.syncNotifications(items);
+      else webNotifications.syncOutcomeNotifications(items);
+    });
   }, [appReady, featureSettingsLoaded, outcomesEnabled]);
 
   const markChannelRead = useCallback(
@@ -522,8 +528,10 @@ export default function App() {
       });
       if (!target) return;
       const { throughSequence, throughNotificationSequence } = target;
-      // Suppress native banners before slow persistence or avatar projection catches up.
-      window.outcomego?.notifications.read?.({
+      // Suppress native or browser banners before slow persistence or avatar projection catches up.
+      const notificationTarget =
+        window.outcomego?.notifications ?? (isHostedWebMode() ? webNotifications : undefined);
+      notificationTarget?.read?.({
         channelId,
         lastReadSequence: throughSequence,
         lastReadNotificationSequence: throughNotificationSequence,
@@ -549,8 +557,10 @@ export default function App() {
   useEffect(() => () => readReceipts.current.clear(), []);
   useEffect(
     () => () => {
-      // Cancel avatar work and reset native presence/cursors across sign-out or server changes.
-      syncDesktopNotificationSnapshot(window.outcomego?.notifications, null);
+      // Cancel avatar work and reset native or browser notification cursors across sign-out or server changes.
+      const notificationTarget =
+        window.outcomego?.notifications ?? (isHostedWebMode() ? webNotifications : undefined);
+      syncDesktopNotificationSnapshot(notificationTarget, null);
     },
     []
   );
@@ -679,10 +689,11 @@ export default function App() {
       snapshot,
     ]
   );
-  useEffect(
-    () => window.outcomego?.onNotificationClick(openDesktopNotification),
-    [openDesktopNotification]
-  );
+  useEffect(() => {
+    if (window.outcomego) return window.outcomego.onNotificationClick(openDesktopNotification);
+    if (isHostedWebMode()) return webNotifications.onNotificationClick(openDesktopNotification);
+    return undefined;
+  }, [openDesktopNotification]);
   useEffect(() => {
     if (
       selectedId &&
@@ -692,20 +703,26 @@ export default function App() {
       void loadChannel(selectedId).catch(() => undefined);
   }, [loadChannel, notificationOpening, searchMessageTarget?.channelId, selectedId]);
   useEffect(() => {
-    syncDesktopNotificationSnapshot(window.outcomego?.notifications, snapshot);
+    const notificationTarget =
+      window.outcomego?.notifications ?? (isHostedWebMode() ? webNotifications : undefined);
+    syncDesktopNotificationSnapshot(notificationTarget, snapshot);
   }, [snapshot]);
   useEffect(() => {
+    const notificationTarget =
+      window.outcomego?.notifications ?? (isHostedWebMode() ? webNotifications : undefined);
     const publishVisibleChannel = () => {
-      const focused = document.hasFocus();
-      window.outcomego?.notifications.setVisibleChannel(focused ? visibleChatId : null);
+      const focused = document.visibilityState === "visible" && document.hasFocus();
+      notificationTarget?.setVisibleChannel(focused ? visibleChatId : null);
       if (focused && visibleChatId) markChannelRead(visibleChatId);
     };
     publishVisibleChannel();
     window.addEventListener("focus", publishVisibleChannel);
     window.addEventListener("blur", publishVisibleChannel);
+    document.addEventListener("visibilitychange", publishVisibleChannel);
     return () => {
       window.removeEventListener("focus", publishVisibleChannel);
       window.removeEventListener("blur", publishVisibleChannel);
+      document.removeEventListener("visibilitychange", publishVisibleChannel);
     };
   }, [markChannelRead, visibleChatId]);
   useEffect(() => {
@@ -1526,7 +1543,7 @@ export default function App() {
           <LoadingOrb aria-hidden className="mx-auto" size={28} />
           <p className="mt-3 text-sm">{t("Connecting to OutcomeGo…")}</p>
           {problem && <p className="mt-2 max-w-sm text-xs text-destructive">{problem}</p>}
-          {problem && (
+          {problem && !isHostedWebMode() && (
             <button
               className="mt-3 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
               onClick={() => void changeServer()}
