@@ -78,7 +78,7 @@ jobs:
           ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -i builder_key -p 2222 root@127.0.0.1 'uname -a; df -h /; free -h | head -2'
 
-      - name: Provision bare-metal install (deferred: no secrets/account)
+      - name: "Provision bare-metal install (deferred, no secrets/account)"
         run: |
           SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -i builder_key -p 2222 root@127.0.0.1"
           scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
