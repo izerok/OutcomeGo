@@ -2777,12 +2777,23 @@
   opacity: 0.6;
   cursor: default;
 }
+.setup-saved-server > span {
+  min-width: 0;
+  flex: 1;
+}
 .setup-saved-server strong {
   display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 14.5px;
   font-weight: 600;
 }
 .setup-saved-server small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--setup-muted);
   font-size: 13px;
 }
