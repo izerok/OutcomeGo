@@ -131,8 +131,10 @@ jobs:
           history -c || true
           fstrim -av || true
           sync
+          # Power off inside this session: sysprep removed /root/.ssh, so a
+          # second SSH connection would be refused.
+          systemctl poweroff
           EOS
-          $SSH 'systemctl poweroff' || true
           for i in $(seq 1 60); do
             kill -0 "$(cat build.pid)" 2>/dev/null || break
             sleep 5
