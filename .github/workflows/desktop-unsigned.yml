@@ -87,6 +87,7 @@ jobs:
 
   publish:
     needs: build
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -100,6 +101,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -lh dist/
+          ls dist/OutcomeGo-*.dmg >/dev/null
           version="$(ls dist | sed -n 's/OutcomeGo-\([0-9.]*\)-mac-.*/\1/p' | head -n 1)"
           echo "version=$version"
           test -n "$version"
