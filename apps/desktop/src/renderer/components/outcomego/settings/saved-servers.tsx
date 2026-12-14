@@ -118,11 +118,15 @@ export default function SavedServersSettings() {
                           {t("Current server")}
                         </span>
                       ) : null}
+                      {expired ? (
+                        <span className="shrink-0 rounded-full bg-red-500/12 px-2 py-0.5 text-[11px] text-red-600 dark:text-red-400">
+                          {t("Sign-in expired")}
+                        </span>
+                      ) : null}
                     </div>
                     <div className="mt-0.5 truncate text-[12px] text-foreground-secondary">
                       {server.baseUrl}
                       {server.username ? ` · ${server.username}` : ""}
-                      {expired ? ` · ${t("Sign-in expired")}` : ""}
                     </div>
                   </>
                 )}
