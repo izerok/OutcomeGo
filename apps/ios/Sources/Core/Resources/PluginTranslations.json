@@ -75,6 +75,27 @@
       "Sign in to websites with the user's saved 1Password logins and one-time codes. Use whenever a site asks for a username, password, or verification code.": "使用用户保存的 1Password 登录信息和一次性验证码登录网站。当网站要求输入用户名、password 或验证码时使用。",
       "skills": "技能"
     },
+    "bark-notify": {
+      "Inbox & Collaboration": "收件箱与协作",
+      "Bark Notifications": "Bark 通知",
+      "Send OutcomeGo notifications to your iPhone with the Bark app.": "通过 Bark App 将 OutcomeGo 通知推送到你的 iPhone。",
+      "Connect Bark": "连接 Bark",
+      "Use one connection per iPhone. Notification text is sent to the Bark server.": "每台 iPhone 使用一个连接。通知文本将发送到 Bark 服务器。",
+      "Install Bark from the App Store and open it; the home screen shows your device key.": "从 App Store 安装并打开 Bark，首页会显示你的 device key。",
+      "Copy the device key, then connect. Notification text is sent through the Bark server to Apple Push Notification service.": "复制 device key 后连接。通知文本经 Bark 服务器发送到 Apple 推送服务。",
+      "Leave the server address empty to use the official https://api.day.app, or enter your self-hosted bark-server address.": "服务器地址留空使用官方 https://api.day.app，或填写自建 bark-server 地址。",
+      "Use one connection per iPhone. Anyone who has the device key can push to that phone, so keep it secret and reset it in Bark if it leaks.": "每台 iPhone 使用一个连接。拿到 device key 的人都能往这台手机推送，请保密，泄露后在 Bark 里重置。",
+      "Device key": "Device key",
+      "Device key from the Bark home screen": "Bark 首页显示的 device key",
+      "Server address": "服务器地址",
+      "Optional. Leave empty for the official server, or enter your self-hosted bark-server address. Plain HTTP is only accepted for local-network addresses.": "可选。留空使用官方服务器，或填写自建 bark-server 地址。明文 HTTP 只接受局域网地址。",
+      "Notification group": "通知分组",
+      "Sound": "铃声",
+      "Optional Bark sound name, for example bell or minuet. Preview sounds in the Bark app.": "可选的 Bark 铃声名，例如 bell、minuet，可在 Bark App 里试听。",
+      "Level": "级别",
+      "Optional. When empty, action notifications use timeSensitive and others use active. critical needs the Critical Alerts permission in Bark.": "可选。留空时需处理的通知用 timeSensitive、其余用 active。critical 需在 Bark 里授权「重要警告」。",
+      "active": "活跃"
+    },
     "bitwarden": {
       "Login and Credential Management": "登录与凭据管理",
       "Bots sign in with usernames, passwords and one-time codes from Bitwarden or self-hosted Vaultwarden.": "Bot 使用 Bitwarden 或自托管 Vaultwarden 中的用户名、密码和一次性验证码登录网站。",

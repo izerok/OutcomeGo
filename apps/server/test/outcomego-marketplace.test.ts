@@ -10,11 +10,11 @@ describe("outcomeGo marketplace", () => {
     const source = new OutcomeGoMarketplaceSource(undefined, bundledOutcomeGoMarketplace);
     const plugins = await source.plugins();
 
-    expect(plugins).toHaveLength(33);
+    expect(plugins).toHaveLength(34);
     expect(plugins.map((plugin) => plugin.key)).toContain("home-assistant");
     expect(plugins.map((plugin) => plugin.key)).toContain("x-search");
     expect(plugins.map((plugin) => plugin.key)).toEqual(
-      expect.arrayContaining(["dingtalk-bot", "dingtalk-notify", "feishu-bot", "feishu-notify"])
+      expect.arrayContaining(["bark-notify", "dingtalk-bot", "dingtalk-notify", "feishu-bot", "feishu-notify"])
     );
     expect(plugins.map((plugin) => plugin.key)).toContain("dsh-web");
     expect(plugins.find(plugin => plugin.key === "1password")?.components).toEqual(["skills"]);
