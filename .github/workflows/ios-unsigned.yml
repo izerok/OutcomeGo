@@ -112,6 +112,15 @@ jobs:
           assert 'appEntityIdentifier' not in src, 'appEntityIdentifier references remain'
           assert 'TeamSiri' not in src, 'TeamSiri references remain'
           open(path, 'w').write(src)
+
+          # HomeView fold band: guarded by compiler(>=6.4), but Xcode 26.6
+          # already reports that while its SDK lacks reservedRegions.
+          import pathlib
+          for swift in pathlib.Path('apps/ios/Sources').rglob('*.swift'):
+              text = swift.read_text()
+              if '#if compiler(>=6.4)' in text:
+                  swift.write_text(text.replace('#if compiler(>=6.4)', '#if false // SDK lacks iOS 27 symbols'))
+                  print('compiler guard disabled in', swift)
           print('patched for Xcode 26 SDK')
           PYEOF
 
