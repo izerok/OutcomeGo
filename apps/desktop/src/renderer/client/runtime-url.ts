@@ -17,11 +17,29 @@ export function resolveApiBase(pageUrl: string, configured?: string): string {
   return LOCAL_API_BASE;
 }
 
+export function isHostedWebMode(
+  pageUrl: string = globalThis.window?.location?.href ?? "",
+  hasElectronBridge: boolean = Boolean(globalThis.window?.outcomego),
+  userAgent: string = globalThis.navigator?.userAgent ?? ""
+): boolean {
+  if (hasElectronBridge || /\bElectron\//i.test(userAgent)) return false;
+  try {
+    const page = new URL(pageUrl);
+    return page.protocol === "http:" || page.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export function resolveConfiguredApiBase(
   pageUrl: string,
   storage: StorageReader | undefined,
-  environmentConfigured?: string
+  environmentConfigured?: string,
+  options?: { hostedWeb?: boolean }
 ): string {
+  if (options?.hostedWeb) {
+    return resolveApiBase(pageUrl, environmentConfigured);
+  }
   try {
     const persisted = storage?.getItem(CONFIGURED_API_BASE_KEY)?.trim();
     if (persisted) return resolveApiBase(pageUrl, persisted);
@@ -31,12 +49,15 @@ export function resolveConfiguredApiBase(
   return resolveApiBase(pageUrl, environmentConfigured);
 }
 
-export const resolveRendererApiBase = () =>
-  resolveConfiguredApiBase(
-    globalThis.window?.location?.href ?? "",
+export const resolveRendererApiBase = () => {
+  const pageUrl = globalThis.window?.location?.href ?? "";
+  return resolveConfiguredApiBase(
+    pageUrl,
     globalThis.localStorage,
-    import.meta.env?.VITE_OUTCOMEGO_API_URL
+    import.meta.env?.VITE_OUTCOMEGO_API_URL,
+    { hostedWeb: isHostedWebMode(pageUrl) }
   );
+};
 
 export function saveConfiguredApiBase(storage: StorageWriter, value: string): string {
   const normalized = normalizeBaseUrl(value);

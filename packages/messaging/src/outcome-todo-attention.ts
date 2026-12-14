@@ -30,19 +30,34 @@ export async function todoAttentionWhere(db: Pick<Prisma.TransactionClient, "$qu
   ] };
 }
 
-export async function todoUpcomingWhere(
+/** The end (exclusive) of the "Coming up" window: the start of the local day after the last `upcomingDays` day. */
+export async function todoUpcomingHorizonEnd(
   db: Pick<Prisma.TransactionClient, "$queryRaw">,
-  ownerId: string,
   now: Date,
   timeZone: string,
   upcomingDays: number,
   day?: Awaited<ReturnType<typeof todoLocalDay>>,
-): Promise<Prisma.OutcomeWhereInput> {
+): Promise<Date> {
   const { date } = day ?? await todoLocalDay(db, now, timeZone);
   const offsetDays = Math.max(1, Math.floor(upcomingDays)) + 1;
   const [window] = await db.$queryRaw<Array<{ horizonEnd: Date }>>`
     SELECT (${date}::date + ${offsetDays}::integer)::timestamp AT TIME ZONE ${timeZone} AS "horizonEnd"`;
-  const horizonEnd = window!.horizonEnd;
+  return window!.horizonEnd;
+}
+
+/** A bot's one-off scheduled tasks that have not run yet and start before the end of the "Coming up" window. */
+export function scheduledOnceUpcomingWhere(ownerId: string, horizonEnd: Date): Prisma.OutcomeWhereInput {
+  return {
+    ownerId,
+    kind: "scheduled_once",
+    status: { in: ["scheduled", "preparing"] },
+    scheduledAt: { not: null, lt: horizonEnd },
+    bot: { status: "active" },
+  };
+}
+
+/** The owner's open to-dos with a time inside the "Coming up" window; `deriveOutcomeTodoUpcoming` picks the reason. */
+export function todoUpcomingWhere(ownerId: string, now: Date, horizonEnd: Date): Prisma.OutcomeWhereInput {
   return {
     ownerId,
     kind: "todo",

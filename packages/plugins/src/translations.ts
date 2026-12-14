@@ -29,6 +29,7 @@ import slack from "../slack/locales/zh-CN.json";
 import t3Code from "../t3-code/locales/zh-CN.json";
 import wechat from "../wechat/locales/zh-CN.json";
 import whatsapp from "../whatsapp/locales/zh-CN.json";
+import xSearch from "../x-search/locales/zh-CN.json";
 
 export const pluginTranslations: Record<string, Record<string, string>> = {
   amap,
@@ -62,4 +63,5 @@ export const pluginTranslations: Record<string, Record<string, string>> = {
   "t3-code": t3Code,
   wechat,
   whatsapp,
+  "x-search": xSearch,
 };

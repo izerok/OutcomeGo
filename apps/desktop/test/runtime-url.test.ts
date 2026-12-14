@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   CONFIGURED_API_BASE_KEY,
+  isHostedWebMode,
   resolveApiBase,
   resolveConfiguredApiBase,
   resolveVoiceSocketUrl,
@@ -23,6 +24,27 @@ describe("runtime URLs", () => {
     expect(resolveApiBase("http://127.0.0.1:5173", "http://outcomego.example:8787/")).toBe(
       "http://outcomego.example:8787"
     );
+  });
+
+  test("detects hosted web mode and locks API base to page origin", () => {
+    expect(isHostedWebMode("https://team.example.test/", false, "Mozilla/5.0 Chrome/140.0")).toBe(true);
+    expect(isHostedWebMode("http://192.168.1.20:8787/#chat", false, "Mozilla/5.0 Safari/605.1")).toBe(true);
+    expect(isHostedWebMode("http://127.0.0.1:5173/", true, "Mozilla/5.0 Chrome/140.0")).toBe(false);
+    expect(
+      isHostedWebMode(
+        "http://127.0.0.1:8787/",
+        false,
+        "Mozilla/5.0 AppleWebKit/537.36 Electron/43.4.1 Chrome/140.0 Safari/537.36"
+      )
+    ).toBe(false);
+    expect(isHostedWebMode("file:///Applications/OutcomeGo.app/index.html", false, "")).toBe(false);
+
+    const values = new Map([[CONFIGURED_API_BASE_KEY, "https://stale.example.test"]]);
+    const storage = { getItem: (key: string) => values.get(key) ?? null };
+
+    expect(
+      resolveConfiguredApiBase("https://team.example.test/", storage, undefined, { hostedWeb: true })
+    ).toBe("https://team.example.test");
   });
 
   test("prefers a user-selected API over the build-time default", () => {

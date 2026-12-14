@@ -17,6 +17,8 @@ import { clientErrorMessage } from "@outcomego/product-core/redaction";
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createDesktopLiveSyncController, shouldRefreshForEvent } from "../client/event-stream";
 import { api, type ChannelClientState, type ClientBootstrapView } from "../client/outcomego-api";
+import { isHostedWebMode } from "../client/runtime-url";
+import { webNotifications } from "../lib/web-notifications";
 import {
   DURABLE_SEND_ACCEPTED_EVENT,
   setDesktopSendLiveTransportHealthy,
@@ -1017,24 +1019,31 @@ export function useOutcomeGo() {
     // Where the stream keeps running in the background, every alt-tab used to
     // re-read bootstrap and the open conversation. Catch up only when the
     // stream may have missed something.
+    const canReceiveBackgroundAlerts = () =>
+      Boolean(window.outcomego?.notifications) ||
+      (isHostedWebMode() && webNotifications.canDeliver());
     const needsCatchUp = () =>
       !streamHealthy ||
-      !window.outcomego?.notifications ||
+      !canReceiveBackgroundAlerts() ||
       Date.now() - lastRefreshCompletedAt.current >= FOCUS_REFRESH_AFTER_MS;
     const syncStreamVisibility = (synchronize = false) => {
       const visible = isWindowVisible();
-      // Native alerts and remote-read dismissal depend on live state even when
-      // the macOS window is hidden or minimized. Browser tabs may still suspend.
+      // Native alerts, granted browser alerts, and remote-read dismissal depend on live
+      // state even when the window or tab is hidden or minimized.
       liveSync.setActive(
-        visible || Boolean(window.outcomego?.notifications),
+        visible || canReceiveBackgroundAlerts(),
         visible && synchronize
       );
     };
     syncStreamVisibility();
     const syncAfterVisibilityChange = () => syncStreamVisibility(needsCatchUp());
+    const unsubscribeWebNotifications = isHostedWebMode()
+      ? webNotifications.subscribePermission(() => syncStreamVisibility(false))
+      : undefined;
     window.addEventListener(WINDOW_VISIBILITY_EVENT, syncAfterVisibilityChange);
     window.addEventListener("focus", syncAfterVisibilityChange);
     return () => {
+      unsubscribeWebNotifications?.();
       window.removeEventListener(WINDOW_VISIBILITY_EVENT, syncAfterVisibilityChange);
       window.removeEventListener("focus", syncAfterVisibilityChange);
       liveSync.stop();

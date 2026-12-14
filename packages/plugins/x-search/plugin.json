@@ -1,0 +1,121 @@
+{
+  "schemaVersion": 1,
+  "key": "x-search",
+  "version": "0.1.1",
+  "name": "X Public Search",
+  "description": "Search public X posts, track trending topics, filter by keywords and engagement, read public post links via free oEmbed, and run deduplicated periodic digests with xAI x_search.",
+  "publisher": "OutcomeGo",
+  "category": "Research & News",
+  "featured": false,
+  "components": ["mcp", "skills"],
+  "homepageUrl": "https://docs.x.ai",
+  "icon": "assets/icon.png",
+  "installationSteps": [
+    "Install X Public Search from the plugin catalog.",
+    "Create an xAI API key at https://console.x.ai, paste it into XAI_API_KEY, and save to connect.",
+    "Single-post reads via read_public_post still use X's official free oEmbed API by default and do not consume xAI credits.",
+    "Run get_plugin_status in Test tool to confirm Connected status, then ask your Bot to search X or create a watch rule with a scheduled Routine."
+  ],
+  "usageTips": [
+    {
+      "title": "Read a public X post link for free",
+      "prompt": "Read this X post and summarize its main point: https://x.com/..."
+    },
+    {
+      "title": "Search X with keyword and popularity filters",
+      "prompt": "Search X posts from the last 3 days about AI agents that mention MCP or OpenTeam, filter for at least 100 likes, and summarize the top posts with links."
+    },
+    {
+      "title": "Set up a periodic X digest",
+      "prompt": "Save an X watch rule for keywords 'AI agent, MCP' with notable popularity (min 50 likes), and set up a daily 09:00 Routine to pull only new matching posts and send me a concise summary."
+    },
+    {
+      "title": "Check trending topics on X",
+      "prompt": "What are the hottest discussions about open-source AI on X in the last 24 hours? Group by topic with links to representative posts."
+    }
+  ],
+  "setup": {
+    "kind": "none",
+    "connectionKey": "x-search",
+    "title": "Connect X Public Search",
+    "description": "Connect with an xAI API key for live X search, trend summaries, keyword/popularity filtering, and incremental digest watch rules. Single-post reads via read_public_post still use X's free oEmbed API. No X developer account or OAuth setup required.",
+    "documentationUrl": "https://docs.x.ai/docs/guides/tools/search-tools",
+    "dashboardUrl": "https://console.x.ai",
+    "steps": [
+      "Create an API key in https://console.x.ai and paste it into XAI_API_KEY below.",
+      "Optionally customize XAI_BASE_URL (default https://api.x.ai/v1), XAI_MODEL (default grok-4-1-fast), or X_SEARCH_DEFAULT_TIMEZONE (for example Asia/Shanghai).",
+      "Save to connect. Single-post reads via read_public_post remain free via X oEmbed; live search, trends, and watch checks use xAI x_search.",
+      "Your API key is stored per account and passed only to the local packaged MCP connector."
+    ],
+    "fields": [
+      {
+        "key": "XAI_API_KEY",
+        "label": "xAI API key",
+        "type": "string",
+        "required": true,
+        "secret": true,
+        "placeholder": "xai-...",
+        "helpText": "Required to connect. Created at https://console.x.ai to enable live X search, trends, and watch rules."
+      },
+      {
+        "key": "XAI_BASE_URL",
+        "label": "xAI API base URL (optional)",
+        "type": "string",
+        "required": false,
+        "secret": false,
+        "default": "https://api.x.ai/v1",
+        "placeholder": "https://api.x.ai/v1",
+        "helpText": "Base URL for the xAI Responses API (/responses with x_search tool). Supports HTTPS or local/LAN/Tailscale HTTP proxies without embedded credentials."
+      },
+      {
+        "key": "XAI_MODEL",
+        "label": "Grok model (optional)",
+        "type": "string",
+        "required": false,
+        "secret": false,
+        "default": "grok-4-1-fast",
+        "placeholder": "grok-4-1-fast",
+        "helpText": "xAI Grok model that supports the built-in x_search tool in the Responses API."
+      },
+      {
+        "key": "X_SEARCH_DEFAULT_TIMEZONE",
+        "label": "Default timezone (optional)",
+        "type": "string",
+        "required": false,
+        "secret": false,
+        "default": "UTC",
+        "placeholder": "Asia/Shanghai",
+        "helpText": "IANA timezone used when formatting default date windows (e.g. Asia/Shanghai, UTC, America/Los_Angeles)."
+      }
+    ],
+    "requiredScopes": []
+  },
+  "connections": [
+    {
+      "key": "x-search",
+      "name": "X Public Search",
+      "transport": "stdio",
+      "auth": "none",
+      "endpoint": "",
+      "tools": [],
+      "persistentState": true,
+      "configuration": {
+        "command": "bun",
+        "args": ["${PLUGIN_ROOT}/connector/server.mjs"],
+        "env": {
+          "XAI_API_KEY": "${XAI_API_KEY}",
+          "XAI_BASE_URL": "${XAI_BASE_URL}",
+          "XAI_MODEL": "${XAI_MODEL}",
+          "X_SEARCH_DEFAULT_TIMEZONE": "${X_SEARCH_DEFAULT_TIMEZONE}"
+        }
+      }
+    }
+  ],
+  "skills": [
+    {
+      "name": "x-search",
+      "description": "Search public X posts, read public post links for free via oEmbed, filter by keywords and popularity, track trends, and configure periodic deduplicated X digest Routines.",
+      "path": "skills/x-search"
+    }
+  ]
+}

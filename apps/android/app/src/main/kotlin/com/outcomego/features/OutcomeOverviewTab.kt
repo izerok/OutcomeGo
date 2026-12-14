@@ -470,7 +470,7 @@ private fun OverviewMetrics(
 private fun sectionLabel(section: OverviewSection): String = when (section) {
     OverviewSection.NeedsMe -> localizedText("Needs me", "需要我处理")
     OverviewSection.InProgress -> localizedText("In progress", "进行中")
-    OverviewSection.Upcoming -> localizedText("Upcoming", "即将开始")
+    OverviewSection.Upcoming -> localizedText("Coming up", "近期安排")
     OverviewSection.Completed -> localizedText("Completed", "最近完成")
 }
 
@@ -743,7 +743,7 @@ private fun UpcomingPage(
     onOpenOutcome: (String) -> Unit,
 ) {
     if (items.isEmpty()) {
-        PageEmpty(localizedText("Nothing is coming up.", "近期没有即将开始的事项。"))
+        PageEmpty(localizedText("Nothing is coming up.", "近期没有安排。"))
         return
     }
     (if (expanded) items else items.take(OVERVIEW_ROW_LIMIT)).forEach { item ->
@@ -1021,6 +1021,9 @@ private fun UpcomingCard(item: TodoUpcomingItem, now: Instant, zone: ZoneId, chi
         "prepare_now" -> localizedText("Prepare now", "需提前准备") to colors.warning
         "due_soon" -> localizedText("Due soon", "即将到期") to colors.danger
         "follow_up_soon" -> localizedText("Follow up soon", "即将跟进") to colors.accent
+        // A bot's one-off scheduled task: it starts by itself at the target time.
+        "auto_run" -> (if (todo.status == "preparing") localizedText("Runs automatically · Preparing", "自动执行 · 准备中")
+            else localizedText("Runs automatically", "自动执行")) to colors.accent
         else -> localizedText("Starting soon", "即将开始") to colors.textSecondary
     }
     val target = overviewTimeLabel(item.targetAt, now, zone, chinese)

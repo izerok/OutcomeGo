@@ -85,13 +85,15 @@ test("upcoming and advance-preparation to-dos derive cleanly without duplicating
   expect(deriveOutcomeTodoUpcoming({ ...base, status: "waiting", followUpAt: now, dueAt: dueSoon }, now, "UTC", 7)).toBeNull();
 });
 
-test("upcoming to-dos pin prepare_now first, then sort all remaining items chronologically by targetAt", () => {
+test("upcoming to-dos and bot scheduled runs pin prepare_now first, then sort all remaining items chronologically by targetAt", () => {
   const rows = [
     { key: "sched", reason: "scheduled_soon", targetAt: "2026-11-26T09:00:00Z", urgency: "high" },
     { key: "follow", reason: "follow_up_soon", targetAt: "2026-11-26T08:00:00Z", urgency: "normal" },
     { key: "due-late", reason: "due_soon", targetAt: "2026-11-29T08:00:00Z", urgency: "high" },
     { key: "due-early-low", reason: "due_soon", targetAt: "2026-11-27T08:00:00Z", urgency: "low" },
     { key: "due-early-high", reason: "due_soon", targetAt: "2026-11-27T08:00:00Z", urgency: "high" },
+    { key: "bot-run", reason: "auto_run", targetAt: "2026-11-28T09:00:00Z", urgency: "normal" },
+    { key: "bot-run-tie", reason: "auto_run", targetAt: "2026-11-27T08:00:00Z", urgency: "high" },
     { key: "prep-later", reason: "prepare_now", targetAt: "2026-11-25T22:00:00Z", urgency: "high" },
     { key: "prep-earlier", reason: "prepare_now", targetAt: "2026-11-25T20:00:00Z", urgency: "low" },
   ] as const;
@@ -102,6 +104,8 @@ test("upcoming to-dos pin prepare_now first, then sort all remaining items chron
     "sched",
     "due-early-high",
     "due-early-low",
+    "bot-run-tie",
+    "bot-run",
     "due-late",
   ]);
 });

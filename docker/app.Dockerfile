@@ -35,6 +35,45 @@ COPY packages/product-core ./packages/product-core
 RUN bun --filter @outcomego/db db:generate
 RUN bun --filter @outcomego/server build && bun --filter @outcomego/worker build
 
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895 AS web-build
+
+WORKDIR /app
+
+COPY package.json bun.lock turbo.json tsconfig.base.json ./
+COPY apps/computer/package.json apps/computer/package.json
+COPY apps/cli/package.json apps/cli/package.json
+COPY apps/desktop/package.json apps/desktop/package.json
+COPY apps/landing/package.json apps/landing/package.json
+COPY apps/ios/package.json apps/ios/package.json
+COPY apps/server/package.json apps/server/package.json
+COPY apps/worker/package.json apps/worker/package.json
+COPY packages/client-core/package.json packages/client-core/package.json
+COPY packages/contracts/package.json packages/contracts/package.json
+COPY packages/shell-jobs/package.json packages/shell-jobs/package.json
+COPY packages/db/package.json packages/db/package.json
+COPY packages/design-tokens/package.json packages/design-tokens/package.json
+COPY packages/messaging/package.json packages/messaging/package.json
+COPY packages/product-core/package.json packages/product-core/package.json
+COPY packages/plugin-sdk/package.json packages/plugin-sdk/package.json
+COPY packages/plugins/package.json packages/plugins/package.json
+COPY patches ./patches
+COPY vendor/sheetjs/xlsx-0.20.3.tgz vendor/sheetjs/xlsx-0.20.3.tgz
+
+ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
+RUN --mount=type=cache,target=/root/.bun/install/cache,sharing=locked \
+  bun install --frozen-lockfile --filter @outcomego/desktop
+COPY apps/desktop ./apps/desktop
+COPY packages/client-core ./packages/client-core
+COPY packages/contracts ./packages/contracts
+COPY packages/design-tokens ./packages/design-tokens
+COPY packages/plugin-sdk ./packages/plugin-sdk
+COPY packages/plugins ./packages/plugins
+COPY packages/product-core ./packages/product-core
+COPY packages/shell-jobs ./packages/shell-jobs
+RUN bun packages/plugins/scripts/generate.ts \
+  && bun --filter @outcomego/desktop build:web \
+  && rm -f apps/desktop/dist/manifest.json apps/desktop/dist/screenbot.html apps/desktop/dist/botdock.html
+
 # The schema sync only needs packages/db and its dependencies (Prisma CLI, its schema
 # engine, and pg), so it gets its own slim stage instead of inheriting the full build stage.
 FROM --platform=$BUILDPLATFORM oven/bun:1.4.2-slim@sha256:cb3bbbb08e13a4a2ff400f24c7a2a1d5efa83f6ef8544d52d95a519631e2fc61 AS migrate-build
@@ -77,6 +116,7 @@ CMD ["bun", "--filter", "@outcomego/db", "db:deploy"]
 FROM oven/bun:1.4.2-slim@sha256:cb3bbbb08e13a4a2ff400f24c7a2a1d5efa83f6ef8544d52d95a519631e2fc61 AS server
 WORKDIR /app
 COPY --from=build /app/apps/server/dist/main.js ./main.js
+COPY --from=web-build /app/apps/desktop/dist ./web
 ARG TARGETARCH
 RUN --mount=type=cache,id=apt-${TARGETARCH},target=/var/cache/apt,sharing=locked \
   --mount=type=cache,id=apt-lists-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
@@ -87,6 +127,7 @@ RUN --mount=type=cache,id=apt-${TARGETARCH},target=/var/cache/apt,sharing=locked
 ENV NODE_ENV=production
 ENV HOME=/tmp
 ENV XDG_CACHE_HOME=/tmp/.cache
+ENV OUTCOMEGO_WEB_ROOT=/app/web
 USER 1000:1000
 EXPOSE 8787
 CMD ["bun", "main.js"]

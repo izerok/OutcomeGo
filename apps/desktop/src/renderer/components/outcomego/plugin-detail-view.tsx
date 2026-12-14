@@ -25,7 +25,7 @@ import {
   Search,
 } from "lucide-react";
 import { Accordion } from "radix-ui";
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "../../client/outcomego-api";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
@@ -33,6 +33,34 @@ import { localizePlugin, localizePluginConnection } from "../../lib/plugin-i18n"
 import { tokenSetupValues } from "../../lib/plugin-setup-values";
 import { AnimatedCollapse } from "../ui/animated-collapse";
 import { LoadingOrb } from "../ui/loading-orb";
+const URL_PATTERN = /(https?:\/\/[^\s<>()（）【】[\]{}"'，。；、！？]+)/g;
+const TRAILING_URL_PUNCTUATION = /[.,;:!?]+$/;
+
+function renderLinkedText(text: string): ReactNode {
+  const parts = text.split(URL_PATTERN);
+  if (parts.length === 1) return text;
+  return parts.map((part, index) => {
+    if (index % 2 === 0) return part;
+    const trailing = part.match(TRAILING_URL_PUNCTUATION)?.[0] ?? "";
+    const href = trailing ? part.slice(0, -trailing.length) : part;
+    if (!/^https?:\/\/[^/\s]+/i.test(href)) return part;
+    return (
+      <span key={`${href}-${index}`}>
+        <a
+          className="inline-flex items-center gap-0.5 font-medium text-foreground underline decoration-foreground/30 underline-offset-2 hover:decoration-foreground"
+          href={href}
+          rel="noreferrer"
+          target="_blank"
+        >
+          {href}
+          <ExternalLink className="inline size-2.5 shrink-0" />
+        </a>
+        {trailing}
+      </span>
+    );
+  });
+}
+
 const loadPluginSettingsDetail = () => import("./plugin-settings-detail");
 const PluginAuthSelect = lazy(() =>
   loadPluginSettingsDetail().then((module) => ({ default: module.PluginAuthSelect }))
@@ -593,15 +621,29 @@ function PluginSetupCard({
             <div className="text-[12px] font-medium">
               {ready ? t("{name} is connected", { name: plugin.name }) : setup.title}
             </div>
-            {setup.documentationUrl ? (
-              <a
-                className="inline-flex shrink-0 items-center gap-1 text-[10px] text-foreground-tertiary hover:text-foreground"
-                href={setup.documentationUrl}
-                rel="noreferrer"
-                target="_blank"
-              >
-                {t("Setup guide")} <ExternalLink className="size-2.5" />
-              </a>
+            {setup.dashboardUrl || setup.documentationUrl ? (
+              <div className="flex shrink-0 items-center gap-3">
+                {setup.dashboardUrl ? (
+                  <a
+                    className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-foreground underline decoration-foreground/30 underline-offset-2 hover:decoration-foreground"
+                    href={setup.dashboardUrl}
+                    rel="noreferrer"
+                    target="_blank"
+                  >
+                    {t("Open console")} <ExternalLink className="size-2.5" />
+                  </a>
+                ) : null}
+                {setup.documentationUrl ? (
+                  <a
+                    className="inline-flex shrink-0 items-center gap-1 text-[10px] text-foreground-tertiary hover:text-foreground"
+                    href={setup.documentationUrl}
+                    rel="noreferrer"
+                    target="_blank"
+                  >
+                    {t("Setup guide")} <ExternalLink className="size-2.5" />
+                  </a>
+                ) : null}
+              </div>
             ) : null}
           </div>
           <p className="mt-0.5 text-[10.5px] leading-4 text-foreground-secondary">
@@ -609,7 +651,7 @@ function PluginSetupCard({
               ? t("{count} tools are available from this account.", {
                   count: connection.tools.length,
                 })
-              : setup.description}
+              : renderLinkedText(setup.description)}
           </p>
         </div>
       </div>
@@ -626,7 +668,7 @@ function PluginSetupCard({
                   <span className="grid size-[18px] shrink-0 place-items-center rounded-full border border-black/10 text-[9px] font-medium text-foreground dark:border-white/15">
                     {index + 1}
                   </span>
-                  <span>{step}</span>
+                  <span>{renderLinkedText(step)}</span>
                 </li>
               ))}
             </ol>
@@ -721,7 +763,7 @@ function PluginSetupCard({
                   />
                   {field.helpText ? (
                     <span className="block text-[9.5px] leading-3.5 text-foreground-tertiary">
-                      {field.helpText}
+                      {renderLinkedText(field.helpText)}
                     </span>
                   ) : null}
                 </label>
@@ -1294,7 +1336,7 @@ export function PluginDetail({
           <summary className="cursor-pointer">{t("Installation steps")}</summary>
           <ol className="mt-2 list-decimal space-y-1 pl-5">
             {plugin.installationSteps.map((step) => (
-              <li key={step}>{step}</li>
+              <li key={step}>{renderLinkedText(step)}</li>
             ))}
           </ol>
         </details>
@@ -1304,22 +1346,34 @@ export function PluginDetail({
           <summary className="cursor-pointer">
             {t("Provider setup: {title}", { title: plugin.setup.title })}
           </summary>
-          <p className="mt-2">{plugin.setup.description}</p>
+          <p className="mt-2">{renderLinkedText(plugin.setup.description)}</p>
           <ol className="mt-2 list-decimal space-y-1 pl-5">
             {plugin.setup.steps.map((step) => (
-              <li key={step}>{step}</li>
+              <li key={step}>{renderLinkedText(step)}</li>
             ))}
           </ol>
-          {plugin.setup.documentationUrl && (
-            <a
-              href={plugin.setup.documentationUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="underline"
-            >
-              {t("Provider setup guide")}
-            </a>
-          )}
+          <div className="mt-2 flex flex-wrap items-center gap-3">
+            {plugin.setup.dashboardUrl && (
+              <a
+                href={plugin.setup.dashboardUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 underline"
+              >
+                {t("Open console")} <ExternalLink className="size-3" />
+              </a>
+            )}
+            {plugin.setup.documentationUrl && (
+              <a
+                href={plugin.setup.documentationUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 underline"
+              >
+                {t("Provider setup guide")} <ExternalLink className="size-3" />
+              </a>
+            )}
+          </div>
         </details>
       ) : null}
       {!install && plugin.setupFields.length ? (

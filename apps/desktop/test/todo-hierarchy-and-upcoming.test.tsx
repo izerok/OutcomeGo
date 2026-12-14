@@ -162,7 +162,7 @@ describe("OutcomeList parent/subtask hierarchy display", () => {
 });
 
 describe("OutcomeDashboard upcoming & preparation to-dos", () => {
-  test("renders In progress before Starting soon with concise relative/date timestamps and opens details on click", async () => {
+  test("renders In progress before Coming up with concise relative/date timestamps and opens details on click", async () => {
     const { OutcomeDashboard } = await import("../src/renderer/components/outcomego/outcomes/dashboard/outcome-dashboard");
     const today = new Date();
     const atLocalOffset = (dayOffset: number, hour: number, minute: number) =>
@@ -229,11 +229,11 @@ describe("OutcomeDashboard upcoming & preparation to-dos", () => {
     expect(mid?.getAttribute("data-has-upcoming")).toBe("true");
     expect(mid?.getAttribute("data-in-progress-dense")).toBeNull();
     const midSections = [...(mid?.children ?? [])].map((el) => el.getAttribute("aria-label"));
-    expect(midSections).toEqual(["In progress", "Starting soon"]);
+    expect(midSections).toEqual(["In progress", "Coming up"]);
 
-    const section = mid?.querySelector('section[aria-label="Starting soon"]') ?? null;
+    const section = mid?.querySelector('section[aria-label="Coming up"]') ?? null;
     expect(section).not.toBeNull();
-    expect(section!.textContent).toContain("Starting soon");
+    expect(section!.textContent).toContain("Coming up");
     expect(section!.textContent).toContain("Prepare now");
     expect(section!.textContent).toContain("Prepare annual acceptance report");
     expect(section!.textContent).toContain("Subtask");
@@ -258,7 +258,7 @@ describe("OutcomeDashboard upcoming & preparation to-dos", () => {
     expect(opened).toEqual([parentId, childId]);
   });
 
-  test("hides the Starting soon section when there are none", async () => {
+  test("hides the Coming up section when there are none", async () => {
     const { OutcomeDashboard } = await import("../src/renderer/components/outcomego/outcomes/dashboard/outcome-dashboard");
     await render(
       createElement(OutcomeDashboard as never, {
@@ -273,7 +273,44 @@ describe("OutcomeDashboard upcoming & preparation to-dos", () => {
     );
     const mid = host.querySelector(".outcome-dash-mid");
     expect(mid?.getAttribute("data-has-upcoming")).toBeNull();
-    expect(host.querySelector('section[aria-label="Starting soon"]')).toBeNull();
+    expect(host.querySelector('section[aria-label="Coming up"]')).toBeNull();
+  });
+
+  test("shows a bot's scheduled task in the same Coming up list, tagged as running automatically", async () => {
+    const { OutcomeDashboard } = await import("../src/renderer/components/outcomego/outcomes/dashboard/outcome-dashboard");
+    const todoAt = new Date(Date.now() + 86_400_000).toISOString();
+    const runAt = new Date(Date.now() + 2 * 86_400_000).toISOString();
+    const todo = makeTodo({ id: standaloneId, title: "Pay service fee", status: "waiting", dueAt: todoAt });
+    const scheduled = { ...makeTodo({ id: "77777777-7777-4777-8777-777777777777", title: "Renew certificates", botId }),
+      kind: "scheduled_once", status: "preparing" } as unknown as OutcomeSummary;
+    const upcomingTodos: OutcomeTodoUpcomingItem[] = [
+      { key: `todo:${todo.id}`, reason: "due_soon", targetAt: todoAt, urgency: "normal", outcome: todo },
+      { key: `scheduled_once:${scheduled.id}`, reason: "auto_run", targetAt: runAt, urgency: "normal", outcome: scheduled },
+    ];
+    const opened: string[] = [];
+    await render(
+      createElement(OutcomeDashboard as never, {
+        outcomes: {
+          list: async () => ({ items: [], nextCursor: null }),
+          needsMe: async () => ({ items: [], todos: [], upcomingTodos }),
+        },
+        inbox: { list: async () => ({ items: [], nextCursor: null }), decision: async () => null, resolve: async () => null },
+        bots: [{ id: botId, name: "Dodo" }],
+        onSelectOutcome: (id: string) => opened.push(id),
+        onSelectStep: () => undefined,
+        onShowSteps: () => undefined,
+        onShowGoals: () => undefined,
+      }),
+    );
+    expect(host.querySelector('section[aria-label="Upcoming work"]')).toBeNull();
+    const rows = [...host.querySelectorAll<HTMLElement>('section[aria-label="Coming up"] [data-upcoming-todo]')];
+    expect(rows.map((row) => row.getAttribute("data-reason"))).toEqual(["due_soon", "auto_run"]);
+    expect(rows[1]!.textContent).toContain("Renew certificates");
+    expect(rows[1]!.textContent).toContain("Runs automatically");
+    expect(rows[1]!.textContent).toContain("Preparing");
+    expect(rows[1]!.textContent).toContain("Dodo");
+    await click(rows[1]!.querySelector("button")!);
+    expect(opened).toEqual([scheduled.id]);
   });
 
   test("switches split layout to 3:2 (data-in-progress-dense) only when In progress exceeds 2 rows", async () => {

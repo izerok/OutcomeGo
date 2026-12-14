@@ -2,6 +2,7 @@ import { TriangleAlert } from "lucide-react";
 import { clientErrorMessage } from "@outcomego/product-core/redaction";
 import { useState } from "react";
 import { useServerUpdate } from "../../../hooks/use-server-update";
+import { isHostedWebMode } from "../../../client/runtime-url";
 import { requestDesktopUpdateRestart } from "../../../lib/desktop-update";
 import { LoadingOrb } from "../../ui/loading-orb";
 import { ReleaseNotesButton } from "./release-notes-dialog";
@@ -46,6 +47,7 @@ const clientUpdateFailure = (status: OutcomeGoUpdateStatus, t: Translate): strin
 
 export default function UpdatesSettings() {
   const { t } = useI18n();
+  const hostedWeb = isHostedWebMode();
   const update = useServerUpdate();
   const {
     clientVersion,
@@ -190,8 +192,9 @@ export default function UpdatesSettings() {
           }
           title={t("Update channel")}
         />
-        <SettingsRow
-          anchors={["update-status", "automatic-updates"]}
+        {!hostedWeb ? (
+          <SettingsRow
+            anchors={["update-status", "automatic-updates"]}
           control={
             clientNeedsUpdate ? (
               <div className="flex items-center gap-2">
@@ -246,7 +249,8 @@ export default function UpdatesSettings() {
                     : t("Check for a newer desktop version.")
           }
           title={t("Desktop app {version}", { version: clientVersion })}
-        />
+          />
+        ) : null}
       </SettingsGroup>
       {actionError ? (
         <p className="mt-3 px-2 text-[12.5px] text-destructive" role="alert">

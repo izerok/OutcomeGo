@@ -20,6 +20,7 @@ import {
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../client/outcomego-api";
 import { changeServer } from "../../client/auth";
+import { isHostedWebMode } from "../../client/runtime-url";
 import { useModelSetup } from "../../hooks/use-model-setup";
 import { useI18n } from "../../lib/i18n";
 import { providerName } from "../../lib/provider-names";
@@ -587,7 +588,7 @@ function HealthScreen({
             {lost || preview ? null : (
               <SetupLink onClick={onContinue}>{t("Continue anyway")}</SetupLink>
             )}
-            {lost ? (
+            {lost && !isHostedWebMode() ? (
               <SetupLink onClick={() => void changeServer()}>
                 {t("Use a different server")}
               </SetupLink>

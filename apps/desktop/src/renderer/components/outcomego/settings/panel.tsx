@@ -8,7 +8,7 @@ import {
 import { cn } from "../../../lib/cn";
 import { useI18n } from "../../../lib/i18n";
 import { SettingsHeading } from "./heading";
-import { SETTINGS_NAVIGATION } from "./navigation";
+import { visibleSettingsNavigation } from "./navigation";
 import {
   Dialog,
   DialogClose,
@@ -65,8 +65,6 @@ const sectionComponents = {
   updates: UpdatesSettings,
 };
 
-const navigation = SETTINGS_NAVIGATION;
-
 export function SettingsPanel({
   onOpenChange,
   open,
@@ -77,6 +75,7 @@ export function SettingsPanel({
   target?: { anchor: SettingsAnchor; nonce: number } | null;
 }) {
   const { t } = useI18n();
+  const navigation = visibleSettingsNavigation();
   const [view, setView] = useState<SettingsView>("general");
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -86,7 +85,10 @@ export function SettingsPanel({
 
   useEffect(() => {
     if (!open || !target) return;
-    const nextView = settingsViewForAnchor(target.anchor);
+    const candidateView = settingsViewForAnchor(target.anchor);
+    const nextView = navigation.some((item) => item.id === candidateView)
+      ? candidateView
+      : "general";
     setView(nextView);
     void sectionLoaders[nextView]();
 

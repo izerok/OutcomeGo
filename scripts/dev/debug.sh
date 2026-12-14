@@ -45,6 +45,21 @@ load_env() {
     [[ -n $package_version ]] || die "cannot read the version from apps/server/package.json"
     export OUTCOMEGO_VERSION="$package_version+dev"
   fi
+  # Host the built desktop web UI on the debug server port by default unless explicitly
+  # disabled (`OUTCOMEGO_WEB_ROOT=`). Resolve relative paths against the repo root because
+  # `bun --filter @outcomego/server dev` runs inside `apps/server`.
+  if [[ -z "${OUTCOMEGO_WEB_ROOT+x}" ]]; then
+    export OUTCOMEGO_WEB_ROOT="$root/apps/desktop/dist"
+  elif [[ -n "$OUTCOMEGO_WEB_ROOT" && "$OUTCOMEGO_WEB_ROOT" != /* && -d "$root/$OUTCOMEGO_WEB_ROOT" ]]; then
+    export OUTCOMEGO_WEB_ROOT="$root/$OUTCOMEGO_WEB_ROOT"
+  fi
+}
+
+ensure_web_dist() {
+  if [[ "${OUTCOMEGO_WEB_ROOT:-}" == "$root/apps/desktop/dist" && ! -f "$root/apps/desktop/dist/index.html" ]]; then
+    echo "building web UI assets (apps/desktop/dist)..."
+    bun --filter @outcomego/desktop build:web
+  fi
 }
 
 wait_for_database() {
@@ -231,6 +246,7 @@ kill_tree() {
 
 up() {
   prepare
+  ensure_web_dist
   wait_for_computer
   local pids=()
   # `bun --filter` spawns `bun --watch` as a grandchild, so stop the whole tree.
@@ -259,7 +275,7 @@ case "${1:-}" in
   smoke)   smoke ;;
   mount)   mount_share ;;
   up)      up ;;
-  server)  prepare; exec bun --filter @outcomego/server dev ;;
+  server)  prepare; ensure_web_dist; exec bun --filter @outcomego/server dev ;;
   worker)  prepare; wait_for_computer; exec bun --filter @outcomego/worker dev ;;
   # Some terminal hosts export ELECTRON_RUN_AS_NODE=1, which turns Electron into plain Node and
   # makes `import { BrowserWindow } from "electron"` fail.

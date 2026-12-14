@@ -4,6 +4,7 @@ import {
 } from "@outcomego/contracts/version-compatibility";
 import { useEffect, useState } from "react";
 import { translateCurrent } from "../lib/i18n-catalog";
+import { isHostedWebMode } from "../client/runtime-url";
 import { useServerUpdateStatus } from "./use-server-update-status";
 import { api } from "../client/outcomego-api";
 
@@ -12,7 +13,8 @@ import { api } from "../client/outcomego-api";
  * desktop release updates first and the server then updates to that version.
  */
 export function useServerUpdate() {
-  const clientVersion = window.outcomego?.versions.app ?? "0.0.0";
+  const hostedWeb = isHostedWebMode();
+  const nativeClientVersion = hostedWeb ? null : (window.outcomego?.versions.app ?? "0.0.0");
   const [clientUpdate, setClientUpdate] = useState<OutcomeGoUpdateStatus | null>(null);
   const {
     status: server,
@@ -22,7 +24,11 @@ export function useServerUpdate() {
     observedAt: serverObservedAt,
     refresh: refreshServer,
     updateServer: requestServerUpdate,
-  } = useServerUpdateStatus(clientVersion);
+  } = useServerUpdateStatus(nativeClientVersion);
+
+  const clientVersion = hostedWeb
+    ? (server?.currentVersion ?? "web")
+    : (nativeClientVersion ?? "0.0.0");
 
   useEffect(() => {
     let active = true;
@@ -37,16 +43,18 @@ export function useServerUpdate() {
 
   useEffect(() => window.outcomego?.updates.onClientProgress(setClientUpdate), []);
 
-  const compatibility = outcomeGoCompatibility(
-    clientVersion,
-    server?.currentVersion ?? null,
-    server?.apiProtocolVersion ?? null,
-    {
-      minimumClientVersion: server?.minimumClientVersion,
-      maximumClientVersionExclusive: server?.maximumClientVersionExclusive,
-      recommendedClientVersion: server?.recommendedClientVersion,
-    }
-  );
+  const compatibility = hostedWeb
+    ? ("compatible" as const)
+    : outcomeGoCompatibility(
+        clientVersion,
+        server?.currentVersion ?? null,
+        server?.apiProtocolVersion ?? null,
+        {
+          minimumClientVersion: server?.minimumClientVersion,
+          maximumClientVersionExclusive: server?.maximumClientVersionExclusive,
+          recommendedClientVersion: server?.recommendedClientVersion,
+        }
+      );
   // Compare with the installed desktop even if its update feed is unavailable.
   // A newer desktop release must not move the server ahead of this client.
   const serverTarget =

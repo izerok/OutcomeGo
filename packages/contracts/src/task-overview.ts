@@ -201,7 +201,11 @@ export function localDateOf(instant: Date, timeZone: string): string {
 }
 
 export type OutcomeTodoAttention = "overdue" | "today" | "follow_up" | "suggested";
-export type OutcomeTodoUpcomingReason = "prepare_now" | "due_soon" | "follow_up_soon" | "scheduled_soon";
+/**
+ * Why an item is in the overview's "Coming up" list. The first four are the owner's own to-dos; `auto_run` is a bot's
+ * one-off scheduled task (`scheduled_once`) that starts by itself at its `scheduledAt`.
+ */
+export type OutcomeTodoUpcomingReason = "prepare_now" | "due_soon" | "follow_up_soon" | "scheduled_soon" | "auto_run";
 export type OutcomeTodoDisplayState = OutcomeStatusFor<"todo"> | "today" | "this_week" | "upcoming" | "unscheduled" | "snoozed" | "follow_up";
 
 export interface OutcomeTodoDigest {
@@ -218,10 +222,11 @@ export interface OutcomeTodoAttentionItem {
   outcome: OutcomeSummary;
 }
 
+/** One row of the overview's "Coming up" list: an owner to-do or a bot's one-off scheduled task, within the same window. */
 export interface OutcomeTodoUpcomingItem {
   key: string;
   reason: OutcomeTodoUpcomingReason;
-  /** The timestamp driving this notice (prepareAt, dueAt, followUpAt, or scheduledAt). */
+  /** The timestamp driving this notice (prepareAt, dueAt, followUpAt, or scheduledAt; for `auto_run`, the run time). */
   targetAt: string;
   urgency: OutcomeUrgency;
   outcome: OutcomeSummary;
@@ -233,6 +238,7 @@ const UPCOMING_RANK: Record<OutcomeTodoUpcomingReason, number> = {
   due_soon: 1,
   follow_up_soon: 2,
   scheduled_soon: 3,
+  auto_run: 4,
 };
 const URGENCY_RANK: Record<OutcomeUrgency, number> = { high: 0, normal: 1, low: 2 };
 

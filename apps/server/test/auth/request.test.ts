@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { authRequestWithClientIp, loginOriginAllowed } from "../../src/auth-request";
+import {
+  authRequestWithClientIp,
+  loginOriginAllowed,
+  resolveRequestOrigin,
+  SERVER_ORIGIN_HEADER,
+} from "../../src/auth-request";
 
 const proxySecret = "outcomego-test-proxy-secret-that-is-at-least-32-characters";
 
@@ -148,5 +153,67 @@ describe("authentication client attribution", () => {
         "https://team.example.test"
       )
     ).toBe(true);
+  });
+
+  test("resolves effective origin behind trusted proxies and ignores spoofed headers", () => {
+    const spoofedDirect = new Request("http://192.168.1.20:8787/api/auth/login", {
+      method: "POST",
+      headers: {
+        origin: "https://evil.example.test",
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "evil.example.test",
+        [SERVER_ORIGIN_HEADER]: "https://evil.example.test",
+      },
+    });
+    const directServer = { requestIP: () => ({ address: "198.51.100.25" }) };
+    const directOrigin = resolveRequestOrigin(spoofedDirect, directServer, proxySecret);
+    expect(directOrigin).toBe("http://192.168.1.20:8787");
+    expect(loginOriginAllowed(spoofedDirect, directOrigin)).toBe(false);
+
+    const sanitizedDirect = authRequestWithClientIp(spoofedDirect, directServer, proxySecret);
+    expect(sanitizedDirect.headers.get(SERVER_ORIGIN_HEADER)).toBe("http://192.168.1.20:8787");
+    expect(sanitizedDirect.headers.has("x-forwarded-host")).toBe(false);
+    expect(sanitizedDirect.headers.has("x-forwarded-proto")).toBe(false);
+
+    const caddyProxied = new Request("http://server:8787/api/auth/login", {
+      method: "POST",
+      headers: {
+        origin: "https://team.example.test",
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "team.example.test",
+        "x-outcomego-proxy": proxySecret,
+      },
+    });
+    const caddyOrigin = resolveRequestOrigin(
+      caddyProxied,
+      { requestIP: () => ({ address: "172.20.0.5" }) },
+      proxySecret
+    );
+    expect(caddyOrigin).toBe("https://team.example.test");
+    expect(loginOriginAllowed(caddyProxied, caddyOrigin)).toBe(true);
+
+    const sanitizedCaddy = authRequestWithClientIp(
+      caddyProxied,
+      { requestIP: () => ({ address: "172.20.0.5" }) },
+      proxySecret
+    );
+    expect(sanitizedCaddy.headers.get(SERVER_ORIGIN_HEADER)).toBe("https://team.example.test");
+
+    const tailscaleProxied = new Request("http://127.0.0.1:8787/api/auth/login", {
+      method: "POST",
+      headers: {
+        origin: "https://bot.tail123.ts.net:14443",
+        "x-forwarded-proto": "http, https",
+        "x-forwarded-host": "spoofed.example, bot.tail123.ts.net:14443",
+      },
+    });
+    const tailscaleOrigin = resolveRequestOrigin(
+      tailscaleProxied,
+      { requestIP: () => ({ address: "127.0.0.1" }) },
+      proxySecret,
+      { trustPrivateForwarder: true }
+    );
+    expect(tailscaleOrigin).toBe("https://bot.tail123.ts.net:14443");
+    expect(loginOriginAllowed(tailscaleProxied, tailscaleOrigin)).toBe(true);
   });
 });

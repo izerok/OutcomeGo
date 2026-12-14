@@ -90,7 +90,8 @@ public enum CalendarSettings {
   /// Loads what the server offers, or nil when it has no calendar subscriptions at all (an older server), so the
   /// settings entry stays hidden. Capabilities are asked first; a server that predates them is probed through the
   /// feed list. Any failure other than "not found" is a real failure and is thrown.
-  public static func load(
+  /// Runs on the caller's executor so a main-actor `request` closure can be passed without crossing isolation.
+  public static nonisolated(nonsending) func load(
     request: (String) async throws -> JSON
   ) async throws -> CalendarSettingsState? {
     func missing(_ error: Error) -> Bool { (error as? APIError)?.status == 404 }
