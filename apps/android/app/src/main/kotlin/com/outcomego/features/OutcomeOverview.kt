@@ -28,11 +28,11 @@ data class TodoAttentionItem(
     val outcome: MobileTodo,
 )
 
-/** A to-do that is about to need the owner. */
+/** A to-do that is about to need the owner, or a bot's one-off scheduled task (`auto_run`) in the same window. */
 @Serializable
 data class TodoUpcomingItem(
     val key: String,
-    /** `prepare_now`, `due_soon`, `follow_up_soon` or `scheduled_soon`. */
+    /** `prepare_now`, `due_soon`, `follow_up_soon`, `scheduled_soon` or `auto_run`. */
     val reason: String,
     /** The time that drives the notice: prepare, due, follow-up or scheduled time. */
     val targetAt: String,
@@ -663,7 +663,7 @@ fun activityLanes(rows: List<ActivityRow>, limit: Int = Int.MAX_VALUE): List<Act
         .filter { it.rows.isNotEmpty() }
 }
 
-private val UPCOMING_RANK = mapOf("prepare_now" to 0, "due_soon" to 1, "follow_up_soon" to 2, "scheduled_soon" to 3)
+private val UPCOMING_RANK = mapOf("prepare_now" to 0, "due_soon" to 1, "follow_up_soon" to 2, "scheduled_soon" to 3, "auto_run" to 4)
 
 /** Preparation that is due now first, then by the time that drives the notice. */
 fun sortUpcoming(items: List<TodoUpcomingItem>): List<TodoUpcomingItem> =
@@ -671,7 +671,7 @@ fun sortUpcoming(items: List<TodoUpcomingItem>): List<TodoUpcomingItem> =
         compareBy<TodoUpcomingItem>(
             { if (it.reason == "prepare_now") 0 else 1 },
             { it.targetAt },
-            { UPCOMING_RANK[it.reason] ?: 4 },
+            { UPCOMING_RANK[it.reason] ?: 5 },
             { URGENCY_RANK[it.urgency] ?: 1 },
             { it.key },
         ),

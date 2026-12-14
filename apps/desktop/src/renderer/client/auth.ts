@@ -24,6 +24,7 @@ export { parseAuthUser } from "@outcomego/client-core";
 
 const API_BASE = resolveRendererApiBase();
 const USER_KEY = "outcomego:auth-user";
+export const WEB_AUTH_TOKEN_KEY = "outcomego:web-auth-token";
 export const AUTH_REQUIRED_EVENT = "outcomego:auth-required";
 
 const readCachedUser = (): OutcomeGoAuthUser | null => {
@@ -35,8 +36,30 @@ const readCachedUser = (): OutcomeGoAuthUser | null => {
 };
 
 const cacheUser = (user: OutcomeGoAuthUser | null): void => {
-  if (user) localStorage.setItem(USER_KEY, JSON.stringify(user));
-  else localStorage.removeItem(USER_KEY);
+  try {
+    if (user) localStorage.setItem(USER_KEY, JSON.stringify(user));
+    else localStorage.removeItem(USER_KEY);
+  } catch {
+    // Restricted browser storage must not break in-memory sign-in state.
+  }
+};
+
+const readWebAuthToken = (): string | null => {
+  try {
+    const value = localStorage.getItem(WEB_AUTH_TOKEN_KEY)?.trim();
+    return value || null;
+  } catch {
+    return null;
+  }
+};
+
+const writeWebAuthToken = (next: string | null): void => {
+  try {
+    if (next) localStorage.setItem(WEB_AUTH_TOKEN_KEY, next);
+    else localStorage.removeItem(WEB_AUTH_TOKEN_KEY);
+  } catch {
+    // Fall back to in-memory token when browser storage is restricted.
+  }
 };
 
 const authStore = createAuthSnapshotStore({
@@ -102,6 +125,7 @@ const loadAuthToken = (): Promise<string | null> => {
     let stored: string | null = null;
     const bridge = authBridge();
     if (bridge) stored = (await readNativeAuthWithDeadline(bridge.readToken())).token;
+    else stored = readWebAuthToken();
     if (generation !== credentialGeneration) return token;
     token = stored;
     return token;
@@ -130,6 +154,8 @@ const persistAuthToken = async (next: string | null): Promise<void> => {
   if (bridge) {
     if (next) await bridge.writeToken(next);
     else await bridge.clearToken().catch(() => undefined);
+  } else {
+    writeWebAuthToken(next);
   }
   if (generation !== credentialGeneration)
     throw new Error(translateCurrent("Sign-in was cancelled. Please try again."));
@@ -149,9 +175,12 @@ export const clearAuthToken = (expectedToken?: string | null): void => {
   invalidateScreenBotAccount();
   token = null;
   cacheUser(null);
-  void authBridge()
-    ?.clearToken()
-    .catch(() => undefined);
+  const bridge = authBridge();
+  if (bridge) {
+    void bridge.clearToken().catch(() => undefined);
+  } else {
+    writeWebAuthToken(null);
+  }
   authStore.publish({
     status: "signed-out",
     mode: "required",

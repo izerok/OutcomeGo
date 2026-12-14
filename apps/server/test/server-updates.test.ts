@@ -108,6 +108,31 @@ test("hides a saved failure once its target release is installed", () => {
   });
 });
 
+test("reports updater unavailable instead of a past completion message when the host updater stops", () => {
+  const { updates, advance } = fixture();
+  updates.heartbeat({});
+  const request = updates.start({ targetVersion: "1.3.0" });
+  updates.heartbeat({
+    requestId: request.jobId!,
+    status: "complete",
+    phase: "complete",
+    message: "OutcomeGo and its command-line tools are now running 1.3.0",
+  });
+  expect(updates.view()).toMatchObject({
+    updaterAvailable: true,
+    status: "updated",
+    message: "OutcomeGo and its command-line tools are now running 1.3.0",
+  });
+
+  advance();
+  expect(updates.view()).toMatchObject({
+    updaterAvailable: false,
+    status: "unavailable",
+    targetVersion: null,
+    message: "Run outcomego start on the server to enable updates from the app.",
+  });
+});
+
 test("allows newer prerelease versions only on the beta channel", () => {
   const stable = fixture();
   stable.updates.heartbeat({});

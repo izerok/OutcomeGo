@@ -3,12 +3,12 @@ import { parseHTML } from "linkedom";
 import { act, type ReactNode } from "react";
 import type { Root } from "react-dom/client";
 import { OutcomeGoClientError } from "@outcomego/client-core";
-import type { OutcomeDetail, OutcomeListPage } from "@outcomego/contracts/outcomes";
+import type { OutcomeDetail, OutcomeListPage, OutcomeSummary } from "@outcomego/contracts/outcomes";
 import type { LibraryEntryView, LibraryListInput } from "@outcomego/contracts/library";
 import { createOutcomeApi } from "../src/renderer/client/outcome-api";
 import { parseDesktopOutcomeTarget } from "../src/renderer/lib/outcome-target";
 import { I18nProvider } from "../src/renderer/lib/i18n";
-import type { ActivityResponse, ScheduleQuery, ScheduleResponse } from "@outcomego/contracts/task-overview";
+import type { ActivityResponse, NeedsMeResponse, ScheduleQuery, ScheduleResponse } from "@outcomego/contracts/task-overview";
 import type { OutcomeThreadView } from "@outcomego/contracts/outcome-thread";
 let TooltipProvider: typeof import("../src/renderer/components/ui/tooltip").TooltipProvider;
 let OutcomeNavigation: typeof import("../src/renderer/components/outcomego/outcomes/outcome-navigation").OutcomeNavigation;
@@ -65,6 +65,7 @@ const bots = [
 let current: OutcomeDetail;
 let list: (query: string) => Promise<OutcomeListPage>;
 let activity: ActivityResponse | undefined;
+let needsMe: NeedsMeResponse | undefined;
 let thread: OutcomeThreadView;
 /** Answers the lifecycle and plan writes of the scheduled-goal tests. */
 let write: ((path: string, body: Record<string, unknown>) => unknown) | undefined;
@@ -75,6 +76,7 @@ const outcomes = createOutcomeApi(async <T,>(path: string, init?: RequestInit): 
   if (path.startsWith("/api/activity")) {
     return (activity ?? current) as T;
   }
+  if (path.startsWith("/api/needs-me") && needsMe) return needsMe as T;
   if (path.startsWith("/api/outcomes?kinds=explore_idea")) return { items: [exploreFixture], nextCursor: null } as T;
   if (path.startsWith("/api/outcomes?") || (path === "/api/outcomes" && !body))
     return (await list(path.split("?")[1] ?? "")) as T;
@@ -233,6 +235,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   activity = undefined;
+  needsMe = undefined;
   write = undefined;
   thread = { threadId: null, turns: [] };
   calls.length = 0;
@@ -482,13 +485,13 @@ test("dashboard and calendar open the scheduled goal inside goal management", as
   const link = { type: "outcome", id: goalId } as const;
   current = scheduledGoalFixture(goalId, title, runAt);
   relatedMaterials = [linkedFile];
-  activity = { items: [], truncated: false, upcoming: [{ id: `scheduled_once:${goalId}`, type: "scheduled_once", botId, title, state: "preparing", runAt,
-    reason: null, doing: null, progress: null, lastActivityAt: runAt, nextCheckAt: runAt, needsOwner: false, link }] };
+  needsMe = { items: [], upcomingTodos: [{ key: `scheduled_once:${goalId}`, reason: "auto_run", targetAt: runAt, urgency: "normal",
+    outcome: { ...current, status: "preparing" } as unknown as OutcomeSummary }] };
   const openRoutine = () => { throw new Error("Scheduled goals must stay in goal management"); };
   await mount(<Workspace target={{}} bots={bots} onClose={() => {}} onOpenRoutine={openRoutine} />);
-  const upcoming = host.querySelector('section[aria-label="Upcoming work"]');
-  expect(upcoming?.querySelectorAll("button")).toHaveLength(1);
-  const row = upcoming!.querySelector("button")!;
+  const upcoming = host.querySelector('section[aria-label="Coming up"]');
+  expect(upcoming?.querySelectorAll("[data-upcoming-todo] button")).toHaveLength(1);
+  const row = upcoming!.querySelector<HTMLButtonElement>("[data-upcoming-todo] button")!;
   expect(row.textContent).toContain("Preparing");
   await act(async () => row.dispatchEvent(new dom.window.Event("click", { bubbles: true })));
   await waitForDetail();

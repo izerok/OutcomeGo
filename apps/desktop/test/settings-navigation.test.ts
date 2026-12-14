@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { SETTINGS_NAVIGATION } from "../src/renderer/components/outcomego/settings/navigation";
+import {
+  SETTINGS_NAVIGATION,
+  visibleSettingsNavigation,
+} from "../src/renderer/components/outcomego/settings/navigation";
 
 // Specs/004.10 task 2.9: "Goal management" sits between "Model" and "Voice notes"; every other page keeps its place.
 describe("settings navigation", () => {
@@ -20,5 +23,14 @@ describe("settings navigation", () => {
       expect(item.label.length).toBeGreaterThan(0);
       expect(item.icon).toBeDefined();
     }
+  });
+
+  test("hides Electron-only settings pages in hosted web mode", () => {
+    expect(visibleSettingsNavigation(false).map((item) => item.id)).toEqual(
+      SETTINGS_NAVIGATION.map((item) => item.id)
+    );
+    expect(visibleSettingsNavigation(true).map((item) => item.id)).toEqual([
+      "general", "model", "goals", "voice", "realtime-voice", "server", "providers", "updates",
+    ]);
   });
 });

@@ -229,6 +229,11 @@ select.outcome-control.outcome-dt-select {
   background: light-dark(rgba(37, 99, 235, 0.08), rgba(96, 165, 250, 0.14));
   color: light-dark(#1d4ed8, #93c5fd);
 }
+.outcome-upcoming-tag[data-reason="auto_run"],
+.outcome-upcoming-tag[data-reason="preparing"] {
+  background: light-dark(rgba(124, 58, 237, 0.08), rgba(167, 139, 250, 0.16));
+  color: light-dark(#6d28d9, #c4b5fd);
+}
 [data-upcoming-todo] .outcome-row-meta {
   display: flex;
   flex-wrap: wrap;

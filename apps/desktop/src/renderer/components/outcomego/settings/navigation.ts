@@ -11,6 +11,7 @@ import {
   Target,
 } from "lucide-react";
 import type { SettingsView } from "../../../lib/app-deep-links";
+import { isHostedWebMode } from "../../../client/runtime-url";
 
 /**
  * The settings pages in the order they appear. "Goal management" sits between "Model" and "Voice notes" (specs/004.10);
@@ -29,3 +30,10 @@ export const SETTINGS_NAVIGATION: ReadonlyArray<{ id: SettingsView; label: strin
   { id: "providers", label: "Providers", icon: Globe },
   { id: "updates", label: "Updates", icon: CloudDownload },
 ];
+
+const ELECTRON_ONLY_SETTINGS_VIEWS = new Set<SettingsView>(["keyboard", "computer"]);
+
+export function visibleSettingsNavigation(hostedWeb: boolean = isHostedWebMode()) {
+  if (!hostedWeb) return SETTINGS_NAVIGATION;
+  return SETTINGS_NAVIGATION.filter((item) => !ELECTRON_ONLY_SETTINGS_VIEWS.has(item.id));
+}

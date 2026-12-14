@@ -54,7 +54,6 @@ interface Loaded {
   /** Null when the area is not wanted or this server has no activity call: the area is then left out. */
   activity: ActivityItem[] | null;
   outcomeDigests: NonNullable<ActivityResponse["outcomeDigests"]>;
-  upcoming: NonNullable<ActivityResponse["upcoming"]>;
   pluginActivity: PluginWorkActivityItem[];
   outcomeFoldedWork: ActivityResponse["outcomeFoldedWork"];
   activitySync: ActivityResponse["pluginWorkSync"];
@@ -63,6 +62,7 @@ interface Loaded {
   /** Requests waiting on the owner. Empty when this server has no such call or it failed: the steps still show. */
   requests: NeedsMeItem[];
   todos: OutcomeTodoAttentionItem[];
+  /** The owner's to-dos and the bots' one-off scheduled tasks within the upcoming window, as one list. */
   upcomingTodos: OutcomeTodoUpcomingItem[];
   todoDigest: OutcomeTodoDigest | null;
 }
@@ -345,7 +345,7 @@ function FocusStep({
  * First screen of the goals page. Top: compact clickable status strip + minimal actions.
  * First focus: what needs the owner's action right now.
  * Second focus: unified "In progress" work (bot activity + active/paused/failed goals, deduplicated).
- * On demand: upcoming scheduled work when present.
+ * On demand: what is coming up (to-dos and bot scheduled tasks in one list) when present.
  */
 export function OutcomeDashboard({
   outcomes,
@@ -415,7 +415,7 @@ export function OutcomeDashboard({
       ]);
       if (generation.current !== request) return;
       setData({ outcomes: goals.items, steps: steps.items, moreSteps: steps.nextCursor !== null,
-        activity: activity?.items ?? null, upcoming: activity?.upcoming ?? [],
+        activity: activity?.items ?? null,
         outcomeDigests: activity?.outcomeDigests ?? {},
         pluginActivity: activity?.pluginWork ?? [], outcomeFoldedWork: activity?.outcomeFoldedWork, activitySync: activity?.pluginWorkSync,
         requests: needsMe?.items ?? [], todos: needsMe?.todos ?? [],
@@ -721,9 +721,9 @@ export function OutcomeDashboard({
         />
 
         {upcomingTodos.length > 0 && (
-          <section aria-label={t("Starting soon")} className="outcome-dash-section">
+          <section aria-label={t("Coming up")} className="outcome-dash-section">
             <SectionHeading
-              title={t("Starting soon")}
+              title={t("Coming up")}
               count={String(upcomingTodos.length)}
               action={
                 !allUpcomingTodos && upcomingTodos.length > DASHBOARD_ROW_LIMIT
@@ -765,6 +765,9 @@ export function OutcomeDashboard({
                             <span className="outcome-upcoming-tag" data-reason={entry.reason}>
                               {t(todoUpcomingReasonLabels[entry.reason])}
                             </span>
+                            {entry.reason === "auto_run" && outcome.status === "preparing" && (
+                              <span className="outcome-upcoming-tag" data-reason="preparing">{t("Preparing")}</span>
+                            )}
                             {hierarchy.isParent && (
                               <span className="outcome-role-badge" data-role="parent">
                                 {t("Parent task")} · {t("{count} subtasks", { count: hierarchy.childCount })}
@@ -812,25 +815,6 @@ export function OutcomeDashboard({
           </section>
         )}
       </div>
-
-      {!!data?.upcoming.length && (
-        <section aria-label={t("Upcoming work")} className="outcome-dash-section">
-          <SectionHeading title={t("Upcoming work")} count={String(data.upcoming.length)} />
-          <ul className="outcome-rows">
-            {data.upcoming.map((item) => (
-              <li key={item.id}>
-                <button type="button" className="outcome-row" onClick={() => onSelectOutcome(item.link.id)}>
-                  <span className="min-w-0 flex-1">
-                    <span className="outcome-row-title">{item.title}</span>
-                    <span className="outcome-row-meta">{bots.find((bot) => bot.id === item.botId)?.name ?? t("Bot")} · <time dateTime={item.runAt}>{new Date(item.runAt).toLocaleString()}</time> · {t(styleForActivity(item.state).label)}</span>
-                  </span>
-                  <ChevronRight aria-hidden="true" className="size-3" />
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
 
       {(data?.activity != null || completedCount > 0) && (
         <ActivitySection
