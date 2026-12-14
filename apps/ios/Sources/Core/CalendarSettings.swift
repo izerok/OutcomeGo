@@ -91,7 +91,9 @@ public enum CalendarSettings {
   /// settings entry stays hidden. Capabilities are asked first; a server that predates them is probed through the
   /// feed list. Any failure other than "not found" is a real failure and is thrown.
   public static func load(
-    request: (String) async throws -> JSON
+    // A @MainActor closure is Sendable, so the caller's store-backed closure can
+    // cross into this nonisolated helper; Swift 6.2 rejects a bare function type.
+    request: @MainActor (String) async throws -> JSON
   ) async throws -> CalendarSettingsState? {
     func missing(_ error: Error) -> Bool { (error as? APIError)?.status == 404 }
     var capabilities: JSON?
