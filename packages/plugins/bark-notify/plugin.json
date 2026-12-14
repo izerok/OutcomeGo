@@ -1,0 +1,114 @@
+{
+  "category": "Inbox & Collaboration",
+  "components": [
+    "mcp"
+  ],
+  "connections": [
+    {
+      "auth": "none",
+      "configuration": {
+        "args": [
+          "${PLUGIN_ROOT}/connector/server.mjs"
+        ],
+        "command": "bun",
+        "env": {
+          "BARK_DEVICE_KEY": "${BARK_DEVICE_KEY}",
+          "BARK_GROUP": "${BARK_GROUP}",
+          "BARK_LEVEL": "${BARK_LEVEL}",
+          "BARK_SERVER_URL": "${BARK_SERVER_URL}",
+          "BARK_SOUND": "${BARK_SOUND}"
+        }
+      },
+      "endpoint": "",
+      "key": "bark",
+      "name": "Bark Notifications",
+      "notifications": {
+        "deliverTool": "deliver_notification",
+        "maxTextChars": 1000,
+        "platform": "bark"
+      },
+      "tools": [],
+      "transport": "stdio"
+    }
+  ],
+  "description": "Send OutcomeGo notifications to your iPhone with the Bark app.",
+  "featured": false,
+  "homepageUrl": "https://bark.day.app",
+  "icon": "assets/icon.png",
+  "installationSteps": [
+    "Install Bark from the App Store and open it; the home screen shows your device key.",
+    "Copy the device key, then connect. Notification text is sent through the Bark server to Apple Push Notification service.",
+    "Leave the server address empty to use the official https://api.day.app, or enter your self-hosted bark-server address.",
+    "Use one connection per iPhone. Anyone who has the device key can push to that phone, so keep it secret and reset it in Bark if it leaks."
+  ],
+  "key": "bark-notify",
+  "name": "Bark Notifications",
+  "publisher": "OutcomeGo",
+  "schemaVersion": 1,
+  "setup": {
+    "connectionKey": "bark",
+    "description": "Use one connection per iPhone. Notification text is sent to the Bark server.",
+    "documentationUrl": "https://bark.day.app",
+    "fields": [
+      {
+        "key": "BARK_DEVICE_KEY",
+        "label": "Device key",
+        "placeholder": "Device key from the Bark home screen",
+        "required": true,
+        "secret": true,
+        "type": "string"
+      },
+      {
+        "helpText": "Optional. Leave empty for the official server, or enter your self-hosted bark-server address. Plain HTTP is only accepted for local-network addresses.",
+        "key": "BARK_SERVER_URL",
+        "label": "Server address",
+        "placeholder": "https://api.day.app",
+        "required": false,
+        "secret": false,
+        "type": "string"
+      },
+      {
+        "key": "BARK_GROUP",
+        "label": "Notification group",
+        "placeholder": "OutcomeGo",
+        "required": false,
+        "secret": false,
+        "type": "string"
+      },
+      {
+        "helpText": "Optional Bark sound name, for example bell or minuet. Preview sounds in the Bark app.",
+        "key": "BARK_SOUND",
+        "label": "Sound",
+        "placeholder": "bell",
+        "required": false,
+        "secret": false,
+        "type": "string"
+      },
+      {
+        "enum": [
+          "active",
+          "timeSensitive",
+          "passive",
+          "critical"
+        ],
+        "helpText": "Optional. When empty, action notifications use timeSensitive and others use active. critical needs the Critical Alerts permission in Bark.",
+        "key": "BARK_LEVEL",
+        "label": "Level",
+        "required": false,
+        "secret": false,
+        "type": "string"
+      }
+    ],
+    "kind": "none",
+    "requiredScopes": [],
+    "steps": [
+      "Install Bark from the App Store and open it; the home screen shows your device key.",
+      "Copy the device key, then connect. Notification text is sent through the Bark server to Apple Push Notification service.",
+      "Leave the server address empty to use the official https://api.day.app, or enter your self-hosted bark-server address.",
+      "Use one connection per iPhone. Anyone who has the device key can push to that phone, so keep it secret and reset it in Bark if it leaks."
+    ],
+    "title": "Connect Bark"
+  },
+  "skills": [],
+  "version": "0.1.0"
+}

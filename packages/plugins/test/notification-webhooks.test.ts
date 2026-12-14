@@ -11,6 +11,7 @@ import {
   validateValues,
   type PluginNotificationDeliveryInput,
 } from "@outcomego/plugin-sdk";
+import { createBarkWebhook, parseBarkServerUrl } from "../bark-notify/connector/server";
 import { createDingTalkWebhook } from "../dingtalk-notify/connector/server";
 import { createFeishuWebhook } from "../feishu-notify/connector/server";
 import { pluginCatalog } from "../src";
@@ -279,6 +280,106 @@ describe("group notification webhook delivery", () => {
     expect(await deliver(delivery)).toMatchObject({ code: "webhook_timeout", retryable: true });
     expect(performance.now() - started).toBeGreaterThanOrEqual(9_500);
   }, 15_000);
+});
+
+describe("Bark notification delivery", () => {
+  const KEY = "fixture-device-key-1234";
+
+  test("posts to the official server by default with group and category level", async () => {
+    const deliver = createBarkWebhook({
+      deviceKey: KEY, fetch: fixture(() => Response.json({ code: 200, message: "success" })),
+    });
+    expect(await deliver(delivery)).toEqual({ status: "sent" });
+    expect(received).toEqual([{
+      path: "/push",
+      payload: {
+        device_key: KEY,
+        title: delivery.notification.title,
+        body: delivery.notification.body,
+        group: "OutcomeGo",
+        level: "active",
+      },
+    }]);
+    const action = createBarkWebhook({
+      deviceKey: KEY, group: "机器人", sound: "bell",
+      fetch: fixture(() => Response.json({ code: 200, message: "success" })),
+    });
+    expect(await action({
+      ...delivery, notification: { ...delivery.notification, category: "action" },
+    })).toEqual({ status: "sent" });
+    expect(received[0]!.payload).toMatchObject({ group: "机器人", sound: "bell", level: "timeSensitive" });
+  });
+
+  test("honors an explicit level and self-hosted server paths", async () => {
+    expect(parseBarkServerUrl("")?.href).toBe("https://api.day.app/push");
+    expect(parseBarkServerUrl("https://bark.example.test/")?.href).toBe("https://bark.example.test/push");
+    expect(parseBarkServerUrl("https://example.test/bark")?.href).toBe("https://example.test/bark/push");
+    expect(parseBarkServerUrl("https://example.test/bark/push")?.href).toBe("https://example.test/bark/push");
+    expect(parseBarkServerUrl("http://192.168.1.10:8080")?.href).toBe("http://192.168.1.10:8080/push");
+    const deliver = createBarkWebhook({
+      deviceKey: KEY, serverUrl: "https://example.test/bark", level: "passive",
+      fetch: fixture(() => Response.json({ code: 200, message: "success" })),
+    });
+    expect(await deliver(delivery)).toEqual({ status: "sent" });
+    expect(received[0]!.path).toBe("/bark/push");
+    expect(received[0]!.payload).toMatchObject({ level: "passive" });
+  });
+
+  test("rejects unsafe server addresses and malformed device keys before fetching", async () => {
+    const noRequest = mockFetchThatMustNotRun();
+    for (const serverUrl of [
+      "http://bark.example.test",
+      "https://user@api.day.app",
+      "https://api.day.app?x=1",
+      "https://api.day.app/#frag",
+      "ftp://api.day.app",
+      "not a url",
+    ]) {
+      const result = await createBarkWebhook({ deviceKey: KEY, serverUrl, fetch: noRequest.fetch })(delivery);
+      expect(result).toMatchObject({ status: "failed", code: "invalid_webhook_url", retryable: false });
+      expect(JSON.stringify(result)).not.toContain(KEY);
+    }
+    for (const deviceKey of ["", "short", "has space in key", "key/with/slash"]) {
+      const result = await createBarkWebhook({ deviceKey, fetch: noRequest.fetch })(delivery);
+      expect(result).toMatchObject({ status: "failed", code: "missing_signing_secret", retryable: false });
+    }
+    expect(noRequest.callCount()).toBe(0);
+  });
+
+  test("classifies Bark rejections without leaking the device key", async () => {
+    const invalid = createBarkWebhook({
+      deviceKey: KEY,
+      fetch: fixture(() => Response.json({ code: 400, message: "device key is invalid " + KEY }, { status: 400 })),
+    });
+    const result = await invalid(delivery);
+    expect(result).toMatchObject({ status: "failed", code: "400", retryable: false });
+    expect(result.status === "failed" && result.message).toContain("device key");
+    expect(JSON.stringify(result)).not.toContain(KEY);
+
+    const limited = createBarkWebhook({
+      deviceKey: KEY, now: () => TIMESTAMP,
+      fetch: fixture(() => Response.json({ code: 429, message: "too many" }, { status: 429 })),
+    });
+    expect(await limited(delivery)).toMatchObject({ code: "http_429", retryable: true });
+  });
+
+  test("packages bark-notify with secret device key and optional fields", () => {
+    const plugin = pluginCatalog.find((entry) => entry.key === "bark-notify")!;
+    expect(plugin).toBeDefined();
+    const connector = plugin.connections[0]!;
+    expect(connector.notifications).toMatchObject({ deliverTool: "deliver_notification", platform: "bark" });
+    expect(pluginTranslations["bark-notify"]?.[plugin.name]).toBe("Bark 通知");
+    const fields = fieldsForConnector(plugin, connector.key);
+    expect(fields.map(({ key, secret, required }) => ({ key, secret, required }))).toEqual([
+      { key: "BARK_DEVICE_KEY", secret: true, required: true },
+      { key: "BARK_SERVER_URL", secret: false, required: false },
+      { key: "BARK_GROUP", secret: false, required: false },
+      { key: "BARK_SOUND", secret: false, required: false },
+      { key: "BARK_LEVEL", secret: false, required: false },
+    ]);
+    expect(() => validateValues(fields, {})).toThrow("Device key is required");
+    expect(validateValues(fields, { BARK_DEVICE_KEY: KEY })).toMatchObject({ BARK_DEVICE_KEY: KEY });
+  });
 });
 
 function mockFetchThatMustNotRun() {

@@ -75,6 +75,15 @@ type WebhookOptions = {
 type NotificationWebhook = {
   parseUrl(value: string): URL | null;
   invalidUrlMessage: string;
+  /** Response code that means delivered. Defaults to 0 (Feishu/DingTalk); Bark uses 200. */
+  successCode?: number;
+  missingSecretMessage?: string;
+  rateLimitedMessage?: string;
+  unavailableMessage?: string;
+  unconfirmedMessage?: string;
+  timeoutMessage?: string;
+  networkMessage?: string;
+  httpMessages?: Readonly<Record<number, string>>;
   limits: readonly { count: number; windowMs: number }[];
   rateLimitDelaySeconds: number;
   request(url: URL, secret: string, notification: Notification, timestampMs: number): object;
@@ -101,7 +110,7 @@ export function createNotificationWebhook(provider: NotificationWebhook, options
 
   return async (input: PluginNotificationDeliveryInput, signal?: AbortSignal): Promise<DeliveryResult> => {
     if (!webhookUrl) return notificationFailure("invalid_webhook_url", provider.invalidUrlMessage);
-    if (!options.secret.trim()) return notificationFailure("missing_signing_secret", "请填写群机器人的签名密钥。");
+    if (!options.secret.trim()) return notificationFailure("missing_signing_secret", provider.missingSecretMessage ?? "请填写群机器人的签名密钥。");
 
     const timestamp = now();
     while (attempts.length && attempts[0]! <= timestamp - longestWindow) attempts.shift();
@@ -111,7 +120,7 @@ export function createNotificationWebhook(provider: NotificationWebhook, options
       if (oldest !== undefined) availableAt = Math.max(availableAt, oldest + windowMs);
     }
     if (availableAt > timestamp) {
-      return notificationFailure("rate_limited", "已达到群机器人的发送频率限制。", true,
+      return notificationFailure("rate_limited", provider.rateLimitedMessage ?? "已达到群机器人的发送频率限制。", true,
         Math.ceil((availableAt - timestamp) / 1000));
     }
     attempts.push(timestamp);
@@ -131,7 +140,7 @@ export function createNotificationWebhook(provider: NotificationWebhook, options
         const receivedAt = now();
         const delay = retryAfter(response.headers.get("Retry-After"), receivedAt) ?? provider.rateLimitDelaySeconds;
         blockedUntil = Math.max(blockedUntil, receivedAt + delay * 1000);
-        return notificationFailure(code, "平台限制了群机器人的发送频率。", true, delay);
+        return notificationFailure(code, provider.rateLimitedMessage ?? "平台限制了群机器人的发送频率。", true, delay);
       }
 
       if (response.status === 429) {
@@ -140,11 +149,11 @@ export function createNotificationWebhook(provider: NotificationWebhook, options
       }
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel();
-        return notificationFailure("invalid_webhook_url", "Webhook 地址返回了重定向，请重新复制群机器人的官方地址。");
+        return notificationFailure("invalid_webhook_url", provider.invalidUrlMessage);
       }
       if (response.status >= 500 || response.status === 408) {
         await response.body?.cancel();
-        return notificationFailure("http_" + response.status, "平台暂时无法接收群通知。", true);
+        return notificationFailure("http_" + response.status, provider.unavailableMessage ?? "平台暂时无法接收群通知。", true);
       }
 
       let body: unknown;
@@ -157,30 +166,31 @@ export function createNotificationWebhook(provider: NotificationWebhook, options
         const data = body as Record<string, unknown>;
         const code = provider.responseCode(data);
         if (typeof code === "number" && Number.isSafeInteger(code)) {
-          if (response.ok && code === 0) return SENT;
-          if (code !== 0) {
+          const successCode = provider.successCode ?? 0;
+          if (response.ok && code === successCode) return SENT;
+          if (code !== successCode) {
             if (provider.isRateLimited(code)) return rateLimited(String(code));
             const failure = provider.responseFailure(code, data);
             if (failure) return failure;
-            const message = HTTP_REJECTION_MESSAGES[response.status];
+            const message = provider.httpMessages?.[response.status] ?? HTTP_REJECTION_MESSAGES[response.status];
             return message
               ? notificationFailure(String(code), message)
-              : notificationFailure(String(code), "平台返回了未识别的错误，暂时无法确认投递结果。", true);
+              : notificationFailure(String(code), provider.unconfirmedMessage ?? "平台返回了未识别的错误，暂时无法确认投递结果。", true);
           }
         }
       }
 
       if (!response.ok) {
-        const message = HTTP_REJECTION_MESSAGES[response.status];
+        const message = provider.httpMessages?.[response.status] ?? HTTP_REJECTION_MESSAGES[response.status];
         return message
           ? notificationFailure("http_" + response.status, message)
-          : notificationFailure("http_" + response.status, "暂时无法确认平台是否接收了群通知。", true);
+          : notificationFailure("http_" + response.status, provider.unconfirmedMessage ?? "暂时无法确认平台是否接收了群通知。", true);
       }
-      return notificationFailure("invalid_webhook_response", "无法确认平台是否接收了群通知。", true);
+      return notificationFailure("invalid_webhook_response", provider.unconfirmedMessage ?? "无法确认平台是否接收了群通知。", true);
     } catch {
       return timeout.aborted
-        ? notificationFailure("webhook_timeout", "群通知请求超时。", true)
-        : notificationFailure("webhook_network_error", "无法连接群机器人的 Webhook。", true);
+        ? notificationFailure("webhook_timeout", provider.timeoutMessage ?? "群通知请求超时。", true)
+        : notificationFailure("webhook_network_error", provider.networkMessage ?? "无法连接群机器人的 Webhook。", true);
     }
   };
 }

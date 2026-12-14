@@ -1,4 +1,5 @@
 import onePassword from "../1password/locales/zh-CN.json";
+import barkNotify from "../bark-notify/locales/zh-CN.json";
 import bitwarden from "../bitwarden/locales/zh-CN.json";
 import codexHost from "../codex-host/locales/zh-CN.json";
 import amap from "../amap/locales/zh-CN.json";
@@ -34,6 +35,7 @@ import xSearch from "../x-search/locales/zh-CN.json";
 export const pluginTranslations: Record<string, Record<string, string>> = {
   amap,
   "1password": onePassword,
+  "bark-notify": barkNotify,
   bitwarden,
   "codex-host": codexHost,
   "dingtalk-bot": dingtalkBot,
