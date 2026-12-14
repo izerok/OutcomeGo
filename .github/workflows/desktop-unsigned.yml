@@ -52,6 +52,7 @@ jobs:
           ./node_modules/.bin/electron-builder --mac dmg zip --${{ matrix.architecture }} --publish never \
             -c.forceCodeSigning=true \
             -c.mac.identity=- \
+            -c.mac.icon=../../packages/design-tokens/assets/icon.icns \
             -c.mac.hardenedRuntime=false \
             -c.mac.notarize=false \
             -c.publish.provider=github \
