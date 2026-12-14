@@ -93,7 +93,8 @@
       "Sound": "铃声",
       "Optional Bark sound name, for example bell or minuet. Preview sounds in the Bark app.": "可选的 Bark 铃声名，例如 bell、minuet，可在 Bark App 里试听。",
       "Level": "级别",
-      "Optional. When empty, action notifications use timeSensitive and others use active. critical needs the Critical Alerts permission in Bark.": "可选。留空时需处理的通知用 timeSensitive、其余用 active。critical 需在 Bark 里授权「重要警告」。"
+      "Optional. When empty, action notifications use timeSensitive and others use active. critical needs the Critical Alerts permission in Bark.": "可选。留空时需处理的通知用 timeSensitive、其余用 active。critical 需在 Bark 里授权「重要警告」。",
+      "active": "活跃"
     },
     "bitwarden": {
       "Login and Credential Management": "登录与凭据管理",
