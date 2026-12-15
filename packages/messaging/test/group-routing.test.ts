@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+  COORDINATED_GROUP_MAX_MEMBERS,
+  GROUP_MAX_MEMBERS,
+  groupMaxMembers,
   groupMemberMentionHandles,
+  resolveCoordinatedResponderIds,
   groupVisibilityClauses,
   parseGroupMentions,
   resolveGroupResponderIds,
@@ -166,4 +170,54 @@ test("a turn is addressed when spoken, or when a user @-names the bot", () => {
   expect(isAddressedTurn({ rootIsVoice: false, triggerIsUser: true, triggerContent: "@everyone hi" }, bot)).toBe(true);
   expect(isAddressedTurn({ rootIsVoice: false, triggerIsUser: true, triggerContent: "大家好" }, bot)).toBe(false);
   expect(isAddressedTurn({ rootIsVoice: false, triggerIsUser: false, triggerContent: "@小菲 看看" }, bot)).toBe(false);
+});
+
+describe("coordinated group routing (specs/020)", () => {
+  test("member limits differ by mode", () => {
+    expect(GROUP_MAX_MEMBERS).toBe(6);
+    expect(COORDINATED_GROUP_MAX_MEMBERS).toBe(24);
+    expect(groupMaxMembers("relay")).toBe(6);
+    expect(groupMaxMembers("coordinated")).toBe(24);
+    expect(groupMaxMembers(undefined)).toBe(6);
+  });
+
+  test("chief_first wakes only the coordinator on a plain user message", () => {
+    expect(resolveCoordinatedResponderIds(members, "two", "chief_first", "Please review")).toEqual(["two"]);
+    expect(resolveCoordinatedResponderIds(members, "two", undefined, "Please review")).toEqual(["two"]);
+  });
+
+  test("all_turns wakes everyone on a plain user message", () => {
+    expect(resolveCoordinatedResponderIds(members, "two", "all_turns", "Please review")).toEqual([
+      "one",
+      "two",
+      "three",
+    ]);
+  });
+
+  test("@member wakes only the named members under either policy", () => {
+    expect(resolveCoordinatedResponderIds(members, "two", "chief_first", "@QA run it")).toEqual(["three"]);
+    expect(
+      resolveCoordinatedResponderIds(members, "two", "all_turns", "@Parity and @QA run it")
+    ).toEqual(["one", "three"]);
+    expect(resolveCoordinatedResponderIds(members, "two", "chief_first", "@Research Bot go")).toEqual(["two"]);
+  });
+
+  test("@all and @everyone wake everyone under either policy", () => {
+    expect(resolveCoordinatedResponderIds(members, "two", "chief_first", "@all look")).toEqual([
+      "one",
+      "two",
+      "three",
+    ]);
+    expect(resolveCoordinatedResponderIds(members, "two", "all_turns", "@everyone look")).toEqual([
+      "one",
+      "two",
+      "three",
+    ]);
+  });
+
+  test("a missing or non-member coordinator falls back to the first member", () => {
+    expect(resolveCoordinatedResponderIds(members, null, "chief_first", "hi")).toEqual(["one"]);
+    expect(resolveCoordinatedResponderIds(members, "gone", "chief_first", "hi")).toEqual(["one"]);
+    expect(resolveCoordinatedResponderIds([], "two", "chief_first", "hi")).toEqual([]);
+  });
 });

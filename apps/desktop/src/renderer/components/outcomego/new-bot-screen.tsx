@@ -9,7 +9,9 @@ import {
   stageDesktopDeliveryFile,
 } from "../../lib/durable-sends";
 import { PromptInput, type PromptDraft, type PromptInputHandle } from "../ai-elements/prompt-input";
+import { groupMemberLimit, type GroupCoordinationInput } from "@outcomego/product-core/selection";
 import { BotAvatar, ChannelAvatar } from "./avatar";
+import { GroupCoordinationFields } from "./group-coordination";
 
 export function NewBotScreen({
   incomingDraft,
@@ -26,7 +28,7 @@ export function NewBotScreen({
   channels: ChannelView[];
   botById: ReadonlyMap<string, BotView>;
   onCreateBot: (name?: string, draft?: PromptDraft) => void;
-  onCreateGroup: (botIds: string[]) => Promise<ChannelView>;
+  onCreateGroup: (botIds: string[], coordination: GroupCoordinationInput) => Promise<ChannelView>;
   onCancel: () => void;
   onSelect: (id: string, draft?: PromptDraft) => void;
 }) {
@@ -36,6 +38,12 @@ export function NewBotScreen({
   const [resultsOpen, setResultsOpen] = useState(true);
   const [activeIndex, setActiveIndex] = useState(0);
   const [group, setGroup] = useState(false);
+  const [coordination, setCoordination] = useState<GroupCoordinationInput>({
+    groupMode: "relay",
+    coordinatorBotId: null,
+    wakePolicy: "chief_first",
+  });
+  const memberLimit = groupMemberLimit(coordination.groupMode);
   const [recipients, setRecipients] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   // Reuse a successfully created room if staging/enqueueing the first message fails.
@@ -95,7 +103,7 @@ export function NewBotScreen({
       return;
     }
     const botId = channel.members[0]?.botId;
-    if (!botId || recipients.length >= 6 || createdRoom.current || submitting) return;
+    if (!botId || recipients.length >= memberLimit || createdRoom.current || submitting) return;
     setRecipients((current) => [...current, botId]);
     setQuery("");
     setActiveIndex(0);
@@ -118,7 +126,7 @@ export function NewBotScreen({
     const channel = matches[activeIndex - actionCount];
     if (channel) choose(channel);
   };
-  const recipientLimitReached = group && recipients.length >= 6;
+  const recipientLimitReached = group && recipients.length >= memberLimit;
   const resultCount = recipientLimitReached ? 0 : matches.length + actionCount;
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background">
@@ -255,9 +263,9 @@ export function NewBotScreen({
                 ref={resultsRef}
                 role="group"
               >
-                {group && recipients.length >= 6 ? (
+                {group && recipients.length >= memberLimit ? (
                   <p className="px-2 py-3 text-[12px] text-foreground-secondary">
-                    {t("Up to six Bots can join a group chat.")}
+                    {t("Up to {count} Bots can join a group chat.", { count: memberLimit })}
                   </p>
                 ) : (
                   <div className="relative w-full" style={{ height: totalSize }}>
@@ -300,6 +308,20 @@ export function NewBotScreen({
           </div>
         )}
       </div>
+      {group && (
+        <div className="shrink-0 border-b px-3 py-3 sm:px-4">
+          <div className="mx-auto w-full max-w-[560px]">
+            <GroupCoordinationFields
+              disabled={submitting || Boolean(createdRoom.current)}
+              members={recipients
+                .map((id) => botById.get(id))
+                .filter((bot): bot is BotView => Boolean(bot))}
+              onChange={setCoordination}
+              value={coordination}
+            />
+          </div>
+        </div>
+      )}
       <div className="min-h-0 flex-1" onClick={() => setResultsOpen(false)} />
       <div onFocusCapture={() => setResultsOpen(false)}>
         <PromptInput
@@ -312,7 +334,18 @@ export function NewBotScreen({
             if (!group || !recipients.length || submitting) return;
             setSubmitting(true);
             try {
-              const channel = createdRoom.current ?? (await onCreateGroup(recipients));
+              const channel =
+                createdRoom.current ??
+                (await onCreateGroup(recipients, {
+                  ...coordination,
+                  coordinatorBotId:
+                    coordination.groupMode === "coordinated"
+                      ? coordination.coordinatorBotId &&
+                        recipients.includes(coordination.coordinatorBotId)
+                        ? coordination.coordinatorBotId
+                        : (recipients[0] ?? null)
+                      : null,
+                }));
               createdRoom.current = channel;
               await desktopDurableSendController().enqueue({
                 target: { channelId: channel.id, conversationId: null },

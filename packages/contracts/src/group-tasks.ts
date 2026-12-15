@@ -1,4 +1,6 @@
 import { JSONSchema, Schema } from "effect";
+import type { GroupGoalView } from "./index";
+import { isGroupCoordinationTool } from "./group-coordination";
 
 /** specs/010-群任务看板: a shared task board per group so members never duplicate work. */
 
@@ -42,6 +44,8 @@ export interface GroupTaskView {
   status: GroupTaskStatus;
   /** Completion summary, blocked reason or cancel reason. */
   note: string | null;
+  /** specs/020: evidence attached to a delegated-work report. */
+  evidence?: string | null;
   /** Monotonic; every successful change adds one. */
   revision: number;
   /** Null for a task made by the user or whose creator Bot was deleted. */
@@ -57,6 +61,8 @@ export type GroupTaskCounts = Record<GroupTaskStatus, number>;
 export interface GroupTaskBoard {
   tasks: GroupTaskView[];
   counts: GroupTaskCounts;
+  /** specs/020: the coordinated group's goal, or null for relay groups and unset goals. */
+  goal: GroupGoalView | null;
 }
 
 export const emptyGroupTaskCounts = (): GroupTaskCounts => ({
@@ -284,7 +290,9 @@ const groupConversationTools = new Set([
 ]);
 
 export function requiresGroupTaskClaim(tool: string, args: unknown, channelId: string): boolean {
-  if (isGroupTaskTool(tool) || groupConversationTools.has(tool)) return false;
+  // Coordination tools are the task ledger themselves (delegation creates the subtasks,
+  // reporting settles them), so they never need a prior claim (specs/020).
+  if (isGroupTaskTool(tool) || isGroupCoordinationTool(tool) || groupConversationTools.has(tool)) return false;
   if (tool !== "SendToUser" || !args || typeof args !== "object") return true;
   const input = args as { type?: string; channel?: string; to?: string; images?: unknown[]; url?: string };
   return (input.type ?? "text") !== "text" || Boolean(input.to || input.url || input.images?.length) ||

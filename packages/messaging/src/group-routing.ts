@@ -1,4 +1,8 @@
 export const GROUP_MAX_MEMBERS = 6;
+/** specs/020-统筹群模式: coordinated groups seat more members; relay stays at GROUP_MAX_MEMBERS. */
+export const COORDINATED_GROUP_MAX_MEMBERS = 24;
+export const groupMaxMembers = (mode: "relay" | "coordinated" | null | undefined): number =>
+  mode === "coordinated" ? COORDINATED_GROUP_MAX_MEMBERS : GROUP_MAX_MEMBERS;
 export const GROUP_MAX_ROUNDS = 3;
 export const GROUP_MAX_MEMBER_TURNS = 10;
 export const GROUP_MAX_MESSAGES_PER_TURN = 3;
@@ -103,6 +107,28 @@ export const resolveGroupResponderIds = (
     return members.map((member) => member.id);
   }
   return mentions.memberIds;
+};
+
+/**
+ * specs/020: who a user message wakes in a coordinated group. @all/@everyone wakes everyone,
+ * @member wakes only the named members, and a plain message follows the wake policy:
+ * chief_first wakes only the coordinator, all_turns wakes everyone. A coordinator who is
+ * not among the (active) members falls back to the first member so the user is not left
+ * without an answer. Bot replies are visible only and never reach this function.
+ */
+export const resolveCoordinatedResponderIds = (
+  members: readonly GroupMentionMember[],
+  coordinatorBotId: string | null | undefined,
+  wakePolicy: "chief_first" | "all_turns" | null | undefined,
+  text: string
+): string[] => {
+  if (members.length === 0) return [];
+  const mentions = parseGroupMentions(text, members);
+  if (mentions.isEveryone) return members.map((member) => member.id);
+  if (mentions.memberIds.length > 0) return mentions.memberIds;
+  if (wakePolicy === "all_turns") return members.map((member) => member.id);
+  const coordinator = members.find((member) => member.id === coordinatorBotId);
+  return [coordinator?.id ?? members[0]!.id];
 };
 
 export const rotateGroupResponders = (

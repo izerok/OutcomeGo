@@ -58,6 +58,10 @@ export interface ActiveTurn {
   outcomesEnabled: boolean;
   /** A member's turn in a group chat: the group task board tools are offered (specs/010). */
   groupTasksEnabled: boolean;
+  /** A member's turn in a coordinated group: the coordination tools are offered (specs/020). */
+  groupCoordinationEnabled: boolean;
+  /** This bot coordinates the group: coordinator-only tools are offered only then (specs/020). */
+  isGroupCoordinator: boolean;
   /** A group room woke this bot: it owes the room the same opening acknowledgement as a private turn. */
   groupTurn?: boolean;
   /** The assistant message whose work calls the opening gate refused; its sibling calls are refused too, later responses are not. */

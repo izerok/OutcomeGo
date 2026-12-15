@@ -6,14 +6,19 @@ import {
   type SetChannelHiddenInput,
   type SetChannelMembersInput,
   type UpdateChannelProfileInput,
+  type UpdateGroupCoordinationInput,
 } from "@outcomego/contracts";
+import { GROUP_TASK_CHANGED_TOPIC } from "@outcomego/contracts/event-protocol";
 import type { PrismaClient } from "@outcomego/db";
 import {
   type AgentDataStore,
   type AgentMessaging,
   clearLibraryChannel,
   cleanupRetiredAgent,
+  COORDINATED_GROUP_MAX_MEMBERS,
+  GROUP_COORDINATION_CHANGED_TOPIC,
   GROUP_MAX_MEMBERS,
+  groupMaxMembers,
   lockGroupExecution,
   releaseGroupTasksForBots,
 } from "@outcomego/messaging";
@@ -63,13 +68,32 @@ export class GroupAdministration {
       if (botIds.length < 1) {
         throw new ApiError(400, "group_members_required", "A group needs at least one bot");
       }
-      if (botIds.length > GROUP_MAX_MEMBERS) {
+      const groupMode = input.groupMode ?? "relay";
+      const memberLimit = groupMaxMembers(groupMode);
+      if (botIds.length > memberLimit) {
         throw new ApiError(
           400,
           "group_too_large",
-          `A group can have at most ${GROUP_MAX_MEMBERS} bots`
+          `A ${groupMode} group can have at most ${memberLimit} bots`
         );
       }
+      const coordinatorBotId =
+        groupMode === "coordinated" ? (input.coordinatorBotId ?? null) : null;
+      if (groupMode === "coordinated" && !coordinatorBotId) {
+        throw new ApiError(
+          400,
+          "group_coordinator_required",
+          "A coordinated group needs a coordinator bot"
+        );
+      }
+      if (coordinatorBotId && !botIds.includes(coordinatorBotId)) {
+        throw new ApiError(
+          400,
+          "group_coordinator_not_member",
+          "The coordinator must be a member of the group"
+        );
+      }
+      const wakePolicy = input.wakePolicy ?? "chief_first";
       const channelId = crypto.randomUUID();
       // Rooms share the same starting directory as direct turns and subagents.
       const directory = this.workspaceRoot;
@@ -102,6 +126,9 @@ export class GroupAdministration {
             id: channelId,
             kind: "group",
             name: input.name.trim(),
+            groupMode,
+            coordinatorBotId,
+            wakePolicy,
             workingDirectory: directory,
             members: {
               create: botIds.map((botId, ordinal) => ({ botId, ordinal })),
@@ -113,6 +140,9 @@ export class GroupAdministration {
           channelId: created.id,
           kind: created.kind,
           botIds,
+          groupMode,
+          coordinatorBotId,
+          wakePolicy,
           workingDirectory: directory,
         });
         return created;
@@ -446,11 +476,11 @@ export class GroupAdministration {
   setGroupMembers = (channelId: string, input: SetChannelMembersInput) =>
     serviceEffect(async () => {
       const botIds = [...new Set(input.botIds)];
-      if (botIds.length < 1 || botIds.length > GROUP_MAX_MEMBERS) {
+      if (botIds.length < 1 || botIds.length > COORDINATED_GROUP_MAX_MEMBERS) {
         throw new ApiError(
           400,
           "invalid_group_size",
-          `A group needs one to ${GROUP_MAX_MEMBERS} bots`
+          `A group needs one to ${COORDINATED_GROUP_MAX_MEMBERS} bots`
         );
       }
       const scope = `channel:${channelId}:members`;
@@ -483,6 +513,25 @@ export class GroupAdministration {
         });
         if (activeBots.length !== botIds.length) {
           throw new ApiError(400, "invalid_group_members", "Every group member must be active");
+        }
+        const memberLimit = groupMaxMembers(channel.groupMode);
+        if (botIds.length > memberLimit) {
+          throw new ApiError(
+            400,
+            "group_too_large",
+            `A ${channel.groupMode} group can have at most ${memberLimit} bots`
+          );
+        }
+        if (
+          channel.groupMode === "coordinated" &&
+          channel.coordinatorBotId &&
+          !botIds.includes(channel.coordinatorBotId)
+        ) {
+          throw new ApiError(
+            409,
+            "group_coordinator_removal",
+            "The coordinator cannot be removed; reassign the coordinator in the group settings first"
+          );
         }
         await tx.idempotencyRecord.create({
           data: {
@@ -532,5 +581,136 @@ export class GroupAdministration {
         }
       }
       return serialize(result.updated);
+    });
+
+  /** specs/020: mode/coordinator/policy and the user-editable goal, idempotent per clientId. */
+  updateGroupCoordination = (channelId: string, input: UpdateGroupCoordinationInput) =>
+    serviceEffect(async (): Promise<ChannelView> => {
+      const scope = `channel:${channelId}:coordination`;
+      const requestHash = hashRequest(input);
+      const existing = await this.prisma.idempotencyRecord.findUnique({
+        where: { scope_key: { scope, key: input.clientId } },
+      });
+      if (existing) {
+        if (existing.requestHash !== requestHash) {
+          throw new ApiError(409, "idempotency_conflict", "Coordination request content changed");
+        }
+        if (existing.response) return serialize(existing.response) as unknown as ChannelView;
+        throw new ApiError(409, "request_in_progress", "Coordination is already being updated");
+      }
+      return this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('root-file:groups'))`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`channel:${channelId}`}))`;
+        const channel = await tx.channel.findFirst({
+          where: { id: channelId, kind: "group", archivedAt: null },
+          include: { members: { orderBy: { ordinal: "asc" } } },
+        });
+        if (!channel) throw new ApiError(404, "group_not_found", "Active group not found");
+        const groupMode = input.groupMode ?? channel.groupMode;
+        const wakePolicy = input.wakePolicy ?? channel.wakePolicy;
+        let coordinatorBotId =
+          input.coordinatorBotId !== undefined ? input.coordinatorBotId : channel.coordinatorBotId;
+        if (groupMode === "relay") {
+          coordinatorBotId = null;
+          if (channel.members.length > GROUP_MAX_MEMBERS) {
+            throw new ApiError(
+              409,
+              "group_too_large",
+              `A relay group can have at most ${GROUP_MAX_MEMBERS} bots; remove members before switching modes`
+            );
+          }
+        } else {
+          if (!coordinatorBotId) {
+            throw new ApiError(
+              400,
+              "group_coordinator_required",
+              "A coordinated group needs a coordinator bot"
+            );
+          }
+          const memberIds = channel.members.map((member) => member.botId);
+          if (!memberIds.includes(coordinatorBotId)) {
+            throw new ApiError(
+              400,
+              "group_coordinator_not_member",
+              "The coordinator must be a member of the group"
+            );
+          }
+          const coordinator = await tx.bot.findFirst({
+            where: { id: coordinatorBotId, status: "active", subagentIdentity: { is: null } },
+            select: { id: true },
+          });
+          if (!coordinator) {
+            throw new ApiError(
+              400,
+              "group_coordinator_not_member",
+              "The coordinator must be an active member of the group"
+            );
+          }
+        }
+        await tx.idempotencyRecord.create({
+          data: {
+            scope,
+            key: input.clientId,
+            requestHash,
+            expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60_000),
+          },
+        });
+        const changed =
+          channel.groupMode !== groupMode ||
+          channel.coordinatorBotId !== coordinatorBotId ||
+          channel.wakePolicy !== wakePolicy;
+        const updated = changed
+          ? await tx.channel.update({
+              where: { id: channelId },
+              data: { groupMode, coordinatorBotId, wakePolicy, updatedAt: new Date() },
+              include: { members: { orderBy: { ordinal: "asc" } } },
+            })
+          : channel;
+        const goalTouched =
+          input.goalTitle !== undefined ||
+          input.goalCriteria !== undefined ||
+          input.goalStatus !== undefined;
+        if (goalTouched) {
+          const goal = await tx.groupGoal.findUnique({ where: { channelId } });
+          if (goal) {
+            await tx.groupGoal.update({
+              where: { channelId },
+              data: {
+                ...(input.goalTitle !== undefined ? { title: input.goalTitle.trim() } : {}),
+                ...(input.goalCriteria !== undefined
+                  ? { criteria: input.goalCriteria.trim() }
+                  : {}),
+                ...(input.goalStatus !== undefined ? { status: input.goalStatus } : {}),
+                revision: { increment: 1 },
+              },
+            });
+          } else {
+            await tx.groupGoal.create({
+              data: {
+                channelId,
+                title: input.goalTitle?.trim() ?? "",
+                criteria: input.goalCriteria?.trim() ?? "",
+                status: input.goalStatus ?? "drafting",
+                stages: [],
+              },
+            });
+          }
+          await appendEvent(tx, GROUP_TASK_CHANGED_TOPIC, channelId, { channelId });
+        }
+        if (changed || goalTouched) {
+          await appendEvent(tx, GROUP_COORDINATION_CHANGED_TOPIC, channelId, {
+            channelId,
+            groupMode,
+            coordinatorBotId,
+            wakePolicy,
+          });
+        }
+        const view = toChannelView(updated);
+        await tx.idempotencyRecord.update({
+          where: { scope_key: { scope, key: input.clientId } },
+          data: { status: "completed", response: toJson(view) },
+        });
+        return view;
+      });
     });
 }

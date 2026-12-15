@@ -2254,6 +2254,8 @@ export class WakeWorker {
         timeZone: await this.messaging.userTimeZone(),
         outcomesEnabled: platformPrompt.outcomesEnabled === true,
         groupTasksEnabled: platformPrompt.groupTasksEnabled === true,
+        groupCoordinationEnabled: platformPrompt.groupCoordinationEnabled === true,
+        isGroupCoordinator: platformPrompt.isGroupCoordinator === true,
         ...(claimed.origin === "group" ? { groupTurn: true } : {}),
         model: formatPiModelRef(selectedInference),
         reasoning: selectedInference.reasoning,
