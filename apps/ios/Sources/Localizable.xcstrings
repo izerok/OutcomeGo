@@ -121,6 +121,26 @@
         }
       }
     },
+    "Your saved servers could not be read, so this change was not saved. Restart the app and try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取已保存的服务器，此更改未保存。请重启 App 后重试。"
+          }
+        }
+      }
+    },
+    "The saved sign-in for %@ belongs to a different account. Remove it and sign in again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 的保存登录属于另一个账号，请移除后重新登录。"
+          }
+        }
+      }
+    },
     "" : {
       "localizations" : {
         "zh-Hans" : {

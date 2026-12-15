@@ -113,6 +113,7 @@ class HttpMobileGateway(context: Context) :
     private var server: String? = null
     private var token: String? = null
     private var accountName: String? = null
+    private var username: String = ""
     private var session: Session? = null
     private var directory: List<Conversation> = emptyList()
     private var channels: Map<String, JsonObject> = emptyMap()
@@ -122,48 +123,76 @@ class HttpMobileGateway(context: Context) :
 
     override suspend fun restoreSession(): MobileSession? {
         val saved = sessions.readActive() ?: return null
+        // An entry kept after sign-out or a 401 has no token: stay signed out
+        // and let the saved list offer sign-in again instead of resurrecting it.
+        if (saved.token.isBlank()) return null
+        val canonicalServer = canonicalServerUrl(saved.server)
         session = saved
-        server = saved.server
+        server = canonicalServer
         token = saved.token
-        accountName = saved.userId
-        val restoredDisplayName = runCatching {
-            jsonRequest(saved.server, "/api/auth/get-session", token = saved.token).body
-                .objectAt("user")
-                .let { user ->
-                    listOf(user.string("username"), user.string("name"), user.string("email"))
-                        .firstOrNull(String::isNotBlank)
-                }
+        val storedUsername = sessions.username(accountScopeKey(saved.server, saved.userId))
+            .ifBlank { sessions.activeAccountKey()?.let(sessions::username).orEmpty() }
+        val restoredUser = runCatching {
+            jsonRequest(canonicalServer, "/api/auth/get-session", token = saved.token).body.objectAt("user")
         }.getOrNull()
-        accountName = restoredDisplayName ?: saved.userId
-        return MobileSession(saved.server, accountName.orEmpty())
+        val restoredUsername = restoredUser?.string("username").orEmpty()
+        username = restoredUsername.ifBlank { storedUsername }
+        if (username.isNotBlank()) {
+            sessions.writeUsername(accountScopeKey(saved.server, saved.userId), username)
+            sessions.activeAccountKey()?.let { sessions.writeUsername(it, username) }
+        }
+        accountName = restoredUser
+            ?.let { user ->
+                listOf(user.string("username"), user.string("name"), user.string("email"))
+                    .firstOrNull(String::isNotBlank)
+            }
+            ?: username.ifBlank { serverHostLabel(canonicalServer) }
+        return MobileSession(canonicalServer, accountName.orEmpty(), userId = saved.userId, username = username)
     }
 
+    /**
+     * Ends the live session only: the remote token is revoked and cleared,
+     * but the saved entry (with its username) stays for one-tap re-login.
+     * Deleting the entry and its local data is [removeSavedServer].
+     */
     override suspend fun signOut() {
         val current = session
         if (current != null) {
-            runCatching {
-                jsonRequest(current.server, "/api/auth/sign-out", HttpMethod.POST, token = current.token, body = JsonObject(emptyMap()))
+            if (current.token.isNotBlank()) {
+                runCatching {
+                    jsonRequest(current.server, "/api/auth/sign-out", HttpMethod.POST, token = current.token, body = JsonObject(emptyMap()))
+                }
             }
-            sessions.clear(accountKey(current.server, current.userId))
+            sessions.clearToken(accountKey(current.server, current.userId))
+            sessions.activeAccountKey()?.let { sessions.clearToken(it) }
         }
+        sessions.clearActive()
         session = null
         token = null
         server = null
         accountName = null
+        username = ""
         directory = emptyList()
         channels = emptyMap()
         bots = emptyMap()
     }
 
     override suspend fun savedServers(): List<SavedServer> {
-        val activeKey = sessions.activeAccountKey()
+        val liveScope = session?.let { accountScopeKey(it.server, it.userId) }
         return sessions.listSessions()
             .map { (key, saved) ->
+                val savedUsername = sessions.username(key)
                 SavedServer(
                     accountKey = key,
-                    server = saved.server,
-                    accountName = saved.userId,
-                    active = key == activeKey,
+                    server = canonicalServerUrl(saved.server),
+                    accountName = savedUsername,
+                    // Scope comparison, not key equality: entries saved before
+                    // URL canonicalization sit under a differently-spelled key.
+                    active = liveScope != null && saved.token.isNotBlank() &&
+                        accountScopeKey(saved.server, saved.userId) == liveScope,
+                    username = savedUsername,
+                    userId = saved.userId,
+                    expired = saved.token.isBlank(),
                 )
             }
             .sortedWith(compareByDescending<SavedServer> { it.active }.thenBy { it.server })
@@ -172,23 +201,51 @@ class HttpMobileGateway(context: Context) :
     /**
      * Switches to a saved sign-in. Bootstrap verifies the token before any
      * live state changes, so a dead token leaves the current session intact.
+     * A 401 means the saved token is dead: clear it, keep the entry, and ask
+     * for sign-in again. A 403 keeps the token; it may be a permission or
+     * policy refusal rather than an expired credential.
      */
     override suspend fun switchServer(accountKey: String): Result<MobileSession> =
         runCatching {
             val saved = sessions.read(accountKey)
                 ?: throw IllegalStateException("Saved server was not found.")
-            val bootstrap = jsonRequest(saved.server, "/api/v0/client-bootstrap", token = saved.token).body
-            applyBootstrap(saved.server, saved.token, bootstrap)
+            if (saved.token.isBlank()) {
+                throw IllegalStateException(
+                    "Your saved sign-in for ${serverHostLabel(saved.server)} expired. Sign in again to reconnect.",
+                )
+            }
+            val canonicalServer = canonicalServerUrl(saved.server)
+            val bootstrap = try {
+                jsonRequest(canonicalServer, "/api/v0/client-bootstrap", token = saved.token).body
+            } catch (error: OutcomeGoRequestException) {
+                when (error.error.status) {
+                    401 -> {
+                        sessions.clearToken(accountKey)
+                        throw IllegalStateException(
+                            "Your saved sign-in for ${serverHostLabel(saved.server)} expired. Sign in again to reconnect.",
+                        )
+                    }
+                    403 -> throw IllegalStateException(
+                        "The server refused this saved sign-in (403). It was kept; try again or sign in again.",
+                    )
+                    else -> throw error
+                }
+            }
+            applyBootstrap(canonicalServer, saved.token, bootstrap)
             sessions.setActive(accountKey)
             session = saved
-            server = saved.server
+            server = canonicalServer
             token = saved.token
-            accountName = saved.userId
-            MobileSession(saved.server, saved.userId)
+            username = sessions.username(accountKey)
+            accountName = username.ifBlank { serverHostLabel(canonicalServer) }
+            MobileSession(canonicalServer, accountName.orEmpty(), userId = saved.userId, username = username)
         }
 
     override suspend fun removeSavedServer(accountKey: String) {
-        if (accountKey != sessions.activeAccountKey()) sessions.clear(accountKey)
+        // The live entry is removed by signing out first, then removing it.
+        if (accountKey == sessions.activeAccountKey() && session != null) return
+        sessions.clear(accountKey)
+        syncState.clearAccount(accountKey)
     }
 
     override suspend fun signIn(server: String, username: String, credential: String): Result<MobileSession> =
@@ -199,6 +256,7 @@ class HttpMobileGateway(context: Context) :
 
             var nextToken: String? = null
             var userId = "auth-disabled"
+            var loginUsername = username.trim()
             var displayName = username.trim().ifEmpty { "Local owner" }
             if (mode == "required") {
                 require(username.isNotBlank() && credential.isNotBlank()) { "Enter your username and credential." }
@@ -213,6 +271,7 @@ class HttpMobileGateway(context: Context) :
                     ?: throw IllegalStateException("The server did not complete sign-in. Try again or contact your administrator.")
                 val user = login.body.objectAt("user")
                 userId = user.string("id").ifBlank { username.trim() }
+                loginUsername = user.string("username").ifBlank { username.trim() }
                 displayName = listOf(user.string("username"), user.string("name"), user.string("email"))
                     .firstOrNull(String::isNotBlank) ?: username.trim()
             }
@@ -223,13 +282,27 @@ class HttpMobileGateway(context: Context) :
                 Session(normalizedServer, it, userId, Instant.now().toString())
             }
             if (activeSession != null) {
-                sessions.write(accountKey(normalizedServer, userId), activeSession)
+                val key = accountKey(normalizedServer, userId)
+                // Entries saved before URL canonicalization may sit under a
+                // differently-spelled key for this same account; fold them in.
+                sessions.listSessions()
+                    .filter { (existingKey, saved) ->
+                        existingKey != key && accountScopeKey(saved.server, saved.userId) == key
+                    }
+                    .forEach { (existingKey, _) -> sessions.clear(existingKey) }
+                sessions.write(key, activeSession)
+                sessions.writeUsername(key, loginUsername)
+            } else {
+                // Auth-disabled servers have no token to save; the entry list
+                // stays, but nothing is restorable on the next launch.
+                sessions.clearActive()
             }
             this.server = normalizedServer
             token = nextToken
             accountName = displayName
+            this.username = loginUsername
             session = activeSession
-            MobileSession(normalizedServer, displayName)
+            MobileSession(normalizedServer, displayName, userId = userId, username = loginUsername)
         }
 
     override suspend fun validateServer(server: String): Result<ServerValidation> =
@@ -563,11 +636,17 @@ class HttpMobileGateway(context: Context) :
         applyBootstrap(server, token, jsonRequest(server, "/api/v0/client-bootstrap", token = token).body)
     }
 
+    /**
+     * Builds the directory in locals and publishes it in one assignment at
+     * the end, so a bootstrap that fails halfway (or a switch that is later
+     * abandoned) never leaves the live session pointing at another server's
+     * bots and channels.
+     */
     private suspend fun applyBootstrap(activeServer: String, activeToken: String?, bootstrap: JsonObject) {
-        bots = bootstrap.arrayAt("bots").mapNotNull { it.jsonObjectOrNull() }.associateBy { it.string("id") }
-        channels = mobileVisibleChannels(bootstrap).associateBy { it.string("id") }
-        val avatarPaths = bots.mapValues { (_, bot) -> cacheBotAvatar(activeServer, activeToken, bot) }
-        val groupAvatarPaths = channels.values
+        val nextBots = bootstrap.arrayAt("bots").mapNotNull { it.jsonObjectOrNull() }.associateBy { it.string("id") }
+        val nextChannels = mobileVisibleChannels(bootstrap).associateBy { it.string("id") }
+        val avatarPaths = nextBots.mapValues { (_, bot) -> cacheBotAvatar(activeServer, activeToken, bot) }
+        val groupAvatarPaths = nextChannels.values
             .filter { it.string("kind") == "group" }
             .associate { channel ->
                 channel.string("id") to cacheChannelAvatar(activeServer, activeToken, channel)
@@ -578,12 +657,12 @@ class HttpMobileGateway(context: Context) :
             .mapNotNull { it.jsonObjectOrNull() }
             .associateBy { it.string("channelId") }
         val working = workingChannelIds(bootstrap)
-        directory = channels.values
+        val nextDirectory = nextChannels.values
             .filterNot { it.boolean("hiddenFromSidebar") }
             .map { channel ->
                 val channelId = channel.string("id")
                 val botId = channel.botIdFromDirectKey()
-                val bot = bots[botId]
+                val bot = nextBots[botId]
                 val kind = channel.string("kind")
                 val title = if (kind == "bot_dm") {
                     bot?.botDisplayName().orEmpty()
@@ -623,6 +702,9 @@ class HttpMobileGateway(context: Context) :
                 )
             }
             .sortedBy { it.title.lowercase() }
+        bots = nextBots
+        channels = nextChannels
+        directory = nextDirectory
     }
 
     private suspend fun cacheBotAvatar(activeServer: String, activeToken: String?, bot: JsonObject): String? {
@@ -825,7 +907,7 @@ class HttpMobileGateway(context: Context) :
         return JsonResult(parsed, response.headers)
     }
 
-    private fun accountKey(server: String, userId: String) = "${server.trimEnd('/')}|$userId"
+    private fun accountKey(server: String, userId: String) = accountScopeKey(server, userId)
 
     private fun displayName(uri: Uri): String? = appContext.contentResolver.query(
         uri,

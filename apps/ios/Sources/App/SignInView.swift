@@ -141,13 +141,15 @@ struct SignInView: View {
           label: L10n.text("Back to \(store.currentServerName)")
         ) {
           store.returnToSession()
-        }
+        }.disabled(store.connecting)
       }
-      ForEach(store.savedServers) { entry in
+      // The live session is the "Back to ..." link above; listing it again
+      // as a saved server would offer switching to where you already are.
+      ForEach(store.savedServers.filter { $0.id != store.currentServerID }) { entry in
         WizardLink(
           title: entry.name,
-          identifier: "saved-server-" + entry.server,
-          detail: entry.server,
+          identifier: "saved-server-" + entry.server + "-" + entry.userID,
+          detail: savedServerDetail(entry),
           label: L10n.text("Connect to \(entry.name)")
         ) {
           if entry.mode == "required", entry.token == nil {
@@ -155,7 +157,7 @@ struct SignInView: View {
           } else {
             Task { await store.switchServer(entry) }
           }
-        }
+        }.disabled(store.connecting)
       }
       WizardPrimaryButton(title: L10n.text("Get started"), identifier: "get-started") {
         store.clearAuthenticationError()
@@ -172,6 +174,17 @@ struct SignInView: View {
       Link("Privacy policy", destination: URL(string: "https://openteam.so/privacy")!)
         .font(.footnote).foregroundStyle(NativePalette.muted)
     }
+  }
+
+  /// Address, account, and expiry on one detail line, so two accounts on
+  /// the same server are told apart before tapping.
+  private func savedServerDetail(_ entry: SavedServer) -> String {
+    var parts = [entry.server]
+    if !entry.username.isEmpty { parts.append(entry.username) }
+    if entry.mode == "required", entry.token == nil {
+      parts.append(L10n.text("Sign-in expired"))
+    }
+    return parts.joined(separator: " · ")
   }
 
   // MARK: W1

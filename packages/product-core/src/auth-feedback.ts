@@ -4,7 +4,7 @@ import { clientErrorMessage } from "./redaction";
 export function authErrorMessage(cause: unknown, fallback: string): string {
   const message = clientErrorMessage(cause, fallback)
     .replace(
-      /^Error invoking remote method ['"]outcomego:auth(?:-token)?:[^'"]+['"]:\s*(?:[A-Za-z]*Error:\s*)?/,
+      /^Error invoking remote method ['"]outcomego:(?:auth(?:-token)?|servers):[^'"]+['"]:\s*(?:[A-Za-z]*Error:\s*)?/,
       ""
     )
     .trim();

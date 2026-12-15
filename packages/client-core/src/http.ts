@@ -44,7 +44,12 @@ export const normalizeBaseUrl = (value: string): string => {
   if (parsed.search || parsed.hash) {
     throw new Error("Enter the server endpoint without a query or fragment.");
   }
-  return trimmed.replace(/\/+$/, "");
+  if (!parsed.hostname) {
+    throw new Error("Enter a valid OutcomeGo server URL.");
+  }
+  // Canonical form: scheme/host lowercased and default ports dropped by the
+  // URL parser, no trailing slash, so equal servers compare equal everywhere.
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, "")}`;
 };
 
 /**

@@ -396,15 +396,71 @@ private fun JsonElement?.text(): String? = (this as? JsonPrimitive)?.contentOrNu
 
 enum class Delivery { SENDING, SENT, FAILED }
 
-data class MobileSession(val server: String, val accountName: String)
+/**
+ * The live sign-in. [accountName] is only a display label; [userId] is the
+ * stable identity every account-scoped store keys on, so sign-in, restore and
+ * switch must all fill it the same way. [username] is the login name, kept
+ * for display and for prefilling re-authentication.
+ */
+data class MobileSession(
+    val server: String,
+    val accountName: String,
+    val userId: String = accountName,
+    val username: String = "",
+)
 
 /** A saved server for one-tap switching; never carries the token. */
 data class SavedServer(
     val accountKey: String,
     val server: String,
+    /** Display label: the login username when known, otherwise empty (UI falls back to the host). */
     val accountName: String,
     val active: Boolean,
+    val username: String = "",
+    val userId: String = "",
+    /** True when the entry is kept for re-login but its token was cleared (sign-out or 401). */
+    val expired: Boolean = false,
 )
+
+/**
+ * Canonical form of a server address for identity purposes: lowercase scheme
+ * and host, default port dropped, no trailing slash, no userinfo/query/fragment.
+ * The same server typed two ways must land on one saved entry and one scope.
+ * Unparseable input is returned trimmed so validation can report it as-is.
+ */
+fun canonicalServerUrl(raw: String): String {
+    val value = raw.trim()
+    if (value.isEmpty()) return value
+    val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return value.trimEnd('/')
+    val scheme = uri.scheme?.lowercase() ?: return value.trimEnd('/')
+    val host = uri.host?.lowercase() ?: return value.trimEnd('/')
+    val defaultPort = when (scheme) {
+        "http" -> 80
+        "https" -> 443
+        else -> -1
+    }
+    val port = uri.port.takeIf { it > 0 && it != defaultPort }
+    val path = uri.rawPath.orEmpty().trimEnd('/')
+    return buildString {
+        append(scheme).append("://")
+        // IPv6 hosts come back from URI without brackets.
+        if (':' in host) append('[').append(host).append(']') else append(host)
+        port?.let { append(':').append(it) }
+        append(path)
+    }
+}
+
+/** Host part of a server address for display; falls back to the whole address. */
+fun serverHostLabel(server: String): String =
+    runCatching { java.net.URI(canonicalServerUrl(server)).host }.getOrNull()
+        ?.takeIf(String::isNotBlank) ?: server
+
+/**
+ * The one account-scope format shared by drafts, outbox, search index, sync
+ * cursor and the saved-session store: canonical server + stable user id.
+ */
+fun accountScopeKey(server: String, userId: String): String =
+    "${canonicalServerUrl(server)}|$userId"
 
 data class ServerValidation(
     val server: String,
@@ -537,7 +593,9 @@ class PreviewMobileGateway : MobileGateway {
         if (server.isBlank() || username.isBlank() || credential.isBlank()) {
             return Result.failure(IllegalArgumentException("Enter a server, username, and credential."))
         }
-        return Result.success(MobileSession(server.trim(), username.trim()))
+        return Result.success(
+            MobileSession(server.trim(), username.trim(), userId = username.trim(), username = username.trim()),
+        )
     }
 
     override suspend fun conversations() = people

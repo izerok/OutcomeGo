@@ -173,6 +173,13 @@ public struct API: Sendable {
     var normalized = c
     normalized.scheme = c.scheme?.lowercased()
     normalized.host = host.lowercased()
+    // The default port is not part of a server's identity: without this,
+    // https://host and https://host:443 would save as two entries.
+    if (normalized.scheme == "https" && normalized.port == 443)
+      || (normalized.scheme == "http" && normalized.port == 80)
+    {
+      normalized.port = nil
+    }
     while normalized.path.hasSuffix("/") { normalized.path.removeLast() }
     guard let result = normalized.url else { throw APIError(L10n.text("Enter a valid server URL.")) }
     return result

@@ -135,18 +135,21 @@ export type DesktopBootstrapCheck =
 /** Verifies a saved sign-in before switching to it, so a dead token changes nothing. */
 export const desktopVerifyBootstrap = async (
   serverUrl: unknown,
-  token: string | null
+  token: string | null,
+  fetchImpl: typeof fetch = fetch
 ): Promise<DesktopBootstrapCheck> => {
   const baseUrl = normalizeDesktopServerUrl(serverUrl);
   try {
-    const response = await fetch(`${baseUrl}/api/v0/client-bootstrap`, {
+    const response = await fetchImpl(`${baseUrl}/api/v0/client-bootstrap`, {
       headers: token ? { authorization: `Bearer ${token}` } : {},
       credentials: "omit",
       redirect: "error",
       signal: AbortSignal.timeout(15_000),
     });
     if (response.ok) return { ok: true };
-    if (response.status === 401 || response.status === 403) {
+    // Only 401 proves the saved sign-in is dead. A 403 (proxy, WAF, origin
+    // policy) says nothing about the token, so keep it and report unreachable.
+    if (response.status === 401) {
       return { ok: false, expired: true, message: "Saved sign-in expired." };
     }
     return {

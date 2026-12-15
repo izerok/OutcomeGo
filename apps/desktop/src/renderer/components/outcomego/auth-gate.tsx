@@ -30,7 +30,9 @@ function Checking({ signedIn = false }: { signedIn?: boolean }) {
 export function AuthGate({ children }: { children: ReactNode }) {
   const auth = useAuthSession();
   // Once shown, the sign-in screens stay mounted while a new session is being verified.
-  const [signingIn, setSigningIn] = useState(false);
+  // Adding a server starts signed in, so seed from the flag or the gate would
+  // sit on Checking forever (the session never becomes signed-out).
+  const [signingIn, setSigningIn] = useState(() => isAddingServer());
 
   useEffect(() => {
     void refreshAuthSession();

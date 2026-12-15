@@ -63,6 +63,35 @@ const text = (value: unknown, max = 512): string =>
 export const savedServerId = (baseUrl: string, userId: string): string =>
   `${baseUrl}\n${userId}`;
 
+/**
+ * Canonical saved-server base URL (scheme/host lowercased, default port and
+ * trailing slashes dropped), or null when the value is not a usable
+ * http(s) endpoint. Every store entry point runs meta through this before
+ * computing an id, so spellings of one server dedupe to one entry.
+ */
+export const normalizeSavedServerBaseUrl = (value: unknown): string | null => {
+  if (typeof value !== "string" || value.length > 8192) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    return null;
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return null;
+  }
+  // Same canonical form as client-core's normalizeBaseUrl; kept local so the
+  // token store stays dependency-free.
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, "")}`;
+};
+
 export const defaultServerName = (baseUrl: string): string => {
   try {
     return new URL(baseUrl).host || baseUrl;
@@ -71,21 +100,26 @@ export const defaultServerName = (baseUrl: string): string => {
   }
 };
 
-const parseServer = (value: unknown): SavedServer | null => {
+const parseServer = (value: unknown): { server: SavedServer; rawId: string } | null => {
   if (!value || typeof value !== "object") return null;
   const raw = value as Record<string, unknown>;
-  const baseUrl = text(raw.baseUrl, 8192);
+  const baseUrl = normalizeSavedServerBaseUrl(raw.baseUrl);
   if (!baseUrl) return null;
-  const userId = text(raw.userId);
+  const mode = raw.mode === "disabled" ? "disabled" : "required";
+  // Auth-disabled entries carry no account identity.
+  const userId = mode === "disabled" ? "" : text(raw.userId);
   return {
-    id: savedServerId(baseUrl, userId),
-    name: text(raw.name, 120) || defaultServerName(baseUrl),
-    baseUrl,
-    username: text(raw.username),
-    userId,
-    mode: raw.mode === "disabled" ? "disabled" : "required",
-    token: normalizedToken(raw.token),
-    lastUsedAt: typeof raw.lastUsedAt === "number" ? raw.lastUsedAt : 0,
+    rawId: typeof raw.id === "string" ? raw.id : "",
+    server: {
+      id: savedServerId(baseUrl, userId),
+      name: text(raw.name, 120) || defaultServerName(baseUrl),
+      baseUrl,
+      username: mode === "disabled" ? "" : text(raw.username),
+      userId,
+      mode,
+      token: mode === "disabled" ? null : normalizedToken(raw.token),
+      lastUsedAt: typeof raw.lastUsedAt === "number" ? raw.lastUsedAt : 0,
+    },
   };
 };
 
@@ -99,14 +133,32 @@ const parseState = (bytes: Buffer): StoreState => {
       return { ...emptyState(), legacyToken: normalizedToken(saved.token) };
     }
     if (saved?.version !== 2 || !Array.isArray(saved.servers)) return emptyState();
-    const servers = saved.servers
-      .map(parseServer)
-      .filter((server): server is SavedServer => server !== null)
+    // Normalizing on load can merge spellings of one server written before
+    // canonicalization; keep the most recently used (token-bearing first).
+    const byId = new Map<string, SavedServer>();
+    const remappedIds = new Map<string, string>();
+    for (const parsed of saved.servers.map(parseServer)) {
+      if (!parsed) continue;
+      const { server, rawId } = parsed;
+      if (rawId) remappedIds.set(rawId, server.id);
+      const existing = byId.get(server.id);
+      const wins =
+        !existing ||
+        (server.token !== null && existing.token === null) ||
+        (Boolean(server.token) === Boolean(existing.token) &&
+          server.lastUsedAt > existing.lastUsedAt);
+      if (wins) byId.set(server.id, server);
+    }
+    const servers = [...byId.values()]
+      .sort((a, b) => b.lastUsedAt - a.lastUsedAt)
       .slice(0, MAX_SERVERS);
+    const savedActiveId =
+      typeof saved.activeServerId === "string"
+        ? (remappedIds.get(saved.activeServerId) ?? saved.activeServerId)
+        : null;
     const activeServerId =
-      typeof saved.activeServerId === "string" &&
-      servers.some((server) => server.id === saved.activeServerId)
-        ? saved.activeServerId
+      savedActiveId && servers.some((server) => server.id === savedActiveId)
+        ? savedActiveId
         : null;
     return {
       version: 2,
@@ -147,7 +199,10 @@ export class DesktopAuthTokenStore {
 
   private activeToken(state: StoreState): string | null {
     const active = state.servers.find((server) => server.id === state.activeServerId);
-    return active?.token ?? state.legacyToken;
+    if (active) return active.token;
+    // A legacy token only stands in before any server is saved; once entries
+    // exist it must never be sent as some other server's sign-in.
+    return state.servers.length === 0 ? state.legacyToken : null;
   }
 
   private async load(): Promise<StoreState> {
@@ -201,7 +256,9 @@ export class DesktopAuthTokenStore {
     return this.run(async () => {
       this.checkGeneration(generation);
       const state = structuredClone(await this.load());
-      if (meta?.baseUrl) {
+      if (meta) {
+        // Meta present but invalid rejects in upsert rather than degrading
+        // into an unattributed legacy token.
         const entry = this.upsert(state, meta, token);
         state.activeServerId = entry.id;
         state.legacyToken = null;
@@ -223,14 +280,19 @@ export class DesktopAuthTokenStore {
       const state = structuredClone(await this.load());
       const entry = this.upsert(state, meta, undefined);
       state.activeServerId = entry.id;
+      // The unattributed legacy token must not follow the user to this server.
+      state.legacyToken = null;
       await this.persist(state);
       return this.views(state);
     });
   }
 
   private upsert(state: StoreState, meta: SavedServerMeta, token: string | null | undefined): SavedServer {
-    const baseUrl = text(meta.baseUrl, 8192);
-    const userId = text(meta.userId);
+    const baseUrl = normalizeSavedServerBaseUrl(meta.baseUrl);
+    if (!baseUrl) throw new Error("Saved server URL is invalid.");
+    const mode = meta.mode === "disabled" ? "disabled" : "required";
+    // Auth-disabled entries carry no account identity from any previous server.
+    const userId = mode === "disabled" ? "" : text(meta.userId);
     const id = savedServerId(baseUrl, userId);
     const existing = state.servers.find((server) => server.id === id);
     const entry: SavedServer = {
@@ -240,10 +302,11 @@ export class DesktopAuthTokenStore {
         ? existing.name
         : defaultServerName(baseUrl),
       baseUrl,
-      username: text(meta.username) || existing?.username || "",
+      username: mode === "disabled" ? "" : text(meta.username) || existing?.username || "",
       userId,
-      mode: meta.mode === "disabled" ? "disabled" : "required",
-      token: token === undefined ? (existing?.token ?? null) : token,
+      mode,
+      token:
+        mode === "disabled" ? null : token === undefined ? (existing?.token ?? null) : token,
       lastUsedAt: Date.now(),
     };
     state.servers = [entry, ...state.servers.filter((server) => server.id !== id)]
@@ -269,7 +332,14 @@ export class DesktopAuthTokenStore {
     return this.run(async () => {
       this.checkGeneration(generation);
       const state = structuredClone(await this.load());
-      if (state.legacyToken && current?.baseUrl) {
+      // Migrate only a pre-multi-server file; with entries already saved, a
+      // stray legacy token cannot be attributed to the configured base.
+      if (
+        state.legacyToken &&
+        state.servers.length === 0 &&
+        current?.baseUrl &&
+        normalizeSavedServerBaseUrl(current.baseUrl)
+      ) {
         const entry = this.upsert(state, current, state.legacyToken);
         state.activeServerId = entry.id;
         state.legacyToken = null;
@@ -336,6 +406,7 @@ export class DesktopAuthTokenStore {
       const state = structuredClone(await this.load());
       state.servers = state.servers.filter((server) => server.id !== id);
       if (state.activeServerId === id) state.activeServerId = null;
+      if (state.servers.length === 0) state.legacyToken = null;
       await this.persist(state);
       return this.views(state);
     });
