@@ -19,6 +19,7 @@ import {
   type GroupTaskView,
 } from "@outcomego/contracts/group-tasks";
 import type { Prisma, PrismaClient } from "@outcomego/db";
+import { toGroupGoalView } from "./group-coordination";
 
 /**
  * The shared task board of a group (specs/010-群任务看板). Every write holds the same per-group
@@ -47,6 +48,7 @@ const toView = (row: Row): GroupTaskView => ({
   description: row.description,
   status: row.status,
   note: row.note,
+  evidence: row.evidence,
   revision: row.revision,
   creator: row.creator,
   assignee: row.assignee,
@@ -301,7 +303,7 @@ export class GroupTaskService {
       const parent = await findTask(this.prisma, channelId, input.parent);
       parentFilter = { parentId: parent.id };
     }
-    const [rows, counts] = await Promise.all([
+    const [rows, counts, goal] = await Promise.all([
       this.prisma.groupTask.findMany({
         where: {
           channelId,
@@ -314,8 +316,9 @@ export class GroupTaskService {
         take: 500,
       }),
       countByStatus(this.prisma, channelId),
+      this.prisma.groupGoal.findUnique({ where: { channelId } }),
     ]);
-    return { tasks: rows.map(toView), counts };
+    return { tasks: rows.map(toView), counts, goal: goal ? toGroupGoalView(goal) : null };
   };
 
   create = (channelId: string, botId: string, input: CreateGroupTaskInput, scope?: GroupTaskRunScope) =>

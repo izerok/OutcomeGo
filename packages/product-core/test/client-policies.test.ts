@@ -8,7 +8,9 @@ import {
   durableSendRenderKey,
   formatOfflineDeliveryLabel,
   formatOfflineDeliveryTimestamp,
+  COORDINATED_GROUP_MEMBER_LIMIT,
   GROUP_MEMBER_LIMIT,
+  groupMemberLimit,
   messageContainsMarkdownSyntax,
   messageDeliveryAcceptance,
   messageNeedsAdvancedMarkdown,
@@ -79,6 +81,10 @@ describe("shared client presentation and editing policy", () => {;
     expect(toggleBoundedSelection(selected, "extra", { max: GROUP_MEMBER_LIMIT })).toBe(selected);
     expect(toggleBoundedSelection(["one"], "one", { min: 1 })).toEqual(["one"]);
     expect(toggleBoundedSelection(["one", "two"], "one", { min: 1 })).toEqual(["two"]);
+    expect(groupMemberLimit("relay")).toBe(GROUP_MEMBER_LIMIT);
+    expect(groupMemberLimit("coordinated")).toBe(COORDINATED_GROUP_MEMBER_LIMIT);
+    expect(groupMemberLimit(undefined)).toBe(GROUP_MEMBER_LIMIT);
+    expect(COORDINATED_GROUP_MEMBER_LIMIT).toBe(24);
   });
 
   test("shares the base Markdown fast path and advanced feature detection", () => {

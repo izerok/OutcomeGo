@@ -27,6 +27,9 @@ export const toChannelView = (channel: {
   directKey: string | null;
   workingDirectory: string | null;
   hiddenFromSidebar?: boolean;
+  groupMode?: ChannelView["groupMode"];
+  coordinatorBotId?: string | null;
+  wakePolicy?: string;
   members: Array<{ botId: string; ordinal: number }>;
   createdAt: Date;
   updatedAt: Date;
@@ -40,6 +43,9 @@ export const toChannelView = (channel: {
   directKey: channel.directKey,
   workingDirectory: channel.workingDirectory,
   hiddenFromSidebar: channel.kind === "agent_dm",
+  groupMode: channel.groupMode ?? "relay",
+  coordinatorBotId: channel.coordinatorBotId ?? null,
+  wakePolicy: channel.wakePolicy === "all_turns" ? "all_turns" : "chief_first",
   members: channel.members.map(({ botId, ordinal }) => ({ botId, ordinal })),
   createdAt: channel.createdAt.toISOString(),
   updatedAt: channel.updatedAt.toISOString(),

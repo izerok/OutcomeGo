@@ -64,6 +64,12 @@ enum ChannelKind {
   @@map("outcomego_channel_kind")
 }
 
+enum GroupMode {
+  relay
+  coordinated
+  @@map("outcomego_group_mode")
+}
+
 enum ChannelMessageSender {
   user
   agent
@@ -851,6 +857,11 @@ model Channel {
   workingDirectory String?
   hiddenFromSidebar Boolean    @default(false)
   archivedAt DateTime?
+  /// specs/020-统筹群模式: relay keeps the baton behaviour; coordinated adds a coordinator.
+  groupMode GroupMode @default(relay)
+  coordinatorBotId String? @db.Uuid
+  wakePolicy String @default("chief_first")
+  coordinationMemory String @default("")
   members     ChannelMember[]
   messages    ChannelMessage[]
   rounds      ChannelRound[]
@@ -863,6 +874,7 @@ model Channel {
   readState   ChannelReadState?
   notifications ChannelNotification[]
   groupTasks GroupTask[]
+  groupGoal GroupGoal?
   createdAt DateTime         @default(now())
   updatedAt DateTime         @updatedAt
   voiceSessions VoiceSession[]
@@ -2985,6 +2997,10 @@ model GroupTask {
   assignee Bot? @relation("GroupTaskAssignee", fields: [assigneeBotId], references: [id], onDelete: SetNull)
   /// Completion summary, blocked reason or cancel reason.
   note String?
+  /// specs/020: evidence a member attached when reporting delegated work.
+  evidence String?
+  /// specs/020: set atomically when the delegation fence woke the coordinator once (parent task).
+  summaryWokenAt DateTime?
   /// Monotonic; every successful change adds one.
   revision Int @default(1)
   clientRequestId String?
@@ -3277,4 +3293,21 @@ model TemplateProvenance {
   @@index([spaceId, templateId, templateVersion], map: "outcomego_template_provenance_space_template_idx")
   @@index([spaceId, policyStatus], map: "outcomego_template_provenance_space_policy_status_idx")
   @@map("outcomego_template_provenance")
+}
+
+/// specs/020-统筹群模式: the one goal a coordinated group works towards. Stages are a JSON list
+/// of { title, status, evidence, reworkReason }; status is drafting/active/paused/complete/stopped.
+model GroupGoal {
+  id String @id @default(uuid()) @db.Uuid
+  channelId String @unique @db.Uuid
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  title String @default("")
+  criteria String @default("")
+  status String @default("drafting")
+  stages Json @default("[]")
+  revision Int @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("outcomego_group_goal")
 }

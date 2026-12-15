@@ -29,6 +29,7 @@ import { createDeferWorkItemTool } from "./services/outcome-defer-tool";
 import { createOutcomeCredentialApprovalTool } from "./services/outcome-credential-approval";
 import { OutcomeChatTools } from "./services/outcome-chat-tools";
 import { GroupTaskTools } from "./services/group-task-tools";
+import { GroupCoordinationTools } from "./services/group-coordination-tools";
 import { OutcomeChatCards } from "./services/outcome-chat-cards";
 import { OutcomeInboxService } from "./services/outcome-inbox-service";
 import { createHumanWorkServices } from "./services/human-work-factory";
@@ -684,7 +685,8 @@ export class AppService {
         new OutcomeClassificationService(this.prisma, this.outcomes, (id, input, actor) => this.outcomeThreads.plan(id, input, actor))
       ),
       new GroupTaskTools(this.groupTasks),
-      this.replyPreviews
+      this.replyPreviews,
+      new GroupCoordinationTools(this.messaging.groupCoordination)
     );
     this.boss.on("error", (error) => console.error("pg-boss", error));
 
@@ -1117,6 +1119,8 @@ export class AppService {
   channelAvatar = forwardServiceMethod(() => this.channels.groupAvatar);
 
   setChannelMembers = forwardServiceMethod(() => this.channels.setGroupMembers);
+
+  updateGroupCoordination = forwardServiceMethod(() => this.channels.updateGroupCoordination);
 
   setChannelHidden = forwardServiceMethod(() => this.channels.setGroupHidden);
 
