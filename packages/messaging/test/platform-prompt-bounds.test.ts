@@ -158,7 +158,7 @@ describe("bounded teammates roster", () => {
     expect(queryArgs.peers).toMatchObject({ take: PLATFORM_PROMPT_PEER_LIMIT + 1 });
     expect(queryArgs.groups).toMatchObject({
       take: PLATFORM_PROMPT_GROUP_LIMIT + 1,
-      select: { members: { take: 6 } },
+      select: { members: { take: 24 } },
     });
     expect(prompt.instructions).toContain(`## Teammates and groups\n${TEAMMATES_POINTER}`);
     expect(prompt.instructions).not.toContain(NO_TEAMMATES_SECTION);
