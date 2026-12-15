@@ -594,8 +594,23 @@ export function PluginDialog({
               <CustomMcpView
                 onBack={goBack}
                 busy={busy === "custom-mcp"}
-                onSubmit={(input) =>
-                  void mutate("custom-mcp", () => api.addCustomMcp(input)).then((created) => {
+                existingNames={data?.installs.map((install) => install.name) ?? []}
+                onSubmit={(inputs) =>
+                  void mutate("custom-mcp", async () => {
+                    const failures: string[] = [];
+                    for (const input of inputs) {
+                      try {
+                        await api.addCustomMcp(input);
+                      } catch {
+                        failures.push(input.name);
+                      }
+                    }
+                    if (failures.length)
+                      throw new Error(
+                        `Could not import: ${failures.join(", ")}. Servers not listed were imported.`
+                      );
+                    return true;
+                  }).then((created) => {
                     if (created) {
                       setDirection("pop");
                       setCurrentPage("installed");

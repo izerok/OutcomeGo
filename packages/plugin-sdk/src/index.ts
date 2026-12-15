@@ -12,3 +12,4 @@ export * from "./runtime-components";
 export * from "./upstream";
 export * from "./messaging-limits";
 export * from "./notifications";
+export * from "./mcp-json";
