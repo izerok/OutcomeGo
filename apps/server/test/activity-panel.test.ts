@@ -7,6 +7,7 @@ import {
   derivePanelTaskStatus,
   groupPanelTasks,
   maskSecrets,
+  mergeConsecutiveReasoning,
   panelOpTitle,
   projectRunItem,
   sortPanelTasks,
@@ -125,25 +126,24 @@ const summarize = (tasks: PanelTaskSummary[], approvals: PanelApprovalItem[] = [
   });
 
 describe("headline priority", () => {
-  test("waiting approval beats stuck and running when all coexist", () => {
+  test("waiting approval beats failed and running when all coexist", () => {
     const summary = summarize(
       [
         task({ id: "a", status: "running" }),
-        task({ id: "b", status: "stuck", detailLine: "等外部接口" }),
+        task({ id: "b", status: "failed", detailLine: "等外部接口" }),
         task({ id: "c", status: "waiting_approval" }),
       ],
       [approval({ taskId: "c" })]
     );
     expect(summary.headlineStatus).toBe("waiting_approval");
     expect(summary.pendingApprovals).toBe(1); // linked approval not double-counted
-    expect(summary.stuckCount).toBe(1);
     expect(summary.runningCount).toBe(1);
   });
 
-  test("stuck beats running, failed beats submitted, submitted beats idle", () => {
+  test("failed beats running and submitted, submitted beats idle", () => {
     expect(
-      summarize([task({ status: "running" }), task({ id: "b", status: "stuck" })]).headlineStatus
-    ).toBe("stuck");
+      summarize([task({ status: "running" }), task({ id: "b", status: "failed" })]).headlineStatus
+    ).toBe("failed");
     expect(
       summarize([task({ status: "submitted" }), task({ id: "b", status: "failed" })]).headlineStatus
     ).toBe("failed");
@@ -159,16 +159,16 @@ describe("headline priority", () => {
     expect(summary.sinceAt).toBe("2026-12-15T03:00:00.000Z");
   });
 
-  test("old failures stop counting as stuck", () => {
+  test("old failures stop headlining; recent failures headline as failed only", () => {
     const summary = summarize([task({ status: "failed", updatedAt: "2026-12-10T02:00:00.000Z" })]);
-    expect(summary.stuckCount).toBe(0);
     expect(summary.headlineStatus).toBe("idle");
+    expect(summarize([task({ status: "failed" })]).headlineStatus).toBe("failed");
   });
 
   test("global totals reconcile with per-bot counts", () => {
     const bots = [
       summarize(
-        [task({ status: "waiting_approval" }), task({ id: "b", status: "stuck" })],
+        [task({ status: "waiting_approval" }), task({ id: "b", status: "failed" })],
         [approval({})]
       ),
       summarize([task({ status: "failed" })]),
@@ -176,10 +176,9 @@ describe("headline priority", () => {
     ];
     const global = summarizeGlobal(bots);
     expect(global.pendingApprovals).toBe(bots.reduce((sum, bot) => sum + bot.pendingApprovals, 0));
-    expect(global.stuckTotal).toBe(2);
-    expect(global.pendingTotal).toBe(
-      global.pendingApprovals + global.waitingTasks + global.stuckTotal
-    );
+    // Failed work never counts as waiting on the owner.
+    expect(global.pendingTotal).toBe(global.pendingApprovals + global.waitingTasks);
+    expect(global.pendingTotal).toBe(2);
   });
 });
 
@@ -190,22 +189,22 @@ describe("task ordering and grouping", () => {
       task({ id: "run", status: "running" }),
       task({ id: "fail", status: "failed" }),
       task({ id: "wait", status: "waiting_approval" }),
-      task({ id: "stuck", status: "stuck" }),
+      task({ id: "fail-new", status: "failed", updatedAt: "2026-12-15T06:00:00.000Z" }),
     ]);
-    expect(sorted.map((row) => row.id)).toEqual(["wait", "stuck", "fail", "run", "done-new"]);
+    expect(sorted.map((row) => row.id)).toEqual(["wait", "fail-new", "fail", "run", "done-new"]);
   });
 
   test("unresolved older work stays in today; finished older work moves to earlier", () => {
     const grouped = groupPanelTasks(
       [
         task({ id: "old-done", status: "done", startedAt: "2026-12-13T01:00:00.000Z" }),
-        task({ id: "old-stuck", status: "stuck", startedAt: "2026-12-13T01:00:00.000Z" }),
+        task({ id: "old-running", status: "running", startedAt: "2026-12-13T01:00:00.000Z" }),
         task({ id: "today-done", status: "done", startedAt: "2026-12-15T01:00:00.000Z" }),
       ],
       now,
       "Asia/Shanghai"
     );
-    expect(grouped.today.map((row) => row.id)).toEqual(["old-stuck", "today-done"]);
+    expect(grouped.today.map((row) => row.id)).toEqual(["old-running", "today-done"]);
     expect(grouped.earlier.map((row) => row.id)).toEqual(["old-done"]);
   });
 });
@@ -220,13 +219,54 @@ describe("derivePanelTaskStatus", () => {
         policy
       )
     ).toBe("waiting_approval");
+    // Blocked by a tool/runtime is not waiting on the owner: the run's real
+    // state shows instead (ended run = failed, live run = running).
     expect(
       derivePanelTaskStatus(
         { runStatus: "completed", requestState: "blocked", blockSource: "tool" },
         now,
         policy
       )
-    ).toBe("stuck");
+    ).toBe("failed");
+    expect(
+      derivePanelTaskStatus(
+        { runStatus: "running", requestState: "blocked", blockSource: "runtime" },
+        now,
+        policy
+      )
+    ).toBe("running");
+    expect(
+      derivePanelTaskStatus(
+        { runStatus: "failed", requestState: "blocked", blockSource: "tool" },
+        now,
+        policy
+      )
+    ).toBe("failed");
+    // An overdue external check is still submitted, not waiting on the owner;
+    // a pending approval object makes the same task waiting instead.
+    expect(
+      derivePanelTaskStatus(
+        {
+          runStatus: "completed",
+          requestState: "waiting",
+          nextCheckAt: new Date(now.getTime() - 60 * 60_000),
+        },
+        now,
+        policy
+      )
+    ).toBe("submitted");
+    expect(
+      derivePanelTaskStatus(
+        {
+          runStatus: "completed",
+          requestState: "waiting",
+          nextCheckAt: new Date(now.getTime() - 60 * 60_000),
+          hasPendingApproval: true,
+        },
+        now,
+        policy
+      )
+    ).toBe("waiting_approval");
     expect(
       derivePanelTaskStatus(
         {
@@ -286,8 +326,8 @@ describe("op projection", () => {
     expect(op.status).toBe("done");
   });
 
-  test("tool titles keep only a safe tool name", () => {
-    expect(panelOpTitle("tool", "SendToUser")).toBe("Call tool SendToUser");
+  test("tool titles are purpose templates, never the internal name", () => {
+    expect(panelOpTitle("tool", "SendToUser")).toBe("Send message");
     expect(panelOpTitle("tool", "evil name with secret=abc")).toBe("Call tool");
     expect(panelOpTitle("file_change")).toBe("Edit files");
   });
@@ -426,7 +466,6 @@ describe("ActivityPanelService", () => {
       pendingTotal: 2,
       pendingApprovals: 2,
       waitingTasks: 0,
-      stuckTotal: 0,
     });
     expect(overview.bots[0]!.headlineText).toContain("Waiting for your approval");
 
@@ -482,7 +521,7 @@ describe("panel routes", () => {
     ({
       panel: {
         overview: async () => ({
-          global: { pendingTotal: 0, pendingApprovals: 0, waitingTasks: 0, stuckTotal: 0 },
+          global: { pendingTotal: 0, pendingApprovals: 0, waitingTasks: 0 },
           bots: [],
           generatedAt: "",
           truncated: false,
@@ -1187,5 +1226,63 @@ describe("approval decision fields and truncation", () => {
     expect(detail!.ops[0]!.status).toBe("failed");
     expect(detail!.ops.at(-1)!.id).toBe("op-899");
     expect(detail!.truncated).toBe(true);
+  });
+});
+
+describe("op naming", () => {
+  test("tool titles are purpose names; internal names never reach the list", () => {
+    expect(panelOpTitle("tool", "SendToUser")).toBe("Send message");
+    expect(panelOpTitle("tool", "Task")).toBe("Delegate a task");
+    expect(panelOpTitle("tool", "ReportRequestProgress")).toBe("Report progress");
+    expect(panelOpTitle("tool", "promptFingerprint")).toBe("Prepare context");
+    expect(panelOpTitle("tool", "SomeUnknownInternalTool")).toBe("Call tool");
+    expect(panelOpTitle("tool", null)).toBe("Call tool");
+    expect(panelOpTitle("reasoning")).toBe("Thinking");
+  });
+
+  test("the original tool name rides along for the detail area only", () => {
+    const op = projectRunItem({
+      id: "op-1",
+      kind: "tool",
+      status: "completed",
+      title: "SendToUser",
+      content: { tool: "SendToUser" },
+      startedAt: now,
+      completedAt: now,
+      createdAt: now,
+    });
+    expect(op.title).toBe("Send message");
+    expect(op.toolName).toBe("SendToUser");
+  });
+
+  test("consecutive thinking merges into one row with count and span", () => {
+    const think = (id: string, start: string, end: string, status = "done") =>
+      ({
+        id,
+        kind: "reasoning",
+        title: "Thinking",
+        status,
+        startedAt: start,
+        endedAt: end,
+      }) as never;
+    const merged = mergeConsecutiveReasoning([
+      think("a", "2026-12-15T01:00:00.000Z", "2026-12-15T01:00:10.000Z"),
+      think("b", "2026-12-15T01:00:10.000Z", "2026-12-15T01:00:40.000Z"),
+      think("c", "2026-12-15T01:00:40.000Z", "2026-12-15T01:01:00.000Z", "running"),
+      {
+        id: "d",
+        kind: "command",
+        title: "Run command",
+        status: "done",
+        startedAt: "2026-12-15T01:01:00.000Z",
+      } as never,
+      think("e", "2026-12-15T01:02:00.000Z", "2026-12-15T01:02:05.000Z"),
+    ]);
+    expect(merged).toHaveLength(3);
+    expect(merged[0]!.repeatCount).toBe(3);
+    expect(merged[0]!.startedAt).toBe("2026-12-15T01:00:00.000Z");
+    expect(merged[0]!.endedAt).toBe("2026-12-15T01:01:00.000Z");
+    expect(merged[0]!.status).toBe("running");
+    expect(merged[2]!.repeatCount).toBeUndefined();
   });
 });

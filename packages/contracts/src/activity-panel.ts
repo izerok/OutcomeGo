@@ -13,7 +13,6 @@ export type PanelOpStatus =
   | "waiting_approval"
   | "done"
   | "failed"
-  | "stuck"
   | "stopped";
 
 export interface PanelOp {
@@ -33,6 +32,10 @@ export interface PanelOp {
   outputTruncated?: boolean;
   exitCode?: number;
   status: PanelOpStatus;
+  /** Original internal tool name; detail area only, never the list title. */
+  toolName?: string;
+  /** Consecutive thinking steps merged into this one row, when > 1. */
+  repeatCount?: number;
   startedAt: string;
   endedAt?: string;
   approvalId?: string;
@@ -59,11 +62,11 @@ export interface PanelTaskSummary {
 
 /**
  * Bot headline, highest priority first:
- * waiting_approval > stuck/failed > running/queued > submitted > idle.
+ * waiting_approval > failed > running/queued > submitted > idle.
+ * Waiting for approval is the only state that waits on the owner.
  */
 export type PanelHeadlineStatus =
   | "waiting_approval"
-  | "stuck"
   | "failed"
   | "running"
   | "queued"
@@ -84,7 +87,6 @@ export interface PanelBotSummary {
   headlineParams: {
     pendingApprovals: number;
     waitingTasks: number;
-    stuck: number;
     running: number;
   };
   /** When the headline state began (earliest item in the winning tier). */
@@ -100,17 +102,14 @@ export interface PanelBotSummary {
    * (by task or by goal) is never counted here.
    */
   waitingTasks: number;
-  /** Stuck tasks plus recently failed tasks still needing a look. */
-  stuckCount: number;
   runningCount: number;
 }
 
 export interface PanelGlobalSummary {
-  /** pendingApprovals + waitingTasks + stuckTotal across every bot. */
+  /** pendingApprovals + waitingTasks across every bot. */
   pendingTotal: number;
   pendingApprovals: number;
   waitingTasks: number;
-  stuckTotal: number;
 }
 
 export interface PanelOverviewResponse {
