@@ -125,6 +125,14 @@ private func activityText(_ value: String?) -> String? {
   return value
 }
 
+
+private extension KeyedDecodingContainer {
+  func decodeActivityText(forKey key: Key) throws -> String? {
+    let raw = try decodeIfPresent(String.self, forKey: key)
+    return activityText(raw)
+  }
+}
+
 private func activityCount(_ value: Int?) -> Int { max(0, value ?? 0) }
 
 public struct ActivityHeadlineParams: Decodable, Sendable, Equatable {
@@ -179,7 +187,7 @@ public struct ActivityBotSummary: Decodable, Sendable, Identifiable, Equatable {
     headlineText = try container.decodeIfPresent(String.self, forKey: .headlineText) ?? ""
     headlineParams = try container.decodeIfPresent(
       ActivityHeadlineParams.self, forKey: .headlineParams)
-    sinceAt = activityText(try container.decodeIfPresent(String.self, forKey: .sinceAt))
+    sinceAt = try container.decodeActivityText(forKey: .sinceAt)
   }
 }
 
@@ -219,7 +227,7 @@ public struct ActivityPanelOverview: Decodable, Sendable {
       ?? Global(pendingTotal: 0, pendingApprovals: 0, waitingTasks: nil)
     bots = (try container.decodeIfPresent([ActivityBotSummary].self, forKey: .bots) ?? [])
       .filter { !$0.botId.isEmpty }
-    generatedAt = activityText(try container.decodeIfPresent(String.self, forKey: .generatedAt))
+    generatedAt = try container.decodeActivityText(forKey: .generatedAt)
     truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
   }
 }
@@ -252,19 +260,17 @@ public struct ActivityScheduledTask: Decodable, Sendable, Identifiable, Equatabl
     let container = try decoder.container(keyedBy: CodingKeys.self)
     id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
     botId = try container.decodeIfPresent(String.self, forKey: .botId) ?? ""
-    let decodedTitle = activityText(try container.decodeIfPresent(String.self, forKey: .title))
-    let decodedName = activityText(try container.decodeIfPresent(String.self, forKey: .name))
+    let decodedTitle = try container.decodeActivityText(forKey: .title)
+    let decodedName = try container.decodeActivityText(forKey: .name)
     title = decodedTitle ?? decodedName ?? ""
-    scheduleText = activityText(try container.decodeIfPresent(String.self, forKey: .scheduleText))
-    nextRunAt = activityText(try container.decodeIfPresent(String.self, forKey: .nextRunAt))
+    scheduleText = try container.decodeActivityText(forKey: .scheduleText)
+    nextRunAt = try container.decodeActivityText(forKey: .nextRunAt)
     paused = try container.decodeIfPresent(Bool.self, forKey: .paused) ?? false
-    let decodedLastResult = activityText(
-      try container.decodeIfPresent(String.self, forKey: .lastResult))
-    let decodedLastStatus = activityText(
-      try container.decodeIfPresent(String.self, forKey: .lastStatus))
+    let decodedLastResult = try container.decodeActivityText(forKey: .lastResult)
+    let decodedLastStatus = try container.decodeActivityText(forKey: .lastStatus)
     lastResult = decodedLastResult ?? decodedLastStatus
-    lastRunAt = activityText(try container.decodeIfPresent(String.self, forKey: .lastRunAt))
-    lastDetail = activityText(try container.decodeIfPresent(String.self, forKey: .lastDetail))
+    lastRunAt = try container.decodeActivityText(forKey: .lastRunAt)
+    lastDetail = try container.decodeActivityText(forKey: .lastDetail)
   }
 }
 
@@ -291,26 +297,22 @@ public struct ActivityTaskSummary: Decodable, Sendable, Identifiable, Equatable,
     id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
     botId = try container.decodeIfPresent(String.self, forKey: .botId) ?? ""
     title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
-    approvalId = activityText(try container.decodeIfPresent(String.self, forKey: .approvalId))
+    approvalId = try container.decodeActivityText(forKey: .approvalId)
     let rawStatus = try container.decodeIfPresent(String.self, forKey: .status)
     // A legacy status folds into waiting (approval anchored) or running.
     status = ActivityStatus.normalize(
       rawStatus,
       fallback: approvalId != nil ? .waitingApproval : rawStatus == "stuck" ? .running : .idle)
     startedAt = try container.decodeIfPresent(String.self, forKey: .startedAt) ?? ""
-    updatedAt = activityText(try container.decodeIfPresent(String.self, forKey: .updatedAt))
+    updatedAt = try container.decodeActivityText(forKey: .updatedAt)
       ?? startedAt
-    detailLine = activityText(try container.decodeIfPresent(String.self, forKey: .detailLine))
-    outcomeId = activityText(try container.decodeIfPresent(String.self, forKey: .outcomeId))
-    let decodedWaitingSince = activityText(
-      try container.decodeIfPresent(String.self, forKey: .waitingSince))
-    let decodedSinceAt = activityText(try container.decodeIfPresent(String.self, forKey: .sinceAt))
-    let decodedWaitingSinceAt = activityText(
-      try container.decodeIfPresent(String.self, forKey: .waitingSinceAt))
-    let decodedWaitingStartedAt = activityText(
-      try container.decodeIfPresent(String.self, forKey: .waitingStartedAt))
-    let decodedBlockedSince = activityText(
-      try container.decodeIfPresent(String.self, forKey: .blockedSince))
+    detailLine = try container.decodeActivityText(forKey: .detailLine)
+    outcomeId = try container.decodeActivityText(forKey: .outcomeId)
+    let decodedWaitingSince = try container.decodeActivityText(forKey: .waitingSince)
+    let decodedSinceAt = try container.decodeActivityText(forKey: .sinceAt)
+    let decodedWaitingSinceAt = try container.decodeActivityText(forKey: .waitingSinceAt)
+    let decodedWaitingStartedAt = try container.decodeActivityText(forKey: .waitingStartedAt)
+    let decodedBlockedSince = try container.decodeActivityText(forKey: .blockedSince)
     waitingSince = decodedWaitingSince ?? decodedSinceAt ?? decodedWaitingSinceAt
       ?? decodedWaitingStartedAt ?? decodedBlockedSince
   }
@@ -359,25 +361,23 @@ public struct ActivityApproval: Decodable, Sendable, Identifiable, Equatable {
   public init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
-    botId = activityText(try container.decodeIfPresent(String.self, forKey: .botId))
+    botId = try container.decodeActivityText(forKey: .botId)
     kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? ""
     title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
-    detail = activityText(try container.decodeIfPresent(String.self, forKey: .detail))
+    detail = try container.decodeActivityText(forKey: .detail)
     createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
-    expiresAt = activityText(try container.decodeIfPresent(String.self, forKey: .expiresAt))
-    taskId = activityText(try container.decodeIfPresent(String.self, forKey: .taskId))
-    instanceName = activityText(try container.decodeIfPresent(String.self, forKey: .instanceName))
+    expiresAt = try container.decodeActivityText(forKey: .expiresAt)
+    taskId = try container.decodeActivityText(forKey: .taskId)
+    instanceName = try container.decodeActivityText(forKey: .instanceName)
     candidateCount = try container.decodeIfPresent(Int.self, forKey: .candidateCount)
       .map { max(0, $0) }
-    networkMode = activityText(try container.decodeIfPresent(String.self, forKey: .networkMode))
-    rulesSummary = activityText(try container.decodeIfPresent(String.self, forKey: .rulesSummary))
-    contractSummary = activityText(
-      try container.decodeIfPresent(String.self, forKey: .contractSummary))
-    recipient = activityText(try container.decodeIfPresent(String.self, forKey: .recipient))
-    subject = activityText(try container.decodeIfPresent(String.self, forKey: .subject))
-    let decodedBody = activityText(try container.decodeIfPresent(String.self, forKey: .body))
-    let decodedBodyPreview = activityText(
-      try container.decodeIfPresent(String.self, forKey: .bodyPreview))
+    networkMode = try container.decodeActivityText(forKey: .networkMode)
+    rulesSummary = try container.decodeActivityText(forKey: .rulesSummary)
+    contractSummary = try container.decodeActivityText(forKey: .contractSummary)
+    recipient = try container.decodeActivityText(forKey: .recipient)
+    subject = try container.decodeActivityText(forKey: .subject)
+    let decodedBody = try container.decodeActivityText(forKey: .body)
+    let decodedBodyPreview = try container.decodeActivityText(forKey: .bodyPreview)
     body = decodedBody ?? decodedBodyPreview
   }
 }
@@ -401,11 +401,11 @@ public struct ActivityGoal: Decodable, Sendable, Identifiable, Equatable {
     id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
     botId = try container.decodeIfPresent(String.self, forKey: .botId) ?? ""
     title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
-    status = activityText(try container.decodeIfPresent(String.self, forKey: .status))
-    detailLine = activityText(try container.decodeIfPresent(String.self, forKey: .detailLine))
-    updatedAt = activityText(try container.decodeIfPresent(String.self, forKey: .updatedAt))
+    status = try container.decodeActivityText(forKey: .status)
+    detailLine = try container.decodeActivityText(forKey: .detailLine)
+    updatedAt = try container.decodeActivityText(forKey: .updatedAt)
     shared = try container.decodeIfPresent(Bool.self, forKey: .shared) ?? false
-    nextStep = activityText(try container.decodeIfPresent(String.self, forKey: .nextStep))
+    nextStep = try container.decodeActivityText(forKey: .nextStep)
   }
 }
 
@@ -441,7 +441,7 @@ public struct ActivityBotPanel: Decodable, Sendable {
       .filter { !$0.id.isEmpty }
     waitingTasks = try container.decodeIfPresent(Int.self, forKey: .waitingTasks)
       .map { max(0, $0) } ?? summary?.waitingTasks
-    generatedAt = activityText(try container.decodeIfPresent(String.self, forKey: .generatedAt))
+    generatedAt = try container.decodeActivityText(forKey: .generatedAt)
     truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
   }
 }
@@ -493,20 +493,20 @@ public struct ActivityOp: Decodable, Sendable, Identifiable, Equatable {
     id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
     kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? ""
     title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
-    detail = activityText(try container.decodeIfPresent(String.self, forKey: .detail))
-    command = activityText(try container.decodeIfPresent(String.self, forKey: .command))
+    detail = try container.decodeActivityText(forKey: .detail)
+    command = try container.decodeActivityText(forKey: .command)
     commandTruncated = try container.decodeIfPresent(Bool.self, forKey: .commandTruncated) ?? false
-    output = activityText(try container.decodeIfPresent(String.self, forKey: .output))
+    output = try container.decodeActivityText(forKey: .output)
     outputTruncated = try container.decodeIfPresent(Bool.self, forKey: .outputTruncated) ?? false
     exitCode = try container.decodeIfPresent(Int.self, forKey: .exitCode)
     let rawStatus = try container.decodeIfPresent(String.self, forKey: .status)
     status = ActivityStatus.normalize(rawStatus, fallback: rawStatus == "stuck" ? .failed : .idle)
-    toolName = activityText(try container.decodeIfPresent(String.self, forKey: .toolName))
+    toolName = try container.decodeActivityText(forKey: .toolName)
     repeatCount = try container.decodeIfPresent(Int.self, forKey: .repeatCount)
       .map { max(0, $0) }
     startedAt = try container.decodeIfPresent(String.self, forKey: .startedAt) ?? ""
-    endedAt = activityText(try container.decodeIfPresent(String.self, forKey: .endedAt))
-    approvalId = activityText(try container.decodeIfPresent(String.self, forKey: .approvalId))
+    endedAt = try container.decodeActivityText(forKey: .endedAt)
+    approvalId = try container.decodeActivityText(forKey: .approvalId)
   }
 
   public var durationSeconds: Int? {
@@ -540,7 +540,7 @@ public struct ActivityTaskDetail: Decodable, Sendable {
     task = try container.decodeIfPresent(ActivityTaskSummary.self, forKey: .task)
     ops = (try container.decodeIfPresent([ActivityOp].self, forKey: .ops) ?? [])
       .filter { !$0.id.isEmpty }
-    generatedAt = activityText(try container.decodeIfPresent(String.self, forKey: .generatedAt))
+    generatedAt = try container.decodeActivityText(forKey: .generatedAt)
     truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
   }
 }
