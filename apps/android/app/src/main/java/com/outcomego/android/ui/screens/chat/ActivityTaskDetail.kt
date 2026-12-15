@@ -68,7 +68,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.outcomego.android.R
 import com.outcomego.android.data.PanelApproval
 import com.outcomego.android.data.PanelApprovalKindLabel
-import com.outcomego.android.data.PanelApproveActionLabel
+import com.outcomego.android.data.PanelApprovalActionLabel
 import com.outcomego.android.data.PanelNetworkModeLabel
 import com.outcomego.android.data.PanelOp
 import com.outcomego.android.data.PanelOpKindLabel
@@ -966,17 +966,17 @@ internal fun ActivityApprovalConfirmSheet(
                                 } else {
                                     stringResource(
                                         when (panelApproveActionLabel(approval.kind)) {
-                                            PanelApproveActionLabel.ApproveAndSend ->
+                                            PanelApprovalActionLabel.ApproveAndSend ->
                                                 R.string.activity_approve_send
-                                            PanelApproveActionLabel.ApproveReading ->
+                                            PanelApprovalActionLabel.ApproveReading ->
                                                 R.string.activity_approve_reading
-                                            PanelApproveActionLabel.ApproveRules ->
+                                            PanelApprovalActionLabel.ApproveRules ->
                                                 R.string.activity_approve_rules
-                                            PanelApproveActionLabel.ApproveGoal ->
+                                            PanelApprovalActionLabel.ApproveGoal ->
                                                 R.string.activity_approve_goal
-                                            PanelApproveActionLabel.ApproveDecision ->
+                                            PanelApprovalActionLabel.ApproveDecision ->
                                                 R.string.activity_approve_decision
-                                            PanelApproveActionLabel.Approve ->
+                                            PanelApprovalActionLabel.Approve ->
                                                 R.string.activity_approve
                                         },
                                     )
