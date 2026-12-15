@@ -234,14 +234,14 @@ class ActivityPanelTest {
     @Test
     fun approvalKindLabelsAndGuidance() {
         assertEquals(
-            PanelApproveActionLabel.ApproveAndSend,
+            PanelApprovalActionLabel.ApproveAndSend,
             panelApproveActionLabel("external_draft"),
         )
         assertEquals(
-            PanelApproveActionLabel.ApproveReading,
+            PanelApprovalActionLabel.ApproveReading,
             panelApproveActionLabel("credential_read"),
         )
-        assertEquals(PanelApproveActionLabel.Approve, panelApproveActionLabel("human_action"))
+        assertEquals(PanelApprovalActionLabel.Approve, panelApproveActionLabel("human_action"))
         assertEquals(
             PanelApprovedLabel.ApprovedAndSent,
             panelApprovedLabel("external_draft"),
