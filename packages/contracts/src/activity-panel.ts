@@ -24,8 +24,10 @@ export interface PanelOp {
   title: string;
   /** Masked detail text (message body, error, file paths). */
   detail?: string;
-  /** Masked command skeleton for command ops. */
+  /** Masked command skeleton for command ops, capped server-side. */
   command?: string;
+  /** Set when `command` hit the server length cap. */
+  commandTruncated?: boolean;
   /** Masked output; truncated server-side when `outputTruncated` is set. */
   output?: string;
   outputTruncated?: boolean;
@@ -51,6 +53,8 @@ export interface PanelTaskSummary {
   detailLine: string;
   /** Set when a pending approval object is anchored to this task. */
   approvalId?: string;
+  /** Goal this run belongs to, when known; lets clients dedupe goal approvals. */
+  outcomeId?: string;
 }
 
 /**
@@ -68,23 +72,44 @@ export type PanelHeadlineStatus =
 
 export interface PanelBotSummary {
   botId: string;
+  /** Masked bot name. */
   name: string;
   headlineStatus: PanelHeadlineStatus;
-  /** Server-templated headline sentence, masked. */
+  /**
+   * English source string for the headline; clients translate it (or render
+   * from `headlineStatus` + `headlineParams`). Masked.
+   */
   headlineText: string;
+  /** Structured counts behind the headline, for client-side translation. */
+  headlineParams: {
+    pendingApprovals: number;
+    waitingTasks: number;
+    stuck: number;
+    running: number;
+  };
   /** When the headline state began (earliest item in the winning tier). */
   sinceAt: string;
-  /** Pending approval objects plus waiting tasks with no approval object. */
+  /**
+   * Pending approval objects only. Approvals anchored to a cancelled run are
+   * excluded (they stay in the queue for cleanup but never report as waiting).
+   */
   pendingApprovals: number;
+  /**
+   * Tasks waiting on the owner with no approval object behind them. Counted
+   * separately from `pendingApprovals`; a task linked to an approval object
+   * (by task or by goal) is never counted here.
+   */
+  waitingTasks: number;
   /** Stuck tasks plus recently failed tasks still needing a look. */
   stuckCount: number;
   runningCount: number;
 }
 
 export interface PanelGlobalSummary {
-  /** pendingApprovals + stuckTotal across every bot. */
+  /** pendingApprovals + waitingTasks + stuckTotal across every bot. */
   pendingTotal: number;
   pendingApprovals: number;
+  waitingTasks: number;
   stuckTotal: number;
 }
 
@@ -114,12 +139,19 @@ export interface PanelScheduledTask {
   lastDetail: string | null;
 }
 
+export type PanelApprovalKind =
+  | "credential_read"
+  | "network_policy"
+  | "outcome_approval"
+  | "outcome_decision"
+  | "human_action"
+  | "external_draft";
+
 export interface PanelApprovalItem {
   id: string;
   botId: string;
-  /** credential_read | network_policy | outcome_approval | outcome_decision | human_action */
-  kind: string;
-  /** Server-templated, masked. */
+  kind: PanelApprovalKind;
+  /** English source string, masked; clients translate it. */
   title: string;
   /** Masked one-line context for the confirmation layer, when known. */
   detail?: string;
@@ -127,6 +159,22 @@ export interface PanelApprovalItem {
   expiresAt: string | null;
   /** Task (run) this approval is anchored to, when known. */
   taskId?: string;
+  /** credential_read: vault instance the read would use, masked. */
+  instanceName?: string;
+  /** credential_read: how many saved logins match; >1 needs the chat card. */
+  candidateCount?: number;
+  /** network_policy: proposed mode (e.g. lan / allowlist / open). */
+  networkMode?: string;
+  /** network_policy: masked one-line summary of the proposed rules. */
+  rulesSummary?: string;
+  /** outcome_*: masked, truncated contract text the owner is approving. */
+  contractSummary?: string;
+  /** external_draft: masked recipient (email list or chat target). */
+  recipient?: string;
+  /** external_draft: masked subject, when the draft has one. */
+  subject?: string;
+  /** external_draft: masked, truncated draft body preview. */
+  bodyPreview?: string;
 }
 
 export interface PanelGoalSummary {
@@ -153,7 +201,12 @@ export interface PanelBotResponse {
 
 export interface PanelTaskDetailResponse {
   task: PanelTaskSummary;
+  /**
+   * Latest ops plus every failed op, chronological. Older non-failed ops
+   * beyond the cap are dropped and `truncated` is set.
+   */
   ops: PanelOp[];
+  truncated: boolean;
   generatedAt: string;
 }
 

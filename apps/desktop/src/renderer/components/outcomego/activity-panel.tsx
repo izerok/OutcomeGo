@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   createContext,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   useCallback,
   useContext,
@@ -35,12 +36,27 @@ import {
   type PanelSummary,
 } from "../../client/activity-panel-api";
 import {
+  approvalErrorGuidanceKey,
+  approvalKindLabelKey,
+  approvalLandingTab,
+  approvalTitleParts,
+  approveActionLabelKey,
+  approvedToastKey,
   type ActivityStatus,
   defaultOpIndex,
   elapsedSeconds,
+  errorMessage,
+  errorStatus,
   formatElapsedClock,
   formatElapsedCoarse,
+  goalStatusLabelKey,
+  headlineRest,
   isExceptionStatus,
+  lastResultLabelKey,
+  networkModeLabelKey,
+  opKindLabelKey,
+  panelTemplateLabelKey,
+  resolveWaitingTasks,
   sortActivityTasks,
   statusLabelKey,
 } from "../../lib/activity-panel";
@@ -58,6 +74,10 @@ export type ActivityPanelTab = "activity" | "approvals" | "goals";
 interface ActivityPanelContextValue {
   summary: PanelSummary;
   byBot: ReadonlyMap<string, BotActivitySummary>;
+  /** True once a summary has actually loaded; before that state is unknown, not idle. */
+  loaded: boolean;
+  /** True when the latest poll failed and the summary shown may be outdated. */
+  stale: boolean;
   refresh: () => void;
   openBotPanel: (botId: string, tab: ActivityPanelTab) => void;
 }
@@ -65,6 +85,8 @@ interface ActivityPanelContextValue {
 const ActivityPanelContext = createContext<ActivityPanelContextValue>({
   summary: EMPTY_PANEL_SUMMARY,
   byBot: new Map(),
+  loaded: false,
+  stale: false,
   refresh: () => undefined,
   openBotPanel: () => undefined,
 });
@@ -79,6 +101,8 @@ export function ActivityPanelProvider({
   onOpenBotPanel: (botId: string, tab: ActivityPanelTab) => void;
 }) {
   const [summary, setSummary] = useState<PanelSummary>(EMPTY_PANEL_SUMMARY);
+  const [loaded, setLoaded] = useState(false);
+  const [stale, setStale] = useState(false);
   const generation = useRef(0);
 
   const refresh = useCallback(() => {
@@ -86,12 +110,17 @@ export function ActivityPanelProvider({
     activityPanelApi
       .summary()
       .then((next) => {
-        if (generation.current === ticket) setSummary(next);
+        if (generation.current !== ticket) return;
+        setSummary(next);
+        setLoaded(true);
+        setStale(false);
       })
       .catch(() => {
+        if (generation.current !== ticket) return;
         // Keep the last good summary; a failed poll must not blank badges
-        // that were true a moment ago, and an unimplemented endpoint simply
-        // leaves the panel in its empty state.
+        // that were true a moment ago. It is marked stale instead, and a
+        // summary that never loaded reads as unknown rather than idle.
+        setStale(true);
       });
   }, []);
 
@@ -114,10 +143,12 @@ export function ActivityPanelProvider({
     () => ({
       summary,
       byBot: new Map(summary.bots.map((bot) => [bot.botId, bot])),
+      loaded,
+      stale,
       refresh,
       openBotPanel: onOpenBotPanel,
     }),
-    [summary, refresh, onOpenBotPanel]
+    [summary, loaded, stale, refresh, onOpenBotPanel]
   );
   return <ActivityPanelContext.Provider value={value}>{children}</ActivityPanelContext.Provider>;
 }
@@ -205,14 +236,71 @@ const useNow = (intervalMs: number): number => {
 const headlineLine = (
   summary: BotActivitySummary | undefined,
   now: number,
-  t: (key: string, values?: Record<string, string | number>) => string
+  t: (key: string, values?: Record<string, string | number>) => string,
+  options?: { unknown?: boolean; stale?: boolean }
 ): string => {
-  if (!summary || summary.headlineStatus === "idle") return t("Idle");
-  const label = t(statusLabelKey(summary.headlineStatus));
-  const text = summary.headlineText.trim();
-  const elapsed = elapsedSeconds(summary.sinceAt, now);
+  if (!summary) return options?.unknown ? t("Status unknown") : t("Idle");
+  const params = summary.headlineParams;
+  // Waiting with nothing to approve is "waiting for you", not "approve".
+  const label =
+    summary.headlineStatus === "waiting_approval" &&
+    params !== undefined &&
+    params.pendingApprovals === 0 &&
+    params.waitingTasks > 0
+      ? t("Waiting for you")
+      : t(statusLabelKey(summary.headlineStatus));
+  let rest = headlineRest(summary.headlineText, label);
+  if (params) {
+    if (summary.headlineStatus === "waiting_approval") {
+      rest =
+        params.pendingApprovals > 0
+          ? t("{count} to approve", { count: params.pendingApprovals })
+          : params.waitingTasks > 0
+            ? t("{count} waiting on you", { count: params.waitingTasks })
+            : "";
+    } else if (summary.headlineStatus === "running" && params.running > 1) {
+      rest = t("{count} tasks", { count: params.running });
+    }
+  }
+  const elapsed = summary.headlineStatus === "idle" ? null : elapsedSeconds(summary.sinceAt, now);
   const clock = elapsed === null ? "" : ` · ${formatElapsedClock(elapsed)}`;
-  return text && text !== label ? `${label} · ${text}${clock}` : `${label}${clock}`;
+  const line = rest ? `${label} · ${rest}${clock}` : `${label}${clock}`;
+  return options?.stale ? `${line} · ${t("may be outdated")}` : line;
+};
+
+type Translate = (key: string, values?: Record<string, string | number>) => string;
+
+/** Translate a known server template string; free text passes through. */
+const templateText = (text: string, t: Translate): string => {
+  const key = panelTemplateLabelKey(text);
+  return key ? t(key) : text;
+};
+
+/** Translate a templated approval title's prefix; the masked rest stays. */
+const approvalTitleText = (title: string, t: Translate): string => {
+  const parts = approvalTitleParts(title);
+  if (!parts) return title;
+  return parts.rest ? `${t(parts.key)} · ${parts.rest}` : t(parts.key);
+};
+
+/** Keep Tab inside an open dialog instead of escaping to the page behind it. */
+const trapTabKey = (event: ReactKeyboardEvent<HTMLElement>) => {
+  if (event.key !== "Tab") return;
+  const focusable = [
+    ...event.currentTarget.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    ),
+  ].filter((element) => element.offsetParent !== null || element === document.activeElement);
+  if (focusable.length === 0) return;
+  const first = focusable[0]!;
+  const last = focusable[focusable.length - 1]!;
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
 };
 
 /* ------------------------------------------------------------------ */
@@ -253,13 +341,20 @@ export function ActivityBotBadges({ botId }: { botId: string }) {
 export function ActivityPendingEntry({ compact = false }: { compact?: boolean }) {
   const { t } = useI18n();
   const { summary, openBotPanel } = useActivityPanel();
-  const total = summary.global.pendingTotal;
+  const waitingTasks = summary.global.waitingTasks ?? 0;
+  // The needs-you total covers actionable approvals, waiting tasks with no
+  // approval object, and stuck work; never report less than their sum.
+  const total = Math.max(
+    summary.global.pendingTotal,
+    summary.global.pendingApprovals + waitingTasks + summary.global.stuckTotal
+  );
   if (total <= 0) return null;
   const first =
     summary.bots.find((bot) => bot.pendingApprovals > 0) ??
+    summary.bots.find((bot) => (bot.waitingTasks ?? 0) > 0) ??
     summary.bots.find((bot) => bot.stuckCount > 0);
   const open = () => {
-    if (first) openBotPanel(first.botId, first.pendingApprovals > 0 ? "approvals" : "activity");
+    if (first) openBotPanel(first.botId, approvalLandingTab(first.pendingApprovals));
   };
   if (compact) {
     return (
@@ -298,6 +393,11 @@ export function ActivityPendingEntry({ compact = false }: { compact?: boolean })
             {t("{count} to approve", { count: summary.global.pendingApprovals })}
           </span>
         )}
+        {waitingTasks > 0 && (
+          <span className="shrink-0 text-[12px] tabular-nums text-amber-700 dark:text-amber-400">
+            {t("{count} waiting on you", { count: waitingTasks })}
+          </span>
+        )}
         {summary.global.stuckTotal > 0 && (
           <span className="shrink-0 text-[12px] tabular-nums text-red-600 dark:text-red-400">
             {t("{count} stuck", { count: summary.global.stuckTotal })}
@@ -320,11 +420,11 @@ export function ActivityFloatingCard({
   onOpen: (tab: ActivityPanelTab) => void;
 }) {
   const { t } = useI18n();
-  const { byBot } = useActivityPanel();
+  const { byBot, loaded, stale } = useActivityPanel();
   const summary = byBot.get(bot.id);
   const now = useNow(1000);
   const status = summary?.headlineStatus ?? "idle";
-  const line = headlineLine(summary, now, t);
+  const line = headlineLine(summary, now, t, { unknown: !loaded, stale: stale && loaded });
   return (
     <>
       {/* Translucent blur fade the messages scroll under; no hard line. */}
@@ -337,7 +437,7 @@ export function ActivityFloatingCard({
         aria-label={t("Open {name}'s activity: {status}", { name: bot.name, status: line })}
         className="absolute left-1/2 top-[54px] z-20 flex min-h-11 min-w-[148px] max-w-[92%] -translate-x-1/2 flex-col items-center rounded-[24px] border border-border bg-background px-[18px] pb-[11px] pt-[30px] shadow-[0_8px_28px_rgba(0,0,0,0.10)] outline-none transition-shadow hover:shadow-[0_10px_32px_rgba(0,0,0,0.14)] focus-visible:ring-2 focus-visible:ring-ring/50"
         data-activity-floating-card=""
-        onClick={() => onOpen(summary && summary.pendingApprovals > 0 ? "approvals" : "activity")}
+        onClick={() => onOpen(approvalLandingTab(summary?.pendingApprovals ?? 0))}
         type="button"
       >
         <span className="absolute -top-6 left-1/2 -translate-x-1/2">
@@ -387,12 +487,13 @@ export function ApprovalConfirmDialog({
   onConfirm: () => void;
 }) {
   const { t } = useI18n();
-  const confirmRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     restoreRef.current = document.activeElement as HTMLElement | null;
-    confirmRef.current?.focus();
+    // The safe action takes focus first; approving is one deliberate Tab away.
+    cancelRef.current?.focus();
     return () => restoreRef.current?.focus?.({ preventScroll: true });
   }, []);
 
@@ -407,6 +508,8 @@ export function ApprovalConfirmDialog({
         if (event.key === "Escape") {
           event.stopPropagation();
           if (!busy) onCancel();
+        } else {
+          trapTabKey(event);
         }
       }}
       role="presentation"
@@ -418,12 +521,50 @@ export function ApprovalConfirmDialog({
         role="dialog"
       >
         <div className="border-b border-border px-5 py-4">
-          <h3 className="text-[16px] font-semibold leading-snug">{approval.title}</h3>
+          <p className="text-[11px] font-medium uppercase tracking-wide text-amber-700 dark:text-amber-400">
+            {t(approvalKindLabelKey(approval.kind))}
+          </p>
+          <h3 className="mt-0.5 text-[16px] font-semibold leading-snug">
+            {approvalTitleText(approval.title, t)}
+          </h3>
           {approval.detail && (
             <p className="mt-1 text-[13px] text-muted-foreground">{approval.detail}</p>
           )}
         </div>
         <dl className="min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[13px]">
+          {approval.instanceName && (
+            <div className="mb-3">
+              <dt className="text-[12px] text-muted-foreground">{t("Vault")}</dt>
+              <dd className="mt-0.5 break-words font-medium">{approval.instanceName}</dd>
+            </div>
+          )}
+          {approval.networkMode && (
+            <div className="mb-3">
+              <dt className="text-[12px] text-muted-foreground">{t("Network mode")}</dt>
+              <dd className="mt-0.5 break-words font-medium">
+                {(() => {
+                  const modeKey = networkModeLabelKey(approval.networkMode);
+                  return modeKey ? t(modeKey) : approval.networkMode;
+                })()}
+              </dd>
+            </div>
+          )}
+          {approval.rulesSummary && (
+            <div className="mb-3">
+              <dt className="text-[12px] text-muted-foreground">{t("Rules")}</dt>
+              <dd className="mt-1 whitespace-pre-wrap break-words rounded-[10px] bg-muted px-3 py-2.5 leading-relaxed">
+                {approval.rulesSummary}
+              </dd>
+            </div>
+          )}
+          {approval.contractSummary && (
+            <div className="mb-3">
+              <dt className="text-[12px] text-muted-foreground">{t("Goal contract")}</dt>
+              <dd className="mt-1 whitespace-pre-wrap break-words rounded-[10px] bg-muted px-3 py-2.5 leading-relaxed">
+                {approval.contractSummary}
+              </dd>
+            </div>
+          )}
           {approval.recipient && (
             <div className="mb-3">
               <dt className="text-[12px] text-muted-foreground">{t("Recipient")}</dt>
@@ -444,6 +585,14 @@ export function ApprovalConfirmDialog({
               </dd>
             </div>
           )}
+          {(approval.candidateCount ?? 0) > 1 && (
+            <p className="mt-3 rounded-[10px] bg-amber-500/[0.09] px-3 py-2.5 text-[12.5px] leading-snug">
+              {t(
+                "{count} saved logins match. Choose which one may be read on the approval card in chat.",
+                { count: approval.candidateCount ?? 0 }
+              )}
+            </p>
+          )}
           <p className="mt-3 text-[12px] text-muted-foreground">
             {t("Credentials in this text are masked before they reach this screen.")}
           </p>
@@ -453,18 +602,18 @@ export function ApprovalConfirmDialog({
             className="min-h-11 rounded-full px-4 text-[13px] font-medium outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
             disabled={busy}
             onClick={onCancel}
+            ref={cancelRef}
             type="button"
           >
             {t("Cancel")}
           </button>
           <button
             className="min-h-11 rounded-full bg-foreground px-4 text-[13px] font-semibold text-background outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
-            disabled={busy}
+            disabled={busy || (approval.candidateCount ?? 0) > 1}
             onClick={onConfirm}
-            ref={confirmRef}
             type="button"
           >
-            {busy ? t("Approving…") : t("Approve and send")}
+            {busy ? t("Approving…") : t(approveActionLabelKey(approval.kind))}
           </button>
         </div>
       </div>
@@ -505,7 +654,9 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
       : null;
   return (
     <div className="min-w-0 px-5 py-4">
-      <h4 className="break-words text-[16px] font-semibold leading-snug">{op.title}</h4>
+      <h4 className="break-words text-[16px] font-semibold leading-snug">
+        {templateText(op.title, t)}
+      </h4>
       <p className="mt-1 flex flex-wrap items-center gap-x-2 text-[12px] tabular-nums text-muted-foreground">
         <span>{botName}</span>
         <span aria-hidden>·</span>
@@ -513,7 +664,7 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
         {op.kind && (
           <>
             <span aria-hidden>·</span>
-            <span>{op.kind}</span>
+            <span>{t(opKindLabelKey(op.kind))}</span>
           </>
         )}
         {duration !== null && (
@@ -555,7 +706,7 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
             <button
               aria-label={t("Copy command")}
               className={cn(
-                "grid size-8 place-items-center rounded-full outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40",
+                "-my-1 grid size-11 shrink-0 place-items-center rounded-full outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40",
                 op.exitCode === undefined && "ml-auto"
               )}
               onClick={() => {
@@ -566,12 +717,17 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
               }}
               type="button"
             >
-              <Copy aria-hidden className="size-3.5" strokeWidth={1.8} />
+              <Copy aria-hidden className="size-4" strokeWidth={1.8} />
             </button>
           </div>
           <pre className="overflow-x-auto whitespace-pre-wrap break-all px-3 pb-3 pt-1 font-mono text-[12px] leading-[1.65] [overflow-wrap:anywhere]">
             {op.command}
           </pre>
+          {op.commandTruncated && (
+            <p className="px-3 pb-2.5 text-[12px] text-muted-foreground">
+              {t("This command was truncated; only the first part is shown.")}
+            </p>
+          )}
         </div>
       )}
 
@@ -603,8 +759,17 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
               className={cn("size-4 transition-transform", outputOpen && "rotate-180")}
               strokeWidth={1.8}
             />
-            {outputOpen ? t("Hide output") : t("Show full output")}
+            {outputOpen
+              ? t("Hide output")
+              : op.outputTruncated
+                ? t("Show output (truncated)")
+                : t("Show output")}
           </button>
+          {outputOpen && op.outputTruncated && (
+            <p className="mb-1.5 px-2 text-[12px] text-muted-foreground">
+              {t("This output was truncated; only the first part is shown.")}
+            </p>
+          )}
           {outputOpen && (
             <pre className="max-h-[320px] overflow-auto whitespace-pre-wrap break-all rounded-[10px] bg-muted px-3 py-2.5 font-mono text-[12px] leading-[1.65] [overflow-wrap:anywhere]">
               {op.output}
@@ -640,10 +805,15 @@ export function ActivityTaskDialog({
   const { locale, t } = useI18n();
   const [ops, setOps] = useState<ActivityOp[] | null>(null);
   const [loadError, setLoadError] = useState(false);
+  const [opsStale, setOpsStale] = useState(false);
+  const [opsTruncated, setOpsTruncated] = useState(false);
   const [selectedOpId, setSelectedOpId] = useState<string | null>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const loadSeq = useRef(0);
+  const selectedOpIdRef = useRef<string | null>(null);
+  selectedOpIdRef.current = selectedOpId;
 
   useEffect(() => {
     restoreRef.current = document.activeElement as HTMLElement | null;
@@ -651,29 +821,53 @@ export function ActivityTaskDialog({
     return () => restoreRef.current?.focus?.({ preventScroll: true });
   }, []);
 
+  // Load once, then keep the open dialog fresh on the panel's 15s rhythm
+  // without blanking the log or stealing the selected step. A sequence
+  // ticket keeps a slow earlier response from resurrecting stale ops.
+  const loadOps = useCallback(
+    (initial: boolean) => {
+      const ticket = ++loadSeq.current;
+      activityPanelApi
+        .taskDetail(task.id)
+        .then((detail) => {
+          if (loadSeq.current !== ticket) return;
+          setOps(detail.ops);
+          setOpsTruncated(detail.truncated);
+          setLoadError(false);
+          setOpsStale(false);
+          const keep = selectedOpIdRef.current;
+          if (!keep || !detail.ops.some((op) => op.id === keep)) {
+            const index = defaultOpIndex(detail.ops);
+            setSelectedOpId(index >= 0 ? detail.ops[index]!.id : null);
+          }
+        })
+        .catch(() => {
+          if (loadSeq.current !== ticket) return;
+          if (initial) {
+            setOps([]);
+            setLoadError(true);
+          } else {
+            setOpsStale(true);
+          }
+        });
+    },
+    [task.id]
+  );
+
   useEffect(() => {
-    let cancelled = false;
     setOps(null);
     setLoadError(false);
+    setOpsStale(false);
+    setOpsTruncated(false);
     setSelectedOpId(null);
-    activityPanelApi
-      .taskDetail(task.id)
-      .then((detail) => {
-        if (cancelled) return;
-        setOps(detail.ops);
-        const index = defaultOpIndex(detail.ops);
-        setSelectedOpId(index >= 0 ? detail.ops[index]!.id : null);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setOps([]);
-          setLoadError(true);
-        }
-      });
+    selectedOpIdRef.current = null;
+    loadOps(true);
+    const timer = window.setInterval(() => loadOps(false), 15_000);
     return () => {
-      cancelled = true;
+      window.clearInterval(timer);
+      loadSeq.current += 1;
     };
-  }, [task.id]);
+  }, [loadOps]);
 
   const selectedOp = ops?.find((op) => op.id === selectedOpId) ?? null;
   const taskIndex = tasks.findIndex((entry) => entry.id === task.id);
@@ -709,6 +903,8 @@ export function ActivityTaskDialog({
         if (event.key === "Escape") {
           event.stopPropagation();
           onClose();
+        } else if (event.key === "Tab") {
+          trapTabKey(event);
         } else if (event.key === "[") {
           event.preventDefault();
           stepTask(-1);
@@ -726,7 +922,7 @@ export function ActivityTaskDialog({
       role="presentation"
     >
       <div
-        aria-label={task.title}
+        aria-label={templateText(task.title, t)}
         aria-modal="true"
         className="flex max-h-[min(86vh,760px)] min-h-[420px] w-full max-w-[900px] flex-col overflow-hidden rounded-[18px] bg-background shadow-2xl max-[760px]:max-h-[94dvh] max-[760px]:min-h-0 max-[760px]:self-end max-[760px]:rounded-b-none"
         role="dialog"
@@ -737,7 +933,9 @@ export function ActivityTaskDialog({
         />
         <div className="flex items-start gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0 flex-1">
-            <h3 className="break-words text-[17px] font-semibold leading-snug">{task.title}</h3>
+            <h3 className="break-words text-[17px] font-semibold leading-snug">
+              {templateText(task.title, t)}
+            </h3>
             <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[12px] tabular-nums text-muted-foreground">
               <span>{botName}</span>
               <span aria-hidden>·</span>
@@ -753,6 +951,11 @@ export function ActivityTaskDialog({
               <span aria-hidden>·</span>
               <span>{taskTime(task.startedAt, locale)}</span>
             </p>
+            {task.detailLine && (
+              <p className="mt-0.5 truncate text-[12.5px] text-muted-foreground">
+                {templateText(task.detailLine, t)}
+              </p>
+            )}
           </div>
           <button
             aria-label={t("Close")}
@@ -765,6 +968,24 @@ export function ActivityTaskDialog({
           </button>
         </div>
 
+        {(opsStale || opsTruncated) && ops !== null && ops.length > 0 && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-amber-500/[0.07] px-5 py-1.5 text-[12.5px] text-muted-foreground">
+            {opsStale && <span>{t("Refresh failed; showing the last loaded steps.")}</span>}
+            {opsTruncated && (
+              <span>{t("This step list was truncated; only part of it is shown.")}</span>
+            )}
+            {opsStale && (
+              <button
+                className="min-h-11 rounded-full px-3 font-medium text-foreground outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
+                onClick={() => loadOps(false)}
+                type="button"
+              >
+                {t("Retry")}
+              </button>
+            )}
+          </div>
+        )}
+
         {ops === null ? (
           <p
             className="grid flex-1 place-items-center px-5 py-10 text-[13px] text-muted-foreground"
@@ -773,11 +994,24 @@ export function ActivityTaskDialog({
             {t("Loading activity…")}
           </p>
         ) : ops.length === 0 ? (
-          <p className="grid flex-1 place-items-center px-5 py-10 text-center text-[13px] text-muted-foreground">
-            {loadError
-              ? t("Couldn't load this task's activity.")
-              : t("No steps recorded for this task yet.")}
-          </p>
+          <div className="grid flex-1 place-items-center px-5 py-10 text-center">
+            <div>
+              <p className="text-[13px] text-muted-foreground">
+                {loadError
+                  ? t("Couldn't load this task's activity.")
+                  : t("No steps recorded for this task yet.")}
+              </p>
+              {loadError && (
+                <button
+                  className="mt-2 min-h-11 rounded-full px-4 text-[13px] font-medium outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
+                  onClick={() => loadOps(true)}
+                  type="button"
+                >
+                  {t("Retry")}
+                </button>
+              )}
+            </div>
+          </div>
         ) : (
           <div className="flex min-h-0 flex-1 max-[760px]:flex-col">
             <div
@@ -800,7 +1034,7 @@ export function ActivityTaskDialog({
                     key={op.id}
                     onClick={() => setSelectedOpId(op.id)}
                     role="option"
-                    title={op.title}
+                    title={templateText(op.title, t)}
                     type="button"
                   >
                     {selected && (
@@ -812,11 +1046,11 @@ export function ActivityTaskDialog({
                     <ActivityStatusIcon status={op.status} />
                     <span className="min-w-0 flex-1 max-[760px]:flex-none">
                       <span className="block truncate text-[13.5px] leading-tight max-[760px]:max-w-[140px]">
-                        {op.title}
+                        {templateText(op.title, t)}
                       </span>
                       {op.kind && (
                         <span className="block truncate text-[11px] leading-tight text-muted-foreground max-[760px]:hidden">
-                          {op.kind}
+                          {t(opKindLabelKey(op.kind))}
                         </span>
                       )}
                     </span>
@@ -845,11 +1079,14 @@ export function ActivityTaskDialog({
               <span className="font-medium text-amber-700 dark:text-amber-400">
                 {t("Waiting for your approval")}
               </span>
-              <span className="text-muted-foreground"> · {approval.title}</span>
+              <span className="text-muted-foreground">
+                {" "}
+                · {approvalTitleText(approval.title, t)}
+              </span>
             </span>
             <button
               className="min-h-11 rounded-full px-4 text-[13px] font-medium text-red-600 outline-none hover:bg-red-500/10 focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50 dark:text-red-400"
-              disabled={busyApprovalId === approval.id}
+              disabled={busyApprovalId !== null}
               onClick={() => onReject(approval)}
               type="button"
             >
@@ -857,7 +1094,7 @@ export function ActivityTaskDialog({
             </button>
             <button
               className="min-h-11 rounded-full bg-foreground px-4 text-[13px] font-semibold text-background outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
-              disabled={busyApprovalId === approval.id}
+              disabled={busyApprovalId !== null}
               onClick={() => onApprove(approval)}
               type="button"
             >
@@ -919,7 +1156,11 @@ function TaskRow({
   const { locale, t } = useI18n();
   const now = useNow(30_000);
   const waiting = task.status === "waiting_approval" || task.status === "stuck";
-  const elapsed = waiting ? elapsedSeconds(task.startedAt, now) : null;
+  // Only a server-reported wait start may be called waiting time; without
+  // one the honest label is how long the task has been running.
+  const waited = waiting ? elapsedSeconds(task.waitingSince, now) : null;
+  const ranFor = waiting && waited === null ? elapsedSeconds(task.startedAt, now) : null;
+  const elapsed = waited ?? ranFor;
   return (
     <button
       className="flex min-h-[57px] w-full items-center gap-2.5 rounded-[10px] px-2 py-2 text-left outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
@@ -931,7 +1172,7 @@ function TaskRow({
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-2">
           <span className="min-w-0 truncate text-[14px] font-medium leading-tight">
-            {task.title}
+            {templateText(task.title, t)}
           </span>
           <span
             className={cn(
@@ -949,12 +1190,14 @@ function TaskRow({
         </span>
         {(task.detailLine || elapsed !== null) && (
           <span className="mt-0.5 block truncate text-[12.5px] leading-tight text-muted-foreground">
-            {task.detailLine}
+            {task.detailLine ? templateText(task.detailLine, t) : task.detailLine}
             {task.detailLine && elapsed !== null ? " · " : ""}
             {elapsed !== null &&
-              (task.status === "waiting_approval"
-                ? t("waiting {duration}", { duration: formatElapsedCoarse(elapsed) })
-                : t("stuck for {duration}", { duration: formatElapsedCoarse(elapsed) }))}
+              (waited !== null
+                ? task.status === "waiting_approval"
+                  ? t("waiting {duration}", { duration: formatElapsedCoarse(elapsed) })
+                  : t("stuck for {duration}", { duration: formatElapsedCoarse(elapsed) })
+                : t("running for {duration}", { duration: formatElapsedCoarse(elapsed) }))}
           </span>
         )}
       </span>
@@ -983,39 +1226,48 @@ export function BotActivityPanel({
   onClose: () => void;
 }) {
   const { locale, t } = useI18n();
-  const { byBot, refresh } = useActivityPanel();
+  const { byBot, loaded: summaryLoaded, stale: summaryStale, refresh } = useActivityPanel();
   const [data, setData] = useState<BotPanelData | null>(null);
   const [loadError, setLoadError] = useState(false);
+  const [dataStale, setDataStale] = useState(false);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   const [openTask, setOpenTask] = useState<ActivityTask | null>(null);
   const [confirming, setConfirming] = useState<ActivityApproval | null>(null);
   const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
   const taskTriggerRef = useRef<HTMLElement | null>(null);
+  const loadSeq = useRef(0);
   const now = useNow(1000);
 
+  // A sequence ticket guards every load: a slow earlier response (or one for
+  // the previous bot) must never overwrite newer data or resurrect a decided
+  // approval.
   const load = useCallback(() => {
-    let cancelled = false;
+    const ticket = ++loadSeq.current;
     activityPanelApi
       .botPanel(bot.id)
       .then((next) => {
-        if (!cancelled) {
-          setData(next);
-          setLoadError(false);
-        }
+        if (loadSeq.current !== ticket) return;
+        setData(next);
+        setLoadError(false);
+        setDataStale(false);
       })
       .catch(() => {
-        if (!cancelled) setLoadError(true);
+        if (loadSeq.current !== ticket) return;
+        setLoadError(true);
+        setDataStale(true);
       });
-    return () => {
-      cancelled = true;
-    };
   }, [bot.id]);
 
   useEffect(() => {
     setData(null);
+    setLoadError(false);
+    setDataStale(false);
     setOpenTask(null);
     setConfirming(null);
-    return load();
+    load();
+    return () => {
+      loadSeq.current += 1;
+    };
   }, [load]);
 
   // Keep the open panel fresh without stealing scroll or selection.
@@ -1030,6 +1282,19 @@ export function BotActivityPanel({
   const today = useMemo(() => sortActivityTasks(data?.today ?? []), [data]);
   const earlier = useMemo(() => sortActivityTasks(data?.earlier ?? []), [data]);
   const allTasks = useMemo(() => [...today, ...earlier], [today, earlier]);
+  // Waiting tasks with no approval object: presented on the activity page,
+  // never counted as queue entries and never a reason to open an empty queue.
+  const waitingTasks = resolveWaitingTasks({
+    explicit: data?.waitingTasks ?? summary?.waitingTasks,
+    pendingApprovals: data ? (data.summary?.pendingApprovals ?? approvals.length) : undefined,
+    approvalCount: data ? approvals.length : undefined,
+    waitingTaskCount: allTasks.filter(
+      (task) => task.status === "waiting_approval" && !task.approvalId
+    ).length,
+  });
+  const panelStale =
+    (data !== null && dataStale) || (data === null && summaryStale && summaryLoaded);
+  const headlineUnknown = !summary && (!summaryLoaded || loadError);
   const groupOpen = (key: string, fallback: boolean) => openGroups[`${bot.id}:${key}`] ?? fallback;
   const toggleGroup = (key: string, fallback: boolean) =>
     setOpenGroups((current) => ({
@@ -1042,36 +1307,47 @@ export function BotActivityPanel({
       if (busyApprovalId) return;
       setBusyApprovalId(approval.id);
       try {
-        await activityPanelApi.decideApproval(approval.id, decision);
+        const result = await activityPanelApi.decideApproval(approval.id, decision);
         setConfirming(null);
+        // Drop it from the queue at once; the reload below confirms, and a
+        // failed reload must not resurrect a decided approval.
+        setData((current) =>
+          current
+            ? {
+                ...current,
+                approvals: current.approvals.filter((entry) => entry.id !== approval.id),
+              }
+            : current
+        );
         if (decision === "approve") {
-          toast.success(t("Approved and sent"));
+          toast.success(t(approvedToastKey(result.kind || approval.kind)));
         } else {
-          toast(t("Rejected"), {
-            duration: 5000,
-            action: {
-              label: t("Undo"),
-              onClick: () => {
-                activityPanelApi
-                  .undoApproval(approval.id)
-                  .then(() => {
-                    toast.success(t("Back to waiting for your approval"));
-                    load();
-                    refresh();
-                  })
-                  .catch(() => toast.error(t("Couldn't undo. It may have expired.")));
-              },
-            },
-          });
+          // No undo action: the server cannot undo a decision (501), so the
+          // toast reports the rejection and nothing more.
+          toast.success(t("Rejected"));
         }
         load();
         refresh();
-      } catch {
-        toast.error(
-          decision === "approve"
-            ? t("Couldn't approve. It's still waiting.")
-            : t("Couldn't reject. It's still waiting.")
-        );
+      } catch (error) {
+        const guidance = approvalErrorGuidanceKey(error);
+        if (guidance) {
+          toast.error(t(guidance));
+        } else if (errorStatus(error) >= 400 && errorMessage(error)) {
+          toast.error(errorMessage(error) ?? "");
+        } else {
+          toast.error(
+            decision === "approve"
+              ? t("Couldn't approve. It's still waiting.")
+              : t("Couldn't reject. It's still waiting.")
+          );
+        }
+        if (errorStatus(error) === 409) {
+          // The object moved on (decided, expired, or not decidable here):
+          // close the confirm layer and resync the queue with the server.
+          setConfirming(null);
+          load();
+          refresh();
+        }
       } finally {
         setBusyApprovalId(null);
       }
@@ -1079,15 +1355,16 @@ export function BotActivityPanel({
     [busyApprovalId, load, refresh, t]
   );
 
-  const approvalForTask = openTask
-    ? (approvals.find((approval) => approval.id === openTask.approvalId) ??
-      (openTask.status === "waiting_approval" && approvals.length === 1 ? approvals[0]! : null))
+  // Only the approval anchored to this exact task may ride in its dialog;
+  // a lone queue entry belonging to something else is never attached.
+  const approvalForTask = openTask?.approvalId
+    ? (approvals.find((approval) => approval.id === openTask.approvalId) ?? null)
     : null;
 
   return (
     <aside
       aria-label={t("{name}'s activity", { name: bot.name })}
-      className="flex size-full flex-col overflow-hidden bg-background"
+      className="flex size-full max-w-full flex-col overflow-hidden bg-background"
       data-activity-panel=""
       onKeyDown={(event) => {
         if (event.key === "Escape" && !openTask && !confirming) {
@@ -1096,53 +1373,65 @@ export function BotActivityPanel({
         }
       }}
     >
-      {/* Small screens: switch bots without leaving the full-screen panel. */}
-      <div
-        aria-label={t("Switch bot")}
-        className="hidden shrink-0 gap-1.5 overflow-x-auto px-3 pb-1 pt-12 max-[760px]:flex"
-        role="tablist"
-      >
-        {bots.map((candidate) => {
-          const candidateSummary = byBot.get(candidate.id);
-          const selected = candidate.id === bot.id;
-          return (
-            <button
-              aria-selected={selected}
-              className={cn(
-                "flex min-h-11 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
-                selected
-                  ? "border-transparent bg-foreground font-semibold text-background"
-                  : "border-border hover:bg-hover"
-              )}
-              key={candidate.id}
-              onClick={() => onSelectBot(candidate.id)}
-              role="tab"
-              type="button"
-            >
-              <span className="relative">
-                <BotAvatar bot={candidate} className="!size-6" mode="still" />
-                <span
-                  aria-hidden
-                  className={cn(
-                    "absolute -bottom-0.5 -right-0.5 size-2 rounded-full border border-background",
-                    statusDot(candidateSummary?.headlineStatus ?? "idle")
-                  )}
-                />
-              </span>
-              <span className="max-w-[110px] truncate">{candidate.name}</span>
-              {candidateSummary && candidateSummary.pendingApprovals > 0 && (
-                <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[11px] font-semibold leading-none text-white dark:text-black">
-                  {candidateSummary.pendingApprovals}
+      {/* Small screens: switch bots without leaving the full-screen panel,
+          and always offer an explicit way out — touch has no Esc key. */}
+      <div className="hidden max-w-full shrink-0 items-center gap-1.5 px-3 pb-1 pt-12 max-[760px]:flex">
+        <div
+          aria-label={t("Switch bot")}
+          className="flex min-w-0 flex-1 gap-1.5 overflow-x-auto"
+          role="tablist"
+        >
+          {bots.map((candidate) => {
+            const candidateSummary = byBot.get(candidate.id);
+            const selected = candidate.id === bot.id;
+            return (
+              <button
+                aria-selected={selected}
+                className={cn(
+                  "flex min-h-11 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                  selected
+                    ? "border-transparent bg-foreground font-semibold text-background"
+                    : "border-border hover:bg-hover"
+                )}
+                key={candidate.id}
+                onClick={() => onSelectBot(candidate.id)}
+                role="tab"
+                type="button"
+              >
+                <span className="relative">
+                  <BotAvatar bot={candidate} className="!size-6" mode="still" />
+                  <span
+                    aria-hidden
+                    className={cn(
+                      "absolute -bottom-0.5 -right-0.5 size-2 rounded-full border border-background",
+                      statusDot(candidateSummary?.headlineStatus ?? "idle")
+                    )}
+                  />
                 </span>
-              )}
-              {candidateSummary && candidateSummary.stuckCount > 0 && (
-                <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-red-500 px-1 text-[11px] font-semibold leading-none text-white">
-                  {candidateSummary.stuckCount}
-                </span>
-              )}
-            </button>
-          );
-        })}
+                <span className="max-w-[110px] truncate">{candidate.name}</span>
+                {candidateSummary && candidateSummary.pendingApprovals > 0 && (
+                  <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[11px] font-semibold leading-none text-white dark:text-black">
+                    {candidateSummary.pendingApprovals}
+                  </span>
+                )}
+                {candidateSummary && candidateSummary.stuckCount > 0 && (
+                  <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-red-500 px-1 text-[11px] font-semibold leading-none text-white">
+                    {candidateSummary.stuckCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+        <button
+          aria-label={t("Close")}
+          className="grid size-11 shrink-0 place-items-center rounded-full outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
+          data-activity-close=""
+          onClick={onClose}
+          type="button"
+        >
+          <X aria-hidden className="size-5" strokeWidth={1.8} />
+        </button>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-[22px] pb-6 pt-11 max-[760px]:pt-3">
@@ -1168,10 +1457,15 @@ export function BotActivityPanel({
                 ? cn("font-medium", statusTone(status))
                 : "text-muted-foreground"
             )}
-            title={headlineLine(summary, now, t)}
+            title={headlineLine(summary, now, t, { unknown: headlineUnknown, stale: panelStale })}
           >
-            {headlineLine(summary, now, t)}
+            {headlineLine(summary, now, t, { unknown: headlineUnknown, stale: panelStale })}
           </p>
+          {data?.generatedAt && (
+            <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
+              {t("Updated {time}", { time: taskTime(data.generatedAt, locale) })}
+            </p>
+          )}
         </div>
 
         <div
@@ -1210,11 +1504,16 @@ export function BotActivityPanel({
               >
                 <span className="relative">
                   <Icon aria-hidden className="size-5" strokeWidth={1.8} />
-                  {id === "approvals" && approvals.length > 0 && (
-                    <span className="absolute -right-3 -top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-0.5 text-[10px] font-semibold leading-none text-white">
-                      {approvals.length > 99 ? "99+" : approvals.length}
-                    </span>
-                  )}
+                  {id === "approvals" &&
+                    (data ? approvals.length : (summary?.pendingApprovals ?? 0)) > 0 && (
+                      <span className="absolute -right-3 -top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-0.5 text-[10px] font-semibold leading-none text-white">
+                        {(data ? approvals.length : (summary?.pendingApprovals ?? 0)) > 99
+                          ? "99+"
+                          : data
+                            ? approvals.length
+                            : summary?.pendingApprovals}
+                      </span>
+                    )}
                   {id === "activity" && (summary?.stuckCount ?? 0) > 0 && (
                     <span
                       aria-hidden
@@ -1227,6 +1526,24 @@ export function BotActivityPanel({
             );
           })}
         </div>
+
+        {data && (panelStale || data.truncated) && (
+          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[10px] bg-amber-500/[0.07] px-3 py-1.5 text-[12.5px] text-muted-foreground">
+            {panelStale && <span>{t("Refresh failed; showing the last loaded data.")}</span>}
+            {data.truncated && (
+              <span>{t("This list was truncated; only part of it is shown.")}</span>
+            )}
+            {panelStale && (
+              <button
+                className="min-h-11 rounded-full px-3 font-medium text-foreground outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
+                onClick={load}
+                type="button"
+              >
+                {t("Retry")}
+              </button>
+            )}
+          </div>
+        )}
 
         {loadError && !data ? (
           <div className="mt-8 text-center">
@@ -1243,6 +1560,14 @@ export function BotActivityPanel({
           </div>
         ) : tab === "activity" ? (
           <div className="mt-4">
+            {waitingTasks > 0 && (
+              <p className="mb-2 rounded-[10px] border border-amber-500/30 bg-amber-500/[0.07] px-3 py-2.5 text-[13px] leading-snug">
+                {t(
+                  "{count} task(s) are waiting on you, with nothing to approve directly. They are listed below.",
+                  { count: waitingTasks }
+                )}
+              </p>
+            )}
             <GroupHeading
               onToggle={() => toggleGroup("scheduled", true)}
               open={groupOpen("scheduled", true)}
@@ -1255,33 +1580,54 @@ export function BotActivityPanel({
                 </p>
               ) : (
                 <ul>
-                  {data!.scheduled.map((entry) => (
-                    <li
-                      className="flex min-h-11 items-center gap-2.5 rounded-[10px] px-2 py-2"
-                      key={entry.id}
-                    >
-                      <History
-                        aria-hidden
-                        className="size-4 shrink-0 text-muted-foreground"
-                        strokeWidth={1.8}
-                      />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[14px] font-medium leading-tight">
-                          {entry.title}
+                  {data!.scheduled.map((entry) => {
+                    const lastLabel = lastResultLabelKey(entry.lastResult);
+                    const meta = [
+                      entry.scheduleText,
+                      lastLabel ? t("Last run: {result}", { result: t(lastLabel) }) : undefined,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <li
+                        className="flex min-h-11 items-center gap-2.5 rounded-[10px] px-2 py-2"
+                        key={entry.id}
+                      >
+                        <History
+                          aria-hidden
+                          className="size-4 shrink-0 text-muted-foreground"
+                          strokeWidth={1.8}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-2">
+                            <span className="min-w-0 truncate text-[14px] font-medium leading-tight">
+                              {entry.title}
+                            </span>
+                            {entry.paused && (
+                              <span className="shrink-0 rounded-full bg-black/[0.05] px-1.5 py-px text-[11px] font-medium leading-[15px] text-muted-foreground dark:bg-white/[0.08]">
+                                {t("Paused")}
+                              </span>
+                            )}
+                          </span>
+                          {meta && (
+                            <span className="mt-0.5 block truncate text-[12.5px] leading-tight text-muted-foreground">
+                              {meta}
+                            </span>
+                          )}
+                          {entry.lastDetail && (
+                            <span className="mt-0.5 block truncate text-[12.5px] leading-tight text-muted-foreground">
+                              {entry.lastDetail}
+                            </span>
+                          )}
                         </span>
-                        {entry.lastResult && (
-                          <span className="block truncate text-[12.5px] leading-tight text-muted-foreground">
-                            {entry.lastResult}
+                        {!entry.paused && entry.nextRunAt && (
+                          <span className="shrink-0 text-right text-[12px] tabular-nums text-muted-foreground">
+                            {t("Next {time}", { time: taskTime(entry.nextRunAt, locale) })}
                           </span>
                         )}
-                      </span>
-                      {entry.nextRunAt && (
-                        <span className="shrink-0 text-[12px] tabular-nums text-muted-foreground">
-                          {taskTime(entry.nextRunAt, locale)}
-                        </span>
-                      )}
-                    </li>
-                  ))}
+                      </li>
+                    );
+                  })}
                 </ul>
               ))}
 
@@ -1334,9 +1680,27 @@ export function BotActivityPanel({
         ) : tab === "approvals" ? (
           <div className="mt-4">
             {approvals.length === 0 ? (
-              <p className="px-1 py-6 text-center text-[13px] text-muted-foreground">
-                {t("Nothing waiting for your approval.")}
-              </p>
+              <div className="px-1 py-6 text-center">
+                <p className="text-[13px] text-muted-foreground">
+                  {t("Nothing waiting for your approval.")}
+                </p>
+                {waitingTasks > 0 && (
+                  <>
+                    <p className="mt-2 text-[13px] leading-snug text-muted-foreground">
+                      {t("{count} task(s) are waiting on you, with nothing to approve directly.", {
+                        count: waitingTasks,
+                      })}
+                    </p>
+                    <button
+                      className="mt-1 min-h-11 rounded-full px-4 text-[13px] font-medium outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
+                      onClick={() => onTabChange("activity")}
+                      type="button"
+                    >
+                      {t("View waiting tasks")}
+                    </button>
+                  </>
+                )}
+              </div>
             ) : (
               approvals.map((approval) => {
                 const waited = elapsedSeconds(approval.createdAt, now);
@@ -1346,8 +1710,11 @@ export function BotActivityPanel({
                     data-activity-approval={approval.id}
                     key={approval.id}
                   >
-                    <h3 className="break-words text-[14px] font-medium leading-snug">
-                      {approval.title}
+                    <p className="text-[11px] font-medium uppercase tracking-wide text-amber-700 dark:text-amber-400">
+                      {t(approvalKindLabelKey(approval.kind))}
+                    </p>
+                    <h3 className="mt-0.5 break-words text-[14px] font-medium leading-snug">
+                      {approvalTitleText(approval.title, t)}
                     </h3>
                     {approval.detail && (
                       <p className="mt-1 line-clamp-2 break-words text-[12.5px] text-muted-foreground">
@@ -1358,11 +1725,13 @@ export function BotActivityPanel({
                       {taskTime(approval.createdAt, locale)}
                       {waited !== null &&
                         ` · ${t("waiting {duration}", { duration: formatElapsedCoarse(waited) })}`}
+                      {approval.expiresAt &&
+                        ` · ${t("Expires {time}", { time: taskTime(approval.expiresAt, locale) })}`}
                     </p>
                     <div className="mt-2 flex items-center gap-2">
                       <button
                         className="min-h-11 flex-1 rounded-full bg-foreground px-3 text-[13px] font-semibold text-background outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
-                        disabled={busyApprovalId === approval.id}
+                        disabled={busyApprovalId !== null}
                         onClick={() => setConfirming(approval)}
                         type="button"
                       >
@@ -1370,7 +1739,7 @@ export function BotActivityPanel({
                       </button>
                       <button
                         className="min-h-11 rounded-full px-3 text-[13px] font-medium text-red-600 outline-none hover:bg-red-500/10 focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50 dark:text-red-400"
-                        disabled={busyApprovalId === approval.id}
+                        disabled={busyApprovalId !== null}
                         onClick={() => void decide(approval, "reject")}
                         type="button"
                       >
@@ -1392,37 +1761,51 @@ export function BotActivityPanel({
                 {t("No goals for this bot yet.")}
               </p>
             ) : (
-              data!.goals.map((goal) => (
-                <button
-                  className="flex min-h-11 w-full items-center gap-2.5 rounded-[10px] px-2 py-2 text-left outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
-                  key={goal.id}
-                  onClick={() => onOpenGoal(goal.id)}
-                  type="button"
-                >
-                  <Target
-                    aria-hidden
-                    className="size-4 shrink-0 text-muted-foreground"
-                    strokeWidth={1.8}
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-center gap-2">
-                      <span className="min-w-0 truncate text-[14px] font-medium leading-tight">
-                        {goal.title}
+              data!.goals.map((goal) => {
+                const statusLabel = goalStatusLabelKey(goal.status);
+                const detail = goal.detailLine ?? goal.nextStep;
+                return (
+                  <button
+                    className="flex min-h-11 w-full items-center gap-2.5 rounded-[10px] px-2 py-2 text-left outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
+                    key={goal.id}
+                    onClick={() => onOpenGoal(goal.id)}
+                    type="button"
+                  >
+                    <Target
+                      aria-hidden
+                      className="size-4 shrink-0 text-muted-foreground"
+                      strokeWidth={1.8}
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-2">
+                        <span className="min-w-0 truncate text-[14px] font-medium leading-tight">
+                          {goal.title}
+                        </span>
+                        {statusLabel && (
+                          <span className="shrink-0 rounded-full bg-black/[0.05] px-1.5 py-px text-[11px] font-medium leading-[15px] text-muted-foreground dark:bg-white/[0.08]">
+                            {t(statusLabel)}
+                          </span>
+                        )}
+                        {goal.shared && (
+                          <span className="shrink-0 rounded-full bg-black/[0.05] px-1.5 py-px text-[11px] font-medium leading-[15px] text-muted-foreground dark:bg-white/[0.08]">
+                            {t("Shared")}
+                          </span>
+                        )}
                       </span>
-                      {goal.shared && (
-                        <span className="shrink-0 rounded-full bg-black/[0.05] px-1.5 py-px text-[11px] font-medium leading-[15px] text-muted-foreground dark:bg-white/[0.08]">
-                          {t("Shared")}
+                      {detail && (
+                        <span className="mt-0.5 block truncate text-[12.5px] leading-tight text-muted-foreground">
+                          {detail}
                         </span>
                       )}
                     </span>
-                    {goal.nextStep && (
-                      <span className="mt-0.5 block truncate text-[12.5px] leading-tight text-muted-foreground">
-                        {goal.nextStep}
+                    {goal.updatedAt && (
+                      <span className="shrink-0 text-[12px] tabular-nums text-muted-foreground">
+                        {taskTime(goal.updatedAt, locale)}
                       </span>
                     )}
-                  </span>
-                </button>
-              ))
+                  </button>
+                );
+              })
             )}
           </div>
         )}

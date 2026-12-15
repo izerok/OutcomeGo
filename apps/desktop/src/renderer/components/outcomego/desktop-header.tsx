@@ -226,7 +226,10 @@ export function DesktopHeader({
 
           <div
             className={cn(
-              "pointer-events-auto relative h-full shrink-0 overflow-hidden",
+              // Shrinkable and capped: at small widths the inspector segment
+              // is viewport-wide, and it must give way instead of pushing
+              // its close button off the right edge.
+              "pointer-events-auto relative h-full min-w-0 max-w-full shrink overflow-hidden",
               !detailsOpen && !selectedBot && selected.kind !== "group" && "w-0"
             )}
             style={{
@@ -244,7 +247,7 @@ export function DesktopHeader({
                 detailsOpen ? "opacity-100" : "pointer-events-none opacity-0"
               )}
               inert={!detailsOpen}
-              style={{ width: inspectorWidth }}
+              style={{ width: "100%", maxWidth: inspectorWidth }}
             >
               {inspectorMode === "settings" ? (
                 <>
