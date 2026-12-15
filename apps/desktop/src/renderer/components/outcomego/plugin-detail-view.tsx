@@ -7,7 +7,11 @@ import type {
   PluginSettingsView,
 } from "@outcomego/contracts";
 import type { ConfigValue } from "@outcomego/plugin-sdk";
-import { maskMcpServersJson, parseMcpServersJson } from "@outcomego/plugin-sdk/mcp-json";
+import {
+  maskMcpArgs,
+  maskMcpServersJson,
+  parseMcpServersJson,
+} from "@outcomego/plugin-sdk/mcp-json";
 import {
   GOOGLE_PLUGIN_KEYS,
   pluginAuthorization,
@@ -183,9 +187,16 @@ export function CustomMcpView({
     selected: overrides[index]?.selected ?? server.selected,
   }));
   const selectedServers = previewServers.filter((server) => server.selected);
+  const selectedNames = selectedServers.map((server) => server.name.trim().toLowerCase());
+  const nameConflict =
+    new Set(selectedNames).size !== selectedNames.length ||
+    selectedNames.some((name) =>
+      existingNames.some((existing) => existing.trim().toLowerCase() === name)
+    );
   const jsonValid =
     selectedServers.length > 0 &&
     selectedServers.every((server) => server.name.trim().length >= 2) &&
+    !nameConflict &&
     (!selectedServers.some((server) => server.transport === "stdio") || stdioAck);
   const field =
     "h-9 w-full rounded-[8px] border border-black/10 bg-black/[0.035] px-3 text-[13px] outline-none focus:border-black/20 dark:border-white/10 dark:bg-[#222] dark:focus:border-white/20";
@@ -321,18 +332,20 @@ export function CustomMcpView({
           {previewServers.map((server, index) => (
             <div
               className="min-w-0 rounded-[10px] bg-background/70 p-3 dark:bg-white/[0.04]"
-              key={`${index}-${server.name}`}
+              key={index}
             >
               <div className="flex items-center gap-2">
                 <input
                   aria-label={t("Import {name}", { name: server.name })}
                   checked={server.selected}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    // Adding another stdio server needs a fresh acknowledgement.
+                    if (server.transport === "stdio" && e.target.checked) setStdioAck(false);
                     setOverrides((prev) => ({
                       ...prev,
                       [index]: { ...prev[index], selected: e.target.checked },
-                    }))
-                  }
+                    }));
+                  }}
                   type="checkbox"
                 />
                 <input
@@ -350,11 +363,18 @@ export function CustomMcpView({
                   {server.transport === "http" ? t("Remote HTTP") : t("Local stdio")}
                 </span>
               </div>
-              <p className="mt-1.5 truncate font-mono text-[11px] text-foreground-secondary">
+              <p className="mt-1.5 break-all font-mono text-[11px] text-foreground-secondary">
                 {server.transport === "http"
                   ? server.url
-                  : [server.command, ...server.args].join(" ")}
+                  : [server.command, ...maskMcpArgs(server.args)].join(" ")}
               </p>
+              {(Object.keys(server.env).length > 0 || server.cwd) && (
+                <p className="mt-1 text-[11px] text-foreground-secondary">
+                  {Object.keys(server.env).length > 0 &&
+                    `${t("Environment")}: ${Object.keys(server.env).join(", ")}`}
+                  {server.cwd && ` · cwd: ${server.cwd}`}
+                </p>
+              )}
               {server.secretKeys.length > 0 && (
                 <p className="mt-1 text-[11px] text-foreground-secondary">
                   {t("Secrets")}: {server.secretKeys.map((key) => `${key}=••••`).join(", ")}
@@ -367,6 +387,11 @@ export function CustomMcpView({
               ))}
             </div>
           ))}
+          {nameConflict && selectedServers.length > 0 && (
+            <p className="text-[12px] text-red-600 dark:text-red-400" role="alert">
+              {t("Selected servers must have unique names that are not already installed.")}
+            </p>
+          )}
           {selectedServers.some((server) => server.transport === "stdio") && (
             <label className="flex items-start gap-2 text-[12px] leading-5 text-amber-700 dark:text-amber-300">
               <input

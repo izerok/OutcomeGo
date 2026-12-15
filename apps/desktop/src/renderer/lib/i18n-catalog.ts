@@ -1741,11 +1741,14 @@ export const sourceTranslations: Record<string, string> = {
     "粘贴其他 MCP 客户端的 mcpServers 配置。密钥值在预览中打码，并随连接存储，绝不写入插件定义。",
   "Import {name}": "导入 {name}",
   Secrets: "密钥",
+  Environment: "环境变量",
   "Local stdio servers run commands on your Bot's computer. Only import configurations you trust.":
     "本地 stdio 服务器会在你的机器人电脑上运行命令。只导入你信任的配置。",
   "Copy masked JSON": "复制打码 JSON",
   "Copied masked JSON": "已复制打码 JSON",
   "Import {count} servers": "导入 {count} 个服务器",
+  "Selected servers must have unique names that are not already installed.":
+    "所选服务器名称必须互不重复，且不能与已安装的同名。",
   "Reload plugins": "重新加载插件",
   "Reload latest": "重新加载最新版本",
   "Loading plugins": "正在加载插件",
