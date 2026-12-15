@@ -11,6 +11,7 @@ import {
 import { GROUP_TASK_CHANGED_TOPIC } from "@outcomego/contracts/event-protocol";
 import type { PrismaClient } from "@outcomego/db";
 import {
+  advanceGroupRoundsBestEffort,
   type AgentDataStore,
   type AgentMessaging,
   clearLibraryChannel,
@@ -21,6 +22,7 @@ import {
   groupMaxMembers,
   lockGroupExecution,
   releaseGroupTasksForBots,
+  resendSettledDelegationSummaries,
 } from "@outcomego/messaging";
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { extname, join, relative, sep } from "node:path";
@@ -546,12 +548,15 @@ export class GroupAdministration {
         await tx.channelMember.createMany({
           data: botIds.map((botId, ordinal) => ({ channelId, botId, ordinal })),
         });
-        // A member that leaves cannot finish what it owns on the group's task board.
-        await releaseGroupTasksForBots(
+        // A member that leaves cannot finish what it owns on the group's task
+        // board: ordinary tasks release, delegated subtasks settle blocked and
+        // their fence is checked; summaries owed to the coordinator are resent.
+        const { summaryRoundIds } = await releaseGroupTasksForBots(
           tx,
           previous.filter((botId) => !botIds.includes(botId)),
           channelId
         );
+        summaryRoundIds.push(...(await resendSettledDelegationSummaries(tx, channelId)));
         const updated = await tx.channel.update({
           where: { id: channelId },
           data: { updatedAt: new Date() },
@@ -573,8 +578,10 @@ export class GroupAdministration {
         return {
           updated,
           affectedBotIds: [...new Set([...previous, ...botIds])],
+          summaryRoundIds,
         };
       });
+      await advanceGroupRoundsBestEffort(this.messaging, result.summaryRoundIds);
       if (this.agentData) {
         for (const botId of result.affectedBotIds) {
           await this.agentData.writeGroupFilesForBot(botId);
@@ -598,7 +605,7 @@ export class GroupAdministration {
         if (existing.response) return serialize(existing.response) as unknown as ChannelView;
         throw new ApiError(409, "request_in_progress", "Coordination is already being updated");
       }
-      return this.prisma.$transaction(async (tx) => {
+      const result = await this.prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('root-file:groups'))`;
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`channel:${channelId}`}))`;
         const channel = await tx.channel.findFirst({
@@ -612,6 +619,39 @@ export class GroupAdministration {
           input.coordinatorBotId !== undefined ? input.coordinatorBotId : channel.coordinatorBotId;
         if (groupMode === "relay") {
           coordinatorBotId = null;
+          // A relay group has no goal: goal fields are refused, not silently stored.
+          if (
+            input.goalTitle !== undefined ||
+            input.goalCriteria !== undefined ||
+            input.goalStatus !== undefined
+          ) {
+            throw new ApiError(
+              400,
+              "group_goal_relay",
+              "A relay group has no goal; switch to coordinated mode before setting goal fields"
+            );
+          }
+          // Switching to relay with a delegation still unsettled (or settled but
+          // its summary never delivered) would orphan the fence: nobody would
+          // summarise and the subtasks could no longer settle by report.
+          if (channel.groupMode === "coordinated") {
+            const unsettled = await tx.groupTask.count({
+              where: {
+                channelId,
+                parentId: null,
+                summaryWokenAt: null,
+                status: { in: ["open", "in_progress", "blocked"] },
+                subtasks: { some: {} },
+              },
+            });
+            if (unsettled > 0) {
+              throw new ApiError(
+                409,
+                "group_delegation_unsettled",
+                "This coordinated group has delegated work that has not settled and been summarised yet; let it finish (or settle it via the coordinator) before switching to relay"
+              );
+            }
+          }
           if (channel.members.length > GROUP_MAX_MEMBERS) {
             throw new ApiError(
               409,
@@ -705,12 +745,21 @@ export class GroupAdministration {
             wakePolicy,
           });
         }
+        // A (re)assigned coordinator inherits every summary the group still owes:
+        // fences that never claimed while the old coordinator was gone, and
+        // summaries whose delivery went to a coordinator who has since left.
+        const summaryRoundIds =
+          groupMode === "coordinated"
+            ? await resendSettledDelegationSummaries(tx, channelId)
+            : [];
         const view = toChannelView(updated);
         await tx.idempotencyRecord.update({
           where: { scope_key: { scope, key: input.clientId } },
           data: { status: "completed", response: toJson(view) },
         });
-        return view;
+        return { view, summaryRoundIds };
       });
+      await advanceGroupRoundsBestEffort(this.messaging, result.summaryRoundIds);
+      return result.view;
     });
 }

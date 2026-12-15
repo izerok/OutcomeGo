@@ -318,7 +318,7 @@ suite("group task board", () => {
     const kept = (await tasks.create(group.id, a.id, { title: "A's", assignTo: "me" })).task;
 
     const released = await db.$transaction((tx) => releaseGroupTasksForBots(tx, [b.id], group.id));
-    expect(released).toBe(1);
+    expect(released).toEqual({ released: 1, summaryRoundIds: [] });
     const board = await tasks.list(group.id, user, { includeClosed: true });
     const byNumber = new Map(board.tasks.map((task) => [task.number, task]));
     expect([byNumber.get(running.number)!.assignee, byNumber.get(running.number)!.status]).toEqual([null, "open"]);

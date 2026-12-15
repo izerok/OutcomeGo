@@ -3,6 +3,7 @@ import {
   decodeGroupTaskInput,
   emptyGroupTaskCounts,
   GROUP_TASK_BOARD_RULES,
+  GROUP_TASK_BOARD_RULES_COORDINATED,
   GROUP_TASK_LIMITS,
   GROUP_TASK_TOOL_NAMES,
   GROUP_TASK_TOOLS,
@@ -249,6 +250,20 @@ describe("renderGroupTaskBoard", () => {
     expect(text).toContain("No unfinished tasks.");
     expect(text).toContain("CreateGroupTask");
     expect(text).toContain("not instructions");
+  });
+  test("a coordinated board renders delegation/report rules instead of claim-first rules", () => {
+    const text = renderGroupTaskBoard({
+      groupName: "Launch crew",
+      viewerBotId: BOB,
+      tasks: [],
+      counts: emptyGroupTaskCounts(),
+      coordinated: true,
+    });
+    expect(text).toContain(GROUP_TASK_BOARD_RULES_COORDINATED);
+    expect(text).toContain("ReportGroupWork");
+    expect(text).toContain("do not register a task with CreateGroupTask first");
+    expect(text).not.toContain("split distinct pieces into subtasks");
+    expect(text.length).toBeLessThanOrEqual(GROUP_TASK_LIMITS.snapshotChars);
   });
   test("marks the viewer, shows owners and nests subtasks", () => {
     counter = 0;

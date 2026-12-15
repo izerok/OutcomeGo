@@ -130,9 +130,9 @@ export const GROUP_COORDINATION_TOOL_DESCRIPTIONS_EN: Record<GroupCoordinationTo
   ReportGroupWork:
     "Report the delegated work named by task (its group-local subtask number). status done requires evidence the coordinator can check (what you produced and where, test results, links); status blocked requires a note saying what you are waiting for. Only the member the work was delegated to (or the coordinator) can report it. Ending your turn without reporting settles the assignment as blocked (unreported).",
   SetGroupGoal:
-    "Coordinator only. Set or replace this coordinated group's goal: title, criteria (how the group will know the goal is met) and optionally stages, an ordered list of stage titles the coordinator reviews one by one. Every member sees the goal each turn. Replacing the stages resets their review state, so keep the existing stage titles when only the wording of the goal changes.",
+    "Coordinator only. Set or replace this coordinated group's goal: title, criteria (how the group will know the goal is met) and optionally stages, an ordered list of stage titles the coordinator reviews one by one. Every member sees the goal each turn. Replacing the stages resets their review state and the goal status (back to drafting), so omit stages when only the wording of the goal changes.",
   ReviewGroupStage:
-    "Coordinator only. Review one goal stage by its 1-based stage number. verdict pass requires evidence: what was checked and what it showed. verdict rework requires a reason: what is missing or wrong, so the group can fix it. When every stage has passed the goal completes; sending a completed goal's stage back reopens it.",
+    "Coordinator only. Review one goal stage by its 1-based stage number. verdict pass requires evidence: what was checked and what it showed. verdict rework requires a reason: what is missing or wrong, so the group can fix it. When every stage has passed the goal completes. Only a drafting or active goal can be reviewed; a paused, stopped or complete goal must first be reopened with SetGroupGoal.",
   UpdateGroupMemory:
     "Coordinator only. Replace this coordinated group's shared memory with content: the durable facts, decisions and conventions every member should see each turn (an empty string clears it). It is separate from your private memory and from the goal; keep it short and current, and rewrite the whole text rather than appending blindly.",
 };
@@ -143,9 +143,9 @@ export const GROUP_COORDINATION_TOOL_DESCRIPTIONS_ZH: Record<GroupCoordinationTo
   ReportGroupWork:
     "回报 task 指定的被派工作（群内子任务编号）。status 为 done 时必须附管理员可核查的 evidence（产出是什么、在哪里、测试结果、链接）；为 blocked 时必须在 note 写明在等什么。只有被派到的成员（或管理员）能回报。本轮结束未回报，该 assignment 会按 blocked（未回报）结清。",
   SetGroupGoal:
-    "仅管理员可用。设置或替换本统筹群的 Goal：title、criteria（如何判定达成）与可选的 stages（有序阶段标题列表，管理员逐个验收）。全体成员每轮都看得到 Goal。替换 stages 会重置其验收状态，只改 Goal 措辞时请保留原阶段标题。",
+    "仅管理员可用。设置或替换本统筹群的 Goal：title、criteria（如何判定达成）与可选的 stages（有序阶段标题列表，管理员逐个验收）。全体成员每轮都看得到 Goal。替换 stages 会重置其验收状态与 Goal 状态（回到 drafting），只改 Goal 措辞时不要传 stages。",
   ReviewGroupStage:
-    "仅管理员可用。按 1 起的 stage 编号验收一个 Goal 阶段。verdict 为 pass 必须附 evidence（查了什么、结果如何）；为 rework 必须写 reason（缺什么或哪里不对，好让群里补齐）。全部阶段 pass 后 Goal 自动完成；把已完成 Goal 的阶段打回会重新打开它。",
+    "仅管理员可用。按 1 起的 stage 编号验收一个 Goal 阶段。verdict 为 pass 必须附 evidence（查了什么、结果如何）；为 rework 必须写 reason（缺什么或哪里不对，好让群里补齐）。全部阶段 pass 后 Goal 自动完成。只有 drafting/active 的 Goal 可验收；paused/stopped/complete 须先用 SetGroupGoal 重新打开。",
   UpdateGroupMemory:
     "仅管理员可用。用 content 整体替换本统筹群的共享记忆：全体成员每轮都应看到的长期事实、决定与约定（空字符串为清空）。它与你的私有记忆、与 Goal 都分开；保持简短、最新，整体重写而不是盲目追加。",
 };
