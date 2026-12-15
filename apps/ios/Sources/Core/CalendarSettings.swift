@@ -53,11 +53,40 @@ public struct NewCalendarSyncAccount: Encodable, Sendable {
   public var kinds: [String]
   public var includeTasks: Bool
   public var writable: Bool
-  public init(name: String, kinds: [String], includeTasks: Bool, writable: Bool) {
+  public var includeLinks: Bool
+  public init(name: String, kinds: [String], includeTasks: Bool, writable: Bool, includeLinks: Bool) {
     self.name = name
     self.kinds = kinds
     self.includeTasks = includeTasks
     self.writable = writable
+    self.includeLinks = includeLinks
+  }
+}
+
+/// One line of the connection list, whichever way the connection was made.
+public enum CalendarConnection: Identifiable, Equatable, Sendable {
+  case subscription(CalendarSubscription)
+  case account(CalendarSyncAccount)
+
+  public var id: String {
+    switch self {
+    case .subscription(let value): "subscription-\(value.id)"
+    case .account(let value): "account-\(value.id)"
+    }
+  }
+
+  public var name: String {
+    switch self {
+    case .subscription(let value): value.name
+    case .account(let value): value.name
+    }
+  }
+
+  public var kinds: [String] {
+    switch self {
+    case .subscription(let value): value.kinds
+    case .account(let value): value.kinds
+    }
   }
 }
 
@@ -69,6 +98,11 @@ public struct CalendarSettingsState: Equatable, Sendable {
     self.subscriptions = subscriptions
     self.syncAccounts = syncAccounts
   }
+
+  /// Subscription links first, then sync accounts; each group keeps the order the server returned.
+  public var connections: [CalendarConnection] {
+    subscriptions.map(CalendarConnection.subscription) + (syncAccounts ?? []).map(CalendarConnection.account)
+  }
 }
 
 public enum CalendarSettings {
@@ -76,12 +110,11 @@ public enum CalendarSettings {
   public static let feedsPath = "/api/calendar/feeds"
   public static let syncAccountsPath = "/api/calendar/sync-accounts"
 
-  /// Items an ICS subscription can carry. Mirrors the desktop and Android lists.
-  public static let subscriptionKinds = [
+  /// Items a subscription link or a sync account can carry. Both read the same items; which of them a CalDAV client
+  /// may change is decided by the server. Mirrors the desktop and Android lists.
+  public static let itemKinds = [
     "goal_due", "human_task", "work_item", "todo", "follow_up", "routine_run", "scheduled_once",
   ]
-  /// Items a CalDAV client may change. A sync account cannot carry follow-ups or routine runs.
-  public static let syncKinds = ["goal_due", "human_task", "work_item", "todo", "scheduled_once"]
 
   public static func path(_ base: String, _ id: String, _ suffix: String = "") -> String {
     base + "/" + API.segment(id) + suffix

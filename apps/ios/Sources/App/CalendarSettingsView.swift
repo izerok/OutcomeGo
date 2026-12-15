@@ -12,17 +12,26 @@ private enum CalendarSecret: Identifiable {
   }
 }
 
-private enum CalendarCreation: String, Identifiable {
+/// How a calendar app connects: a read-only ICS link, or a CalDAV account that can write changes back.
+private enum CalendarCreation: Hashable {
   case subscription, account
-  var id: String { rawValue }
 }
 
-/// Subscriptions and CalDAV sync accounts (specs/004.13 design §3.6). Reached only when the server offers calendars.
+private struct CalendarDraft {
+  var mode: CalendarCreation
+  var name: String
+  var kinds: [String]
+  var includeLinks: Bool
+  var includeTasks: Bool
+  var writable: Bool
+}
+
+/// Subscription links and CalDAV sync accounts in one list (specs/004.13 design §3.6). Reached only when the server offers calendars.
 struct CalendarSettingsView: View {
   @Environment(AppStore.self) private var store
   @State private var state: CalendarSettingsState?
   @State private var loadFailed = false
-  @State private var creating: CalendarCreation?
+  @State private var creating = false
   @State private var secret: CalendarSecret?
   @State private var busy = false
   @State private var error: String?
@@ -38,37 +47,16 @@ struct CalendarSettingsView: View {
     NativeList {
       if let state {
         Section {
-          ForEach(state.subscriptions) { subscription in
-            entry(subscription.name, kinds: subscription.kinds,
-              rotate: { ask("Rotate this subscription? The old address will stop working.") { await rotateSubscription(subscription) } },
-              revoke: { ask("Revoke this subscription?") { await revokeSubscription(subscription) } })
-          }
-          Button("New subscription") { error = nil; creating = .subscription }
-            .accessibilityIdentifier("calendar-new-subscription")
+          ForEach(state.connections) { connection in entry(connection) }
+          Button("New connection") { error = nil; creating = true }
+            .accessibilityIdentifier("calendar-new-connection")
         } header: {
-          Text("Read-only subscriptions")
+          Text("Calendar connections")
         } footer: {
-          Text("Subscribe from Apple Calendar, Google Calendar or Outlook. Changes made there do not come back.")
-        }
-        if let accounts = state.syncAccounts {
-          Section {
-            ForEach(accounts) { account in
-              VStack(alignment: .leading, spacing: 2) {
-                entry(account.name, kinds: account.kinds,
-                  rotate: { ask("Rotate this account? The old password will stop working.") { await rotateAccount(account) } },
-                  revoke: { ask("Revoke this account? Calendar apps using it will stop syncing.") { await revokeAccount(account) } })
-                Toggle("Allow changes from the calendar app", isOn: Binding(
-                  get: { account.writable },
-                  set: { writable in Task { await setWritable(account, writable) } }))
-                  .tint(NativePalette.toggle).disabled(busy)
-              }
-            }
-            Button("New sync account") { error = nil; creating = .account }
-              .accessibilityIdentifier("calendar-new-account")
-          } header: {
-            Text("Sync accounts (CalDAV)")
-          } footer: {
-            Text("Add OutcomeGo to a calendar app as a CalDAV account. With write-back on, changes made there come back. Google Calendar cannot add CalDAV accounts.")
+          if state.syncAccounts != nil {
+            Text("Add a read-only link or a CalDAV account to a calendar app. Google Calendar cannot add CalDAV accounts.")
+          } else {
+            Text("Subscribe from Apple Calendar, Google Calendar or Outlook. Changes made there do not come back.")
           }
         }
         if let error {
@@ -86,9 +74,9 @@ struct CalendarSettingsView: View {
     .navigationTitle("Calendar")
     .navigationBarTitleDisplayMode(.inline)
     .task { await load() }
-    .sheet(item: $creating) { kind in
-      CalendarCreateSheet(account: kind == .account, busy: busy, error: error) { name, kinds, flag, second in
-        await create(kind, name: name, kinds: kinds, flag: flag, second: second)
+    .sheet(isPresented: $creating) {
+      CalendarCreateSheet(canSync: state?.syncAccounts != nil, busy: busy, error: error) { draft in
+        await create(draft)
       }
     }
     .sheet(item: $secret) { shown in
@@ -107,14 +95,44 @@ struct CalendarSettingsView: View {
     }
   }
 
-  private func entry(_ name: String, kinds: [String], rotate: @escaping () -> Void, revoke: @escaping () -> Void) -> some View {
+  private func entry(_ connection: CalendarConnection) -> some View {
     VStack(alignment: .leading, spacing: 4) {
-      Text(name).font(.body)
-      Text(kinds.map(Self.kindLabel).joined(separator: ", ")).font(.footnote).foregroundStyle(NativePalette.muted)
+      HStack(spacing: 8) {
+        Text(connection.name).font(.body)
+        Text(verbatim: Self.typeLabel(connection)).font(.caption2).foregroundStyle(NativePalette.muted)
+      }
+      Text(connection.kinds.map(Self.kindLabel).joined(separator: ", ")).font(.footnote).foregroundStyle(NativePalette.muted)
       HStack(spacing: 16) {
-        Button("Rotate", action: rotate).disabled(busy)
-        Button("Revoke", role: .destructive, action: revoke).disabled(busy)
+        Button("Rotate") { ask(Self.rotateMessage(connection)) { await rotate(connection) } }.disabled(busy)
+        Button("Revoke", role: .destructive) { ask(Self.revokeMessage(connection)) { await revoke(connection) } }.disabled(busy)
       }.buttonStyle(.borderless).font(.footnote)
+      if case .account(let account) = connection {
+        Toggle("Allow changes from the calendar app", isOn: Binding(
+          get: { account.writable },
+          set: { writable in Task { await setWritable(account, writable) } }))
+          .tint(NativePalette.toggle).disabled(busy)
+      }
+    }
+  }
+
+  private static func typeLabel(_ connection: CalendarConnection) -> String {
+    switch connection {
+    case .subscription: "ICS"
+    case .account: "CalDAV"
+    }
+  }
+
+  private static func rotateMessage(_ connection: CalendarConnection) -> LocalizedStringKey {
+    switch connection {
+    case .subscription: "Rotate this subscription? The old address will stop working."
+    case .account: "Rotate this account? The old password will stop working."
+    }
+  }
+
+  private static func revokeMessage(_ connection: CalendarConnection) -> LocalizedStringKey {
+    switch connection {
+    case .subscription: "Revoke this subscription?"
+    case .account: "Revoke this account? Calendar apps using it will stop syncing."
     }
   }
 
@@ -156,47 +174,46 @@ struct CalendarSettingsView: View {
     }
   }
 
-  private func create(_ kind: CalendarCreation, name: String, kinds: [String], flag: Bool, second: Bool) async {
+  private func create(_ draft: CalendarDraft) async {
     await perform {
-      switch kind {
+      switch draft.mode {
       case .subscription:
-        let body = try JSON.encode(NewCalendarSubscription(name: name, kinds: kinds, includeLinks: flag))
+        let body = try JSON.encode(NewCalendarSubscription(name: draft.name, kinds: draft.kinds, includeLinks: draft.includeLinks))
         secret = .subscription(try await store.request(CalendarSettings.feedsPath, method: "POST", body: body).decode(CreatedCalendarSubscription.self))
       case .account:
-        let body = try JSON.encode(NewCalendarSyncAccount(name: name, kinds: kinds, includeTasks: flag, writable: second))
+        let body = try JSON.encode(
+          NewCalendarSyncAccount(
+            name: draft.name, kinds: draft.kinds, includeTasks: draft.includeTasks, writable: draft.writable,
+            includeLinks: draft.includeLinks))
         secret = .account(try await store.request(CalendarSettings.syncAccountsPath, method: "POST", body: body).decode(CreatedCalendarSyncAccount.self))
       }
-      creating = nil
+      creating = false
       await load()
     }
   }
 
-  private func rotateSubscription(_ subscription: CalendarSubscription) async {
+  private func rotate(_ connection: CalendarConnection) async {
     await perform {
-      let path = CalendarSettings.path(CalendarSettings.feedsPath, subscription.id, "/rotate")
-      secret = .subscription(try await store.request(path, method: "POST").decode(CreatedCalendarSubscription.self))
+      switch connection {
+      case .subscription(let subscription):
+        let path = CalendarSettings.path(CalendarSettings.feedsPath, subscription.id, "/rotate")
+        secret = .subscription(try await store.request(path, method: "POST").decode(CreatedCalendarSubscription.self))
+      case .account(let account):
+        let path = CalendarSettings.path(CalendarSettings.syncAccountsPath, account.id, "/rotate")
+        secret = .account(try await store.request(path, method: "POST").decode(CreatedCalendarSyncAccount.self))
+      }
       await load()
     }
   }
 
-  private func revokeSubscription(_ subscription: CalendarSubscription) async {
+  private func revoke(_ connection: CalendarConnection) async {
     await perform {
-      _ = try await store.request(CalendarSettings.path(CalendarSettings.feedsPath, subscription.id), method: "DELETE")
-      await load()
-    }
-  }
-
-  private func rotateAccount(_ account: CalendarSyncAccount) async {
-    await perform {
-      let path = CalendarSettings.path(CalendarSettings.syncAccountsPath, account.id, "/rotate")
-      secret = .account(try await store.request(path, method: "POST").decode(CreatedCalendarSyncAccount.self))
-      await load()
-    }
-  }
-
-  private func revokeAccount(_ account: CalendarSyncAccount) async {
-    await perform {
-      _ = try await store.request(CalendarSettings.path(CalendarSettings.syncAccountsPath, account.id), method: "DELETE")
+      let path: String
+      switch connection {
+      case .subscription(let subscription): path = CalendarSettings.path(CalendarSettings.feedsPath, subscription.id)
+      case .account(let account): path = CalendarSettings.path(CalendarSettings.syncAccountsPath, account.id)
+      }
+      _ = try await store.request(path, method: "DELETE")
       await load()
     }
   }
@@ -212,49 +229,60 @@ struct CalendarSettingsView: View {
 }
 
 private struct CalendarCreateSheet: View {
-  let account: Bool
+  /// Sync accounts exist only on a server that supports them; without them the sheet creates a subscription link.
+  let canSync: Bool
   let busy: Bool
   let error: String?
-  let onCreate: (String, [String], Bool, Bool) async -> Void
+  let onCreate: (CalendarDraft) async -> Void
   @Environment(\.dismiss) private var dismiss
+  @State private var mode = CalendarCreation.subscription
   @State private var name = ""
-  @State private var kinds: Set<String>
-  /// Subscription: include links. Account: also publish a task list.
-  @State private var flag = false
+  @State private var kinds = Set(CalendarSettings.itemKinds)
+  @State private var includeLinks = false
+  @State private var includeTasks = false
   @State private var writable = false
 
-  init(account: Bool, busy: Bool, error: String?, onCreate: @escaping (String, [String], Bool, Bool) async -> Void) {
-    self.account = account
-    self.busy = busy
-    self.error = error
-    self.onCreate = onCreate
-    _kinds = State(initialValue: Set(account ? CalendarSettings.syncKinds : CalendarSettings.subscriptionKinds))
-  }
-
-  private var choices: [String] { account ? CalendarSettings.syncKinds : CalendarSettings.subscriptionKinds }
+  private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
   var body: some View {
     NavigationStack {
       NativeForm {
         Section {
-          TextField("Name", text: $name).accessibilityIdentifier("calendar-name")
+          TextField("Name, for example iPhone", text: $name).accessibilityIdentifier("calendar-name")
+        }
+        if canSync {
+          Section {
+            Picker("Connection type", selection: $mode) {
+              Text("Subscription link (ICS)").tag(CalendarCreation.subscription)
+              Text("Sync account (CalDAV)").tag(CalendarCreation.account)
+            }
+            .pickerStyle(.inline).labelsHidden()
+            .accessibilityIdentifier("calendar-connection-type")
+          } header: {
+            Text("Connection type")
+          } footer: {
+            if mode == .account {
+              Text("Changes can be written back. Works with Apple Calendar, Thunderbird and DAVx5. Google Calendar cannot add it.")
+            } else {
+              Text("Read-only. Works with Apple Calendar, Google Calendar and Outlook.")
+            }
+          }
         }
         Section {
-          ForEach(choices, id: \.self) { kind in
+          ForEach(CalendarSettings.itemKinds, id: \.self) { kind in
             Toggle(CalendarSettingsView.kindLabel(kind), isOn: Binding(
               get: { kinds.contains(kind) },
               set: { if $0 { kinds.insert(kind) } else { kinds.remove(kind) } })).tint(NativePalette.toggle)
           }
         }
         Section {
-          if account {
-            Toggle("Also publish a task list", isOn: $flag).tint(NativePalette.toggle)
+          Toggle("Include OutcomeGo links", isOn: $includeLinks).tint(NativePalette.toggle)
+          if mode == .account {
+            Toggle("Also publish a task list", isOn: $includeTasks).tint(NativePalette.toggle)
             Toggle("Allow changes from the calendar app", isOn: $writable).tint(NativePalette.toggle)
-          } else {
-            Toggle("Include OutcomeGo links", isOn: $flag).tint(NativePalette.toggle)
           }
         } footer: {
-          if account && writable {
+          if mode == .account && writable {
             Text("The calendar app can move and rename your to-dos and upcoming work, move deadlines, create new to-dos, and delete or complete them. Bot tasks only move before they start. Repeating events and invitations are refused.")
           }
         }
@@ -263,14 +291,17 @@ private struct CalendarCreateSheet: View {
         }
         Section {
           Button("Create") {
-            let chosen = choices.filter { kinds.contains($0) }
-            Task { await onCreate(name.trimmingCharacters(in: .whitespacesAndNewlines), chosen, flag, writable) }
+            let draft = CalendarDraft(
+              mode: canSync ? mode : .subscription, name: trimmedName,
+              kinds: CalendarSettings.itemKinds.filter { kinds.contains($0) },
+              includeLinks: includeLinks, includeTasks: includeTasks, writable: writable)
+            Task { await onCreate(draft) }
           }
-          .disabled(busy || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || kinds.isEmpty)
+          .disabled(busy || trimmedName.isEmpty || kinds.isEmpty)
           .accessibilityIdentifier("calendar-create")
         }
       }
-      .navigationTitle(account ? "New sync account" : "New subscription")
+      .navigationTitle("New connection")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(busy) }
