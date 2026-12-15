@@ -149,7 +149,7 @@ describe("headline priority", () => {
     ).toBe("failed");
     expect(summarize([task({ status: "submitted" })]).headlineStatus).toBe("submitted");
     expect(summarize([task({ status: "done" })]).headlineStatus).toBe("idle");
-    expect(summarize([]).headlineText).toBe("空闲");
+    expect(summarize([]).headlineText).toBe("Idle");
   });
 
   test("an approval with no task still makes the bot wait", () => {
@@ -177,7 +177,9 @@ describe("headline priority", () => {
     const global = summarizeGlobal(bots);
     expect(global.pendingApprovals).toBe(bots.reduce((sum, bot) => sum + bot.pendingApprovals, 0));
     expect(global.stuckTotal).toBe(2);
-    expect(global.pendingTotal).toBe(global.pendingApprovals + global.stuckTotal);
+    expect(global.pendingTotal).toBe(
+      global.pendingApprovals + global.waitingTasks + global.stuckTotal
+    );
   });
 });
 
@@ -276,7 +278,7 @@ describe("op projection", () => {
       completedAt: now,
       createdAt: now,
     });
-    expect(op.title).toBe("执行命令");
+    expect(op.title).toBe("Run command");
     expect(op.command).not.toContain("secrettoken123");
     expect(op.command).not.toContain("key=abc");
     expect(op.output).toBe(`token=${MASK} ok`);
@@ -285,9 +287,9 @@ describe("op projection", () => {
   });
 
   test("tool titles keep only a safe tool name", () => {
-    expect(panelOpTitle("tool", "SendToUser")).toBe("调用工具 SendToUser");
-    expect(panelOpTitle("tool", "evil name with secret=abc")).toBe("调用工具");
-    expect(panelOpTitle("file_change")).toBe("修改文件");
+    expect(panelOpTitle("tool", "SendToUser")).toBe("Call tool SendToUser");
+    expect(panelOpTitle("tool", "evil name with secret=abc")).toBe("Call tool");
+    expect(panelOpTitle("file_change")).toBe("Edit files");
   });
 });
 
@@ -324,6 +326,15 @@ function fakePrisma() {
     outcomeWorkItem: null,
   };
   return {
+    processSecret: { findMany: async () => [{ value: "registered-secret-value" }] },
+    pluginConnection: {
+      findMany: async () => [
+        {
+          credentials: { oauth: { accessToken: "connection-token-value" } },
+          configuration: { webhookUrl: "https://push.example.com/hook/abc123secret" },
+        },
+      ],
+    },
     featureSettings: { findUnique: async () => null },
     userTimeZoneSettings: {
       findUnique: async () => ({ detected: "Asia/Shanghai", override: null }),
@@ -337,6 +348,7 @@ function fakePrisma() {
       findUnique: async () => run,
     },
     runItem: {
+      count: async () => 1,
       findMany: async () => [
         {
           id: "op-1",
@@ -359,7 +371,27 @@ function fakePrisma() {
         { id: messageId, clientId: null, content: "帮我发邮件 password=titleSecret1" },
       ],
     },
-    channelMessage: { findMany: async () => [] },
+    channelMessage: {
+      findMany: async () => [
+        {
+          id: "99999999-9999-4999-8999-999999999999",
+          senderBotId: botId,
+          sourceRunId: runId,
+          metadata: {
+            type: "external-draft",
+            draft: {
+              platform: "email",
+              to: ["alice@example.com"],
+              subject: "Report token=subjectsecret",
+              body: "Hello, key is registered-secret-value and connection-token-value",
+              runId,
+            },
+          },
+          createdAt: new Date("2026-12-15T06:30:00.000Z"),
+        },
+      ],
+      findUnique: async () => null,
+    },
     bitwardenReadApproval: {
       findMany: async () => [
         {
@@ -367,6 +399,9 @@ function fakePrisma() {
           botId,
           title: "邮箱",
           hostname: "mail.example.com",
+          instanceName: "vault-main",
+          candidates: [{}, {}],
+          itemId: null,
           sourceRunId: runId,
           createdAt: new Date("2026-12-15T06:00:00.000Z"),
           expiresAt: new Date("2026-12-15T09:00:00.000Z"),
@@ -385,24 +420,42 @@ describe("ActivityPanelService", () => {
     const overview = await panel.overview("local", now);
     expect(overview.bots).toHaveLength(1);
     expect(overview.bots[0]!.headlineStatus).toBe("waiting_approval");
-    expect(overview.global).toEqual({ pendingTotal: 1, pendingApprovals: 1, stuckTotal: 0 });
+    // Two approval objects (credential + external draft) on one waiting task:
+    // objects count, the linked task does not double-count as waiting.
+    expect(overview.global).toEqual({
+      pendingTotal: 2,
+      pendingApprovals: 2,
+      waitingTasks: 0,
+      stuckTotal: 0,
+    });
+    expect(overview.bots[0]!.headlineText).toContain("Waiting for your approval");
 
     const botPanel = await panel.botPanel(botId, "local", now);
     expect(botPanel).not.toBeNull();
     expect(botPanel!.today).toHaveLength(1);
     expect(botPanel!.today[0]!.status).toBe("waiting_approval");
     expect(botPanel!.today[0]!.approvalId).toBe("44444444-4444-4444-8444-444444444444");
-    expect(botPanel!.approvals).toHaveLength(1);
+    expect(botPanel!.approvals).toHaveLength(2);
+    const credentialItem = botPanel!.approvals.find((row) => row.kind === "credential_read")!;
+    expect(credentialItem.instanceName).toBe("vault-main");
+    expect(credentialItem.candidateCount).toBe(2);
+    const draftItem = botPanel!.approvals.find((row) => row.kind === "external_draft")!;
+    expect(draftItem.recipient).toBe("alice@example.com");
+    expect(draftItem.subject).not.toContain("subjectsecret");
+    expect(draftItem.bodyPreview).not.toContain("registered-secret-value");
+    expect(draftItem.bodyPreview).not.toContain("connection-token-value");
     expect(botPanel!.scheduled).toEqual([]);
     expect(botPanel!.goals).toEqual([]);
     expect(JSON.stringify(botPanel)).not.toContain("titleSecret1");
     expect(JSON.stringify(botPanel)).not.toContain("summarysecret");
+    expect(JSON.stringify(botPanel)).not.toContain("registered-secret-value");
 
     const detail = await panel.taskDetail(runId, "local", now);
-    // Chronological: the approval (06:00) precedes the command op (08:00).
-    expect(detail!.ops.map((op) => op.kind)).toEqual(["approval", "command"]);
-    expect(detail!.ops[1]!.command).toBe(`API_KEY=${MASK} env`);
+    // Chronological: the approvals (06:00, 06:30) precede the command op (08:00).
+    expect(detail!.ops.map((op) => op.kind)).toEqual(["approval", "approval", "command"]);
+    expect(detail!.ops[2]!.command).toBe(`API_KEY=${MASK} env`);
     expect(detail!.ops[0]!.status).toBe("waiting_approval");
+    expect(detail!.truncated).toBe(false);
     expect(JSON.stringify(detail)).not.toContain("opsecret123");
   });
 
@@ -429,7 +482,7 @@ describe("panel routes", () => {
     ({
       panel: {
         overview: async () => ({
-          global: { pendingTotal: 0, pendingApprovals: 0, stuckTotal: 0 },
+          global: { pendingTotal: 0, pendingApprovals: 0, waitingTasks: 0, stuckTotal: 0 },
           bots: [],
           generatedAt: "",
           truncated: false,
@@ -479,6 +532,9 @@ const future = new Date("2026-12-15T09:00:00.000Z");
 function decideFixture() {
   const credential: Record<string, unknown> = {
     id: credId,
+    botId,
+    channelId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    sourceRunId: runId,
     status: "pending",
     title: "邮箱",
     itemId: "item-1",
@@ -489,6 +545,9 @@ function decideFixture() {
   };
   const network: Record<string, unknown> = {
     id: netId,
+    botId,
+    channelId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    sourceRunId: runId,
     status: "approval_pending",
     widgetMessageId: cardId,
     expiresAt: future,
@@ -502,8 +561,7 @@ function decideFixture() {
     currentRevision: { revision: 3, status: "pending_approval" },
   };
   const table = (row: Record<string, unknown>) => ({
-    findUnique: async ({ where }: { where: { id: string } }) =>
-      where.id === row.id ? row : null,
+    findUnique: async ({ where }: { where: { id: string } }) => (where.id === row.id ? row : null),
     updateMany: async ({
       where,
       data,
@@ -516,11 +574,26 @@ function decideFixture() {
       return { count: 1 };
     },
   });
+  const draftCard: Record<string, unknown> = {
+    id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    channelId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    senderBotId: botId,
+    sourceRunId: runId,
+    metadata: {
+      type: "external-draft",
+      draft: { platform: "email", to: ["alice@example.com"], subject: "Hi", body: "Body", runId },
+    },
+    channel: { archivedAt: null },
+  };
   const calls: Array<[string, ...unknown[]]> = [];
   const prisma = {
     bitwardenReadApproval: table(credential),
     computerNetworkPolicyApproval: table(network),
     outcome: table(outcome),
+    channelMessage: {
+      findUnique: async ({ where }: { where: { id: string } }) =>
+        where.id === draftCard.id ? draftCard : null,
+    },
   };
   const ports = {
     respondToWidget: async (messageId: string, input: { value: string; clientId: string }) => {
@@ -542,6 +615,15 @@ function decideFixture() {
         network.status = "denied";
       return { accepted: true };
     },
+    mutateExternalDraft: async (messageId: string, input: { action: string }) => {
+      calls.push(["mutateDraft", messageId, input]);
+      const metadata = draftCard.metadata as Record<string, unknown>;
+      metadata.cardState = input.action === "send" ? "sent" : "dismissed";
+      return { accepted: true };
+    },
+    wakeAfterRejection: async (input: Record<string, unknown>) => {
+      calls.push(["wake", input]);
+    },
     approveOutcome: async (...args: unknown[]) => {
       calls.push(["approveOutcome", ...args]);
       outcome.status = "approved";
@@ -554,6 +636,7 @@ function decideFixture() {
     credential,
     network,
     outcome,
+    draftCard,
     calls,
   };
 }
@@ -562,8 +645,15 @@ describe("panel approval decisions", () => {
   test("credential approve answers the card with the known item, then is idempotent", async () => {
     const { panel, credential, calls } = decideFixture();
     const first = await panel.decideApproval(credId, "approve", "local", now);
-    expect(first).toMatchObject({ kind: "credential_read", status: "approved", pending: false, idempotent: false });
-    expect(calls).toEqual([["respond", cardId, { value: "conn-1:item-1", clientId: `panel:${credId}:approve` }]]);
+    expect(first).toMatchObject({
+      kind: "credential_read",
+      status: "approved",
+      pending: false,
+      idempotent: false,
+    });
+    expect(calls).toEqual([
+      ["respond", cardId, { value: "conn-1:item-1", clientId: `panel:${credId}:approve` }],
+    ]);
     expect(credential.status).toBe("approved");
     const again = await panel.decideApproval(credId, "approve", "local", now);
     expect(again).toMatchObject({ status: "approved", idempotent: true });
@@ -631,7 +721,9 @@ describe("panel approval decisions", () => {
       status: "approved",
       pending: false,
     });
-    expect(calls).toEqual([["respond", cardId, { value: "approve", clientId: `panel:${netId}:approve` }]]);
+    expect(calls).toEqual([
+      ["respond", cardId, { value: "approve", clientId: `panel:${netId}:approve` }],
+    ]);
     expect(await panel.decideApproval(netId, "approve", "local", now)).toMatchObject({
       status: "approved",
       idempotent: true,
@@ -758,7 +850,14 @@ describe("panel approval decisions", () => {
       panel: {
         decideApproval: async (...args: unknown[]) => {
           decided.push(args);
-          return { id: credId, kind: "credential_read", action: "approve", status: "approved", pending: false, idempotent: false };
+          return {
+            id: credId,
+            kind: "credential_read",
+            action: "approve",
+            status: "approved",
+            pending: false,
+            idempotent: false,
+          };
         },
       },
     } as unknown as ActivityService;
@@ -790,5 +889,303 @@ describe("panel approval decisions", () => {
       authenticatedSessionId: null,
     } as RouteContext;
     expect(await route(get)).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review fixes: masking shapes, counting, rejection wake, drafts, truncation.
+// ---------------------------------------------------------------------------
+
+describe("maskSecrets review shapes", () => {
+  const cases: Array<[string, string]> = [
+    ["Cookie: session=abc123secret; theme=dark", "abc123secret"],
+    ["Set-Cookie: sid=abc123secret; Path=/; HttpOnly", "abc123secret"],
+    ["curl -u alice:hunter2secret https://api.example.com", "hunter2secret"],
+    ["curl --user alice:hunter2secret https://api.example.com", "hunter2secret"],
+    ["mysql -u root -phunter2secret -e 'select 1'", "hunter2secret"],
+    ["mysqldump -phunter2secret app > dump.sql", "hunter2secret"],
+    ["sshpass -p hunter2secret ssh host", "hunter2secret"],
+    ["sshpass -phunter2secret ssh host", "hunter2secret"],
+    ["redis-cli -a hunter2secret ping", "hunter2secret"],
+    [
+      "POST https://api.telegram.org/bot123456789:AAEsecretTokenValue1234567890/sendMessage",
+      "AAEsecretTokenValue1234567890",
+    ],
+    ["curl https://sctapi.ftqq.com/SCT123456abcdefSECRET.send?title=hi", "SCT123456abcdefSECRET"],
+    ['{"webhookUrl": "https://push.example.com/hook/abc123secret"}', "abc123secret"],
+    ['{"barkKey": "barksecretvalue123"}', "barksecretvalue123"],
+    ["pass=hunter2secret&user=bob", "hunter2secret"],
+    [
+      'Authorization: Digest username="alice", realm="x", nonce="abc123nonce", response="deadbeefcafe1234"',
+      "deadbeefcafe1234",
+    ],
+    ['Digest response="deadbeefcafe1234", nonce="abc123nonce"', "deadbeefcafe1234"],
+    [
+      String.raw`curl -d '{\"token\": \"escapedsecret123\"}' https://api.example.com`,
+      "escapedsecret123",
+    ],
+    ["callback ?code=authcode123&state=xyzstate", "authcode123"],
+    ["redirect #access_token=toksecret123&token_type=bearer", "toksecret123"],
+    ["redis://:hunter2secret@cache.internal:6379/0", "hunter2secret"],
+    ["amqp://hunter2secret@mq.internal/vhost", "hunter2secret"],
+    ["https://push.example.com/topics/my-secret-topic", "my-secret-topic"],
+    ["https://ntfy.example.com/notify/my-secret-topic", "my-secret-topic"],
+    ["https://example.com/hook/abc123secret", "abc123secret"],
+    ["https://example.com/cb#eyJhbGciOiJIUzI1NiJ9tokenvalue", "eyJhbGciOiJIUzI1NiJ9tokenvalue"],
+    ["SSHPASS=hunter2secret sshpass -e ssh host", "hunter2secret"],
+    ['{"cookie": "session=abc123secret"}', "abc123secret"],
+    ["apiKey=abc123secretvalue", "abc123secretvalue"],
+  ];
+  for (const [input, secret] of cases) {
+    test(`masks ${input.slice(0, 48)}`, () => {
+      expect(maskSecrets(input)).not.toContain(secret);
+    });
+  }
+
+  test("benign neighbours stay readable", () => {
+    expect(maskSecrets("ssh -p 2222 host")).toBe("ssh -p 2222 host");
+    expect(maskSecrets("docker run -p 8080:80 app")).toBe("docker run -p 8080:80 app");
+    expect(maskSecrets("mysql -u root -p -e 'select 1'")).toContain("-p -e");
+    expect(maskSecrets("https://example.com/docs?page=2#install")).toBe(
+      "https://example.com/docs?page=2#install"
+    );
+    expect(maskSecrets("curl -u alice https://api.example.com")).toContain("-u alice");
+  });
+
+  test("command length is capped with a truncation flag", () => {
+    const op = projectRunItem({
+      id: "op-long",
+      kind: "command",
+      status: "completed",
+      title: null,
+      content: { command: `echo ${"x".repeat(5000)}` },
+      startedAt: now,
+      completedAt: now,
+      createdAt: now,
+    });
+    expect(op.command!.length).toBe(4000);
+    expect(op.commandTruncated).toBe(true);
+  });
+});
+
+describe("counting: approvals vs waiting tasks", () => {
+  test("waiting task with no object counts as waitingTasks, not pendingApprovals", () => {
+    const summary = summarize([task({ status: "waiting_approval" })]);
+    expect(summary.pendingApprovals).toBe(0);
+    expect(summary.waitingTasks).toBe(1);
+    expect(summary.headlineStatus).toBe("waiting_approval");
+    expect(summary.headlineParams).toMatchObject({ pendingApprovals: 0, waitingTasks: 1 });
+  });
+
+  test("goal approval and its waiting run count once", () => {
+    const summary = summarize(
+      [task({ id: "run-1", status: "waiting_approval", outcomeId: "goal-1" })],
+      [approval({ id: "goal-1", kind: "outcome_approval" })]
+    );
+    expect(summary.pendingApprovals).toBe(1);
+    expect(summary.waitingTasks).toBe(0);
+  });
+
+  test("cancelled run with a leftover approval does not report waiting", () => {
+    const summary = summarize(
+      [task({ id: "run-1", status: "stopped" }), task({ id: "run-2", status: "running" })],
+      [approval({ taskId: "run-1" })]
+    );
+    expect(summary.pendingApprovals).toBe(0);
+    expect(summary.headlineStatus).toBe("running");
+    expect(
+      derivePanelTaskStatus({ runStatus: "cancelled", hasPendingApproval: true }, now, {
+        checkOverdueMinutes: 10,
+      })
+    ).toBe("stopped");
+  });
+
+  test("bot name is masked", () => {
+    const summary = summarizeBot({
+      botId: "bot-1",
+      name: "管家 token=namesecret123",
+      tasks: [],
+      approvals: [],
+      failedCutoff: now,
+      fallbackSince: now,
+    });
+    expect(summary.name).not.toContain("namesecret123");
+  });
+});
+
+describe("rejection wake and external drafts", () => {
+  const draftId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+  test("credential reject dismisses and wakes; idempotent repeat re-asks the wake", async () => {
+    const { panel, calls } = decideFixture();
+    await panel.decideApproval(credId, "reject", "local", now);
+    expect(calls.map((call) => call[0])).toEqual(["dismiss", "wake"]);
+    expect(calls[1]![1]).toMatchObject({ approvalId: credId, kind: "credential_read", botId });
+    await panel.decideApproval(credId, "reject", "local", now);
+    expect(calls.map((call) => call[0])).toEqual(["dismiss", "wake", "wake"]);
+  });
+
+  test("card-less network denial still wakes the bot", async () => {
+    const { panel, network, calls } = decideFixture();
+    network.widgetMessageId = null;
+    expect(await panel.decideApproval(netId, "reject", "local", now)).toMatchObject({
+      status: "denied",
+    });
+    expect(calls.map((call) => call[0])).toEqual(["wake"]);
+    expect(calls[0]![1]).toMatchObject({ approvalId: netId, kind: "network_policy" });
+  });
+
+  test("external draft approve sends through mutate; reject discards and wakes", async () => {
+    const approved = decideFixture();
+    expect(await approved.panel.decideApproval(draftId, "approve", "local", now)).toMatchObject({
+      kind: "external_draft",
+      status: "sent",
+      pending: false,
+    });
+    expect(approved.calls).toEqual([["mutateDraft", draftId, { action: "send" }]]);
+    expect(await approved.panel.decideApproval(draftId, "approve", "local", now)).toMatchObject({
+      status: "sent",
+      idempotent: true,
+    });
+    await expect(
+      approved.panel.decideApproval(draftId, "reject", "local", now)
+    ).rejects.toMatchObject({ status: 409 });
+
+    const rejected = decideFixture();
+    expect(await rejected.panel.decideApproval(draftId, "reject", "local", now)).toMatchObject({
+      kind: "external_draft",
+      status: "dismissed",
+      pending: false,
+    });
+    expect(rejected.calls.map((call) => call[0])).toEqual(["mutateDraft", "wake"]);
+    expect(rejected.calls[1]![1]).toMatchObject({ approvalId: draftId, kind: "external_draft" });
+  });
+});
+
+describe("approval decision fields and truncation", () => {
+  test("network and goal approvals carry mode/rules and contract summary, masked", async () => {
+    const prisma = fakePrisma() as Record<string, any>;
+    prisma.computerNetworkPolicyApproval.findMany = async () => [
+      {
+        id: netId,
+        botId,
+        mode: "allowlist",
+        rules: [{ address: "192.168.1.10", port: "443", label: "nas token=rulesecret" }],
+        status: "approval_pending",
+        sourceRunId: runId,
+        createdAt: new Date("2026-12-15T06:00:00.000Z"),
+        expiresAt: future,
+      },
+    ];
+    prisma.outcome.findMany = async (args: any) =>
+      args.where.status.in.includes("pending_approval")
+        ? [
+            {
+              id: outcomeId,
+              botId,
+              title: "Ship it",
+              description: "desc",
+              status: "pending_approval",
+              updatedAt: new Date("2026-12-15T06:00:00.000Z"),
+              currentRevision: {
+                goal: ["Do the thing with registered-secret-value"],
+                boundaries: { included: ["code"], excluded: ["prod"] },
+                changeSummary: null,
+              },
+            },
+          ]
+        : [];
+    const panel = new ActivityPanelService(prisma as never);
+    const botPanel = await panel.botPanel(botId, "local", now);
+    const network = botPanel!.approvals.find((row) => row.kind === "network_policy")!;
+    expect(network.networkMode).toBe("allowlist");
+    expect(network.rulesSummary).toContain("192.168.1.10:443");
+    expect(network.rulesSummary).not.toContain("rulesecret");
+    const goal = botPanel!.approvals.find((row) => row.kind === "outcome_approval")!;
+    expect(goal.contractSummary).toContain("Do the thing");
+    expect(goal.contractSummary).toContain("Out of scope: prod");
+    expect(goal.contractSummary).not.toContain("registered-secret-value");
+  });
+
+  test("scheduleText is masked", async () => {
+    const prisma = fakePrisma() as Record<string, any>;
+    prisma.routine.findMany = async () => [
+      {
+        id: "routine-1",
+        name: "晨报",
+        scheduleText: "每天 9 点 token=schedulesecret",
+        nextRunAt: null,
+        pausedAt: null,
+        executions: [],
+      },
+    ];
+    const panel = new ActivityPanelService(prisma as never);
+    const botPanel = await panel.botPanel(botId, "local", now);
+    expect(botPanel!.scheduled[0]!.scheduleText).not.toContain("schedulesecret");
+  });
+
+  test("unresolved tasks are never truncated; finished ones cap with the flag", async () => {
+    const prisma = fakePrisma() as Record<string, any>;
+    const base = {
+      botId,
+      channelId: null,
+      userMessageId: messageId,
+      outcomeId: null,
+      origin: "user",
+      error: null,
+      requestProgress: null,
+      requestReconciliations: 0,
+      requestNextCheckAt: null,
+      startedAt: now,
+      completedAt: null,
+      createdAt: now,
+      updatedAt: now,
+      routineExecution: null,
+      outcomeWorkItem: null,
+    };
+    prisma.run.findMany = async (args: any) =>
+      args.take === undefined
+        ? Array.from({ length: 400 }, (_, i) => ({ ...base, id: `run-u-${i}`, status: "running" }))
+        : Array.from({ length: 301 }, (_, i) => ({
+            ...base,
+            id: `run-f-${i}`,
+            status: "completed",
+          }));
+    prisma.channelMessage.findMany = async () => [];
+    prisma.bitwardenReadApproval.findMany = async () => [];
+    const panel = new ActivityPanelService(prisma as never);
+    const botPanel = await panel.botPanel(botId, "local", now);
+    const all = [...botPanel!.today, ...botPanel!.earlier];
+    expect(all.filter((row) => row.status === "running")).toHaveLength(400);
+    expect(botPanel!.truncated).toBe(true);
+    expect(botPanel!.summary.runningCount).toBe(400);
+  });
+
+  test("ops keep the latest 500 plus older failures, with truncated flag", async () => {
+    const prisma = fakePrisma() as Record<string, any>;
+    const item = (i: number, status = "completed") => ({
+      id: `op-${i}`,
+      kind: "command",
+      status,
+      title: null,
+      content: { command: `echo ${i}` },
+      startedAt: new Date(now.getTime() + i * 1000),
+      completedAt: null,
+      createdAt: new Date(now.getTime() + i * 1000),
+    });
+    prisma.runItem.count = async () => 900;
+    prisma.runItem.findMany = async (args: any) =>
+      args.where.status === "failed"
+        ? [item(3, "failed")]
+        : Array.from({ length: 500 }, (_, i) => item(899 - i));
+    prisma.channelMessage.findMany = async () => [];
+    prisma.bitwardenReadApproval.findMany = async () => [];
+    const panel = new ActivityPanelService(prisma as never);
+    const detail = await panel.taskDetail(runId, "local", now);
+    expect(detail!.ops).toHaveLength(501);
+    expect(detail!.ops[0]!.id).toBe("op-3");
+    expect(detail!.ops[0]!.status).toBe("failed");
+    expect(detail!.ops.at(-1)!.id).toBe("op-899");
+    expect(detail!.truncated).toBe(true);
   });
 });

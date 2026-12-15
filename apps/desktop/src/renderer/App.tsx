@@ -2028,7 +2028,7 @@ export default function App() {
                     aria-label={t("Conversation details")}
                     aria-hidden={!visibleDetailsOpen}
                     className={cn(
-                      "shrink-0 overflow-hidden bg-inspector opacity-100",
+                      "max-w-full shrink-0 overflow-hidden bg-inspector opacity-100",
                       detailsOverlay && "absolute inset-y-0 right-0 z-20 shadow-2xl",
                       !visibleDetailsOpen && "pointer-events-none opacity-0"
                     )}
@@ -2038,7 +2038,7 @@ export default function App() {
                   >
                     <div
                       className={cn(
-                        "relative h-full",
+                        "relative h-full max-w-full",
                         visibleDetailsOpen
                           ? "[transform:translateX(0)] opacity-100 transition-[transform,opacity] duration-[var(--motion-reveal)] ease-[var(--ease-pane)]"
                           : "[transform:translateX(40px)] opacity-0"

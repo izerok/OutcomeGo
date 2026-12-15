@@ -3,6 +3,7 @@ import type {
   PanelApprovalAction,
   PanelApprovalDecisionResponse,
   PanelApprovalItem,
+  PanelApprovalKind,
   PanelBotResponse,
   PanelBotSummary,
   PanelGlobalSummary,
@@ -45,13 +46,14 @@ const OP_LIMIT = 500;
 const TITLE_LIMIT = 120;
 const DETAIL_LIMIT = 300;
 const OUTPUT_LIMIT = 8000;
+const COMMAND_LIMIT = 4000;
 
 // ---------------------------------------------------------------------------
 // Masking (pure)
 // ---------------------------------------------------------------------------
 
 const SENSITIVE_KEY =
-  "[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|signing[_-]?secret|webhook[_-]?secret|session[_-]?secret|authorization|credential|password|passwd|secret|token|auth|pwd|topic)(?:[_-](?:id|value|hash))?";
+  "[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|client[_-]?secret|signing[_-]?secret|webhook[_-]?secret|webhook[_-]?url|session[_-]?secret|bark[_-]?key|authorization|credential|password|passwd|passphrase|secret|token|cookie|session|auth|pwd|pass|topic|dsn)(?:[_-](?:id|value|hash))?";
 const QUERY_SAFE_PARAMS = new Set([
   "page",
   "limit",
@@ -66,37 +68,74 @@ const QUERY_SAFE_PARAMS = new Set([
   "type",
 ]);
 
-function maskUrlQuery(url: string): string {
-  const queryStart = url.indexOf("?");
-  if (queryStart < 0) return url;
-  const head = url.slice(0, queryStart + 1);
-  const rest = url.slice(queryStart + 1);
-  const hashStart = rest.indexOf("#");
-  const query = hashStart < 0 ? rest : rest.slice(0, hashStart);
-  const tail = hashStart < 0 ? "" : rest.slice(hashStart);
-  const masked = query
+/** Mask `name=value` pairs outside the safe list; used for query and fragment. */
+function maskPairs(pairs: string): string {
+  return pairs
     .split("&")
     .map((pair) => {
       const eq = pair.indexOf("=");
-      if (eq < 0) return pair;
+      if (eq < 0) return /^[A-Za-z0-9._~+/=-]{20,}$/.test(pair) ? PANEL_MASK : pair;
       const name = pair.slice(0, eq);
       return QUERY_SAFE_PARAMS.has(name.toLowerCase()) ? pair : `${name}=${PANEL_MASK}`;
     })
     .join("&");
-  return head + masked + tail;
 }
+
+/**
+ * Mask one URL: userinfo password (including an empty user, redis://:pass@),
+ * query pairs outside the safe list, and the fragment when it carries pairs
+ * or a bare token. Path secrets are left to the path rules below.
+ */
+function maskUrl(url: string): string {
+  let masked = url.replace(
+    /^([a-z][a-z0-9+.-]*:\/\/)([^\s/@]*)@/i,
+    (whole, scheme: string, userinfo: string) => {
+      const colon = userinfo.indexOf(":");
+      if (colon >= 0) return `${scheme}${userinfo.slice(0, colon)}:${PANEL_MASK}@`;
+      // No password separator: the userinfo itself is the credential for
+      // connection strings and token-in-URL forms; a short http user stays.
+      const bareScheme = scheme.slice(0, -3).toLowerCase();
+      return bareScheme === "http" || bareScheme === "https" ? whole : `${scheme}${PANEL_MASK}@`;
+    }
+  );
+  const hashStart = masked.indexOf("#");
+  const fragment = hashStart < 0 ? "" : masked.slice(hashStart + 1);
+  if (hashStart >= 0) masked = masked.slice(0, hashStart);
+  const queryStart = masked.indexOf("?");
+  if (queryStart >= 0)
+    masked = masked.slice(0, queryStart + 1) + maskPairs(masked.slice(queryStart + 1));
+  if (fragment) {
+    const maskedFragment = fragment.includes("=")
+      ? maskPairs(fragment)
+      : /^[A-Za-z0-9._~+/=-]{16,}$/.test(fragment)
+        ? PANEL_MASK
+        : fragment;
+    masked = `${masked}#${maskedFragment}`;
+  }
+  return masked;
+}
+
+const KV_VALUE = String.raw`(?:\\?"[^"\r\n]*\\?"|\\?'[^'\r\n]*\\?'|[^\s,;'"\]}&]+)`;
 
 const MASK_RULES: ReadonlyArray<
   readonly [RegExp, string | ((match: string, ...groups: string[]) => string)]
 > = [
   // PEM private key blocks, whole.
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, PANEL_MASK],
-  // Authorization headers and bearer/basic credentials.
-  [/\b(authorization\s*[:=]\s*)(?:bearer|basic|token)?\s*[^\s"',;\]]+/gi, `$1${PANEL_MASK}`],
+  // Cookie / Set-Cookie headers: the whole value is session material.
+  [/\b(set-cookie|cookie)(\s*[:=]\s*)[^\r\n'"]+/gi, `$1$2${PANEL_MASK}`],
+  // Authorization headers, whole value (covers Digest parameter lists).
+  [/\b(authorization\s*[:=]\s*)[^\r\n'"]+/gi, `$1${PANEL_MASK}`],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]+/g, `Bearer ${PANEL_MASK}`],
   [/\bBasic\s+[A-Za-z0-9+/=]{8,}/g, `Basic ${PANEL_MASK}`],
-  // Webhook / hook path segments: everything after the marker is the secret.
-  [/(\/(?:webhooks?|hooks?)\/)[^\s"'<>)\]]+/gi, `$1${PANEL_MASK}`],
+  // Digest challenge/response parameters wherever they appear.
+  [/\b(response|nonce|cnonce|opaque)(\s*=\s*)("[^"\r\n]*"|[^\s,;'"\]]+)/gi, `$1$2${PANEL_MASK}`],
+  // Webhook / hook / topic path segments: everything after the marker is
+  // the secret (self-hosted push services included).
+  [
+    /(\/(?:webhooks?|hooks?|topics?|notify|bark|trigger|callback)\/)[^\s"'<>)\]]+/gi,
+    `$1${PANEL_MASK}`,
+  ],
   // hooks.<provider> hosts (Slack and friends): the whole path is the secret.
   [/(\bhooks\.[A-Za-z0-9.-]+\/)[^\s"'<>)\]]+/gi, `$1${PANEL_MASK}`],
   // ntfy topics: ntfy.sh/<topic> and any ntfy host path.
@@ -104,8 +143,22 @@ const MASK_RULES: ReadonlyArray<
     /\b((?:https?:\/\/)?[A-Za-z0-9.-]*ntfy[A-Za-z0-9.-]*(?:\/[A-Za-z0-9._~-]+)?\/)[A-Za-z0-9._~-]+/gi,
     `$1${PANEL_MASK}`,
   ],
-  // URL / connection-string userinfo password: scheme://user:pass@host
-  [/(\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)[^\s@/]+(@)/gi, `$1${PANEL_MASK}$2`],
+  // Telegram bot tokens, in api.telegram.org/bot<id>:<token> paths or bare.
+  [/\bbot\d{5,}:[A-Za-z0-9_-]{20,}\b/g, `bot${PANEL_MASK}`],
+  [/\b\d{8,}:[A-Za-z0-9_-]{30,}\b/g, PANEL_MASK],
+  // ServerChan (Server酱) send keys: SCT… and SCT….send paths.
+  [/\bSCT[A-Za-z0-9]{10,}(?:\.send)?\b/g, PANEL_MASK],
+  // Connection-string userinfo password outside a URL token (quoted DSNs).
+  [/(\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]*:)[^\s@/]+(@)/gi, `$1${PANEL_MASK}$2`],
+  // curl -u / --user user:pass (quoted or bare).
+  [/((?:^|\s)(?:-u|--user)(?:\s+|=)['"]?[^\s:'"]+:)[^\s'"]+/g, `$1${PANEL_MASK}`],
+  // sshpass -p<pass> / -p <pass>.
+  [/(\bsshpass\s+-p\s*)[^\s'"]+/g, `$1${PANEL_MASK}`],
+  // mysql-family -p<pass> attached form (bare -p prompts, nothing to mask).
+  [/(\b(?:mysql|mysqldump|mariadb|mariadb-dump)\b[^\r\n;|&]*?\s-p)[^\s'"]+/g, `$1${PANEL_MASK}`],
+  // redis-cli -a <pass> / --pass <pass>, mongo -p <pass>.
+  [/(\bredis-cli\b[^\r\n;|&]*?\s(?:-a|--pass)(?:\s+|=))[^\s'"]+/g, `$1${PANEL_MASK}`],
+  [/(\b(?:mongo|mongosh)\b[^\r\n;|&]*?\s(?:-p|--password)(?:\s+|=))[^\s'"]+/g, `$1${PANEL_MASK}`],
   // Well-known token shapes.
   [/\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b/g, PANEL_MASK],
   [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, PANEL_MASK],
@@ -113,51 +166,83 @@ const MASK_RULES: ReadonlyArray<
   [/\bAKIA[0-9A-Z]{16}\b/g, PANEL_MASK],
   [/\bAIza[A-Za-z0-9_-]{20,}\b/g, PANEL_MASK],
   [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, PANEL_MASK],
-  // Key-value pairs: JSON, env assignments, headers, CLI flags, form fields.
+  // Key-value pairs: JSON (including backslash-escaped quotes inside a
+  // command string), env assignments, headers, CLI flags, form fields.
   // The key must end in a sensitive word so `tokenCount: 5` stays readable.
   [
     new RegExp(
-      `(["']?${SENSITIVE_KEY}["']?\\s*[:=]\\s*)("[^"\\r\\n]*"|'[^'\\r\\n]*'|[^\\s,;'"\\]}&]+)`,
+      `(?<![A-Za-z0-9_-])(\\\\?["']?${SENSITIVE_KEY}\\\\?["']?\\s*[:=]\\s*)${KV_VALUE}`,
       "gi"
     ),
     `$1${PANEL_MASK}`,
   ],
+  // Bare `key=` / `*_key=` / camelCase `*Key=` pairs.
   [
-    new RegExp(`(--${SENSITIVE_KEY}\\s+)("[^"\\r\\n]*"|'[^'\\r\\n]*'|[^\\s]+)`, "gi"),
+    new RegExp(
+      `(?<![A-Za-z0-9_-])((?:\\\\?["']?(?:[A-Za-z0-9]+[_-])?key\\\\?["']?|[A-Za-z0-9]*Key)\\s*[:=]\\s*)${KV_VALUE}`,
+      "g"
+    ),
     `$1${PANEL_MASK}`,
   ],
+  [new RegExp(`(--${SENSITIVE_KEY}\\s+)${KV_VALUE}`, "gi"), `$1${PANEL_MASK}`],
 ];
 
 /**
  * Mask credentials in free text. `knownSecrets` are erased exactly first
- * (raw and URL-encoded forms); the pattern layer then covers Authorization /
- * Bearer, sensitive key-values (JSON, env, flags), URL query parameters
- * outside a small safe list, webhook paths, ntfy topics, connection-string
- * passwords and known token shapes. The mask is fixed-length: no prefix,
- * suffix or length leaks.
+ * (raw, URL-encoded and base64 forms); the pattern layer then covers
+ * Authorization / Cookie headers, sensitive key-values (JSON, env, flags,
+ * escaped quotes), URL userinfo/query/fragment, bare query/fragment pairs,
+ * webhook/topic paths, ntfy topics, Telegram and ServerChan keys, CLI
+ * password forms (curl -u, mysql -p, sshpass -p) and known token shapes.
+ * The mask is fixed-length: no prefix, suffix or length leaks.
  */
 export function maskSecrets(text: string, knownSecrets: readonly string[] = []): string {
   let masked = text;
-  for (const secret of knownSecrets) {
-    if (secret.length < 4) continue;
+  const secrets = [...new Set(knownSecrets)]
+    .filter((secret) => secret.length >= 4)
+    .sort((a, b) => b.length - a.length);
+  for (const secret of secrets) {
     masked = masked.split(secret).join(PANEL_MASK);
     const encoded = encodeURIComponent(secret);
     if (encoded !== secret) masked = masked.split(encoded).join(PANEL_MASK);
+    if (secret.length >= 8) {
+      const base64 = Buffer.from(secret, "utf8").toString("base64");
+      if (base64.length >= 12) masked = masked.split(base64).join(PANEL_MASK);
+    }
   }
-  // URLs first for query masking, before key-value rules see the pairs.
-  masked = masked.replace(/https?:\/\/[^\s"'<>)\]]+/gi, (url) => maskUrlQuery(url));
+  // URLs first, before key-value rules see their pairs.
+  masked = masked.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)\]]+/gi, (url) => maskUrl(url));
   for (const [pattern, replacement] of MASK_RULES) {
     masked = masked.replace(pattern, replacement as never);
   }
+  // Bare query / fragment pairs that were not part of a URL token.
+  masked = masked.replace(
+    /([?#])([A-Za-z0-9_-]+=[^&\s'"#]+(?:&[A-Za-z0-9_-]+=[^&\s'"#]+)*)/g,
+    (_whole, mark: string, pairs: string) => `${mark}${maskPairs(pairs)}`
+  );
+  masked = masked.replace(/#[A-Za-z0-9._~+/=-]{24,}\b/g, `#${PANEL_MASK}`);
   return masked;
 }
 
 /** Mask, collapse to one line and cap the length for titles and detail lines. */
-export function maskLine(text: string, limit = DETAIL_LIMIT): string {
-  const oneLine = maskSecrets(text).replace(/\s+/g, " ").trim();
+export function maskLine(
+  text: string,
+  limit = DETAIL_LIMIT,
+  knownSecrets: readonly string[] = []
+): string {
+  const oneLine = maskSecrets(text, knownSecrets).replace(/\s+/g, " ").trim();
   return oneLine.length > limit ? `${oneLine.slice(0, limit - 1)}…` : oneLine;
 }
 
+/** Mask multi-line text (draft bodies, contract text) and cap its length. */
+export function maskBlock(
+  text: string,
+  limit: number,
+  knownSecrets: readonly string[] = []
+): string {
+  const masked = maskSecrets(text, knownSecrets).trim();
+  return masked.length > limit ? `${masked.slice(0, limit - 1)}…` : masked;
+}
 // ---------------------------------------------------------------------------
 // Status derivation (pure)
 // ---------------------------------------------------------------------------
@@ -172,17 +257,19 @@ export interface TaskStatusInput {
 }
 
 /**
- * One task's panel status. A pending approval outranks everything; then the
- * request-progress display state (the same derivation the activity list uses);
- * then the run's own status. Cancelled is stopped, never failed.
+ * One task's panel status. A cancelled run is stopped even when an approval
+ * object is still anchored to it (the object stays in the queue for cleanup
+ * but the task never reports as waiting); otherwise a pending approval
+ * outranks everything, then the request-progress display state (the same
+ * derivation the activity list uses), then the run's own status.
  */
 export function derivePanelTaskStatus(
   input: TaskStatusInput,
   now: Date,
   policy: { checkOverdueMinutes: number }
 ): PanelTaskStatus {
-  if (input.hasPendingApproval) return "waiting_approval";
   if (input.runStatus === "cancelled") return "stopped";
+  if (input.hasPendingApproval) return "waiting_approval";
   if (input.requestState) {
     const display = deriveRequestDisplayState(
       {
@@ -284,43 +371,83 @@ export interface BotSummaryInput {
   failedCutoff: Date;
   /** Headline start when the bot has no tasks at all. */
   fallbackSince: Date;
+  knownSecrets?: readonly string[];
 }
 
+interface HeadlineCounts {
+  pending: number;
+  waiting: number;
+  stuck: number;
+  running: number;
+}
+
+/**
+ * English source strings; clients translate the headline (the structured
+ * counts ride along in `headlineParams`). Task titles/details interpolated
+ * here are already masked, and the whole line is masked again on the way out.
+ */
 const HEADLINE_TEXT: Record<
   PanelHeadlineStatus,
-  (input: BotSummaryInput, counts: { pending: number; stuck: number; running: number }) => string
+  (input: BotSummaryInput, counts: HeadlineCounts) => string
 > = {
-  waiting_approval: (_input, counts) => `等你批准 · ${counts.pending} 项待批`,
+  waiting_approval: (_input, counts) =>
+    counts.pending > 0
+      ? `Waiting for your approval · ${counts.pending} to approve`
+      : `Waiting for you · ${counts.waiting} task${counts.waiting === 1 ? "" : "s"} waiting`,
   stuck: (input, counts) => {
     const task = input.tasks.find((row) => row.status === "stuck");
-    return `卡住 · ${task?.detailLine || task?.title || `${counts.stuck} 个任务`}`;
+    return `Stuck · ${task?.detailLine || task?.title || `${counts.stuck} task${counts.stuck === 1 ? "" : "s"}`}`;
   },
   failed: (input) => {
     const task = input.tasks.find((row) => row.status === "failed");
-    return `失败 · ${task?.detailLine || task?.title || "任务失败"}`;
+    return `Failed · ${task?.detailLine || task?.title || "Task failed"}`;
   },
   running: (input, counts) => {
     const task = input.tasks.find((row) => row.status === "running");
     return counts.running > 1
-      ? `运行中 · ${counts.running} 个任务`
-      : `运行中 · ${task?.title ?? ""}`.trim();
+      ? `Running · ${counts.running} tasks`
+      : `Running · ${task?.title ?? ""}`.trim();
   },
-  queued: () => "排队中",
-  submitted: () => "已提交 · 等 review",
-  idle: () => "空闲",
+  queued: () => "Queued",
+  submitted: () => "Submitted · waiting for review",
+  idle: () => "Idle",
 };
 
 /**
  * A bot's headline and counts from its tasks and approval queue, one source so
  * badges and lists cannot disagree. Priority: waiting approval > stuck/failed
  * > running/queued > submitted > idle. Only the highest tier is reported.
+ *
+ * Counting: `pendingApprovals` counts approval objects only;
+ * `waitingTasks` counts waiting tasks with no object behind them. A task
+ * linked to an object by task id or by goal id is counted once, as the
+ * object. Approvals anchored to a cancelled (stopped) run neither count nor
+ * headline as waiting; they remain in the queue list for cleanup.
  */
 export function summarizeBot(input: BotSummaryInput): PanelBotSummary {
-  const linkedTaskIds = new Set(input.approvals.flatMap((row) => (row.taskId ? [row.taskId] : [])));
-  const unlinkedWaiting = input.tasks.filter(
-    (task) => task.status === "waiting_approval" && !linkedTaskIds.has(task.id)
-  ).length;
-  const pendingApprovals = input.approvals.length + unlinkedWaiting;
+  const stoppedTaskIds = new Set(
+    input.tasks.filter((task) => task.status === "stopped").map((task) => task.id)
+  );
+  const liveApprovals = input.approvals.filter(
+    (row) => !row.taskId || !stoppedTaskIds.has(row.taskId)
+  );
+  const pendingApprovals = liveApprovals.length;
+  const linkedTaskIds = new Set(liveApprovals.flatMap((row) => (row.taskId ? [row.taskId] : [])));
+  const linkedOutcomeIds = new Set(
+    liveApprovals
+      .filter((row) => row.kind.startsWith("outcome_") || row.kind === "human_action")
+      .map((row) => row.id)
+  );
+  const waitingTasks = new Set(
+    input.tasks
+      .filter(
+        (task) =>
+          task.status === "waiting_approval" &&
+          !linkedTaskIds.has(task.id) &&
+          !(task.outcomeId && linkedOutcomeIds.has(task.outcomeId))
+      )
+      .map((task) => task.id)
+  ).size;
   const stuckTasks = input.tasks.filter((task) => task.status === "stuck");
   const failedTasks = input.tasks.filter(
     (task) => task.status === "failed" && new Date(task.updatedAt) >= input.failedCutoff
@@ -332,9 +459,14 @@ export function summarizeBot(input: BotSummaryInput): PanelBotSummary {
     {
       status: "waiting_approval",
       since: [
-        ...input.approvals.map((row) => row.createdAt),
+        ...liveApprovals.map((row) => row.createdAt),
         ...input.tasks
-          .filter((task) => task.status === "waiting_approval")
+          .filter(
+            (task) =>
+              task.status === "waiting_approval" &&
+              !linkedTaskIds.has(task.id) &&
+              !(task.outcomeId && linkedOutcomeIds.has(task.outcomeId))
+          )
           .map((task) => task.updatedAt),
       ],
     },
@@ -365,18 +497,27 @@ export function summarizeBot(input: BotSummaryInput): PanelBotSummary {
         .at(-1) ?? input.fallbackSince.toISOString());
   return {
     botId: input.botId,
-    name: input.name,
+    name: maskLine(input.name, TITLE_LIMIT, input.knownSecrets),
     headlineStatus,
     headlineText: maskLine(
       HEADLINE_TEXT[headlineStatus](input, {
         pending: pendingApprovals,
+        waiting: waitingTasks,
         stuck: stuckCount,
         running: runningCount,
       }),
-      TITLE_LIMIT
+      TITLE_LIMIT,
+      input.knownSecrets
     ),
+    headlineParams: {
+      pendingApprovals,
+      waitingTasks,
+      stuck: stuckCount,
+      running: runningCount,
+    },
     sinceAt,
     pendingApprovals,
+    waitingTasks,
     stuckCount,
     runningCount,
   };
@@ -384,31 +525,37 @@ export function summarizeBot(input: BotSummaryInput): PanelBotSummary {
 
 export function summarizeGlobal(bots: readonly PanelBotSummary[]): PanelGlobalSummary {
   const pendingApprovals = bots.reduce((sum, bot) => sum + bot.pendingApprovals, 0);
+  const waitingTasks = bots.reduce((sum, bot) => sum + bot.waitingTasks, 0);
   const stuckTotal = bots.reduce((sum, bot) => sum + bot.stuckCount, 0);
-  return { pendingTotal: pendingApprovals + stuckTotal, pendingApprovals, stuckTotal };
+  return {
+    pendingTotal: pendingApprovals + waitingTasks + stuckTotal,
+    pendingApprovals,
+    waitingTasks,
+    stuckTotal,
+  };
 }
-
 // ---------------------------------------------------------------------------
 // Op projection (pure)
 // ---------------------------------------------------------------------------
 
+/** English source strings; clients translate op titles. */
 const OP_TITLES: Record<string, string> = {
-  command: "执行命令",
-  file_change: "修改文件",
-  agent_message: "发送消息",
-  reasoning: "思考",
-  compaction: "压缩上下文",
-  error: "运行出错",
-  approval: "等待批准",
+  command: "Run command",
+  file_change: "Edit files",
+  agent_message: "Send message",
+  reasoning: "Thinking",
+  compaction: "Compact context",
+  error: "Run error",
+  approval: "Waiting for approval",
 };
 
 /** Left-column action name: a server template, never free text or command text. */
 export function panelOpTitle(kind: string, toolName?: string | null): string {
   if (kind === "tool") {
     const safe = toolName && /^[A-Za-z0-9_.-]{1,64}$/.test(toolName) ? toolName : null;
-    return safe ? `调用工具 ${safe}` : "调用工具";
+    return safe ? `Call tool ${safe}` : "Call tool";
   }
-  return OP_TITLES[kind] ?? "执行步骤";
+  return OP_TITLES[kind] ?? "Run step";
 }
 
 export function panelOpStatus(runItemStatus: string): PanelOpStatus {
@@ -445,7 +592,7 @@ export interface RunItemRow {
 }
 
 /** Project one stored RunItem into a masked panel op. */
-export function projectRunItem(row: RunItemRow): PanelOp {
+export function projectRunItem(row: RunItemRow, knownSecrets: readonly string[] = []): PanelOp {
   const content = record(row.content);
   const result = record(content.result);
   const details = record(result.details);
@@ -459,7 +606,11 @@ export function projectRunItem(row: RunItemRow): PanelOp {
     ...(row.completedAt ? { endedAt: row.completedAt.toISOString() } : {}),
   };
   const command = text(content.command);
-  if (command) op.command = maskSecrets(command);
+  if (command) {
+    const masked = maskSecrets(command, knownSecrets);
+    op.command = masked.length > COMMAND_LIMIT ? masked.slice(0, COMMAND_LIMIT) : masked;
+    if (masked.length > COMMAND_LIMIT) op.commandTruncated = true;
+  }
   const exitCode =
     typeof details.exitCode === "number"
       ? details.exitCode
@@ -475,7 +626,7 @@ export function projectRunItem(row: RunItemRow): PanelOp {
     : [];
   const output = outputParts.join("\n") || text(content.output) || text(content.aggregatedOutput);
   if (output) {
-    const masked = maskSecrets(output);
+    const masked = maskSecrets(output, knownSecrets);
     op.output = masked.length > OUTPUT_LIMIT ? masked.slice(0, OUTPUT_LIMIT) : masked;
     if (masked.length > OUTPUT_LIMIT) op.outputTruncated = true;
   }
@@ -492,7 +643,7 @@ export function projectRunItem(row: RunItemRow): PanelOp {
               })
               .join("\n") || null
           : null;
-  if (detail) op.detail = maskLine(detail, OUTPUT_LIMIT);
+  if (detail) op.detail = maskLine(detail, OUTPUT_LIMIT, knownSecrets);
   return op;
 }
 
@@ -528,29 +679,30 @@ const runRows = {
 } satisfies Prisma.RunSelect;
 type RunRow = Prisma.RunGetPayload<{ select: typeof runRows }>;
 
+/** English source strings; clients translate origin/status templates. */
 const ORIGIN_TITLES: Record<string, string> = {
-  user: "对话任务",
-  agent: "后台任务",
-  group: "群聊任务",
-  routine: "预定任务运行",
-  event: "事件触发任务",
-  connector: "连接器任务",
-  background_revival: "续跑任务",
-  handoff_resume: "续跑任务",
-  broadcast: "广播任务",
-  outcome: "目标任务",
-  outcome_thread: "目标讨论",
+  user: "Chat task",
+  agent: "Background task",
+  group: "Group task",
+  routine: "Scheduled run",
+  event: "Event task",
+  connector: "Connector task",
+  background_revival: "Resumed task",
+  handoff_resume: "Resumed task",
+  broadcast: "Broadcast task",
+  outcome: "Goal task",
+  outcome_thread: "Goal discussion",
 };
 
 const STATUS_DETAIL: Record<PanelTaskStatus, string> = {
-  queued: "排队中",
-  running: "运行中",
-  waiting_approval: "等你批准",
-  stuck: "卡住，等待处理",
-  failed: "失败",
-  submitted: "已提交 · 等 review",
-  done: "已完成",
-  stopped: "已停止",
+  queued: "Queued",
+  running: "Running",
+  waiting_approval: "Waiting for your approval",
+  stuck: "Stuck, needs attention",
+  failed: "Failed",
+  submitted: "Submitted · waiting for review",
+  done: "Done",
+  stopped: "Stopped",
 };
 
 function errorText(error: unknown): string | null {
@@ -566,28 +718,117 @@ function errorText(error: unknown): string | null {
   return null;
 }
 
+export interface PanelRejectionWake {
+  botId: string;
+  channelId: string;
+  sourceRunId: string | null;
+  approvalId: string;
+  kind: PanelApprovalKind;
+}
+
 /**
  * The existing decision mechanisms the panel reuses, injected so the panel
  * never grows a parallel approval state: credential and network approvals are
- * decided through their chat card (respond/dismiss wakes the bot exactly as
- * answering the card does), and a goal waiting on approval goes through the
- * same contract-approval call as the goal page.
+ * decided through their chat card, a goal waiting on approval goes through
+ * the same contract-approval call as the goal page, and an external draft
+ * goes through the same mutate call as its review card.
+ *
+ * Rejecting needs its own wake: answering a card wakes the bot, but
+ * dismissing one (and settling a discarded draft) deliberately does not, so
+ * a panel rejection enqueues the wake itself through `wakeAfterRejection`.
+ * The wake is keyed by approval id, so repeating a landed rejection is safe.
  */
 export interface PanelApprovalPorts {
   respondToWidget: (
     messageId: string,
     input: { value: string; clientId: string }
   ) => Promise<{ accepted: boolean }>;
-  dismissWidget: (
-    messageId: string,
-    input: { clientId: string }
-  ) => Promise<{ accepted: boolean }>;
+  dismissWidget: (messageId: string, input: { clientId: string }) => Promise<{ accepted: boolean }>;
   approveOutcome: (
     outcomeId: string,
     revisionNumber: number,
     input: { expectedRevision: number; confirmationText: string; clientRequestId: string },
     actor: `user:${string}` | "owner:local"
   ) => Promise<unknown>;
+  /** Send (`send`) or discard (`cancel`) an external draft card. */
+  mutateExternalDraft?: (
+    messageId: string,
+    input: { action: "send" | "cancel" }
+  ) => Promise<unknown>;
+  /** Enqueue a bot wake after a rejection landed; idempotent per approval. */
+  wakeAfterRejection?: (input: PanelRejectionWake) => Promise<void>;
+}
+
+const SENSITIVE_LEAF_KEY =
+  /(api[_-]?key|access[_-]?key|private[_-]?key|secret|token|password|passwd|passphrase|credential|authorization|cookie|webhook|bark|session|auth|pwd|pass|key)/i;
+
+/** String leaves of a JSON value whose key looks sensitive (or all, in credentials). */
+function collectSecretLeaves(value: unknown, all: boolean, out: string[], depth = 0): void {
+  if (depth > 6 || out.length > 1000) return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectSecretLeaves(item, all, out, depth + 1);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  for (const [key, leaf] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof leaf === "string") {
+      if (leaf.length >= 6 && (all || SENSITIVE_LEAF_KEY.test(key))) out.push(leaf);
+    } else {
+      collectSecretLeaves(leaf, all || SENSITIVE_LEAF_KEY.test(key), out, depth + 1);
+    }
+  }
+}
+
+/** One-line summary of proposed network rules: mode is reported separately. */
+export function summarizeNetworkRules(
+  rules: unknown,
+  knownSecrets: readonly string[] = []
+): string {
+  if (!Array.isArray(rules) || rules.length === 0) return "No rules";
+  const parts = rules.slice(0, 8).map((rule) => {
+    const row = record(rule);
+    const address = text(row.address) ?? "?";
+    const port =
+      typeof row.port === "string" || typeof row.port === "number" ? String(row.port) : "?";
+    const label = text(row.label);
+    return label ? `${address}:${port} (${label})` : `${address}:${port}`;
+  });
+  const more = rules.length > parts.length ? `, +${rules.length - parts.length} more` : "";
+  return maskLine(
+    `${rules.length} rule${rules.length === 1 ? "" : "s"}: ${parts.join(", ")}${more}`,
+    DETAIL_LIMIT,
+    knownSecrets
+  );
+}
+
+/** Masked, truncated goal-contract text for the confirmation layer. */
+export function summarizeContract(
+  revision: {
+    goal?: unknown;
+    boundaries?: unknown;
+    changeSummary?: string | null;
+  } | null,
+  fallback: string,
+  knownSecrets: readonly string[] = []
+): string {
+  const lines: string[] = [];
+  const goal = revision?.goal;
+  if (Array.isArray(goal))
+    lines.push(...goal.filter((row): row is string => typeof row === "string"));
+  else if (typeof goal === "string") lines.push(goal);
+  const boundaries = record(revision?.boundaries);
+  for (const [label, key] of [
+    ["In scope", "included"],
+    ["Out of scope", "excluded"],
+  ] as const) {
+    const rows = boundaries[key];
+    if (Array.isArray(rows) && rows.length)
+      lines.push(
+        `${label}: ${rows.filter((row): row is string => typeof row === "string").join("; ")}`
+      );
+  }
+  if (revision?.changeSummary) lines.push(revision.changeSummary);
+  return maskBlock(lines.join("\n") || fallback, 600, knownSecrets);
 }
 
 export class ActivityPanelService {
@@ -613,11 +854,14 @@ export class ActivityPanelService {
     ownerId = "local",
     now = new Date()
   ): Promise<PanelApprovalDecisionResponse> {
-    const [credential, network, outcome] = await Promise.all([
+    const [credential, network, outcome, draftCard] = await Promise.all([
       this.prisma.bitwardenReadApproval.findUnique({
         where: { id: approvalId },
         select: {
           id: true,
+          botId: true,
+          channelId: true,
+          sourceRunId: true,
           status: true,
           title: true,
           itemId: true,
@@ -629,7 +873,16 @@ export class ActivityPanelService {
       }),
       this.prisma.computerNetworkPolicyApproval.findUnique({
         where: { id: approvalId },
-        select: { id: true, status: true, widgetMessageId: true, expiresAt: true, consumedAt: true },
+        select: {
+          id: true,
+          botId: true,
+          channelId: true,
+          sourceRunId: true,
+          status: true,
+          widgetMessageId: true,
+          expiresAt: true,
+          consumedAt: true,
+        },
       }),
       this.prisma.outcome.findUnique({
         where: { id: approvalId },
@@ -641,12 +894,29 @@ export class ActivityPanelService {
           currentRevision: { select: { revision: true, status: true } },
         },
       }),
+      this.prisma.channelMessage.findUnique({
+        where: { id: approvalId },
+        select: {
+          id: true,
+          channelId: true,
+          senderBotId: true,
+          sourceRunId: true,
+          metadata: true,
+          channel: { select: { archivedAt: true } },
+        },
+      }),
     ]);
     // Lease/search rows share the credential table but are not approvals.
     if (credential && !credential.title.startsWith("__"))
       return this.decideCredential(credential, action, now);
     if (network) return this.decideNetwork(network, action, now);
     if (outcome && outcome.ownerId === ownerId) return this.decideOutcome(outcome, action, ownerId);
+    if (
+      draftCard?.senderBotId &&
+      !draftCard.channel.archivedAt &&
+      record(draftCard.metadata).type === "external-draft"
+    )
+      return this.decideExternalDraft(draftCard, action);
     throw new ApiError(404, "approval_not_found", "No approval has this ID");
   }
 
@@ -677,13 +947,41 @@ export class ActivityPanelService {
 
   private requirePorts(): PanelApprovalPorts {
     if (!this.ports)
-      throw new ApiError(503, "approval_decision_unavailable", "Approval decisions are not configured");
+      throw new ApiError(
+        503,
+        "approval_decision_unavailable",
+        "Approval decisions are not configured"
+      );
     return this.ports;
+  }
+
+  /**
+   * A rejection must wake the bot: dismissing a card and discarding a draft
+   * deliberately do not, and a card-less denial has no card at all. Checked
+   * before the decision lands so a missing wake path never strands the bot
+   * behind a denial it never hears about.
+   */
+  private requireRejectionWake(): NonNullable<PanelApprovalPorts["wakeAfterRejection"]> {
+    const wake = this.requirePorts().wakeAfterRejection;
+    if (!wake)
+      throw new ApiError(
+        503,
+        "approval_decision_unavailable",
+        "Approval decisions are not configured"
+      );
+    return wake;
+  }
+
+  private async wakeRejected(input: PanelRejectionWake): Promise<void> {
+    await this.requireRejectionWake()(input);
   }
 
   private async decideCredential(
     row: {
       id: string;
+      botId: string;
+      channelId: string;
+      sourceRunId: string;
       status: string;
       itemId: string | null;
       connectionId: string | null;
@@ -694,7 +992,7 @@ export class ActivityPanelService {
     action: PanelApprovalAction,
     now: Date
   ): Promise<PanelApprovalDecisionResponse> {
-    const kind = "credential_read";
+    const kind = "credential_read" as const;
     if (action === "undo") this.undoUnsupported();
     if (row.status === "approved") {
       if (action === "approve" && row.expiresAt > now)
@@ -702,7 +1000,19 @@ export class ActivityPanelService {
       this.alreadyDecided(row.expiresAt > now ? "approved" : "expired");
     }
     if (row.status === "denied") {
-      if (action === "reject") return this.decision(row.id, kind, action, "denied", false, true);
+      if (action === "reject") {
+        // Idempotent repeat: the wake is keyed by approval id, so re-asking
+        // guarantees the bot heard about a denial that landed card-less or
+        // through a dismissed card.
+        await this.wakeRejected({
+          botId: row.botId,
+          channelId: row.channelId,
+          sourceRunId: row.sourceRunId,
+          approvalId: row.id,
+          kind,
+        });
+        return this.decision(row.id, kind, action, "denied", false, true);
+      }
       this.alreadyDecided("denied");
     }
     if (row.status !== "pending" || row.expiresAt <= now) {
@@ -714,6 +1024,7 @@ export class ActivityPanelService {
       throw new ApiError(409, "approval_expired", "This credential approval has expired");
     }
     if (action === "reject") {
+      this.requireRejectionWake();
       if (row.widgetMessageId)
         await this.requirePorts().dismissWidget(row.widgetMessageId, {
           clientId: `panel:${row.id}:reject`,
@@ -723,7 +1034,15 @@ export class ActivityPanelService {
           where: { id: row.id, status: "pending" },
           data: { status: "denied" },
         });
-      return this.settledCredential(row.id, action);
+      const settled = await this.settledCredential(row.id, action);
+      await this.wakeRejected({
+        botId: row.botId,
+        channelId: row.channelId,
+        sourceRunId: row.sourceRunId,
+        approvalId: row.id,
+        kind,
+      });
+      return settled;
     }
     // Approve: the card answer must name the item. One known item is safe to
     // answer from the panel; choosing between several is the card's job.
@@ -779,6 +1098,9 @@ export class ActivityPanelService {
   private async decideNetwork(
     row: {
       id: string;
+      botId: string;
+      channelId: string;
+      sourceRunId: string;
       status: string;
       widgetMessageId: string | null;
       expiresAt: Date;
@@ -787,14 +1109,23 @@ export class ActivityPanelService {
     action: PanelApprovalAction,
     now: Date
   ): Promise<PanelApprovalDecisionResponse> {
-    const kind = "network_policy";
+    const kind = "network_policy" as const;
     if (action === "undo") this.undoUnsupported();
     if (row.status === "approved") {
       if (action === "approve") return this.decision(row.id, kind, action, "approved", false, true);
       this.alreadyDecided("approved");
     }
     if (row.status === "denied") {
-      if (action === "reject") return this.decision(row.id, kind, action, "denied", false, true);
+      if (action === "reject") {
+        await this.wakeRejected({
+          botId: row.botId,
+          channelId: row.channelId,
+          sourceRunId: row.sourceRunId,
+          approvalId: row.id,
+          kind,
+        });
+        return this.decision(row.id, kind, action, "denied", false, true);
+      }
       this.alreadyDecided("denied");
     }
     const live = ["verification_pending", "approval_pending"].includes(row.status);
@@ -807,6 +1138,7 @@ export class ActivityPanelService {
       throw new ApiError(409, "approval_expired", "This firewall approval has expired");
     }
     if (action === "reject") {
+      this.requireRejectionWake();
       if (row.widgetMessageId)
         await this.requirePorts().dismissWidget(row.widgetMessageId, {
           clientId: `panel:${row.id}:reject`,
@@ -816,11 +1148,20 @@ export class ActivityPanelService {
           where: { id: row.id, status: row.status },
           data: { status: "denied" },
         });
-      return this.settledNetwork(row.id, action);
+      const settled = await this.settledNetwork(row.id, action);
+      await this.wakeRejected({
+        botId: row.botId,
+        channelId: row.channelId,
+        sourceRunId: row.sourceRunId,
+        approvalId: row.id,
+        kind,
+      });
+      return settled;
     }
     // The verification step exists so the owner checks the exact rules on the
-    // card; the panel does not show them, so it must not verify blind. Once
-    // verified, the final approval can be given from the panel.
+    // card; the panel now shows mode and a rules summary, but verification is
+    // still the verbatim check on the card, so it must not verify blind.
+    // Once verified, the final approval can be given from the panel.
     if (row.status === "verification_pending")
       throw new ApiError(
         409,
@@ -856,6 +1197,82 @@ export class ActivityPanelService {
     this.alreadyDecided(status);
   }
 
+  /**
+   * An external draft card, decided through the same mutate call as the
+   * review card: approve sends, reject discards and wakes the bot (discard
+   * alone does not). A send that fails before leaving reopens the card, and
+   * that is reported as still pending, never as sent.
+   */
+  private async decideExternalDraft(
+    row: {
+      id: string;
+      channelId: string;
+      senderBotId: string | null;
+      sourceRunId: string | null;
+      metadata: unknown;
+    },
+    action: PanelApprovalAction
+  ): Promise<PanelApprovalDecisionResponse> {
+    const kind = "external_draft" as const;
+    if (action === "undo") this.undoUnsupported();
+    const metadata = record(row.metadata);
+    const draft = record(metadata.draft);
+    const state = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+    const wake = () =>
+      this.wakeRejected({
+        botId: row.senderBotId!,
+        channelId: row.channelId,
+        sourceRunId: row.sourceRunId ?? (typeof draft.runId === "string" ? draft.runId : null),
+        approvalId: row.id,
+        kind,
+      });
+    if (state === "sent") {
+      if (action === "approve") return this.decision(row.id, kind, action, "sent", false, true);
+      this.alreadyDecided("sent");
+    }
+    if (state === "dismissed") {
+      if (action === "reject") {
+        await wake();
+        return this.decision(row.id, kind, action, "dismissed", false, true);
+      }
+      this.alreadyDecided("dismissed");
+    }
+    if (state === "sending") {
+      if (action === "approve") return this.decision(row.id, kind, action, "sending", true, true);
+      throw new ApiError(409, "approval_not_settled", "This draft is already being sent");
+    }
+    if (state !== "pending") this.alreadyDecided(state);
+    const mutate = this.requirePorts().mutateExternalDraft;
+    if (!mutate)
+      throw new ApiError(
+        503,
+        "approval_decision_unavailable",
+        "Approval decisions are not configured"
+      );
+    if (action === "reject") this.requireRejectionWake();
+    await mutate(row.id, { action: action === "approve" ? "send" : "cancel" });
+    const after = await this.prisma.channelMessage.findUnique({
+      where: { id: row.id },
+      select: { metadata: true },
+    });
+    const afterState =
+      typeof record(after?.metadata).cardState === "string"
+        ? (record(after?.metadata).cardState as string)
+        : "pending";
+    if (action === "reject") {
+      if (afterState !== "dismissed")
+        throw new ApiError(409, "approval_not_settled", "The draft did not settle; try again");
+      await wake();
+      return this.decision(row.id, kind, action, "dismissed", false);
+    }
+    return this.decision(
+      row.id,
+      kind,
+      action,
+      afterState,
+      afterState === "pending" || afterState === "sending"
+    );
+  }
   private async decideOutcome(
     row: {
       id: string;
@@ -931,15 +1348,46 @@ export class ActivityPanelService {
     return this.decision(row.id, kind, action, after?.status ?? "approved", false);
   }
 
+  /**
+   * Registered secret values the pattern layer cannot know about: process
+   * secrets (personal / per-bot / plugin setup, including protected
+   * Bitwarden fields) and plugin connection credentials plus sensitive
+   * configuration leaves (webhook URLs, bark keys and the like). Loaded per
+   * request and erased exactly by maskSecrets; values never leave the
+   * server. Gap: secrets that were never registered anywhere (a token the
+   * bot invented inline, a vault item's password) have no registry to read,
+   * so only the pattern layer covers those.
+   */
+  private async knownSecrets(): Promise<string[]> {
+    const [processSecrets, connections] = await Promise.all([
+      this.prisma.processSecret
+        .findMany({ select: { value: true }, take: 1000 })
+        .catch(() => [] as Array<{ value: string }>),
+      this.prisma.pluginConnection
+        .findMany({ select: { credentials: true, configuration: true }, take: 500 })
+        .catch(() => [] as Array<{ credentials: unknown; configuration: unknown }>),
+    ]);
+    const values: string[] = [];
+    for (const row of processSecrets) {
+      values.push(row.value);
+      // Multi-line values (PEM blocks): each line is also erased on its own.
+      for (const line of row.value.split(/\r?\n/))
+        if (line.trim().length >= 8) values.push(line.trim());
+    }
+    for (const row of connections) {
+      collectSecretLeaves(row.credentials, true, values);
+      collectSecretLeaves(row.configuration, false, values);
+    }
+    return [...new Set(values.filter((value) => value.length >= 4))].slice(0, 1000);
+  }
+
   /** Global totals plus every active bot's headline, from one read. */
   async overview(ownerId = "local", now = new Date()): Promise<PanelOverviewResponse> {
     const bots = await this.bots();
     const botIds = bots.map((bot) => bot.id);
-    const [approvals, policy] = await Promise.all([
-      this.approvals(botIds, ownerId, now),
-      this.policy(),
-    ]);
-    const tasks = await this.tasks(botIds, OVERVIEW_RUN_LIMIT, now, approvals);
+    const [secrets, policy] = await Promise.all([this.knownSecrets(), this.policy()]);
+    const approvals = await this.approvals(botIds, ownerId, now, secrets);
+    const tasks = await this.tasks(botIds, OVERVIEW_RUN_LIMIT, now, approvals, secrets);
     const failedCutoff = new Date(now.getTime() - policy.recentHours * 3_600_000);
     const summaries = bots.map((bot) =>
       summarizeBot({
@@ -949,6 +1397,7 @@ export class ActivityPanelService {
         approvals: approvals.filter((row) => row.botId === bot.id),
         failedCutoff,
         fallbackSince: bot.updatedAt,
+        knownSecrets: secrets,
       })
     );
     return {
@@ -970,14 +1419,15 @@ export class ActivityPanelService {
       select: { id: true, name: true, updatedAt: true },
     });
     if (!bot) return null;
+    const secrets = await this.knownSecrets();
     const [approvals, scheduled, goals, policy, timeZone] = await Promise.all([
-      this.approvals([botId], ownerId, now),
-      this.scheduled(botId),
-      this.goals(botId, ownerId),
+      this.approvals([botId], ownerId, now, secrets),
+      this.scheduled(botId, secrets),
+      this.goals(botId, ownerId, secrets),
       this.policy(),
       readUserTimeZone(this.prisma).catch(() => "UTC"),
     ]);
-    const tasks = await this.tasks([botId], BOT_RUN_LIMIT, now, approvals);
+    const tasks = await this.tasks([botId], BOT_RUN_LIMIT, now, approvals, secrets);
     const summary = summarizeBot({
       botId: bot.id,
       name: bot.name,
@@ -985,6 +1435,7 @@ export class ActivityPanelService {
       approvals,
       failedCutoff: new Date(now.getTime() - policy.recentHours * 3_600_000),
       fallbackSince: bot.updatedAt,
+      knownSecrets: secrets,
     });
     const grouped = groupPanelTasks(tasks.rows, now, timeZone);
     return {
@@ -1007,23 +1458,34 @@ export class ActivityPanelService {
   ): Promise<PanelTaskDetailResponse | null> {
     const row = await this.prisma.run.findUnique({ where: { id: taskId }, select: runRows });
     if (!row) return null;
-    const [items, approvals, titles, policy] = await Promise.all([
+    const secrets = await this.knownSecrets();
+    const opSelect = {
+      id: true,
+      kind: true,
+      status: true,
+      title: true,
+      content: true,
+      startedAt: true,
+      completedAt: true,
+      createdAt: true,
+    } as const;
+    const [latest, failed, total, approvals, titles, policy] = await Promise.all([
+      // Latest ops first: a long task's current state is never cut away.
       this.prisma.runItem.findMany({
         where: { runId: taskId },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: OP_LIMIT,
+        select: opSelect,
+      }),
+      // Plus every failed op, however old, so failures stay visible.
+      this.prisma.runItem.findMany({
+        where: { runId: taskId, status: "failed" },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
         take: OP_LIMIT,
-        select: {
-          id: true,
-          kind: true,
-          status: true,
-          title: true,
-          content: true,
-          startedAt: true,
-          completedAt: true,
-          createdAt: true,
-        },
+        select: opSelect,
       }),
-      this.approvals([row.botId], ownerId, now),
+      this.prisma.runItem.count({ where: { runId: taskId } }).catch(() => null),
+      this.approvals([row.botId], ownerId, now, secrets),
       readRequestTitles(this.prisma, [row]),
       this.policy(),
     ]);
@@ -1033,24 +1495,38 @@ export class ActivityPanelService {
       titles.get(row.userMessageId),
       taskApprovals[0],
       now,
-      policy.checkOverdueMinutes
+      policy.checkOverdueMinutes,
+      secrets
     );
-    const ops = items.map((item) => projectRunItem(item));
-    for (const approval of taskApprovals) {
-      ops.push({
-        id: `approval:${approval.id}`,
-        kind: "approval",
-        title: panelOpTitle("approval"),
-        detail: approval.title,
-        status: "waiting_approval",
-        startedAt: approval.createdAt,
-        approvalId: approval.id,
-      });
+    const byId = new Map<string, (typeof latest)[number]>();
+    for (const item of [...failed, ...latest]) byId.set(item.id, item);
+    const items = [...byId.values()].sort((a, b) =>
+      a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : 1
+    );
+    const ops = items.map((item) => projectRunItem(item, secrets));
+    // A cancelled run's leftover approval is queue cleanup, not waiting work.
+    if (task.status !== "stopped") {
+      for (const approval of taskApprovals) {
+        ops.push({
+          id: `approval:${approval.id}`,
+          kind: "approval",
+          title: panelOpTitle("approval"),
+          detail: approval.title,
+          status: "waiting_approval",
+          startedAt: approval.createdAt,
+          approvalId: approval.id,
+        });
+      }
     }
     ops.sort((a, b) =>
       a.startedAt < b.startedAt ? -1 : a.startedAt > b.startedAt ? 1 : a.id < b.id ? -1 : 1
     );
-    return { task, ops, generatedAt: now.toISOString() };
+    return {
+      task,
+      ops,
+      truncated: total !== null && total > items.length,
+      generatedAt: now.toISOString(),
+    };
   }
 
   private async policy(): Promise<{ recentHours: number; checkOverdueMinutes: number }> {
@@ -1070,29 +1546,45 @@ export class ActivityPanelService {
   }
 
   /**
-   * Tasks are Runs: unfinished however old, blocked/waiting requests however
-   * old, finished ones inside the window. Bootstrap provisioning runs are not
+   * Tasks are Runs. Unresolved work (queued/running, blocked/waiting
+   * requests, runs with a pending approval) is never truncated away however
+   * old or numerous; only finished work inside the window is capped, and
+   * `truncated` says when that cap cut. Bootstrap provisioning runs are not
    * bot work and never appear.
    */
   private async tasks(
     botIds: readonly string[],
     limit: number,
     now: Date,
-    approvals: readonly PanelApprovalItem[]
+    approvals: readonly PanelApprovalItem[],
+    secrets: readonly string[]
   ): Promise<{ rows: PanelTaskSummary[]; truncated: boolean }> {
     if (!botIds.length) return { rows: [], truncated: false };
     const cutoff = new Date(now.getTime() - TASK_WINDOW_DAYS * 86_400_000);
-    const [rows, policy] = await Promise.all([
+    const approvalRunIds = approvals.flatMap((approval) =>
+      approval.taskId ? [approval.taskId] : []
+    );
+    const [unresolved, finished, policy] = await Promise.all([
       this.prisma.run.findMany({
         where: {
           botId: { in: [...botIds] },
           origin: { not: "bootstrap" },
           OR: [
             { status: { in: ["queued", "running"] } },
-            { updatedAt: { gte: cutoff } },
             { requestProgress: { path: ["state"], equals: "blocked" } },
             { requestProgress: { path: ["state"], equals: "waiting" } },
+            ...(approvalRunIds.length ? [{ id: { in: approvalRunIds } }] : []),
           ],
+        },
+        orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+        select: runRows,
+      }),
+      this.prisma.run.findMany({
+        where: {
+          botId: { in: [...botIds] },
+          origin: { not: "bootstrap" },
+          status: { in: ["completed", "failed", "interrupted", "cancelled"] },
+          updatedAt: { gte: cutoff },
         },
         orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
         take: limit + 1,
@@ -1100,14 +1592,15 @@ export class ActivityPanelService {
       }),
       this.policy(),
     ]);
-    const truncated = rows.length > limit;
-    const page = truncated ? rows.slice(0, limit) : rows;
+    const truncated = finished.length > limit;
+    const byId = new Map<string, RunRow>();
+    for (const row of [...unresolved, ...finished.slice(0, limit)]) byId.set(row.id, row);
+    const page = [...byId.values()];
     const titles = await readRequestTitles(this.prisma, page);
-    const approvalByTask = new Map(
-      approvals.flatMap((approval) =>
-        approval.taskId ? [[approval.taskId, approval] as const] : []
-      )
-    );
+    const approvalByTask = new Map<string, PanelApprovalItem>();
+    for (const approval of approvals)
+      if (approval.taskId && !approvalByTask.has(approval.taskId))
+        approvalByTask.set(approval.taskId, approval);
     return {
       rows: page.map((row) =>
         this.taskSummary(
@@ -1115,7 +1608,8 @@ export class ActivityPanelService {
           titles.get(row.userMessageId),
           approvalByTask.get(row.id),
           now,
-          policy.checkOverdueMinutes
+          policy.checkOverdueMinutes,
+          secrets
         )
       ),
       truncated,
@@ -1127,7 +1621,8 @@ export class ActivityPanelService {
     requestTitle: string | undefined,
     approval: PanelApprovalItem | undefined,
     now: Date,
-    checkOverdueMinutes: number
+    checkOverdueMinutes: number,
+    secrets: readonly string[] = []
   ): PanelTaskSummary {
     const progress = (row.requestProgress as unknown as StoredProgress | null) ?? null;
     const status = derivePanelTaskStatus(
@@ -1147,7 +1642,7 @@ export class ActivityPanelService {
       row.outcomeWorkItem?.title ||
       row.routineExecution?.routine.name ||
       ORIGIN_TITLES[row.origin] ||
-      "任务";
+      "Task";
     const detail =
       (status === "failed" || status === "stuck" ? errorText(row.error) : null) ??
       progress?.nextAction ??
@@ -1156,29 +1651,31 @@ export class ActivityPanelService {
     return {
       id: row.id,
       botId: row.botId,
-      title: maskLine(rawTitle, TITLE_LIMIT),
+      title: maskLine(rawTitle, TITLE_LIMIT, secrets),
       status,
       startedAt: (row.startedAt ?? row.createdAt).toISOString(),
       updatedAt: row.updatedAt.toISOString(),
-      detailLine: maskLine(detail, DETAIL_LIMIT),
+      detailLine: maskLine(detail, DETAIL_LIMIT, secrets),
       ...(approval ? { approvalId: approval.id } : {}),
+      ...(row.outcomeId ? { outcomeId: row.outcomeId } : {}),
     };
   }
 
   /**
    * The pending approval queue from the real approval records: credential
-   * reads, network-policy changes, and outcomes waiting on the owner.
-   * External-message drafts have no unified approval table, so they are not
-   * invented here; a request blocked on the owner still surfaces as a
-   * waiting_approval task.
+   * reads, network-policy changes, outcomes waiting on the owner, and
+   * external-message draft cards still awaiting review (their record is the
+   * card message itself; decided through the same mutate call as the card).
+   * Every item carries the fields the decision needs, masked.
    */
   private async approvals(
     botIds: readonly string[],
     ownerId: string,
-    now: Date
+    now: Date,
+    secrets: readonly string[]
   ): Promise<PanelApprovalItem[]> {
     if (!botIds.length) return [];
-    const [credential, network, outcomes] = await Promise.all([
+    const [credential, network, outcomes, draftCards] = await Promise.all([
       this.prisma.bitwardenReadApproval.findMany({
         where: { botId: { in: [...botIds] }, status: "pending", expiresAt: { gt: now } },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
@@ -1187,6 +1684,9 @@ export class ActivityPanelService {
           botId: true,
           title: true,
           hostname: true,
+          instanceName: true,
+          candidates: true,
+          itemId: true,
           sourceRunId: true,
           createdAt: true,
           expiresAt: true,
@@ -1199,7 +1699,16 @@ export class ActivityPanelService {
           expiresAt: { gt: now },
         },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-        select: { id: true, botId: true, sourceRunId: true, createdAt: true, expiresAt: true },
+        select: {
+          id: true,
+          botId: true,
+          mode: true,
+          rules: true,
+          status: true,
+          sourceRunId: true,
+          createdAt: true,
+          expiresAt: true,
+        },
       }),
       this.prisma.outcome.findMany({
         where: {
@@ -1209,53 +1718,151 @@ export class ActivityPanelService {
           status: { in: ["pending_approval", "decision_pending", "human_action_pending"] },
         },
         orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
-        select: { id: true, botId: true, title: true, status: true, updatedAt: true },
+        select: {
+          id: true,
+          botId: true,
+          title: true,
+          description: true,
+          status: true,
+          updatedAt: true,
+          currentRevision: {
+            select: { goal: true, boundaries: true, changeSummary: true },
+          },
+        },
+      }),
+      // Draft cards: pending is an absent cardState or "pending". Recent
+      // first so live cards are never crowded out by settled history.
+      this.prisma.channelMessage.findMany({
+        where: {
+          senderBotId: { in: [...botIds] },
+          channel: { archivedAt: null },
+          metadata: { path: ["type"], equals: "external-draft" },
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: 500,
+        select: {
+          id: true,
+          senderBotId: true,
+          sourceRunId: true,
+          metadata: true,
+          createdAt: true,
+        },
       }),
     ]);
-    const items: PanelApprovalItem[] = [
-      ...credential.map((row) => ({
+    const drafts: PanelApprovalItem[] = [];
+    for (const row of draftCards) {
+      const metadata = record(row.metadata);
+      const state = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+      if (state !== "pending") continue;
+      const draft = record(metadata.draft);
+      const recipient =
+        [draft.to, draft.cc]
+          .flatMap((rows) =>
+            Array.isArray(rows)
+              ? rows.filter((item): item is string => typeof item === "string")
+              : []
+          )
+          .join(", ") ||
+        text(draft.target) ||
+        "";
+      const subject = text(draft.subject);
+      drafts.push({
         id: row.id,
-        botId: row.botId,
-        kind: "credential_read",
-        title: maskLine(`批准读取凭据 · ${row.title || row.hostname}`, TITLE_LIMIT),
-        detail: maskLine(row.hostname, TITLE_LIMIT),
+        botId: row.senderBotId!,
+        kind: "external_draft",
+        title: maskLine(
+          `Review message draft${recipient ? ` · ${recipient}` : ""}`,
+          TITLE_LIMIT,
+          secrets
+        ),
+        detail: subject ? maskLine(subject, DETAIL_LIMIT, secrets) : undefined,
         createdAt: row.createdAt.toISOString(),
-        expiresAt: row.expiresAt.toISOString(),
-        taskId: row.sourceRunId,
-      })),
+        expiresAt: null,
+        taskId: row.sourceRunId ?? (typeof draft.runId === "string" ? draft.runId : undefined),
+        recipient: recipient ? maskLine(recipient, DETAIL_LIMIT, secrets) : undefined,
+        subject: subject ? maskLine(subject, DETAIL_LIMIT, secrets) : undefined,
+        bodyPreview:
+          typeof draft.body === "string" ? maskBlock(draft.body, 600, secrets) : undefined,
+      });
+    }
+    const items: PanelApprovalItem[] = [
+      // Lease/search rows share the credential table but are not approvals.
+      ...credential
+        .filter((row) => !row.title.startsWith("__"))
+        .map((row) => {
+          const candidateCount = Array.isArray(row.candidates)
+            ? row.candidates.length
+            : row.itemId
+              ? 1
+              : 0;
+          return {
+            id: row.id,
+            botId: row.botId,
+            kind: "credential_read" as const,
+            title: maskLine(
+              `Approve credential read · ${row.title || row.hostname}`,
+              TITLE_LIMIT,
+              secrets
+            ),
+            detail: maskLine(
+              [row.hostname, row.instanceName].filter(Boolean).join(" · "),
+              TITLE_LIMIT,
+              secrets
+            ),
+            createdAt: row.createdAt.toISOString(),
+            expiresAt: row.expiresAt.toISOString(),
+            taskId: row.sourceRunId,
+            instanceName: row.instanceName
+              ? maskLine(row.instanceName, TITLE_LIMIT, secrets)
+              : undefined,
+            candidateCount,
+          };
+        }),
       ...network.map((row) => ({
         id: row.id,
         botId: row.botId,
-        kind: "network_policy",
-        title: "批准网络策略变更",
+        kind: "network_policy" as const,
+        title: "Approve network policy change",
+        detail: maskLine(
+          `${row.mode} · ${summarizeNetworkRules(row.rules, secrets)}`,
+          DETAIL_LIMIT,
+          secrets
+        ),
         createdAt: row.createdAt.toISOString(),
         expiresAt: row.expiresAt.toISOString(),
         taskId: row.sourceRunId,
+        networkMode: row.mode,
+        rulesSummary: summarizeNetworkRules(row.rules, secrets),
       })),
       ...outcomes.map((row) => ({
         id: row.id,
         botId: row.botId!,
-        kind:
-          row.status === "pending_approval"
-            ? "outcome_approval"
-            : row.status === "decision_pending"
-              ? "outcome_decision"
-              : "human_action",
+        kind: (row.status === "pending_approval"
+          ? "outcome_approval"
+          : row.status === "decision_pending"
+            ? "outcome_decision"
+            : "human_action") as PanelApprovalKind,
         title: maskLine(
-          `${row.status === "pending_approval" ? "批准目标" : row.status === "decision_pending" ? "目标待决策" : "目标待你处理"} · ${row.title}`,
-          TITLE_LIMIT
+          `${row.status === "pending_approval" ? "Approve goal" : row.status === "decision_pending" ? "Goal needs a decision" : "Goal needs your action"} · ${row.title}`,
+          TITLE_LIMIT,
+          secrets
         ),
-        detail: maskLine(row.title, DETAIL_LIMIT),
+        detail: maskLine(row.title, DETAIL_LIMIT, secrets),
         createdAt: row.updatedAt.toISOString(),
         expiresAt: null,
+        contractSummary: summarizeContract(row.currentRevision, row.description, secrets),
       })),
+      ...drafts,
     ];
     return items.sort((a, b) =>
       a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : 1
     );
   }
 
-  private async scheduled(botId: string): Promise<PanelScheduledTask[]> {
+  private async scheduled(
+    botId: string,
+    secrets: readonly string[]
+  ): Promise<PanelScheduledTask[]> {
     const routines = await this.prisma.routine.findMany({
       where: { enabled: true, deletedAt: null, OR: [{ botId }, { executorBotId: botId }] },
       orderBy: [{ nextRunAt: "asc" }, { id: "asc" }],
@@ -1305,25 +1912,29 @@ export class ActivityPanelService {
           : last?.status === "skipped"
             ? last.skipReason
             : null;
-      const name = maskLine(routine.name, TITLE_LIMIT);
+      const name = maskLine(routine.name, TITLE_LIMIT, secrets);
       const status = lastStatus(last?.status);
       return {
         id: routine.id,
         botId,
         name,
         title: name,
-        scheduleText: routine.scheduleText,
+        scheduleText: maskLine(routine.scheduleText, DETAIL_LIMIT, secrets),
         nextRunAt: routine.nextRunAt?.toISOString() ?? null,
         paused: routine.pausedAt !== null,
         lastStatus: status,
         lastResult: status,
         lastRunAt: last ? (last.completedAt ?? last.updatedAt).toISOString() : null,
-        lastDetail: detail ? maskLine(detail, DETAIL_LIMIT) : null,
+        lastDetail: detail ? maskLine(detail, DETAIL_LIMIT, secrets) : null,
       };
     });
   }
 
-  private async goals(botId: string, ownerId: string): Promise<PanelGoalSummary[]> {
+  private async goals(
+    botId: string,
+    ownerId: string,
+    secrets: readonly string[]
+  ): Promise<PanelGoalSummary[]> {
     const rows = await this.prisma.outcome.findMany({
       where: {
         ownerId,
@@ -1350,9 +1961,9 @@ export class ActivityPanelService {
     return rows.map((row) => ({
       id: row.id,
       botId,
-      title: maskLine(row.title, TITLE_LIMIT),
+      title: maskLine(row.title, TITLE_LIMIT, secrets),
       status: row.status,
-      detailLine: row.description ? maskLine(row.description, DETAIL_LIMIT) : "",
+      detailLine: row.description ? maskLine(row.description, DETAIL_LIMIT, secrets) : "",
       updatedAt: row.updatedAt.toISOString(),
     }));
   }
