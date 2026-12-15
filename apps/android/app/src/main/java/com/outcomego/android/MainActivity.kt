@@ -72,7 +72,7 @@ class MainActivity : ComponentActivity() {
                     if (session == null || saved == null) {
                         platform.clearSession()
                     } else {
-                        platform.bindSession(saved.server, saved.token, notificationScope(saved.server, saved.userId))
+                        platform.bindSession(saved.server, saved.token, saved.partitionHash())
                     }
                 }
             }
@@ -85,7 +85,7 @@ class MainActivity : ComponentActivity() {
                     localNotificationSessionKey = null
                     return@collect
                 }
-                val sessionKey = "${state.session.server}|${state.session.accountName}"
+                val sessionKey = state.session.partitionHash
                 if (localNotificationSessionKey != sessionKey) {
                     localNotificationSessionKey = sessionKey
                     localNotificationCursors = null

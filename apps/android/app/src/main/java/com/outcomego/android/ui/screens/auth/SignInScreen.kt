@@ -44,9 +44,11 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,14 +89,19 @@ internal fun SignInScreen(
     loading: Boolean,
     checkingServer: Boolean,
     validatedServer: String?,
+    validatedConnectToEnterprise: Boolean = false,
+    validatedEnterpriseName: String? = null,
+    prefillServer: String? = null,
+    prefillEnterprise: Boolean = false,
     error: String?,
-    onCheckServer: (String) -> Unit,
+    onCheckServer: (String, Boolean) -> Unit,
     onClearValidation: () -> Unit,
-    onContinue: (String, String, String) -> Unit,
+    onContinue: (String, String, String, Boolean) -> Unit,
     onPreview: (String, String, String) -> Unit,
 ) {
-    var step by remember { mutableStateOf(SignInStep.WELCOME) }
-    var server by remember { mutableStateOf("") }
+    var step by remember { mutableStateOf(if (prefillServer != null) SignInStep.ENDPOINT else SignInStep.WELCOME) }
+    var server by remember { mutableStateOf(prefillServer.orEmpty()) }
+    var connectToEnterprise by remember { mutableStateOf(prefillEnterprise) }
     var username by remember { mutableStateOf("") }
     var credential by remember { mutableStateOf("") }
     var showingPassword by remember { mutableStateOf(false) }
@@ -102,6 +109,18 @@ internal fun SignInScreen(
     val scrollState = rememberScrollState()
     val resolvedServer = validatedServer ?: server.trim()
     val colors = SpatialTheme.colors
+
+    LaunchedEffect(prefillServer, prefillEnterprise, validatedServer, validatedConnectToEnterprise) {
+        if (!prefillServer.isNullOrBlank()) {
+            server = prefillServer
+            connectToEnterprise = prefillEnterprise
+            step = if (validatedServer != null && validatedConnectToEnterprise == prefillEnterprise) {
+                SignInStep.CREDENTIALS
+            } else {
+                SignInStep.ENDPOINT
+            }
+        }
+    }
 
     Column(
         Modifier
@@ -202,26 +221,28 @@ internal fun SignInScreen(
                                     color = colors.textSecondary,
                                 )
                             }
-                            TextButton(
-                                onClick = { onPreview("", "", "") },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("preview-workspace"),
-                                enabled = !loading,
-                            ) {
+                            if (!connectToEnterprise) {
+                                TextButton(
+                                    onClick = { onPreview("", "", "") },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("preview-workspace"),
+                                    enabled = !loading,
+                                ) {
+                                    Text(
+                                        stringResource(R.string.login_sample),
+                                        color = colors.accent,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
                                 Text(
-                                    stringResource(R.string.login_sample),
-                                    color = colors.accent,
-                                    fontWeight = FontWeight.Medium,
+                                    stringResource(R.string.login_sample_detail),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textTertiary,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
                             }
-                            Text(
-                                stringResource(R.string.login_sample_detail),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textTertiary,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
                         }
                     }
 
@@ -241,6 +262,49 @@ internal fun SignInScreen(
                                 Modifier.padding(SpatialSpacing.md),
                                 verticalArrangement = Arrangement.spacedBy(SpatialSpacing.xs),
                             ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = SpatialSpacing.xs),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f).padding(end = 12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = localizedText("Connect to enterprise", "连接到企业"),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = colors.textPrimary,
+                                        )
+                                        Text(
+                                            text = if (connectToEnterprise) {
+                                                localizedText(
+                                                    "Enter your Enterprise Hub address. Internal employee instance addresses are not needed.",
+                                                    "请输入企业 Hub 地址，无需手填员工内部实例地址。",
+                                                )
+                                            } else {
+                                                localizedText(
+                                                    "Off by default for personal standalone servers.",
+                                                    "默认关闭，连接独立个人服务器。",
+                                                )
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.textSecondary,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = connectToEnterprise,
+                                        onCheckedChange = { enabled ->
+                                            connectToEnterprise = enabled
+                                            onClearValidation()
+                                        },
+                                        enabled = !checkingServer && !loading,
+                                        modifier = Modifier.testTag("connect-to-enterprise-switch"),
+                                    )
+                                }
                                 SpatialGlassTextField(
                                     value = server,
                                     onValueChange = {
@@ -248,12 +312,20 @@ internal fun SignInScreen(
                                         if (validatedServer != null) onClearValidation()
                                     },
                                     modifier = Modifier.testTag("server-field"),
-                                    label = stringResource(R.string.login_server_address),
-                                    placeholder = stringResource(R.string.login_server_placeholder),
+                                    label = if (connectToEnterprise) {
+                                        localizedText("Enterprise Hub address", "企业 Hub 地址")
+                                    } else {
+                                        stringResource(R.string.login_server_address)
+                                    },
+                                    placeholder = if (connectToEnterprise) {
+                                        "https://hub.company.com"
+                                    } else {
+                                        stringResource(R.string.login_server_placeholder)
+                                    },
                                     singleLine = true,
                                     trailingIcon = {
                                         if (server.isNotEmpty() && !checkingServer) {
-                                            IconButton(onClick = { server = "" }) {
+                                            IconButton(onClick = { server = ""; onClearValidation() }) {
                                                 Icon(
                                                     Icons.Default.Close,
                                                     contentDescription = stringResource(R.string.login_clear_server),
@@ -267,12 +339,20 @@ internal fun SignInScreen(
                                         text = stringResource(R.string.login_connecting) + " " + server.trim(),
                                         loading = true,
                                     )
-                                } else if (validatedServer != null) {
-                                    WizardStatusLine(
-                                        text = stringResource(
+                                } else if (validatedServer != null && validatedConnectToEnterprise == connectToEnterprise) {
+                                    val verifiedLabel = if (connectToEnterprise && !validatedEnterpriseName.isNullOrBlank()) {
+                                        localizedText(
+                                            "Enterprise Hub verified: $validatedEnterpriseName",
+                                            "已验证企业 Hub：$validatedEnterpriseName",
+                                        )
+                                    } else {
+                                        stringResource(
                                             R.string.login_server_found,
                                             resolvedServer.removePrefix("https://").removePrefix("http://"),
-                                        ),
+                                        )
+                                    }
+                                    WizardStatusLine(
+                                        text = verifiedLabel,
                                         done = true,
                                     )
                                 }
@@ -282,7 +362,14 @@ internal fun SignInScreen(
                             GlassErrorNotice(error)
                         }
                         Text(
-                            stringResource(R.string.login_server_hint),
+                            if (connectToEnterprise) {
+                                localizedText(
+                                    "Your organization administrator provides the Enterprise Hub URL. Sample workspace is unavailable in enterprise mode.",
+                                    "企业 Hub 地址由企业管理员提供。企业模式下不提供示例工作区。",
+                                )
+                            } else {
+                                stringResource(R.string.login_server_hint)
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textTertiary,
                         )
@@ -293,7 +380,7 @@ internal fun SignInScreen(
                                 color = colors.danger,
                             )
                         }
-                        val serverValidated = validatedServer != null
+                        val serverValidated = validatedServer != null && validatedConnectToEnterprise == connectToEnterprise
                         SpatialPrimaryButton(
                             label = stringResource(
                                 when {
@@ -302,7 +389,7 @@ internal fun SignInScreen(
                                     else -> R.string.login_connect
                                 },
                             ),
-                            onClick = { onCheckServer(server) },
+                            onClick = { onCheckServer(server, connectToEnterprise) },
                             enabled = !serverValidated && server.isNotBlank() && !checkingServer && !loading,
                             loading = checkingServer,
                             testTag = "connect-button",
@@ -314,7 +401,7 @@ internal fun SignInScreen(
                             ) {
                                 Text(stringResource(R.string.login_cancel), color = colors.textSecondary)
                             }
-                        } else if (validatedServer != null) {
+                        } else if (serverValidated) {
                             SpatialSecondaryButton(
                                 label = stringResource(R.string.login_continue_credentials),
                                 onClick = { step = SignInStep.CREDENTIALS },
@@ -330,7 +417,11 @@ internal fun SignInScreen(
                             title = stringResource(R.string.login_credentials_title),
                             detail = stringResource(R.string.login_credentials_detail),
                         )
-                        ServerGlassChip(resolvedServer)
+                        ServerGlassChip(
+                            server = resolvedServer,
+                            isEnterprise = connectToEnterprise,
+                            enterpriseName = validatedEnterpriseName,
+                        )
                         SpatialGlassSurface(
                             tier = GlassTier.Card,
                             shape = RoundedCornerShape(SpatialRadii.lg),
@@ -388,7 +479,7 @@ internal fun SignInScreen(
                                 if (loading) R.string.login_signing_in
                                 else R.string.login_sign_in,
                             ),
-                            onClick = { onContinue(resolvedServer, username, credential) },
+                            onClick = { onContinue(resolvedServer, username, credential, connectToEnterprise) },
                             enabled = username.isNotBlank() && credential.isNotBlank() && !loading,
                             loading = loading,
                             testTag = "sign-in-button",
@@ -593,17 +684,28 @@ private fun GlassErrorNotice(message: String) {
 }
 
 @Composable
-private fun ServerGlassChip(server: String) {
+private fun ServerGlassChip(
+    server: String,
+    isEnterprise: Boolean = false,
+    enterpriseName: String? = null,
+) {
     val colors = SpatialTheme.colors
+    val host = server.removePrefix("https://").removePrefix("http://")
+    val label = if (isEnterprise) {
+        val namePart = enterpriseName?.takeIf(String::isNotBlank)?.let { "$it · " }.orEmpty()
+        "${localizedText("Enterprise", "企业")} · $namePart$host"
+    } else {
+        "${localizedText("Personal", "个人")} · $host"
+    }
     SpatialGlassSurface(
         tier = GlassTier.Subtle,
         shape = CircleShape,
     ) {
         Text(
-            server.removePrefix("https://").removePrefix("http://"),
+            label,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
             style = MaterialTheme.typography.labelMedium,
-            color = colors.textSecondary,
+            color = if (isEnterprise) colors.accent else colors.textSecondary,
         )
     }
 }

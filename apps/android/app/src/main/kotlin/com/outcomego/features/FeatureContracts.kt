@@ -845,4 +845,56 @@ interface FeatureGateway {
         Result.failure(UnsupportedOperationException("Server update channel changes are not available for this session."))
     suspend fun stopBot(botId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("Stopping bots is not available for this session."))
+    suspend fun loadEnterpriseTokenUsage(fallbackSpaceId: String = ""): Result<com.outcomego.mobile.core.PersonalEnterpriseTokenUsageView> =
+        Result.failure(UnsupportedOperationException("Enterprise token usage is not available for this session."))
+    suspend fun loadEnterpriseDirectory(query: String? = null): Result<List<com.outcomego.mobile.core.EnterpriseDirectoryEntry>> =
+        Result.failure(UnsupportedOperationException("Enterprise directory is not available for this session."))
+    suspend fun loadEnterpriseDelegations(): Result<List<com.outcomego.mobile.core.EnterpriseDelegationSummary>> =
+        Result.failure(UnsupportedOperationException("Enterprise delegations are not available for this session."))
+    suspend fun decideEnterpriseDelegation(
+        delegationId: String,
+        decision: com.outcomego.mobile.core.EnterpriseDelegationDecisionKind,
+        narrowedResources: List<String> = emptyList(),
+        reason: String = "",
+    ): Result<com.outcomego.mobile.core.EnterpriseDelegationSummary> =
+        Result.failure(UnsupportedOperationException("Enterprise delegation decisions are not available for this session."))
+    suspend fun forwardEnterpriseDelegation(
+        parent: com.outcomego.mobile.core.EnterpriseDelegationSummary,
+        assigneeUserId: String,
+        purpose: String,
+        resources: List<String>,
+    ): Result<com.outcomego.mobile.core.EnterpriseDelegationSummary> =
+        Result.failure(UnsupportedOperationException("Enterprise delegation forwarding is not available for this session."))
+    suspend fun decideEnterpriseDelegationAcceptance(
+        delegationId: String,
+        decision: String,
+        expectedAcceptanceLockVersion: Int,
+        reworkInstructions: String = "",
+    ): Result<com.outcomego.mobile.core.EnterpriseDelegationSummary> =
+        Result.failure(UnsupportedOperationException("Enterprise delegation acceptance is not available for this session."))
+    suspend fun loadEnterpriseTemplateCatalog(): Result<List<com.outcomego.mobile.core.EnterpriseTemplateCatalogItem>> =
+        Result.failure(UnsupportedOperationException("Enterprise templates are not available for this session."))
+    suspend fun importEnterpriseBotTemplate(
+        templateId: String,
+        templateVersion: String,
+    ): Result<String> =
+        Result.failure(UnsupportedOperationException("Enterprise Bot template import is not available for this session."))
+    suspend fun instantiateEnterpriseOutcomeTemplate(
+        templateId: String,
+        templateVersion: String,
+        draft: com.outcomego.mobile.core.EnterpriseWorkflowReauthDraft,
+    ): Result<String> =
+        Result.failure(UnsupportedOperationException("Enterprise workflow instantiation is not available for this session."))
+    suspend fun previewEnterpriseTemplateExport(
+        sourceType: String,
+        sourceId: String,
+    ): Result<EnterpriseTemplateExportPreviewSummary> =
+        Result.failure(UnsupportedOperationException("Enterprise template export is not available for this session."))
 }
+
+data class EnterpriseTemplateExportPreviewSummary(
+    val canSubmit: Boolean,
+    val strippedFields: List<String> = emptyList(),
+    val blockers: List<String> = emptyList(),
+    val warnings: List<String> = emptyList(),
+)

@@ -79,12 +79,88 @@ import com.outcomego.platform.UpdateIndicatorState
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 
+enum class SettingsServerEntry {
+    AI_MODEL,
+    IMAGE_GENERATION,
+    TOKEN_USAGE,
+    REALTIME_VOICE,
+    WEB_PROVIDERS,
+}
+
+/**
+ * Pure policy mapping controlling which Server settings entries are visible in personal vs
+ * enterprise spaces. Enterprise spaces strictly hide AI model and image generation settings
+ * and expose the read-only personal Token usage view instead.
+ */
+fun visibleServerSettingsEntries(isEnterpriseSpace: Boolean): List<SettingsServerEntry> =
+    if (isEnterpriseSpace) {
+        listOf(
+            SettingsServerEntry.TOKEN_USAGE,
+            SettingsServerEntry.REALTIME_VOICE,
+            SettingsServerEntry.WEB_PROVIDERS,
+        )
+    } else {
+        listOf(
+            SettingsServerEntry.AI_MODEL,
+            SettingsServerEntry.IMAGE_GENERATION,
+            SettingsServerEntry.REALTIME_VOICE,
+            SettingsServerEntry.WEB_PROVIDERS,
+        )
+    }
+
+data class EnterpriseTokenUsageDisplay(
+    val totalTokensText: String,
+    val inputTokensText: String,
+    val outputTokensText: String,
+    val windowLabelText: String,
+    val updatedAtText: String,
+    val statusNotice: String?,
+)
+
+/**
+ * Formats a sanitized read-only enterprise token usage view for display.
+ * Missing, unknown, updating, or not_applicable values strictly display "Unknown"/"未知" and never "0".
+ */
+fun formatEnterpriseTokenUsageDisplay(
+    view: com.outcomego.mobile.core.PersonalEnterpriseTokenUsageView,
+    useChinese: Boolean,
+): EnterpriseTokenUsageDisplay {
+    val unknown = if (useChinese) "未知" else "Unknown"
+    val formatter = java.text.NumberFormat.getIntegerInstance(
+        if (useChinese) java.util.Locale.SIMPLIFIED_CHINESE else java.util.Locale.US,
+    )
+    fun formatCount(count: Long?): String =
+        if (view.status == "ready" && count != null) formatter.format(count) else unknown
+
+    val statusNotice = when (view.status) {
+        "updating" -> if (useChinese) "统计更新中，当前显示为未知。" else "Usage statistics are updating; values are currently unknown."
+        "not_applicable" -> if (useChinese) "当前统计口径不适用，显示为未知。" else "Token usage is not applicable for this period."
+        "unknown" -> if (useChinese) "用量统计暂不可用，显示为未知。" else "Token usage statistics are currently unavailable."
+        else -> null
+    }
+    val windowText = when (view.windowLabel) {
+        "current_period" -> if (useChinese) "当前统计周期" else "Current period"
+        "current_month" -> if (useChinese) "本月" else "Current month"
+        else -> view.windowLabel
+    }
+    return EnterpriseTokenUsageDisplay(
+        totalTokensText = formatCount(view.totalTokens),
+        inputTokensText = formatCount(view.inputTokens),
+        outputTokensText = formatCount(view.outputTokens),
+        windowLabelText = windowText,
+        updatedAtText = view.updatedAt ?: unknown,
+        statusNotice = statusNotice,
+    )
+}
+
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
     streamBotReplies: suspend (Boolean?) -> Boolean?,
     accountName: String,
     server: String,
+    isEnterpriseSpace: Boolean = false,
+    enterpriseName: String? = null,
     networkSharing: ProviderSnapshot,
     onToggleNetworkSharing: (Boolean) -> Unit,
     onNetworkSharingDetails: () -> Unit,
@@ -96,6 +172,7 @@ fun SettingsScreen(
     onSignOut: () -> Unit,
     onBack: () -> Unit,
     onProviders: () -> Unit,
+    onTokenUsage: () -> Unit = {},
     onRealtimeVoice: () -> Unit,
     onWebProviders: () -> Unit,
     onImageGeneration: () -> Unit,
@@ -167,11 +244,18 @@ fun SettingsScreen(
                 contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp),
             ) {
                 item {
+                    val spaceConnectedLabel = if (isEnterpriseSpace) {
+                        val org = enterpriseName?.takeIf(String::isNotBlank)
+                        if (org != null) text("Enterprise · $org", "企业空间 · $org")
+                        else text("Enterprise space", "企业空间")
+                    } else {
+                        text("Personal space · Connected", "个人空间 · 已连接")
+                    }
                     SettingsGroup {
                         AccountSettingsRow(
                             accountName = accountName,
                             server = server,
-                            connectedLabel = text("Connected", "已连接"),
+                            connectedLabel = spaceConnectedLabel,
                             onClick = onAccount,
                         )
                     }
@@ -293,30 +377,40 @@ fun SettingsScreen(
 
                 item { SettingsSectionTitle(text("Server", "服务器")) }
                 item {
+                    val entries = remember(isEnterpriseSpace) {
+                        visibleServerSettingsEntries(isEnterpriseSpace)
+                    }
                     SettingsGroup {
-                        SettingsActionRow(
-                            text("AI model", "AI 模型"),
-                            text("AI provider and model for all bots", "所有 Bot 使用的服务商和模型"),
-                            onProviders,
-                        )
-                        SettingsDivider()
-                        SettingsActionRow(
-                            text("Image generation", "图片生成"),
-                            text("Manage generation and editing models", "管理生图和改图模型"),
-                            onImageGeneration,
-                        )
-                        SettingsDivider()
-                        SettingsActionRow(
-                            text("Realtime voice", "实时语音"),
-                            text("Live Bot conversations", "实时 Bot 对话"),
-                            onRealtimeVoice,
-                        )
-                        SettingsDivider()
-                        SettingsActionRow(
-                            text("Providers", "服务商"),
-                            text("Web search and page fetching", "网络搜索和网页抓取"),
-                            onWebProviders,
-                        )
+                        entries.forEachIndexed { index, entry ->
+                            if (index > 0) SettingsDivider()
+                            when (entry) {
+                                SettingsServerEntry.AI_MODEL -> SettingsActionRow(
+                                    text("AI model", "AI 模型"),
+                                    text("AI provider and model for all bots", "所有 Bot 使用的服务商和模型"),
+                                    onProviders,
+                                )
+                                SettingsServerEntry.IMAGE_GENERATION -> SettingsActionRow(
+                                    text("Image generation", "图片生成"),
+                                    text("Manage generation and editing models", "管理生图和改图模型"),
+                                    onImageGeneration,
+                                )
+                                SettingsServerEntry.TOKEN_USAGE -> SettingsActionRow(
+                                    text("Token usage", "Token 用量"),
+                                    text("Read-only personal token usage in this enterprise", "查看本人在当前企业的只读 Token 用量"),
+                                    onTokenUsage,
+                                )
+                                SettingsServerEntry.REALTIME_VOICE -> SettingsActionRow(
+                                    text("Realtime voice", "实时语音"),
+                                    text("Live Bot conversations", "实时 Bot 对话"),
+                                    onRealtimeVoice,
+                                )
+                                SettingsServerEntry.WEB_PROVIDERS -> SettingsActionRow(
+                                    text("Providers", "服务商"),
+                                    text("Web search and page fetching", "网络搜索和网页抓取"),
+                                    onWebProviders,
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -990,9 +1084,126 @@ private val voiceRouteKinds = listOf("volcengine", "deepgram", "compatible", "ma
 private val voiceSilencePresetOptions = listOf(500, 650, 900, 1500, 2500)
 
 @Composable
+fun EnterpriseTokenUsageScreen(
+    state: FeatureLoadState<com.outcomego.mobile.core.PersonalEnterpriseTokenUsageView>,
+    enterpriseName: String?,
+    language: AppSettings.Language,
+    onRefresh: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val isChinese = language == AppSettings.Language.Chinese
+    val text: (String, String) -> String = { en, zh -> if (isChinese) zh else en }
+    FeaturePage(
+        title = text("Token usage", "Token 用量"),
+        onBack = onBack,
+        settingsStyle = true,
+    ) {
+        LoadStateContent(state, onRefresh) { loaded ->
+            val display = remember(loaded, isChinese) {
+                formatEnterpriseTokenUsageDisplay(loaded, isChinese)
+            }
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = SpatialSpacing.md),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(top = 12.dp, bottom = 32.dp),
+            ) {
+                item {
+                    SettingsGroup {
+                        Column(
+                            Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = enterpriseName?.takeIf(String::isNotBlank)?.let {
+                                    text("Your usage in $it", "你在 $it 的个人用量")
+                                } ?: text("Your enterprise token usage", "你在当前企业的个人 Token 用量"),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SpatialTheme.colors.textPrimary,
+                            )
+                            Text(
+                                text = text(
+                                    "Models are managed centrally by your enterprise. Only your own read-only token totals in this enterprise are shown.",
+                                    "模型由企业统一配置与管理，此处仅展示你本人在当前企业的只读 Token 用量。",
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SpatialTheme.colors.textSecondary,
+                            )
+                            display.statusNotice?.let { notice ->
+                                Text(
+                                    text = notice,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SpatialTheme.colors.accent,
+                                )
+                            }
+                        }
+                    }
+                }
+                item {
+                    SettingsGroup {
+                        SettingsRow(text("Total tokens", "Token 总量"), "") {
+                            Text(
+                                display.totalTokensText,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SpatialTheme.colors.textPrimary,
+                            )
+                        }
+                        SettingsDivider()
+                        SettingsRow(text("Input tokens", "输入 Token"), "") {
+                            Text(
+                                display.inputTokensText,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = SpatialTheme.colors.textPrimary,
+                            )
+                        }
+                        SettingsDivider()
+                        SettingsRow(text("Output tokens", "输出 Token"), "") {
+                            Text(
+                                display.outputTokensText,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = SpatialTheme.colors.textPrimary,
+                            )
+                        }
+                    }
+                }
+                item {
+                    SettingsGroup {
+                        SettingsRow(text("Time window", "统计口径"), "") {
+                            Text(
+                                display.windowLabelText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = SpatialTheme.colors.textSecondary,
+                            )
+                        }
+                        SettingsDivider()
+                        SettingsRow(text("Last updated", "更新时间"), "") {
+                            Text(
+                                display.updatedAtText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SpatialTheme.colors.textSecondary,
+                            )
+                        }
+                    }
+                }
+                item {
+                    SpatialSecondaryButton(
+                        label = text("Refresh", "刷新"),
+                        onClick = onRefresh,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun VoiceSettingsScreen(
     state: FeatureLoadState<VoiceSettings>,
     language: AppSettings.Language,
+    isEnterpriseSpace: Boolean = false,
     onRetry: () -> Unit,
     onSave: (
         settings: VoiceSettings,
@@ -1027,7 +1238,7 @@ fun VoiceSettingsScreen(
     FeaturePage(text("Realtime voice", "实时语音"), onBack = onBack, settingsStyle = true) {
         LoadStateContent(state, onRetry) { loaded ->
             when {
-                loaded.workspaceScope == "enterprise" -> EnterpriseVoiceSettingsContent(
+                isEnterpriseSpace || loaded.workspaceScope == "enterprise" -> EnterpriseVoiceSettingsContent(
                     loaded = loaded,
                     text = text,
                     inputModePreference = inputModePreference,

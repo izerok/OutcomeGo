@@ -416,11 +416,16 @@ class AndroidAppSearchIndex(context: Context) {
     }
 
     private fun namespace(accountKey: String): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(accountKey.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+        if (PARTITION_HASH_REGEX.matches(accountKey)) {
+            accountKey
+        } else {
+            MessageDigest.getInstance("SHA-256")
+                .digest(accountKey.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+        }
 
     private companion object {
         const val SCHEMA = "OutcomeGoSearchItem"
+        val PARTITION_HASH_REGEX = Regex("^[0-9a-f]{64}$")
     }
 }

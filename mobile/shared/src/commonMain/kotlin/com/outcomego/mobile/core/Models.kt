@@ -15,9 +15,26 @@ data class Session(
     val userId: String,
     val createdAt: String,
     val expiresAt: String? = null,
+    val spaceKind: String = SpaceKind.PERSONAL.wireValue,
+    val enterpriseId: String? = null,
+    val enterpriseName: String? = null,
+    val ownershipId: String? = null,
+    val policyState: String = EnterprisePolicyState.ACTIVE.wireValue,
+    val grantedCapabilities: List<String> = emptyList(),
 ) {
+    val isEnterprise: Boolean get() = spaceKind == SpaceKind.ENTERPRISE.wireValue
+
+    fun partitionKey(): SpacePartitionKey = SpacePartitionKey(
+        spaceKind = SpaceKind.fromWire(spaceKind) ?: SpaceKind.PERSONAL,
+        serverUrl = server,
+        enterpriseId = enterpriseId,
+        userId = userId.takeIf { it.isNotBlank() && it != "auth-disabled" },
+    )
+
+    fun partitionHash(): String = partitionKey().sha256()
+
     override fun toString(): String =
-        "Session(server=$server, token=<redacted>, userId=$userId, createdAt=$createdAt, expiresAt=$expiresAt)"
+        "Session(server=$server, token=<redacted>, userId=$userId, spaceKind=$spaceKind, enterpriseId=$enterpriseId, createdAt=$createdAt, expiresAt=$expiresAt)"
 }
 
 @Serializable

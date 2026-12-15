@@ -122,6 +122,10 @@ class AndroidPlatformRuntime(
                 }
             }
         }
+        com.outcomego.mobile.core.parseEnterpriseInviteUrl(value.dataString)?.let {
+            value.dataString?.let(onOpenDeepLink)
+            return AndroidPlatformIntent(share = share, shortcut = shortcut)
+        }
         com.outcomego.mobile.core.parseOutcomeDeepLink(value.dataString)?.let { target ->
             onOpenDeepLink(target.deepLink)
             return AndroidPlatformIntent(share = share, shortcut = shortcut)

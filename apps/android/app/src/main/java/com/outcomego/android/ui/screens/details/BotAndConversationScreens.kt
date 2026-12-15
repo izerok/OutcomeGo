@@ -115,6 +115,7 @@ internal fun BotDetailsScreen(
     conversation: Conversation?,
     routinesState: FeatureLoadState<List<Routine>>? = null,
     libraryState: ChannelLibraryState? = null,
+    isEnterpriseSpace: Boolean = false,
     onBack: () -> Unit,
     onOpenChat: () -> Unit,
     onComputer: () -> Unit,
@@ -361,7 +362,7 @@ internal fun BotDetailsScreen(
                     )
                 }
             }
-            if (conversation != null) {
+            if (!isEnterpriseSpace && conversation != null) {
                 val isChinese = LocalAppLanguage.current == AppSettings.Language.Chinese
                 val modelSummary = conversation.botModel?.let { selection ->
                     val reasoningSuffix = selection.reasoning?.takeIf { it.isNotBlank() }?.let { " · ${reasoningDisplayLabel(it, isChinese)}" }.orEmpty()
@@ -423,7 +424,7 @@ internal fun BotDetailsScreen(
                 Spacer(Modifier.height(12.dp))
                 SpatialGroupedSection(
                     tier = GlassTier.Card,
-                    footer = if (enabled && imageGenerationConfigured == false)
+                    footer = if (!isEnterpriseSpace && enabled && imageGenerationConfigured == false)
                         localizedText("Configure a generation model in Settings → Image generation first.", "请先在「设置 → 图片生成」配置生图模型。")
                     else null,
                 ) {
@@ -442,7 +443,7 @@ internal fun BotDetailsScreen(
                         )
                         Switch(checked = enabled, onCheckedChange = { onImageGeneration(conversation, it) })
                     }
-                    if (enabled && imageGenerationConfigured == false) {
+                    if (!isEnterpriseSpace && enabled && imageGenerationConfigured == false) {
                         SpatialHairlineDivider(insetStart = 52.dp)
                         Row(
                             Modifier
@@ -561,7 +562,7 @@ internal fun BotDetailsScreen(
                 }
             }
         }
-        if (modelSheetVisible && conversation != null) {
+        if (!isEnterpriseSpace && modelSheetVisible && conversation != null) {
             BotModelOverrideSheet(
                 conversation = conversation,
                 loadInferenceCatalog = loadInferenceCatalog,

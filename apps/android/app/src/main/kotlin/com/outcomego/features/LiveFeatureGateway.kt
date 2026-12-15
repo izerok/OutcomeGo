@@ -894,6 +894,192 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
         Unit
     }.onFailure { if (it is CancellationException) throw it }
 
+    override suspend fun loadEnterpriseTokenUsage(
+        fallbackSpaceId: String,
+    ): Result<com.outcomego.mobile.core.PersonalEnterpriseTokenUsageView> = runCatching {
+        val raw = client.request(HttpMethod.GET, "/api/workspace/token-usage")
+        com.outcomego.mobile.core.sanitizePersonalEnterpriseTokenUsageView(raw, fallbackSpaceId)
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun loadEnterpriseDirectory(
+        query: String?,
+    ): Result<List<com.outcomego.mobile.core.EnterpriseDirectoryEntry>> = runCatching {
+        val q = query?.trim()?.takeIf { it.isNotEmpty() }?.let { "?q=${URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
+        val raw = client.request(HttpMethod.GET, "/api/enterprise/collab/directory$q")
+        raw.array("entries").mapNotNull { element ->
+            val obj = element.jsonObjectOrNull() ?: return@mapNotNull null
+            val userId = obj.string("userId")
+            if (userId.isBlank()) return@mapNotNull null
+            com.outcomego.mobile.core.sanitizeEnterpriseDirectoryEntry(
+                com.outcomego.mobile.core.EnterpriseDirectoryEntry(
+                    userId = userId,
+                    displayName = obj.string("displayName").ifBlank { userId },
+                    department = obj.nullableString("department"),
+                    title = obj.nullableString("title"),
+                    role = com.outcomego.mobile.core.EnterpriseMemberRole.fromWire(obj.nullableString("role")),
+                    projectIds = obj.array("projectIds").mapNotNull { it.jsonPrimitive.contentOrNull },
+                    delegatable = obj.boolean("delegatable", true),
+                    controllableBot = false,
+                ),
+            )
+        }
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun loadEnterpriseDelegations(): Result<List<com.outcomego.mobile.core.EnterpriseDelegationSummary>> = runCatching {
+        val raw = client.request(HttpMethod.GET, "/api/enterprise/collab/delegations")
+        raw.array("delegations").mapNotNull { it.jsonObjectOrNull()?.enterpriseDelegationSummary() }
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun decideEnterpriseDelegation(
+        delegationId: String,
+        decision: com.outcomego.mobile.core.EnterpriseDelegationDecisionKind,
+        narrowedResources: List<String>,
+        reason: String,
+    ): Result<com.outcomego.mobile.core.EnterpriseDelegationSummary> = runCatching {
+        val body = buildJsonObject {
+            put("decision", decision.wireValue)
+            if (decision == com.outcomego.mobile.core.EnterpriseDelegationDecisionKind.ACCEPT_NARROWED) {
+                put("narrowedScope", buildJsonObject {
+                    put("allowedResources", JsonArray(narrowedResources.map { JsonPrimitive(it) }))
+                })
+            }
+            if (decision == com.outcomego.mobile.core.EnterpriseDelegationDecisionKind.REJECT && reason.isNotBlank()) {
+                put("reason", reason.trim())
+            }
+        }
+        client.request(HttpMethod.POST, "/api/enterprise/collab/delegations/${segment(delegationId)}/decision", body)
+            .enterpriseDelegationSummary()
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun forwardEnterpriseDelegation(
+        parent: com.outcomego.mobile.core.EnterpriseDelegationSummary,
+        assigneeUserId: String,
+        purpose: String,
+        resources: List<String>,
+    ): Result<com.outcomego.mobile.core.EnterpriseDelegationSummary> = runCatching {
+        val targetId = parent.hubDelegationId.ifBlank { parent.id }
+        val body = buildJsonObject {
+            put("idempotencyKey", UUID.randomUUID().toString())
+            put("parentDelegationId", targetId)
+            put("originChain", buildJsonObject {
+                put("originInitiatorUserId", parent.originInitiatorUserId)
+                put("originOutcomeRef", parent.originOutcomeRef)
+                put("parentDelegationId", targetId)
+                put("originScopeCeiling", buildJsonObject {
+                    parent.originScopeCeiling.projectId?.let { put("projectId", it) }
+                    put("allowedResources", JsonArray(parent.originScopeCeiling.allowedResources.map { JsonPrimitive(it) }))
+                })
+            })
+            put("assigneeUserId", assigneeUserId.trim())
+            put("costCenterOrProject", parent.costCenterOrProject)
+            put("purpose", purpose.trim())
+            put("scope", buildJsonObject {
+                parent.scope.projectId?.let { put("projectId", it) }
+                put("allowedResources", JsonArray(resources.map { JsonPrimitive(it) }))
+            })
+            put("expectedDeliverable", parent.expectedDeliverable)
+            put("acceptanceCriteria", JsonArray(listOf(buildJsonObject {
+                put("statement", "Deliver within authorized origin scope")
+                put("required", true)
+            })))
+            put("dueAt", Instant.now().plusSeconds(86_400L * 3).toString())
+        }
+        client.request(HttpMethod.POST, "/api/enterprise/collab/delegations/${segment(targetId)}/forward", body)
+            .enterpriseDelegationSummary()
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun decideEnterpriseDelegationAcceptance(
+        delegationId: String,
+        decision: String,
+        expectedAcceptanceLockVersion: Int,
+        reworkInstructions: String,
+    ): Result<com.outcomego.mobile.core.EnterpriseDelegationSummary> = runCatching {
+        val body = buildJsonObject {
+            put("decision", decision)
+            put("expectedAcceptanceLockVersion", expectedAcceptanceLockVersion)
+            if (decision == "request_rework" && reworkInstructions.isNotBlank()) {
+                put("reworkInstructions", reworkInstructions.trim())
+            }
+        }
+        client.request(HttpMethod.POST, "/api/enterprise/collab/delegations/${segment(delegationId)}/acceptance", body)
+            .enterpriseDelegationSummary()
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun loadEnterpriseTemplateCatalog(): Result<List<com.outcomego.mobile.core.EnterpriseTemplateCatalogItem>> = runCatching {
+        val raw = client.request(HttpMethod.GET, "/api/enterprise/templates/catalog")
+        val list = raw.array("items").ifEmpty { raw.array("templates") }
+        list.mapNotNull { it.jsonObjectOrNull()?.enterpriseTemplateCatalogItem() }
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun importEnterpriseBotTemplate(
+        templateId: String,
+        templateVersion: String,
+    ): Result<String> = runCatching {
+        val body = buildJsonObject {
+            put("clientRequestId", UUID.randomUUID().toString())
+            put("templateVersion", templateVersion)
+        }
+        val res = client.request(HttpMethod.POST, "/api/enterprise/templates/${segment(templateId)}/import-bot", body)
+        res.string("botId")
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun instantiateEnterpriseOutcomeTemplate(
+        templateId: String,
+        templateVersion: String,
+        draft: com.outcomego.mobile.core.EnterpriseWorkflowReauthDraft,
+    ): Result<String> = runCatching {
+        val body = buildJsonObject {
+            put("clientRequestId", UUID.randomUUID().toString())
+            put("templateVersion", templateVersion)
+            put("reauthorization", buildJsonObject {
+                put("ownerId", draft.ownerId)
+                put("chargebackProjectId", draft.chargebackProjectId)
+                put("environmentId", draft.environmentId)
+                put("approvalConfirmed", draft.approvalConfirmed)
+                put("roleAssignments", JsonArray(draft.roleAssignments.map { slot ->
+                    buildJsonObject {
+                        put("slotKey", slot.slotKey)
+                        put("assigneeType", slot.assigneeType)
+                        slot.botId?.let { put("botId", it) }
+                        slot.userId?.let { put("userId", it) }
+                    }
+                }))
+                put("pluginGrants", JsonArray(draft.pluginGrants.map { grant ->
+                    buildJsonObject {
+                        put("pluginId", grant.pluginId)
+                        put("approved", grant.approved)
+                    }
+                }))
+            })
+        }
+        val res = client.request(HttpMethod.POST, "/api/enterprise/templates/${segment(templateId)}/instantiate-outcome", body)
+        res.string("outcomeId")
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun previewEnterpriseTemplateExport(
+        sourceType: String,
+        sourceId: String,
+    ): Result<EnterpriseTemplateExportPreviewSummary> = runCatching {
+        val body = buildJsonObject {
+            put("sourceType", sourceType)
+            put("sourceId", sourceId.trim())
+        }
+        val res = client.request(HttpMethod.POST, "/api/enterprise/templates/export-preview", body)
+        val report = res.objectAt("sanitizationReport")
+        EnterpriseTemplateExportPreviewSummary(
+            canSubmit = res.boolean("canSubmit"),
+            strippedFields = report.array("strippedFields").mapNotNull { it.jsonPrimitive.contentOrNull },
+            blockers = report.array("blockers").mapNotNull { elem ->
+                val obj = elem.jsonObjectOrNull() ?: return@mapNotNull null
+                "${obj.string("fieldPath")}: ${obj.string("message")}".trim(':', ' ')
+            },
+            warnings = report.array("warnings").mapNotNull { elem ->
+                val obj = elem.jsonObjectOrNull() ?: return@mapNotNull null
+                "${obj.string("fieldPath")}: ${obj.string("message")}".trim(':', ' ')
+            },
+        )
+    }.onFailure { if (it is CancellationException) throw it }
+
     override suspend fun saveImageGeneration(settings: ImageGenerationSettings): Result<ImageGenerationSettings> = runCatching {
         val body = buildJsonObject {
             put("model", settings.model?.json() ?: JsonNull)
@@ -1574,6 +1760,121 @@ private fun JsonObject.busyBots(): List<com.outcomego.platform.BusyBot> =
     }
 
 private fun JsonObject.reactions() = array("reactions").mapNotNull { element -> element.jsonObjectOrNull()?.let { Reaction(it.string("emoji"), it.int("count"), it.boolean("selected")) } }
+
+private fun JsonObject.enterpriseDelegationScope(): com.outcomego.mobile.core.EnterpriseDelegationScope =
+    com.outcomego.mobile.core.EnterpriseDelegationScope(
+        projectId = nullableString("projectId"),
+        allowedResources = array("allowedResources").mapNotNull { it.jsonPrimitive.contentOrNull },
+        prohibitedActions = array("prohibitedActions").mapNotNull { it.jsonPrimitive.contentOrNull },
+        allowForwarding = boolean("allowForwarding", true),
+        maxForwardDepth = nullableInt("maxForwardDepth"),
+    )
+
+private fun JsonObject.enterpriseDelegationSummary(): com.outcomego.mobile.core.EnterpriseDelegationSummary {
+    val scopeObj = objectAt("scope").enterpriseDelegationScope()
+    val ceilingObj = this["originScopeCeiling"]?.jsonObjectOrNull()?.enterpriseDelegationScope() ?: scopeObj
+    val evidenceRefs = array("authorizedEvidenceRefs").mapNotNull { elem ->
+        val obj = elem.jsonObjectOrNull() ?: return@mapNotNull null
+        com.outcomego.mobile.core.EnterpriseAuthorizedEvidenceRef(
+            evidenceId = obj.string("evidenceId"),
+            title = obj.string("title"),
+            summary = obj.string("summary"),
+            contentHash = obj.string("contentHash"),
+            sourceType = obj.string("sourceType"),
+        )
+    }
+    val lateReceipts = array("lateReceiptNotices").mapNotNull { elem ->
+        val obj = elem.jsonObjectOrNull() ?: return@mapNotNull null
+        com.outcomego.mobile.core.EnterpriseLateReceiptNotice(
+            type = obj.string("type"),
+            hubEventId = obj.string("hubEventId"),
+            receivedAt = obj.string("receivedAt"),
+            deliveryVersion = obj.nullableInt("deliveryVersion"),
+            currentAcceptanceLockVersion = obj.int("currentAcceptanceLockVersion"),
+            summary = obj.string("summary"),
+        )
+    }
+    return com.outcomego.mobile.core.EnterpriseDelegationSummary(
+        id = string("id"),
+        hubDelegationId = string("hubDelegationId").ifBlank { string("id") },
+        direction = string("direction").ifBlank { "inbound" },
+        originInitiatorUserId = string("originInitiatorUserId"),
+        originOutcomeRef = string("originOutcomeRef"),
+        senderUserId = string("senderUserId"),
+        assigneeUserId = string("assigneeUserId"),
+        costCenterOrProject = string("costCenterOrProject"),
+        purpose = string("purpose"),
+        scope = scopeObj,
+        originScopeCeiling = ceilingObj,
+        expectedDeliverable = string("expectedDeliverable"),
+        status = com.outcomego.mobile.core.EnterpriseDelegationStatus.fromWire(nullableString("status")),
+        acceptanceLockVersion = int("acceptanceLockVersion"),
+        reworkRound = int("reworkRound"),
+        latestDeliveryVersion = int("latestDeliveryVersion"),
+        needsVerification = boolean("needsVerification"),
+        revocationReason = nullableString("revocationReason"),
+        deliverySummary = nullableString("deliverySummary"),
+        evidenceRestricted = boolean("evidenceRestricted"),
+        uncoveredGaps = array("uncoveredGaps").mapNotNull { it.jsonPrimitive.contentOrNull },
+        authorizedEvidenceRefs = evidenceRefs,
+        lateReceiptNotices = lateReceipts,
+    )
+}
+
+private fun JsonObject.enterpriseTemplateCatalogItem(): com.outcomego.mobile.core.EnterpriseTemplateCatalogItem {
+    val kind = if (string("templateKind") == "outcome_workflow") {
+        com.outcomego.mobile.core.EnterpriseTemplateKind.OUTCOME_WORKFLOW
+    } else {
+        com.outcomego.mobile.core.EnterpriseTemplateKind.ENTERPRISE_BOT
+    }
+    val status = when (string("status").lowercase()) {
+        "revoked" -> com.outcomego.mobile.core.EnterpriseTemplateCatalogStatus.REVOKED
+        "deprecated" -> com.outcomego.mobile.core.EnterpriseTemplateCatalogStatus.DEPRECATED
+        else -> com.outcomego.mobile.core.EnterpriseTemplateCatalogStatus.PUBLISHED
+    }
+    val policyStatus = when (string("policyStatus").lowercase()) {
+        "review_required" -> com.outcomego.mobile.core.EnterpriseTemplatePolicyStatus.REVIEW_REQUIRED
+        "paused_by_policy" -> com.outcomego.mobile.core.EnterpriseTemplatePolicyStatus.PAUSED_BY_POLICY
+        "paused_by_auth" -> com.outcomego.mobile.core.EnterpriseTemplatePolicyStatus.PAUSED_BY_AUTH
+        else -> com.outcomego.mobile.core.EnterpriseTemplatePolicyStatus.ACTIVE
+    }
+    val slots = array("roleSlots").mapNotNull { elem ->
+        val obj = elem.jsonObjectOrNull() ?: return@mapNotNull null
+        com.outcomego.mobile.core.EnterpriseTemplateRoleSlot(
+            slotKey = obj.string("slotKey"),
+            roleName = obj.string("roleName"),
+            collaborationMode = obj.string("collaborationMode").ifBlank { "self" },
+        )
+    }
+    val plugins = array("requiredPlugins").mapNotNull { elem ->
+        val obj = elem.jsonObjectOrNull()
+        if (obj != null) {
+            val pid = obj.string("pluginId")
+            if (pid.isBlank()) null else com.outcomego.mobile.core.EnterpriseTemplatePluginReq(pid, obj.nullableString("scopeHint"))
+        } else {
+            elem.jsonPrimitive.contentOrNull?.takeIf { it.isNotBlank() }?.let {
+                com.outcomego.mobile.core.EnterpriseTemplatePluginReq(it)
+            }
+        }
+    }
+    return com.outcomego.mobile.core.sanitizeEnterpriseTemplateItem(
+        com.outcomego.mobile.core.EnterpriseTemplateCatalogItem(
+            templateId = string("templateId"),
+            templateKind = kind,
+            title = string("title"),
+            summary = string("summary"),
+            latestVersion = string("latestVersion").ifBlank { "1.0.0" },
+            status = status,
+            audienceLabel = nullableString("audienceLabel") ?: nullableString("audienceScope"),
+            capabilityHints = array("capabilityHints").mapNotNull { it.jsonPrimitive.contentOrNull },
+            roleSlots = slots,
+            requiredPlugins = plugins,
+            hasNewerVersion = boolean("hasNewerVersion"),
+            revokedReason = nullableString("revokedReason"),
+            policyStatus = policyStatus,
+        ),
+    )
+}
 
 private fun JsonObject.array(name: String): List<JsonElement> = this[name]?.jsonArray ?: emptyList()
 private fun JsonObject.objectAt(name: String): JsonObject = this[name]?.jsonObjectOrNull() ?: JsonObject(emptyMap())

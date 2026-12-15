@@ -5,6 +5,13 @@ import com.outcomego.features.InferenceFallbackInfo
 import com.outcomego.features.InferenceModelSelection
 import com.outcomego.features.Reaction
 import com.outcomego.features.RichMessage
+import com.outcomego.mobile.core.EnterpriseCompatibilityRequirement
+import com.outcomego.mobile.core.EnterpriseCompatibilityResult
+import com.outcomego.mobile.core.EnterpriseConnectionState
+import com.outcomego.mobile.core.EnterprisePolicyState
+import com.outcomego.mobile.core.ServerKind
+import com.outcomego.mobile.core.SpaceDescriptor
+import com.outcomego.mobile.core.SpaceKind
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -396,15 +403,86 @@ private fun JsonElement?.text(): String? = (this as? JsonPrimitive)?.contentOrNu
 
 enum class Delivery { SENDING, SENT, FAILED }
 
-data class MobileSession(val server: String, val accountName: String)
+data class MobileSession(
+    val server: String,
+    val accountName: String,
+    val userId: String = accountName,
+    val spaceKind: String = SpaceKind.PERSONAL.wireValue,
+    val enterpriseId: String? = null,
+    val enterpriseName: String? = null,
+    val ownershipId: String? = null,
+    val policyState: String = EnterprisePolicyState.ACTIVE.wireValue,
+    val grantedCapabilities: List<String> = emptyList(),
+    val partitionHash: String = computeSessionPartitionHash(spaceKind, server, enterpriseId, userId),
+    val connectionState: EnterpriseConnectionState = if (spaceKind == SpaceKind.ENTERPRISE.wireValue) {
+        EnterpriseConnectionState.ENTERPRISE_ONLINE
+    } else {
+        EnterpriseConnectionState.SIGNED_OUT
+    },
+) {
+    val isEnterprise: Boolean get() = spaceKind == SpaceKind.ENTERPRISE.wireValue
+}
 
 data class ServerValidation(
     val server: String,
     val authenticationRequired: Boolean,
+    val serverKind: ServerKind = ServerKind.PERSONAL,
+    val space: SpaceDescriptor? = null,
+    val compatibility: EnterpriseCompatibilityRequirement? = null,
+    val compatibilityResult: EnterpriseCompatibilityResult? = null,
+    val connectToEnterprise: Boolean = false,
 )
+
+class EnterpriseSpaceMismatchException(
+    val errorCode: String,
+    override val message: String,
+) : Exception(message)
+
+class EnterpriseUpgradeBlockedException(
+    val server: String,
+    val enterpriseName: String?,
+    val compatibility: EnterpriseCompatibilityResult,
+    override val message: String,
+) : Exception(message)
+
+class EnterprisePausedOfflineException(
+    val errorCode: String = "enterprise_policy_unverified",
+    override val message: String,
+) : Exception(message)
+
+class EnterpriseSessionRevokedException(
+    val server: String,
+    val enterpriseName: String?,
+    val errorCode: String = "enterprise_session_revoked",
+    override val message: String,
+) : Exception(message)
+
+sealed interface SessionRestoreResult {
+    data object NoSession : SessionRestoreResult
+    data class Restored(val session: MobileSession) : SessionRestoreResult
+    data class EnterpriseRevoked(
+        val server: String,
+        val enterpriseName: String?,
+        val message: String,
+        val errorCode: String = "enterprise_session_revoked",
+    ) : SessionRestoreResult
+    data class EnterprisePausedOffline(
+        val session: MobileSession,
+        val message: String,
+        val errorCode: String = "enterprise_policy_unverified",
+    ) : SessionRestoreResult
+    data class EnterpriseBlockedUpgrade(
+        val server: String,
+        val enterpriseName: String?,
+        val compatibility: EnterpriseCompatibilityResult,
+        val message: String,
+    ) : SessionRestoreResult
+}
 
 interface ServerValidationApi {
     suspend fun validateServer(server: String): Result<ServerValidation>
+    suspend fun validateServer(server: String, connectToEnterprise: Boolean): Result<ServerValidation> =
+        validateServer(server)
 }
 
 data class OutgoingShare(val uri: String, val mimeType: String, val fileName: String)
@@ -478,8 +556,19 @@ private fun String.toBigIntegerOrNullCompat() =
 
 interface MobileGateway {
     suspend fun restoreSession(): MobileSession? = null
+    suspend fun restoreSessionState(): SessionRestoreResult =
+        restoreSession()?.let(SessionRestoreResult::Restored) ?: SessionRestoreResult.NoSession
+    suspend fun retryEnterpriseSession(): SessionRestoreResult = restoreSessionState()
     suspend fun signOut() = Unit
+    suspend fun switchSpaceToSignIn() = Unit
     suspend fun signIn(server: String, username: String, credential: String): Result<MobileSession>
+    suspend fun signIn(
+        server: String,
+        username: String,
+        credential: String,
+        connectToEnterprise: Boolean,
+        inviteToken: String? = null,
+    ): Result<MobileSession> = signIn(server, username, credential)
     suspend fun conversations(): List<Conversation>
     suspend fun hiddenConversations(): List<Conversation> = emptyList()
     suspend fun search(query: String, category: String = "all"): List<SearchResult> = emptyList()

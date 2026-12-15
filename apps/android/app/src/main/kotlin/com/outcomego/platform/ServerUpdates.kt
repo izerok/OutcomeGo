@@ -227,6 +227,7 @@ data class ServerUpdateSnapshot(
 interface ServerUpdateSnapshotStore {
     fun load(server: String, nowMillis: Long = System.currentTimeMillis()): ServerUpdateSnapshot?
     fun save(server: String, snapshot: ServerUpdateSnapshot?)
+    fun clear(server: String) = save(server, null)
 }
 
 object NoOpServerUpdateSnapshotStore : ServerUpdateSnapshotStore {
@@ -234,8 +235,12 @@ object NoOpServerUpdateSnapshotStore : ServerUpdateSnapshotStore {
     override fun save(server: String, snapshot: ServerUpdateSnapshot?) = Unit
 }
 
-class AndroidServerUpdateCache(context: Context) : ServerUpdateSnapshotStore {
-    private val preferences = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+class AndroidServerUpdateCache internal constructor(
+    private val preferences: android.content.SharedPreferences,
+) : ServerUpdateSnapshotStore {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE),
+    )
 
     override fun load(server: String, nowMillis: Long): ServerUpdateSnapshot? {
         val raw = preferences.getString(key(server), null) ?: return null
@@ -258,16 +263,26 @@ class AndroidServerUpdateCache(context: Context) : ServerUpdateSnapshotStore {
         preferences.edit().putString(storageKey, encoded).apply()
     }
 
-    private fun key(server: String): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(server.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(Locale.US, it) }
+    override fun clear(server: String) {
+        preferences.edit().remove(key(server)).apply()
+    }
+
+    private fun key(scope: String): String {
+        val normalized = scope.trim()
+        val digest = if (PARTITION_HASH_REGEX.matches(normalized)) {
+            normalized
+        } else {
+            MessageDigest.getInstance("SHA-256")
+                .digest(normalized.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(Locale.US, it) }
+        }
         return "server-update:$digest"
     }
 
     companion object {
         private const val PREFERENCES = "outcomego-server-update"
         private const val MAX_AGE_MILLIS = 24L * 60L * 60L * 1000L
+        private val PARTITION_HASH_REGEX = Regex("^[0-9a-f]{64}$")
         private val json = Json { ignoreUnknownKeys = true }
     }
 }

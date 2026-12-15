@@ -12,11 +12,18 @@ import com.outcomego.android.data.ChatHistoryPage
 import com.outcomego.android.data.Conversation
 import com.outcomego.android.data.Delivery
 import com.outcomego.android.data.DraftStore
+import com.outcomego.android.data.EnterprisePausedOfflineException
+import com.outcomego.android.data.EnterpriseUpgradeBlockedException
 import com.outcomego.android.data.HttpMobileGateway
 import com.outcomego.android.data.LiveMessagingApi
 import com.outcomego.android.data.ReplyPreview
 import com.outcomego.android.data.ReplyPreviewSnapshot
+import com.outcomego.android.data.SessionRestoreResult
+import com.outcomego.mobile.core.ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR
+import com.outcomego.mobile.core.EnterpriseCompatibilityResult
+import com.outcomego.mobile.core.EnterpriseInviteTarget
 import com.outcomego.mobile.core.OutcomeGoRequestException
+import com.outcomego.mobile.core.PersonalEnterpriseTokenUsageView
 import com.outcomego.android.data.MobileGateway
 import com.outcomego.android.data.MobileFeatureApi
 import com.outcomego.android.data.MessageAttachment
@@ -126,6 +133,34 @@ import java.io.File
 import java.net.URI
 import java.net.URLDecoder
 
+data class EnterprisePausedNotice(
+    val server: String,
+    val enterpriseName: String?,
+    val message: String,
+    val errorCode: String = "enterprise_policy_unverified",
+)
+
+data class EnterpriseUpgradeBlock(
+    val server: String,
+    val enterpriseName: String?,
+    val compatibility: EnterpriseCompatibilityResult,
+    val message: String,
+)
+
+sealed interface EnterpriseInvitePromptState {
+    data class Probing(val target: EnterpriseInviteTarget) : EnterpriseInvitePromptState
+    data class Confirm(
+        val target: EnterpriseInviteTarget,
+        val verifiedHubUrl: String,
+        val verifiedEnterpriseId: String?,
+        val verifiedEnterpriseName: String,
+    ) : EnterpriseInvitePromptState
+    data class Error(
+        val target: EnterpriseInviteTarget,
+        val message: String,
+    ) : EnterpriseInvitePromptState
+}
+
 data class AppState(
     val session: MobileSession? = null,
     /** True until the saved session has been read, so the UI does not flash the sign-in screen. */
@@ -158,6 +193,14 @@ data class AppState(
     val loading: Boolean = false,
     val authChecking: Boolean = false,
     val validatedServer: String? = null,
+    val validatedConnectToEnterprise: Boolean = false,
+    val validatedEnterpriseName: String? = null,
+    val signInPrefillServer: String? = null,
+    val signInPrefillEnterprise: Boolean = false,
+    val signInInviteToken: String? = null,
+    val enterprisePausedOffline: EnterprisePausedNotice? = null,
+    val enterpriseBlockedUpgrade: EnterpriseUpgradeBlock? = null,
+    val enterpriseInvitePrompt: EnterpriseInvitePromptState? = null,
     val pendingLink: ChatTarget? = null,
     val pendingOutcomeLink: com.outcomego.mobile.core.OutcomeLinkTarget? = null,
     val pendingVoiceShortcut: Boolean = false,
@@ -180,6 +223,7 @@ data class FeatureState(
     val libraryByChannelId: Map<String, ChannelLibraryState> = emptyMap(),
     val account: FeatureLoadState<AccountMemoryState> = FeatureLoadState.Loading,
     val providers: FeatureLoadState<List<ProviderConnection>> = FeatureLoadState.Loading,
+    val enterpriseTokenUsage: FeatureLoadState<PersonalEnterpriseTokenUsageView> = FeatureLoadState.Loading,
     val webProviders: FeatureLoadState<WebProvidersState> = FeatureLoadState.Loading,
     val voiceSettings: FeatureLoadState<VoiceSettings> = FeatureLoadState.Loading,
     val voiceCheckBusy: String? = null,
@@ -258,9 +302,10 @@ class AppViewModel @JvmOverloads constructor(
     val androidVersionName: String
         get() = androidUpdateManager.currentVersionName
 
+    private val serverUpdateCache = AndroidServerUpdateCache(application)
     private val serverUpdateController = ServerUpdateController(
         clientVersionProvider = { androidUpdateManager.currentVersionName },
-        cache = AndroidServerUpdateCache(application),
+        cache = serverUpdateCache,
     )
     val serverUpdateState: StateFlow<ServerUpdateUiState> = serverUpdateController.state
 
@@ -275,35 +320,39 @@ class AppViewModel @JvmOverloads constructor(
     fun setAndroidUpdateChannel(channel: String) {
         androidUpdateManager.setChannel(channel)
         androidUpdateManager.checkNow()
-        val server = mutableState.value.session?.server?.takeIf(String::isNotBlank) ?: return
+        val session = mutableState.value.session ?: return
+        val server = session.server.takeIf(String::isNotBlank) ?: return
         if (serverUpdateController.state.value.updating) return
         viewModelScope.launch {
-            serverUpdateController.setChannel(activeFeatureGateway, server, channel)
-            serverUpdateController.refresh(activeFeatureGateway, server)
+            serverUpdateController.setChannel(activeFeatureGateway, server, channel, session.partitionHash)
+            serverUpdateController.refresh(activeFeatureGateway, server, session.partitionHash)
         }
     }
 
     fun refreshServerUpdate() {
-        val server = mutableState.value.session?.server?.takeIf(String::isNotBlank) ?: run {
+        val session = mutableState.value.session
+        val server = session?.server?.takeIf(String::isNotBlank) ?: run {
             serverUpdateController.reset()
             return
         }
         viewModelScope.launch {
-            serverUpdateController.refresh(activeFeatureGateway, server)
+            serverUpdateController.refresh(activeFeatureGateway, server, session.partitionHash)
         }
     }
 
     fun startServerUpdate() {
-        val server = mutableState.value.session?.server?.takeIf(String::isNotBlank) ?: return
+        val session = mutableState.value.session ?: return
+        val server = session.server.takeIf(String::isNotBlank) ?: return
         viewModelScope.launch {
-            serverUpdateController.startUpdate(activeFeatureGateway, server)
+            serverUpdateController.startUpdate(activeFeatureGateway, server, session.partitionHash)
         }
     }
 
     fun stopBusyBotForServerUpdate(botId: String) {
-        val server = mutableState.value.session?.server?.takeIf(String::isNotBlank) ?: return
+        val session = mutableState.value.session ?: return
+        val server = session.server.takeIf(String::isNotBlank) ?: return
         viewModelScope.launch {
-            serverUpdateController.stopBusyBot(activeFeatureGateway, server, botId)
+            serverUpdateController.stopBusyBot(activeFeatureGateway, server, botId, session.partitionHash)
         }
     }
 
@@ -337,29 +386,142 @@ class AppViewModel @JvmOverloads constructor(
             }
         }
         viewModelScope.launch {
-            val restored = runCatching { gateway.restoreSession() }.getOrNull()
-            if (restored == null) {
-                mutableState.update { it.copy(restoringSession = false) }
-                return@launch
-            }
-            activeGateway = gateway
-            indexedAccount = accountScope(restored)
-            mutableState.update {
-                it.copy(
-                    session = restored,
-                    restoringSession = false,
-                    outbox = outboxStore.read(accountScope(restored)),
-                )
-            }
-            loadDirectory()
-            loadFeatureData()
-            refreshServerUpdate()
-            startLiveSync()
-            flushOutbox()
+            val restoreResult = runCatching { gateway.restoreSessionState() }
+                .getOrElse { SessionRestoreResult.NoSession }
+            applyRestoreResult(restoreResult)
         }
     }
 
+    private fun applyRestoreResult(restoreResult: SessionRestoreResult) {
+        when (restoreResult) {
+            SessionRestoreResult.NoSession -> {
+                mutableState.update { it.copy(restoringSession = false) }
+            }
+            is SessionRestoreResult.Restored -> {
+                val restored = restoreResult.session
+                activeGateway = gateway
+                migrateLegacyPersonalData(restored)
+                indexedAccount = accountScope(restored)
+                mutableState.update {
+                    it.copy(
+                        session = restored,
+                        restoringSession = false,
+                        enterprisePausedOffline = null,
+                        enterpriseBlockedUpgrade = null,
+                        error = null,
+                        outbox = outboxStore.read(accountScope(restored)),
+                    )
+                }
+                loadDirectory()
+                loadFeatureData()
+                refreshServerUpdate()
+                startLiveSync()
+                flushOutbox()
+            }
+            is SessionRestoreResult.EnterpriseRevoked -> {
+                activeGateway = gateway
+                syncJob?.cancel()
+                outboxJob?.cancel()
+                mutableState.update {
+                    it.copy(
+                        session = null,
+                        restoringSession = false,
+                        enterprisePausedOffline = null,
+                        enterpriseBlockedUpgrade = null,
+                        signInPrefillServer = restoreResult.server,
+                        signInPrefillEnterprise = true,
+                        validatedServer = null,
+                        validatedConnectToEnterprise = true,
+                        validatedEnterpriseName = restoreResult.enterpriseName,
+                        error = restoreResult.message,
+                    )
+                }
+            }
+            is SessionRestoreResult.EnterprisePausedOffline -> {
+                activeGateway = gateway
+                syncJob?.cancel()
+                outboxJob?.cancel()
+                mutableState.update {
+                    it.copy(
+                        session = restoreResult.session,
+                        restoringSession = false,
+                        enterprisePausedOffline = EnterprisePausedNotice(
+                            server = restoreResult.session.server,
+                            enterpriseName = restoreResult.session.enterpriseName,
+                            message = restoreResult.message,
+                            errorCode = restoreResult.errorCode,
+                        ),
+                        enterpriseBlockedUpgrade = null,
+                        outbox = outboxStore.read(accountScope(restoreResult.session)),
+                    )
+                }
+            }
+            is SessionRestoreResult.EnterpriseBlockedUpgrade -> {
+                activeGateway = gateway
+                syncJob?.cancel()
+                outboxJob?.cancel()
+                mutableState.update {
+                    it.copy(
+                        session = null,
+                        restoringSession = false,
+                        enterprisePausedOffline = null,
+                        enterpriseBlockedUpgrade = EnterpriseUpgradeBlock(
+                            server = restoreResult.server,
+                            enterpriseName = restoreResult.enterpriseName,
+                            compatibility = restoreResult.compatibility,
+                            message = restoreResult.message,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryEnterpriseSession() {
+        mutableState.update { it.copy(loading = true, error = null) }
+        viewModelScope.launch {
+            val result = runCatching { gateway.retryEnterpriseSession() }
+                .getOrElse { error ->
+                    val current = mutableState.value.session
+                    if (current != null && current.isEnterprise) {
+                        SessionRestoreResult.EnterprisePausedOffline(
+                            session = current,
+                            message = error.message ?: "Unable to reach the Enterprise Hub.",
+                        )
+                    } else {
+                        SessionRestoreResult.NoSession
+                    }
+                }
+            mutableState.update { it.copy(loading = false) }
+            applyRestoreResult(result)
+        }
+    }
+
+    /** Explicitly leaves the current space to sign into another space without deleting other saved partitions. */
+    fun switchSpaceToSignIn(prefillServer: String? = null, prefillEnterprise: Boolean = false) {
+        AndroidLiveVoiceForeground.stop(getApplication())
+        AndroidNetworkProvider.stop(getApplication())
+        inFlightLibraryDownloads.clear()
+        inFlightChatDownloads.clear()
+        runLocalIndexUpdate("launcher shortcuts") { launcherShortcuts.clear() }
+        syncJob?.cancel()
+        outboxJob?.cancel()
+        viewModelScope.launch { runCatching { activeGateway.switchSpaceToSignIn() } }
+        activeGateway = gateway
+        confirmedSidebarVersion = SidebarVersion()
+        serverUpdateController.reset()
+        mutableState.value = AppState(
+            restoringSession = false,
+            signInPrefillServer = prefillServer,
+            signInPrefillEnterprise = prefillEnterprise,
+        )
+    }
+
     fun acceptDeepLink(raw: String?) {
+        DeepLinkRouter.parseEnterpriseInvite(raw)?.let { inviteTarget ->
+            beginEnterpriseInviteFlow(inviteTarget)
+            return
+        }
         com.outcomego.mobile.core.parseOutcomeDeepLink(raw)?.let { target ->
             mutableState.update { it.copy(pendingOutcomeLink = target, pendingLink = null) }
             return
@@ -377,7 +539,95 @@ class AppViewModel @JvmOverloads constructor(
         }
         val target = DeepLinkRouter.parse(raw) ?: return
         mutableState.update { it.copy(pendingLink = target, pendingOutcomeLink = null) }
-        if (mutableState.value.session != null) openConversation(target.conversationId, target.messageId)
+        if (mutableState.value.session != null && mutableState.value.enterprisePausedOffline == null) {
+            openConversation(target.conversationId, target.messageId)
+        }
+    }
+
+    private fun beginEnterpriseInviteFlow(target: EnterpriseInviteTarget) {
+        mutableState.update { it.copy(enterpriseInvitePrompt = EnterpriseInvitePromptState.Probing(target)) }
+        viewModelScope.launch {
+            val validator = gateway as? ServerValidationApi
+            if (validator == null) {
+                mutableState.update {
+                    it.copy(
+                        enterpriseInvitePrompt = EnterpriseInvitePromptState.Error(
+                            target = target,
+                            message = "Enterprise invite verification is unavailable.",
+                        ),
+                    )
+                }
+                return@launch
+            }
+            // Probe target Hub WITHOUT attaching any existing space credentials.
+            validator.validateServer(target.hubUrl, connectToEnterprise = true).fold(
+                onSuccess = { validation ->
+                    val verifiedName = validation.space?.enterpriseName?.takeIf(String::isNotBlank)
+                        ?: validation.space?.enterpriseId?.takeIf(String::isNotBlank)
+                        ?: validation.server
+                    mutableState.update {
+                        it.copy(
+                            enterpriseInvitePrompt = EnterpriseInvitePromptState.Confirm(
+                                target = target,
+                                verifiedHubUrl = validation.server,
+                                verifiedEnterpriseId = validation.space?.enterpriseId,
+                                verifiedEnterpriseName = verifiedName,
+                            ),
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    if (error is EnterpriseUpgradeBlockedException) {
+                        mutableState.update {
+                            it.copy(
+                                enterpriseInvitePrompt = null,
+                                enterpriseBlockedUpgrade = EnterpriseUpgradeBlock(
+                                    server = error.server,
+                                    enterpriseName = error.enterpriseName,
+                                    compatibility = error.compatibility,
+                                    message = error.message,
+                                ),
+                            )
+                        }
+                    } else {
+                        mutableState.update {
+                            it.copy(
+                                enterpriseInvitePrompt = EnterpriseInvitePromptState.Error(
+                                    target = target,
+                                    message = error.message ?: "Could not verify the target Enterprise Hub.",
+                                ),
+                            )
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    fun confirmEnterpriseInvite() {
+        val prompt = mutableState.value.enterpriseInvitePrompt as? EnterpriseInvitePromptState.Confirm ?: return
+        AndroidLiveVoiceForeground.stop(getApplication())
+        AndroidNetworkProvider.stop(getApplication())
+        syncJob?.cancel()
+        outboxJob?.cancel()
+        viewModelScope.launch { runCatching { activeGateway.switchSpaceToSignIn() } }
+        activeGateway = gateway
+        confirmedSidebarVersion = SidebarVersion()
+        serverUpdateController.reset()
+        mutableState.value = AppState(
+            restoringSession = false,
+            signInPrefillServer = prompt.verifiedHubUrl,
+            signInPrefillEnterprise = true,
+            signInInviteToken = prompt.target.inviteToken,
+            validatedServer = prompt.verifiedHubUrl,
+            validatedConnectToEnterprise = true,
+            validatedEnterpriseName = prompt.verifiedEnterpriseName,
+            enterpriseInvitePrompt = null,
+        )
+    }
+
+    fun dismissEnterpriseInvite() {
+        mutableState.update { it.copy(enterpriseInvitePrompt = null) }
     }
 
     fun acceptVoiceShortcut(botId: String) {
@@ -489,8 +739,14 @@ class AppViewModel @JvmOverloads constructor(
         return true
     }
 
-    fun signIn(server: String, username: String, credential: String) {
-        connect(gateway, server, username, credential)
+    fun signIn(
+        server: String,
+        username: String,
+        credential: String,
+        connectToEnterprise: Boolean = false,
+        inviteToken: String? = mutableState.value.signInInviteToken,
+    ) {
+        connect(gateway, server, username, credential, connectToEnterprise, inviteToken)
     }
 
     fun signInPreview(server: String, username: String, credential: String) {
@@ -499,32 +755,73 @@ class AppViewModel @JvmOverloads constructor(
             server.ifBlank { "sample.local" },
             username.ifBlank { "Sample user" },
             credential.ifBlank { "sample" },
+            connectToEnterprise = false,
+            inviteToken = null,
         )
     }
 
-    fun checkServer(server: String) {
+    fun checkServer(server: String, connectToEnterprise: Boolean = false) {
         val validator = gateway as? ServerValidationApi
         if (validator == null) {
             mutableState.update {
-                it.copy(authChecking = false, validatedServer = server.trim(), error = null)
+                it.copy(
+                    authChecking = false,
+                    validatedServer = server.trim(),
+                    validatedConnectToEnterprise = connectToEnterprise,
+                    validatedEnterpriseName = null,
+                    error = null,
+                )
             }
             return
         }
-        mutableState.update { it.copy(authChecking = true, validatedServer = null, error = null) }
+        mutableState.update {
+            it.copy(
+                authChecking = true,
+                validatedServer = null,
+                validatedConnectToEnterprise = connectToEnterprise,
+                validatedEnterpriseName = null,
+                error = null,
+            )
+        }
         viewModelScope.launch {
-            validator.validateServer(server).fold(
+            validator.validateServer(server, connectToEnterprise).fold(
                 onSuccess = { validation ->
                     mutableState.update {
                         it.copy(
                             authChecking = false,
                             validatedServer = validation.server,
+                            validatedConnectToEnterprise = validation.connectToEnterprise,
+                            validatedEnterpriseName = validation.space?.enterpriseName,
+                            enterpriseBlockedUpgrade = null,
                             error = null,
                         )
                     }
                 },
                 onFailure = { error ->
-                    mutableState.update {
-                        it.copy(authChecking = false, validatedServer = null, error = error.message)
+                    if (error is EnterpriseUpgradeBlockedException) {
+                        mutableState.update {
+                            it.copy(
+                                authChecking = false,
+                                validatedServer = null,
+                                validatedEnterpriseName = null,
+                                enterpriseBlockedUpgrade = EnterpriseUpgradeBlock(
+                                    server = error.server,
+                                    enterpriseName = error.enterpriseName,
+                                    compatibility = error.compatibility,
+                                    message = error.message,
+                                ),
+                                error = null,
+                            )
+                        }
+                    } else {
+                        mutableState.update {
+                            it.copy(
+                                authChecking = false,
+                                validatedServer = null,
+                                validatedEnterpriseName = null,
+                                error = error.message,
+                            )
+                        }
                     }
                 },
             )
@@ -532,14 +829,28 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     fun clearServerValidation() {
-        mutableState.update { it.copy(validatedServer = null, error = null) }
+        mutableState.update {
+            it.copy(
+                validatedServer = null,
+                validatedEnterpriseName = null,
+                error = null,
+            )
+        }
     }
 
-    private fun connect(target: MobileGateway, server: String, username: String, credential: String) {
+    private fun connect(
+        target: MobileGateway,
+        server: String,
+        username: String,
+        credential: String,
+        connectToEnterprise: Boolean,
+        inviteToken: String?,
+    ) {
         mutableState.update { it.copy(loading = true, error = null) }
         viewModelScope.launch {
-            target.signIn(server, username, credential).fold(
+            target.signIn(server, username, credential, connectToEnterprise, inviteToken).fold(
                 onSuccess = { session ->
+                    migrateLegacyPersonalData(session)
                     indexedAccount?.takeIf { it != accountScope(session) }?.let { previousAccount ->
                         runLocalIndexUpdate("SQLite search") { systemSearch.clear(previousAccount) }
                     }
@@ -553,13 +864,21 @@ class AppViewModel @JvmOverloads constructor(
                     mutableState.update {
                         it.copy(
                             session = session,
+                            restoringSession = false,
                             loading = false,
+                            enterprisePausedOffline = null,
+                            enterpriseBlockedUpgrade = null,
+                            enterpriseInvitePrompt = null,
+                            signInPrefillServer = null,
+                            signInPrefillEnterprise = false,
+                            signInInviteToken = null,
                             memoryRefresh = emptyMap(),
                             unseenMemoryBots = emptySet(),
                             features = it.features.copy(
                                 routines = FeatureLoadState.Loading,
                                 routinesByBotId = emptyMap(),
                                 libraryByChannelId = emptyMap(),
+                                enterpriseTokenUsage = FeatureLoadState.Loading,
                             ),
                         )
                     }
@@ -570,7 +889,24 @@ class AppViewModel @JvmOverloads constructor(
                     startLiveSync()
                     flushOutbox()
                 },
-                onFailure = { error -> mutableState.update { it.copy(loading = false, error = error.message) } },
+                onFailure = { error ->
+                    if (error is EnterpriseUpgradeBlockedException) {
+                        mutableState.update {
+                            it.copy(
+                                loading = false,
+                                enterpriseBlockedUpgrade = EnterpriseUpgradeBlock(
+                                    server = error.server,
+                                    enterpriseName = error.enterpriseName,
+                                    compatibility = error.compatibility,
+                                    message = error.message,
+                                ),
+                                error = null,
+                            )
+                        }
+                    } else {
+                        mutableState.update { it.copy(loading = false, error = error.message) }
+                    }
+                },
             )
         }
     }
@@ -640,6 +976,7 @@ class AppViewModel @JvmOverloads constructor(
     /** Called when the app returns to the foreground: catch up on anything missed while away. */
     fun onForeground() {
         if (mutableState.value.session == null) return
+        if (mutableState.value.enterprisePausedOffline != null) return
         if (syncJob?.isActive != true) startLiveSync()
         scheduleDirectoryRefresh()
         scheduleActivityRefresh()
@@ -889,6 +1226,10 @@ class AppViewModel @JvmOverloads constructor(
 
     fun sendDraft() {
         val current = mutableState.value
+        if (current.enterprisePausedOffline != null) {
+            mutableState.update { it.copy(error = current.enterprisePausedOffline.message) }
+            return
+        }
         val conversationId = current.activeConversationId ?: return
         val text = current.draft.trim()
         val attachments = current.pendingAttachments
@@ -1006,6 +1347,7 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     private fun flushOutbox() {
+        if (mutableState.value.enterprisePausedOffline != null) return
         if (outboxJob?.isActive == true) return
         outboxJob = viewModelScope.launch {
             val live = activeGateway as? LiveMessagingApi ?: return@launch
@@ -1013,6 +1355,19 @@ class AppViewModel @JvmOverloads constructor(
                 val pending = mutableState.value.outbox.firstOrNull { it.failure == null } ?: return@launch
                 val delivery = try {
                     live.deliveryStatus(pending.channelId, pending.id)
+                } catch (blocked: EnterpriseUpgradeBlockedException) {
+                    mutableState.update { state ->
+                        state.copy(
+                            session = null,
+                            enterpriseBlockedUpgrade = EnterpriseUpgradeBlock(
+                                server = blocked.server,
+                                enterpriseName = blocked.enterpriseName,
+                                compatibility = blocked.compatibility,
+                                message = blocked.message.orEmpty(),
+                            ),
+                        )
+                    }
+                    return@launch
                 } catch (_: Throwable) {
                     return@launch
                 }
@@ -1089,6 +1444,19 @@ class AppViewModel @JvmOverloads constructor(
                     if (failureDelay > 500L) refreshMemoryAfterReconnect()
                     flushOutbox()
                     failureDelay = 500L
+                } catch (blocked: EnterpriseUpgradeBlockedException) {
+                    mutableState.update { state ->
+                        state.copy(
+                            session = null,
+                            enterpriseBlockedUpgrade = EnterpriseUpgradeBlock(
+                                server = blocked.server,
+                                enterpriseName = blocked.enterpriseName,
+                                compatibility = blocked.compatibility,
+                                message = blocked.message.orEmpty(),
+                            ),
+                        )
+                    }
+                    break
                 } catch (_: Throwable) {
                     delay(failureDelay)
                     failureDelay = (failureDelay * 2).coerceAtMost(15_000L)
@@ -1484,10 +1852,17 @@ class AppViewModel @JvmOverloads constructor(
         }
     }
 
-    suspend fun loadServerInferenceSettings(providerId: String? = null): Result<ServerInferenceCatalog> =
-        activeFeatureGateway.loadServerInferenceSettings(providerId)
+    suspend fun loadServerInferenceSettings(providerId: String? = null): Result<ServerInferenceCatalog> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.loadServerInferenceSettings(providerId)
+    }
 
     suspend fun setBotModel(conversation: Conversation, model: InferenceModelSelection?): Result<Unit> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
         val botId = conversation.botId ?: return Result.failure(IllegalArgumentException("Bot is unavailable."))
         val payload = buildBotModelPayload(model)
         return runCatching {
@@ -1514,7 +1889,12 @@ class AppViewModel @JvmOverloads constructor(
         }
     }
 
-    suspend fun loadImageGeneration(catalog: Boolean) = activeFeatureGateway.loadImageGeneration(catalog)
+    suspend fun loadImageGeneration(catalog: Boolean): Result<ImageGenerationSettings?> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.loadImageGeneration(catalog)
+    }
 
     suspend fun calendarSupported(): Boolean = activeFeatureGateway.loadCalendarSettings().getOrNull() != null
     suspend fun loadCalendarSettings() = activeFeatureGateway.loadCalendarSettings()
@@ -1526,10 +1906,19 @@ class AppViewModel @JvmOverloads constructor(
     suspend fun rotateCalendarSyncAccount(id: String) = activeFeatureGateway.rotateCalendarSyncAccount(id)
     suspend fun revokeCalendarSyncAccount(id: String) = activeFeatureGateway.revokeCalendarSyncAccount(id)
 
-    suspend fun saveImageGeneration(settings: ImageGenerationSettings) = activeFeatureGateway.saveImageGeneration(settings)
+    suspend fun saveImageGeneration(settings: ImageGenerationSettings): Result<ImageGenerationSettings> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.saveImageGeneration(settings)
+    }
 
-    suspend fun testImageGeneration(model: ImageModelRef, mode: ImageTestMode) =
-        activeFeatureGateway.testImageGeneration(model, mode)
+    suspend fun testImageGeneration(model: ImageModelRef, mode: ImageTestMode): Result<com.outcomego.features.ImageTestResult> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.testImageGeneration(model, mode)
+    }
 
     fun deleteConversation(conversation: Conversation) {
         runConversationMutation {
@@ -1658,6 +2047,8 @@ class AppViewModel @JvmOverloads constructor(
             drafts.clearAccount(scope)
             outboxStore.clear(scope)
             clearLibraryPinsForAccount(scope)
+            AttachmentCache.clearPartition(getApplication<Application>().cacheDir, scope)
+            serverUpdateCache.clear(scope)
             runLocalIndexUpdate("SQLite search") { systemSearch.clear(scope) }
             launchAppSearch { clear(scope) }
             indexedAccount = null
@@ -1671,7 +2062,7 @@ class AppViewModel @JvmOverloads constructor(
         activeGateway = gateway
         confirmedSidebarVersion = SidebarVersion()
         serverUpdateController.reset()
-        mutableState.value = AppState()
+        mutableState.value = AppState(restoringSession = false)
     }
 
     fun startVoice() {
@@ -1802,10 +2193,38 @@ class AppViewModel @JvmOverloads constructor(
         loadRoutines()
         loadAccountMemory()
         loadSettings()
-        loadProviders()
+        if (isEnterpriseSession()) {
+            loadEnterpriseTokenUsage()
+        } else {
+            loadProviders()
+        }
         loadWebProviders()
         loadVoiceSettings()
         loadPlugins()
+    }
+
+    fun loadEnterpriseTokenUsage() {
+        val currentSession = mutableState.value.session ?: return
+        if (!currentSession.isEnterprise) return
+        val fallbackSpaceId = currentSession.enterpriseId.orEmpty()
+        viewModelScope.launch {
+            mutableState.update { it.copy(features = it.features.copy(enterpriseTokenUsage = FeatureLoadState.Loading)) }
+            activeFeatureGateway.loadEnterpriseTokenUsage(fallbackSpaceId)
+                .onSuccess { usage ->
+                    mutableState.update { it.copy(features = it.features.copy(enterpriseTokenUsage = FeatureLoadState.Ready(usage))) }
+                }
+                .onFailure { error ->
+                    mutableState.update {
+                        it.copy(
+                            features = it.features.copy(
+                                enterpriseTokenUsage = FeatureLoadState.Failure(
+                                    error.message ?: "Could not load token usage",
+                                ),
+                            ),
+                        )
+                    }
+                }
+        }
     }
 
     suspend fun requestComputerGrant(botId: String): Result<ComputerVncGrant> = runCatching {
@@ -1928,9 +2347,12 @@ class AppViewModel @JvmOverloads constructor(
             mutableState.update { it.copy(error = "Sign in before resetting local data.") }
             return
         }
-        drafts.clearAccount(accountScope(session))
-        outboxStore.clear(accountScope(session))
-        clearLibraryPinsForAccount(accountScope(session))
+        val scope = accountScope(session)
+        drafts.clearAccount(scope)
+        outboxStore.clear(scope)
+        clearLibraryPinsForAccount(scope)
+        AttachmentCache.clearPartition(getApplication<Application>().cacheDir, scope)
+        serverUpdateCache.clear(scope)
         mutableState.update {
             it.copy(
                 outbox = emptyList(),
@@ -1976,6 +2398,10 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     fun connectProvider(provider: ProviderConnection, apiKey: String? = null) {
+        if (isEnterpriseSession()) {
+            reportFeatureFailure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+            return
+        }
         runFeatureOperation {
             activeFeatureGateway.saveProvider(provider, apiKey).onSuccess { saved ->
                 saved.authorizationUrl?.takeIf(String::isNotBlank)?.let { url -> mutableState.update { it.copy(pendingExternalUrl = url) } }
@@ -1985,16 +2411,33 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     fun disconnectProvider(provider: ProviderConnection) {
+        if (isEnterpriseSession()) {
+            reportFeatureFailure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+            return
+        }
         runFeatureOperation { activeFeatureGateway.disconnectProvider(provider.id).onSuccess { loadProviders() }.onFailure(::reportFeatureFailure) }
     }
 
-    suspend fun loadProviderPresets(): Result<List<ProviderPreset>> = activeFeatureGateway.loadProviderPresets()
+    suspend fun loadProviderPresets(): Result<List<ProviderPreset>> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.loadProviderPresets()
+    }
 
     /** The new provider's models load on the next provider refresh, which this triggers on success. */
-    suspend fun addProvider(preset: ProviderPreset?, name: String, baseUrl: String, protocol: ProviderProtocol, apiKey: String?): Result<String> =
-        activeFeatureGateway.addProvider(preset, name, baseUrl, protocol, apiKey).onSuccess { loadProviders() }
+    suspend fun addProvider(preset: ProviderPreset?, name: String, baseUrl: String, protocol: ProviderProtocol, apiKey: String?): Result<String> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.addProvider(preset, name, baseUrl, protocol, apiKey).onSuccess { loadProviders() }
+    }
 
     fun removeProvider(provider: ProviderConnection) {
+        if (isEnterpriseSession()) {
+            reportFeatureFailure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+            return
+        }
         runFeatureOperation { activeFeatureGateway.removeProvider(provider.id).onSuccess { loadProviders() }.onFailure(::reportFeatureFailure) }
     }
 
@@ -2024,6 +2467,10 @@ class AppViewModel @JvmOverloads constructor(
         removeCompatibleTtsKey: Boolean = false,
         clearRouting: Boolean = false,
     ) {
+        if (isEnterpriseSession()) {
+            reportFeatureFailure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+            return
+        }
         runFeatureOperation {
             activeFeatureGateway.saveVoiceSettings(
                 settings = settings,
@@ -2048,7 +2495,7 @@ class AppViewModel @JvmOverloads constructor(
                             ),
                         )
                     }
-                    if (value.capabilities?.managedModels == true && value.workspaceScope != "enterprise") {
+                    if (value.capabilities?.managedModels == true && !isEnterpriseSession() && value.workspaceScope != "enterprise") {
                         loadVoiceLocalModels()
                     }
                 }
@@ -2483,7 +2930,13 @@ class AppViewModel @JvmOverloads constructor(
             if (file.isFile && file.length() > 0L) return existing
         }
         val safeName = attachment.id.substringAfterLast('/').takeIf { it.isNotBlank() } ?: return null
-        return AttachmentCache.find(getApplication<Application>().cacheDir, safeName)?.absolutePath
+        val cacheDir = getApplication<Application>().cacheDir
+        val session = mutableState.value.session
+        if (session != null) {
+            AttachmentCache.find(cacheDir, session.partitionHash, safeName)?.let { return it.absolutePath }
+            if (session.isEnterprise) return null
+        }
+        return AttachmentCache.find(cacheDir, safeName)?.absolutePath
     }
 
     private fun libraryPinKey(channelId: String): String {
@@ -2721,7 +3174,7 @@ class AppViewModel @JvmOverloads constructor(
             activeFeatureGateway.loadVoiceSettings()
                 .onSuccess { value ->
                     mutableState.update { it.copy(features = it.features.copy(voiceSettings = FeatureLoadState.Ready(value))) }
-                    if (value.capabilities?.managedModels == true && value.workspaceScope != "enterprise") {
+                    if (value.capabilities?.managedModels == true && !isEnterpriseSession() && value.workspaceScope != "enterprise") {
                         loadVoiceLocalModels()
                     }
                 }
@@ -2762,8 +3215,45 @@ class AppViewModel @JvmOverloads constructor(
 
     private fun emptyRoutine() = Routine("", "", "", RoutineSchedule(timeZone = java.util.TimeZone.getDefault().id))
 
-    private fun accountScope(session: MobileSession) =
-        "${session.server.trimEnd('/').lowercase()}|${session.accountName.lowercase()}"
+    private fun isEnterpriseSession(): Boolean = mutableState.value.session?.isEnterprise == true
+
+    private fun accountScope(session: MobileSession): String = session.partitionHash
+
+    /** Smoothly migrates legacy `server|accountName` and `server|userId` buckets into the personal partition only. */
+    private fun migrateLegacyPersonalData(session: MobileSession) {
+        if (session.isEnterprise) return
+        val targetPartition = session.partitionHash
+        val normalizedServer = session.server.trimEnd('/')
+        val legacyScopes = listOf(
+            "${normalizedServer.lowercase()}|${session.accountName.lowercase()}",
+            "$normalizedServer|${session.userId}",
+            "${normalizedServer.lowercase()}|${session.userId.lowercase()}",
+        ).distinct()
+        drafts.migrateLegacyPersonalAccount(legacyScopes, targetPartition)
+        outboxStore.migrateLegacyPersonalAccount(legacyScopes, targetPartition)
+        migrateLegacyLibraryPins(legacyScopes, targetPartition)
+    }
+
+    private fun migrateLegacyLibraryPins(legacyScopes: List<String>, targetPartition: String) {
+        val allEntries = libraryPinPreferences.all
+        val edit = libraryPinPreferences.edit()
+        var changed = false
+        for (legacy in legacyScopes) {
+            if (legacy.isBlank() || legacy == targetPartition) continue
+            val prefix = "$legacy|"
+            for ((existingKey, rawValue) in allEntries) {
+                if (!existingKey.startsWith(prefix) || rawValue !is String) continue
+                val channelId = existingKey.removePrefix(prefix)
+                val targetKey = "$targetPartition|$channelId"
+                if (!libraryPinPreferences.contains(targetKey)) {
+                    edit.putString(targetKey, rawValue)
+                }
+                edit.remove(existingKey)
+                changed = true
+            }
+        }
+        if (changed) edit.apply()
+    }
 }
 
 private fun URI.getQueryParameterCompat(name: String): String? = rawQuery.orEmpty().split('&')
