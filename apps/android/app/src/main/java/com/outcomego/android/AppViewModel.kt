@@ -73,6 +73,15 @@ import com.outcomego.features.Routine
 import com.outcomego.features.RoutineSchedule
 import com.outcomego.features.UnsupportedFeatureGateway
 import com.outcomego.features.VoiceCheckOutcome
+import com.outcomego.features.ChannelRun
+import com.outcomego.features.StoppedNotice
+import com.outcomego.features.performStop
+import com.outcomego.features.stopLeavesTrace
+import com.outcomego.features.stopNoticeSuperseded
+import com.outcomego.features.stopSettled
+import com.outcomego.features.stopTargetFor
+import com.outcomego.features.withStopping
+import com.outcomego.features.withoutStopping
 import com.outcomego.features.VoiceSettings
 import com.outcomego.features.WebProvider
 import com.outcomego.features.WebProvidersState
@@ -119,6 +128,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -184,6 +194,14 @@ data class AppState(
     val historyLoading: Boolean = false,
     /** What the bot is doing in the open conversation; null when it is idle. */
     val activity: com.outcomego.android.data.ChannelActivity? = null,
+    /** Queued/running runs in the open conversation; Stop names its target from these. */
+    val activeRuns: List<ChannelRun> = emptyList(),
+    /** In-flight stops by channel, with the runs each one targets. */
+    val stoppingByChannel: Map<String, Set<String>> = emptyMap(),
+    /** Local "Stopped by you" trace per channel, until newer work supersedes it. */
+    val stoppedNotices: Map<String, StoppedNotice> = emptyMap(),
+    /** Transient stop warning (for example background work still running). */
+    val stopWarning: String? = null,
     val pendingAttachments: List<Attachment> = emptyList(),
     val draft: String = "",
     /** Message the composer is replying to; cleared when the conversation changes or the reply is sent. */
@@ -275,6 +293,16 @@ class AppViewModel @JvmOverloads constructor(
     private var syncJob: Job? = null
     private var directoryRefreshJob: Job? = null
     private var activityJob: Job? = null
+
+    /** Unlock timers for in-flight stops, by channel. */
+    private val stoppingTimeoutJobs = mutableMapOf<String, Job>()
+
+    /**
+     * Epoch bumped whenever the signed-in session changes, so a stop or run
+     * snapshot started against the previous server cannot land its result
+     * (trace, warning, unlock) on the new session's chats.
+     */
+    private var sessionGeneration = 0L
 
     /** Serializes sidebar saves so each one is based on the version the previous one produced. */
     private val sidebarSaveLock = Mutex()
@@ -940,6 +968,9 @@ class AppViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             target.signIn(server, username, credential, connectToEnterprise, inviteToken).fold(
                 onSuccess = { session ->
+                    sessionGeneration += 1
+                    stoppingTimeoutJobs.values.forEach { it.cancel() }
+                    stoppingTimeoutJobs.clear()
                     migrateLegacyPersonalData(session)
                     indexedAccount?.takeIf { it != accountScope(session) }?.let { previousAccount ->
                         runLocalIndexUpdate("SQLite search") { systemSearch.clear(previousAccount) }
@@ -961,6 +992,10 @@ class AppViewModel @JvmOverloads constructor(
                             enterpriseInvitePrompt = null,
                             signInPrefillServer = null,
                             signInPrefillEnterprise = false,
+                            activeRuns = emptyList(),
+                            stoppingByChannel = emptyMap(),
+                            stoppedNotices = emptyMap(),
+                            stopWarning = null,
                             signInInviteToken = null,
                             memoryRefresh = emptyMap(),
                             unseenMemoryBots = emptySet(),
@@ -1049,20 +1084,163 @@ class AppViewModel @JvmOverloads constructor(
             activityQueued = true
             return
         }
+        val generation = sessionGeneration
         activityJob = viewModelScope.launch {
             do {
                 activityQueued = false
                 val id = mutableState.value.activeConversationId ?: break
                 val live = activeGateway as? LiveMessagingApi ?: break
-                runCatching { live.channelActivity(id) }.onSuccess { activity ->
-                    if (mutableState.value.activeConversationId == id) {
-                        mutableState.update { it.copy(activity = activity) }
+                runCatching { live.channelRunState(id) }.onSuccess { runState ->
+                    if (generation == sessionGeneration && mutableState.value.activeConversationId == id) {
+                        mutableState.update {
+                            it.copy(activity = runState.activity, activeRuns = runState.activeRuns)
+                        }
+                        reconcileStopping(id, runState.activeRuns.map { run -> run.id }.toSet())
                     }
                 }
                 if (activityQueued) delay(150)
-            } while (activityQueued && isActive)
+            } while (activityQueued && isActive && generation == sessionGeneration)
         }
     }
+
+    /**
+     * Stops the generating reply in the open direct chat, or the whole
+     * round in a group. Queued runs behind a direct chat's reply are left
+     * alone. Failure restores the button and says so; it never claims a
+     * stop the server did not confirm.
+     */
+    fun stopGeneration() {
+        val current = mutableState.value
+        val channelId = current.activeConversationId ?: return
+        if (channelId in current.stoppingByChannel) return
+        val conversation = current.conversations.firstOrNull { it.id == channelId }
+            ?: current.hiddenConversations.firstOrNull { it.id == channelId }
+            ?: return
+        val target = stopTargetFor(
+            channelId = channelId,
+            isGroup = conversation.isGroup,
+            isBotDm = conversation.isBot,
+            runs = current.activeRuns,
+        ) ?: return
+        val targeted = target.targetedRunIds
+        val generation = sessionGeneration
+        val gatewayAtStart = activeFeatureGateway
+        mutableState.update {
+            it.copy(
+                stoppingByChannel = withStopping(it.stoppingByChannel, channelId, targeted),
+                stoppedNotices = it.stoppedNotices - channelId,
+                stopWarning = null,
+                error = null,
+            )
+        }
+        // If the snapshot never drops the targeted runs, do not wedge the
+        // button forever: the stop is idempotent, so re-enabling after a
+        // wait is safe. The request itself times out well before this.
+        stoppingTimeoutJobs.remove(channelId)?.cancel()
+        stoppingTimeoutJobs[channelId] = viewModelScope.launch {
+            delay(30_000)
+            if (mutableState.value.stoppingByChannel[channelId] == targeted) {
+                mutableState.update {
+                    it.copy(
+                        stoppingByChannel = withoutStopping(it.stoppingByChannel, channelId),
+                        stopWarning = it.stopWarning ?: stopText(
+                            "Stopping is taking longer than expected. You can try again.",
+                            "停止耗时超出预期，可以重试。",
+                        ),
+                    )
+                }
+            }
+            stoppingTimeoutJobs.remove(channelId)
+        }
+        viewModelScope.launch {
+            // A hung request must not wedge Stop: bound it, and let the
+            // failure path below restore the button.
+            val result = withTimeoutOrNull(15_000) { performStop(target, gatewayAtStart) }
+            if (generation != sessionGeneration) return@launch
+            val outcome = result?.getOrNull()
+            if (outcome == null) {
+                if (mutableState.value.stoppingByChannel[channelId] == targeted) {
+                    stoppingTimeoutJobs.remove(channelId)?.cancel()
+                    mutableState.update {
+                        it.copy(
+                            stoppingByChannel = withoutStopping(it.stoppingByChannel, channelId),
+                            error = stopText(
+                                "Couldn't stop the reply. It may still be running — try again.",
+                                "未能停止回复，它可能仍在运行，请重试。",
+                            ),
+                        )
+                    }
+                }
+                return@launch
+            }
+            val leavesTrace = stopLeavesTrace(target, outcome)
+            mutableState.update { state ->
+                state.copy(
+                    stoppedNotices = if (leavesTrace) {
+                        state.stoppedNotices + (channelId to StoppedNotice(
+                            backgroundWorkPending = outcome.backgroundWorkPending,
+                            atMillis = System.currentTimeMillis(),
+                            targetedRunIds = targeted,
+                        ))
+                    } else {
+                        state.stoppedNotices
+                    },
+                    // A stop that landed nothing (stale round, run already
+                    // finished) re-enables at once so a fresh tap can target
+                    // whatever is running now; a landed stop stays disabled
+                    // until its runs leave the snapshot.
+                    stoppingByChannel = if (leavesTrace) {
+                        state.stoppingByChannel
+                    } else {
+                        withoutStopping(state.stoppingByChannel, channelId)
+                    },
+                    stopWarning = if (!leavesTrace && outcome.backgroundWorkPending) {
+                        stopText(
+                            "Background tasks may still be running.",
+                            "后台任务可能仍在运行。",
+                        )
+                    } else {
+                        state.stopWarning
+                    },
+                )
+            }
+            if (!leavesTrace) stoppingTimeoutJobs.remove(channelId)?.cancel()
+            scheduleActivityRefresh()
+            scheduleDirectoryRefresh()
+        }
+    }
+
+    /**
+     * As run snapshots land: a stop unlocks once its targeted runs are
+     * gone, even if queued or fresh work is already active, and any such
+     * other run supersedes the stop's trace.
+     */
+    private fun reconcileStopping(channelId: String, activeRunIds: Set<String>) {
+        val current = mutableState.value
+        val targeted = current.stoppingByChannel[channelId]
+        val notice = current.stoppedNotices[channelId]
+        val settle = targeted != null && stopSettled(targeted, activeRunIds)
+        val supersede = notice != null && stopNoticeSuperseded(notice.targetedRunIds, activeRunIds)
+        if (!settle && !supersede) return
+        if (settle) stoppingTimeoutJobs.remove(channelId)?.cancel()
+        mutableState.update {
+            it.copy(
+                stoppingByChannel = if (settle) {
+                    withoutStopping(it.stoppingByChannel, channelId)
+                } else {
+                    it.stoppingByChannel
+                },
+                stoppedNotices = if (supersede) it.stoppedNotices - channelId else it.stoppedNotices,
+            )
+        }
+    }
+
+    private fun stopText(english: String, chinese: String): String =
+        if (mutableState.value.features.settings.language == AppSettings.Language.Chinese) {
+            chinese
+        } else {
+            english
+        }
 
     /** Called when the app returns to the foreground: catch up on anything missed while away. */
     fun onForeground() {
@@ -1237,6 +1415,8 @@ class AppViewModel @JvmOverloads constructor(
                 hasMoreHistory = false,
                 historyLoading = false,
                 activity = null,
+                activeRuns = emptyList(),
+                stopWarning = null,
                 error = null,
             )
         }
@@ -1345,6 +1525,8 @@ class AppViewModel @JvmOverloads constructor(
                 replyingTo = null,
                 pendingAttachments = emptyList(),
                 outbox = it.outbox + pending,
+                stoppedNotices = it.stoppedNotices - conversationId,
+                stopWarning = null,
                 error = null,
             )
         }
@@ -2131,6 +2313,9 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     fun signOut() {
+        sessionGeneration += 1
+        stoppingTimeoutJobs.values.forEach { it.cancel() }
+        stoppingTimeoutJobs.clear()
         AndroidLiveVoiceForeground.stop(getApplication())
         AndroidNetworkProvider.stop(getApplication())
         mutableState.value.session?.let {

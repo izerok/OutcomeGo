@@ -831,6 +831,38 @@ class LiveFeatureGatewayTest {
         assertEquals("/api/v0/server-settings/voice/models/actions", client.lastPath)
         assertEquals("warm", client.lastBody?.get("action")?.jsonPrimitive?.content)
         assertFalse(models.models.single().diskStatus == "failed")
+    fun stopAfterSendUsesCancelAndRoundStopRoutes() = runBlocking {
+        val client = RecordingFeatureClient(
+            responsesByPath = mapOf(
+                "/api/v0/runs/run-1/cancel" to buildJsonObject {
+                    put("status", "cancelled")
+                    put("backgroundWorkPending", true)
+                },
+                "/api/v0/channels/group-1/round/stop" to buildJsonObject {
+                    put("stoppedRunIds", buildJsonArray { add(JsonPrimitive("run-2")) })
+                    put("stale", false)
+                },
+            ),
+        )
+        val gateway = LiveFeatureGateway(client)
+
+        val cancelled = gateway.cancelRun("run-1").getOrThrow()
+        assertEquals(HttpMethod.POST, client.lastMethod)
+        assertEquals("/api/v0/runs/run-1/cancel", client.lastPath)
+        assertEquals("cancelled", cancelled.status)
+        assertTrue(cancelled.backgroundWorkPending)
+
+        val stopped = gateway.stopChannelRound("group-1", listOf("run-2", "run-3")).getOrThrow()
+        assertEquals(HttpMethod.POST, client.lastMethod)
+        assertEquals("/api/v0/channels/group-1/round/stop", client.lastPath)
+        assertEquals(
+            listOf("run-2", "run-3"),
+            client.lastBody?.get("expectedRunIds")?.let { ids ->
+                (ids as kotlinx.serialization.json.JsonArray).map { it.jsonPrimitive.content }
+            },
+        )
+        assertEquals(listOf("run-2"), stopped.stoppedRunIds)
+        assertEquals(false, stopped.stale)
     }
 
     private class RecordingFeatureClient(

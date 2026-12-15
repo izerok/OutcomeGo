@@ -107,6 +107,11 @@
     <string name="chat_camera_unavailable">No camera app is available.</string>
     <string name="chat_record_voice">Record voice note</string>
     <string name="chat_send">Send message</string>
+    <string name="chat_stop_generating">Stop generating</string>
+    <string name="chat_stop_all_replies">Stop all replies</string>
+    <string name="chat_stopping">Stopping…</string>
+    <string name="chat_stopped_by_you">Stopped by you</string>
+    <string name="chat_stopped_background">Stopped by you. Background tasks may still be running.</string>
     <string name="chat_bot_details">Bot details</string>
     <string name="chat_load_older">Load older messages</string>
     <string name="chat_thread_context">Thread context</string>
