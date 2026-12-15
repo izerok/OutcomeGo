@@ -597,9 +597,19 @@ export function PluginDialog({
                 existingNames={data?.installs.map((install) => install.name) ?? []}
                 onSubmit={(inputs) =>
                   void mutate("custom-mcp", async () => {
-                    let created: Awaited<ReturnType<typeof api.addCustomMcp>> | undefined;
-                    for (const input of inputs) created = await api.addCustomMcp(input);
-                    return created;
+                    const failures: string[] = [];
+                    for (const input of inputs) {
+                      try {
+                        await api.addCustomMcp(input);
+                      } catch {
+                        failures.push(input.name);
+                      }
+                    }
+                    if (failures.length)
+                      throw new Error(
+                        `Could not import: ${failures.join(", ")}. Servers not listed were imported.`
+                      );
+                    return true;
                   }).then((created) => {
                     if (created) {
                       setDirection("pop");
