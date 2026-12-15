@@ -1,3 +1,67 @@
+export const DISALLOWED_ENTERPRISE_TEMPLATE_FIELDS = [
+  "inferenceProvider",
+  "inferenceModel",
+  "inferenceReasoning",
+  "model",
+  "modelId",
+  "providerId",
+  "plannerModel",
+  "reviewerModel",
+  "utilityModel",
+  "routineModel",
+  "apiKey",
+  "credentials",
+  "processSecrets",
+  "budget",
+  "cost",
+  "price",
+  "quotaLimit",
+  "approvedBy",
+  "approvedAt",
+  "approvalProof",
+  "assignedComputerId",
+  "machineId",
+  "defaultDirectory",
+  "draftAllowedRecipients",
+] as const;
+
+const DISALLOWED_FIELD_SET = new Set<string>(DISALLOWED_ENTERPRISE_TEMPLATE_FIELDS);
+
+const stripRecursive = (
+  value: unknown,
+  prefix: string,
+  strippedFields: string[]
+): unknown => {
+  if (Array.isArray(value)) {
+    return value.map((item, index) => stripRecursive(item, `${prefix}[${index}]`, strippedFields));
+  }
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+  const output: Record<string, unknown> = {};
+  for (const [key, entryValue] of Object.entries(value as Record<string, unknown>)) {
+    const path = prefix ? `${prefix}.${key}` : key;
+    if (DISALLOWED_FIELD_SET.has(key)) {
+      strippedFields.push(path);
+      continue;
+    }
+    output[key] = stripRecursive(entryValue, path, strippedFields);
+  }
+  return output;
+};
+
+/**
+ * Recursively strips disallowed model bindings, credentials, budgets, historical approvals,
+ * and machine bindings from a template payload before enterprise export or import.
+ */
+export function stripDisallowedTemplateFields<T extends Record<string, unknown>>(
+  raw: T
+): { sanitized: Record<string, unknown>; strippedFields: string[] } {
+  const strippedFields: string[] = [];
+  const sanitized = stripRecursive(raw, "", strippedFields) as Record<string, unknown>;
+  return { sanitized, strippedFields };
+}
+
 export interface BotRecipe {
   profile: { name: string; description: string; avatarColor?: string; avatarShape?: string };
   memory: Array<{ kind?: "profile" | "log"; createdAt?: string; content: string }>;
@@ -6,6 +70,11 @@ export interface BotRecipe {
   plugins: Array<{ pluginId: string; name?: string; description?: string }>;
   gettingStarted?: { skill: string };
   visibility: "public" | "team";
+  /** Optional enterprise sanitization metadata; omitted for legacy personal recipes. */
+  capabilityHints?: Array<"reasoning" | "image" | "voice" | "browser">;
+  sourceTemplateId?: string;
+  sourceTemplateVersion?: string;
+  sanitizedAt?: string;
 }
 export function parseBotRecipe(raw: unknown): BotRecipe {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || JSON.stringify(raw).length > 200_000)
@@ -84,6 +153,24 @@ export function parseBotRecipe(raw: unknown): BotRecipe {
     if (!recipe.skills.some((item) => item.name === skill))
       throw new Error("gettingStarted must name an included skill");
     recipe.gettingStarted = { skill };
+  }
+  if (input.capabilityHints !== undefined) {
+    if (!Array.isArray(input.capabilityHints)) throw new Error("Invalid recipe capabilityHints");
+    const allowedHints = new Set(["reasoning", "image", "voice", "browser"]);
+    recipe.capabilityHints = input.capabilityHints.map((hint) => {
+      if (typeof hint !== "string" || !allowedHints.has(hint))
+        throw new Error("Invalid recipe capability hint");
+      return hint as "reasoning" | "image" | "voice" | "browser";
+    });
+  }
+  if (input.sourceTemplateId !== undefined) {
+    recipe.sourceTemplateId = str(input.sourceTemplateId, 160, false);
+  }
+  if (input.sourceTemplateVersion !== undefined) {
+    recipe.sourceTemplateVersion = str(input.sourceTemplateVersion, 64, false);
+  }
+  if (input.sanitizedAt !== undefined) {
+    recipe.sanitizedAt = str(input.sanitizedAt, 64, false);
   }
   return recipe;
 }

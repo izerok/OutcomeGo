@@ -3,7 +3,29 @@ import { lockQuestions, dismissQuestions, questionScopeForReply } from "./questi
 import { OUTCOME_UPDATE_CARD_SOURCE } from "@outcomego/contracts/outcome-chat";
 export { lockAgentLifecycle, canonicalAgentId } from "./agent-lifecycle";
 import { lockAgentLifecycle, canonicalAgentId } from "./agent-lifecycle";
-export { AUTOMATION_ATTEMPT_LIMIT, AUTOMATION_RETRY_DELAYS_MS, automationRetryDelay, requeueAutomationWake } from "./automation-retry";
+export {
+  AUTOMATION_ATTEMPT_LIMIT,
+  AUTOMATION_RETRY_DELAYS_MS,
+  NON_QUEUE_RETRYABLE_MODEL_ERROR_CODES,
+  automationRetryDelay,
+  extractModelErrorCode,
+  isNonQueueRetryableModelError,
+  requeueAutomationWake,
+} from "./automation-retry";
+export {
+  SideEffectGuard,
+  evaluateSideEffectGuard,
+  inspectRunSideEffects,
+  markRunPausedNeedsVerification,
+  type ExternalOutboundDeliveryEvidence,
+  type PluginInvocationEvidence,
+  type SideEffectEvidence,
+  type SideEffectGuardBlockReason,
+  type SideEffectGuardCounts,
+  type SideEffectGuardDbClient,
+  type SideEffectGuardDecision,
+  type SideEffectRecordEvidence,
+} from "./side-effect-guard";
 export { finalizeInterruptedItems } from "./interrupted-progress";
 export { resolveTurnImageGeneration } from "./image-generation";
 export { cleanupRetiredAgent, RETIRED_AGENT_CLEANUP_RETRY_MS } from "./retired-agent-cleanup";

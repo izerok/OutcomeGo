@@ -380,9 +380,19 @@ export class MemoryCurationService {
     return this.prisma.$transaction(async (tx) => {
       const config = await ensureMemoryCurationConfig(tx, botId, firedAt);
       if (!config) throw new ApiError(404, "bot_not_found", "Bot not found");
-      const bot = await tx.bot.findUnique({ where: { id: botId }, select: { status: true } });
+      const bot = await tx.bot.findUnique({
+        where: { id: botId },
+        select: { status: true, spaceType: true, enterpriseLifecycleStatus: true },
+      });
       if (!bot || bot.status !== "active") {
         throw new ApiError(409, "bot_not_active", "The bot is not active");
+      }
+      if (bot.spaceType === "enterprise" && bot.enterpriseLifecycleStatus !== "active") {
+        throw new ApiError(
+          403,
+          bot.enterpriseLifecycleStatus === "transferred" ? "bot_transferred" : "bot_frozen",
+          "Memory curation is disabled while the enterprise bot is inactive"
+        );
       }
       const zone = await readUserTimeZone(tx);
       if (config.activeRunId) {
@@ -455,7 +465,11 @@ export class MemoryCurationService {
       where: {
         enabled: true,
         nextRunAt: { lte: now },
-        bot: { status: "active", subagentIdentity: null },
+        bot: {
+          status: "active",
+          subagentIdentity: null,
+          OR: [{ spaceType: "personal" }, { enterpriseLifecycleStatus: "active" }],
+        },
       },
       select: { botId: true },
       orderBy: [{ nextRunAt: "asc" }, { botId: "asc" }],
@@ -468,7 +482,12 @@ export class MemoryCurationService {
         const config = await tx.botMemoryCuration.findUnique({ where: { botId } });
         if (!config || !config.enabled || !config.nextRunAt || config.nextRunAt > now) return false;
         const bot = await tx.bot.findFirst({
-          where: { id: botId, status: "active", subagentIdentity: null },
+          where: {
+            id: botId,
+            status: "active",
+            subagentIdentity: null,
+            OR: [{ spaceType: "personal" }, { enterpriseLifecycleStatus: "active" }],
+          },
           select: { id: true },
         });
         if (!bot) return false;

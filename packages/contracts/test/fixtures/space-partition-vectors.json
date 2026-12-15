@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "vectors": [
+    {
+      "name": "personal_default_port_stripped",
+      "input": {
+        "spaceKind": "personal",
+        "serverUrl": "HTTPS://Home.Example.com:443/app",
+        "userId": "user-1"
+      },
+      "canonical": "personal|https://home.example.com|__personal__|user-1",
+      "sha256": "5cda870fe166e548ebc37cb86ddd78109d63fa5272138386f3b5b99b9fc45da1"
+    },
+    {
+      "name": "personal_custom_port_local_no_auth",
+      "input": {
+        "spaceKind": "personal",
+        "serverUrl": "http://127.0.0.1:8787/",
+        "userId": null
+      },
+      "canonical": "personal|http://127.0.0.1:8787|__personal__|__local__",
+      "sha256": "f9b24d4b505b57f5b17d5d3bb1ac4693d6523133b9c09819226363196ec21a83"
+    },
+    {
+      "name": "enterprise_standard_https",
+      "input": {
+        "spaceKind": "enterprise",
+        "serverUrl": "https://hub.corp-a.example",
+        "enterpriseId": "ent_001",
+        "userId": "emp_alice"
+      },
+      "canonical": "enterprise|https://hub.corp-a.example|ent_001|emp_alice",
+      "sha256": "329e12fa90e9018cd60fcaddf8f25cf21ed2e60f7620a48a25c149bee11aa5b4"
+    },
+    {
+      "name": "enterprise_non_default_port_and_unicode_user",
+      "input": {
+        "spaceKind": "enterprise",
+        "serverUrl": "https://HUB.Corp-B.Example:8443/v1/login",
+        "enterpriseId": "ent-b",
+        "userId": "员工-007"
+      },
+      "canonical": "enterprise|https://hub.corp-b.example:8443|ent-b|员工-007",
+      "sha256": "e0801533e74ab6d590fd63350ed3909603e5d7e157503294f5946de0fc5e9852"
+    }
+  ]
+}
