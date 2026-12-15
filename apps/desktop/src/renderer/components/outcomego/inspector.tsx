@@ -37,6 +37,7 @@ import { api } from "../../client/outcomego-api";
 import { botTemplateRecipe, downloadBotTemplate } from "../../lib/bot-template";
 import { useI18n } from "../../lib/i18n";
 import { BotAvatar } from "./avatar";
+import { BotActivityPanel, type ActivityPanelTab } from "./activity-panel";
 import { ModelOverrideSelect } from "./settings/model-override-select";
 import { BotImageGenerationSetting } from "./settings/bot-image-generation-setting";
 import { identityDraftConflict } from "../../lib/identity-conflict";
@@ -68,7 +69,7 @@ const VolcengineVoiceSelect = lazy(() =>
   }))
 );
 
-type InspectorMode = "summary" | "settings" | "routine";
+type InspectorMode = "summary" | "settings" | "routine" | "activity";
 
 interface ProfileDraft {
   name: string;
@@ -722,6 +723,11 @@ export const Inspector = memo(function Inspector({
   onUpdateGroupProfile,
   onBotAction,
   routineOpenRequest,
+  activityTab = "activity",
+  onActivityTabChange,
+  onSelectBotActivity,
+  onOpenGoal,
+  onCloseActivity,
 }: {
   channel: ChannelView;
   computerHandoff?: { botId: string; messageId: string } | null;
@@ -744,6 +750,11 @@ export const Inspector = memo(function Inspector({
     description: string
   ) => Promise<ChannelView>;
   routineOpenRequest?: { routineId: string; nonce: number } | null;
+  activityTab?: ActivityPanelTab;
+  onActivityTabChange?: (tab: ActivityPanelTab) => void;
+  onSelectBotActivity?: (botId: string) => void;
+  onOpenGoal?: (goalId: string) => void;
+  onCloseActivity?: () => void;
   onBotAction?: (bot: BotView, action: BotSettingsAction) => void;
 }) {
   const { t } = useI18n();
@@ -849,6 +860,20 @@ export const Inspector = memo(function Inspector({
           />
         </Suspense>
       </aside>
+    );
+  }
+
+  if (bot && mode === "activity") {
+    return (
+      <BotActivityPanel
+        bot={bot}
+        bots={[...botById.values()].filter((candidate) => candidate.status === "active")}
+        onClose={() => onCloseActivity?.()}
+        onOpenGoal={(goalId) => onOpenGoal?.(goalId)}
+        onSelectBot={(botId) => onSelectBotActivity?.(botId)}
+        onTabChange={(tab) => onActivityTabChange?.(tab)}
+        tab={activityTab}
+      />
     );
   }
 

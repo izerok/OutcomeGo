@@ -51,7 +51,7 @@ export function DesktopHeader({
     phase: A2AExchangePhase;
   };
   inspectorWidth: number;
-  inspectorMode: "summary" | "settings" | "routine";
+  inspectorMode: "summary" | "settings" | "routine" | "activity";
   selected: ChannelView | null;
   selectedBot?: BotView;
   liveVoice?: ReactNode;
@@ -285,7 +285,7 @@ export function DesktopHeader({
                 </>
               )}
               <div className="flex items-center justify-end">
-                {inspectorMode === "summary" && (selectedBot || selected.kind === "group") ? (
+                {(inspectorMode === "summary" || inspectorMode === "activity") && (selectedBot || selected.kind === "group") ? (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
@@ -347,6 +347,7 @@ export function DesktopHeader({
                           ? t("View conversation details")
                           : t("OutcomeGo's Computer")
                       }
+                      aria-pressed={detailsOpen}
                       className="rounded-full text-foreground-tertiary"
                       ref={computerRef}
                       onClick={() => changeDetails(true)}
