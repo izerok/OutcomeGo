@@ -1,5 +1,6 @@
 import {
   ApiError,
+  ChannelRoundStopInput,
   ComputerHandoffMutationInput,
   ReactToChannelMessageInput,
   RenameChannelInput,
@@ -17,7 +18,7 @@ import { GroupTaskUserAction } from "@outcomego/contracts/group-tasks";
 import { corsHeaders, json, parseBody } from "../http";
 import { messageContextExtents } from "../message-context-query";
 import { type RouteContext, run } from "./context";
-import { bodyRoute, dispatchRoutes, effectRoute } from "./dispatch";
+import { bodyRoute, dispatchRoutes, effectRoute, optionalBodyRoute } from "./dispatch";
 import { historyCursor } from "./input";
 
 export async function channelRoutes(context: RouteContext): Promise<Response | undefined> {
@@ -177,6 +178,12 @@ const routes = [
     /^\/api\/channels\/([^/]+)\/message-deliveries\/([^/]+)$/,
     ({ app }, id, secondaryId) =>
       app.messageDeliveryStatus(decodeURIComponent(id), decodeURIComponent(secondaryId))
+  ),
+  optionalBodyRoute(
+    "POST",
+    /^\/api\/channels\/([^/]+)\/round\/stop$/,
+    ChannelRoundStopInput,
+    ({ app }, id, input) => app.stopChannelRound(decodeURIComponent(id), input.expectedRunIds)
   ),
   bodyRoute(
     "POST",

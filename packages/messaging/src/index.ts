@@ -117,7 +117,7 @@ import { appendRoutineRunLedger, followUserTimeZone, pinRoutinesToScheduledZone 
 import { groupMessageCount, stageFallbackMessage, stageGroupMessage, settleGroupOutbox } from "./group-outbox";
 import { groupRoutineState } from "./group-routine-state";
 import { lockGroupExecution, lockGroupRound, lockGroupDelivery } from "./group-supersession";
-export { lockGroupExecution, supersedeGroupUserTurns } from "./group-supersession";
+export { lockGroupExecution, stopGroupRoundChain, supersedeGroupUserTurns, type StoppedGroupRoundChain, type StopGroupRoundResult } from "./group-supersession";
 export { groupRoutineState } from "./group-routine-state";
 export { GroupTaskService, releaseGroupTasksForBots, type CreateGroupTaskInput, type UpdateGroupTaskInput, type ListGroupTasksInput, type GroupTaskRunScope } from "./group-tasks";
 import {
