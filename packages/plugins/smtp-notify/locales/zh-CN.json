@@ -1,0 +1,21 @@
+{
+  "App password or authorization code": "应用专用密码或授权码",
+  "Connect SMTP Email": "连接 SMTP 邮件",
+  "Encryption": "加密方式",
+  "Fill in the server and addresses here, then connect. Notifications are sent as plain-text email.": "在这里填入服务器和邮箱地址后连接。通知以纯文本邮件发送。",
+  "From address": "发件人地址",
+  "Get the SMTP host, port and encryption settings from your mail provider.": "从邮件服务商处获取 SMTP 主机、端口和加密方式。",
+  "Inbox & Collaboration": "收件箱与协作",
+  "Most providers require an app password or authorization code instead of your account password.": "多数服务商要求使用应用专用密码或授权码，而不是账号密码。",
+  "Notifications are sent as plain-text email. This connection does not read your inbox.": "通知以纯文本邮件发送。此连接不会读取你的收件箱。",
+  "Optional. Leave empty for 587, or 465 with SSL encryption.": "可选。留空为 587，SSL 加密时为 465。",
+  "Optional. STARTTLS on port 587 fits most providers; SSL usually uses port 465.": "可选。多数服务商用 587 端口加 STARTTLS；SSL 通常用 465 端口。",
+  "Password": "密码",
+  "Port": "端口",
+  "SMTP Email Notifications": "SMTP 邮件通知",
+  "SMTP host": "SMTP 主机",
+  "Send OutcomeGo notifications as email through an SMTP server.": "通过 SMTP 服务器将 OutcomeGo 通知以邮件形式发送。",
+  "This connection only sends notification email; it does not read your inbox. Use the Email plugin for a full mailbox.": "此连接只发送通知邮件，不读取收件箱。需要完整邮箱功能请使用 Email 插件。",
+  "To address": "收件人地址",
+  "Username": "用户名"
+}

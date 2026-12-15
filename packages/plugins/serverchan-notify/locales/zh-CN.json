@@ -1,0 +1,12 @@
+{
+  "Anyone who has the SendKey can push messages to you, so keep it secret and reset it if it leaks.": "拿到 SendKey 的人都能给你推送消息，请保密，泄露后重置。",
+  "Connect ServerChan": "连接 Server酱",
+  "Copy your SendKey from the ServerChan console.": "从 Server酱控制台复制你的 SendKey。",
+  "Inbox & Collaboration": "收件箱与协作",
+  "Notification text passes through ServerChan servers before reaching WeChat.": "通知文本会先经过 Server酱服务器，再到达微信。",
+  "Paste the SendKey here, then connect. Notification text passes through ServerChan servers before reaching WeChat.": "把 SendKey 粘贴到这里后连接。通知文本会先经过 Server酱服务器，再到达微信。",
+  "Send OutcomeGo notifications to WeChat through ServerChan.": "通过 Server酱将 OutcomeGo 通知推送到微信。",
+  "SendKey": "SendKey",
+  "ServerChan Notifications": "Server酱通知",
+  "Sign in to ServerChan and bind a WeChat account to receive messages.": "登录 Server酱并绑定微信以接收消息。"
+}

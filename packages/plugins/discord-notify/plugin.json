@@ -1,0 +1,64 @@
+{
+  "category": "Inbox & Collaboration",
+  "components": ["mcp"],
+  "connections": [
+    {
+      "auth": "none",
+      "configuration": {
+        "args": ["${PLUGIN_ROOT}/connector/server.mjs"],
+        "command": "bun",
+        "env": { "DISCORD_WEBHOOK_URL": "${DISCORD_WEBHOOK_URL}" }
+      },
+      "endpoint": "",
+      "key": "discord",
+      "name": "Discord Notifications",
+      "notifications": {
+        "deliverTool": "deliver_notification",
+        "maxTextChars": 1800,
+        "platform": "discord"
+      },
+      "tools": [],
+      "transport": "stdio"
+    }
+  ],
+  "description": "Send OutcomeGo notifications to a Discord channel through a webhook.",
+  "featured": false,
+  "homepageUrl": "https://discord.com/developers/docs/resources/webhook",
+  "icon": "assets/icon.png",
+  "installationSteps": [
+    "In Discord, open the channel settings and go to Integrations, then Webhooks.",
+    "Create a webhook for the channel and copy its URL.",
+    "Paste the webhook URL here, then connect. Notifications are posted to that channel only.",
+    "Anyone who has the webhook URL can post to the channel, so keep it secret and delete the webhook if it leaks."
+  ],
+  "key": "discord-notify",
+  "name": "Discord Notifications",
+  "publisher": "OutcomeGo",
+  "schemaVersion": 1,
+  "setup": {
+    "connectionKey": "discord",
+    "description": "Use one connection per Discord channel. Notification text is posted to that channel.",
+    "documentationUrl": "https://discord.com/developers/docs/resources/webhook",
+    "fields": [
+      {
+        "key": "DISCORD_WEBHOOK_URL",
+        "label": "Webhook URL",
+        "placeholder": "https://discord.com/api/webhooks/...",
+        "required": true,
+        "secret": true,
+        "type": "string"
+      }
+    ],
+    "kind": "none",
+    "requiredScopes": [],
+    "steps": [
+      "In Discord, open the channel settings and go to Integrations, then Webhooks.",
+      "Create a webhook for the channel and copy its URL.",
+      "Paste the webhook URL here, then connect. Notifications are posted to that channel only.",
+      "Anyone who has the webhook URL can post to the channel, so keep it secret and delete the webhook if it leaks."
+    ],
+    "title": "Connect Discord"
+  },
+  "skills": [],
+  "version": "0.1.0"
+}

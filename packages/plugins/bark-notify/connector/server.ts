@@ -1,6 +1,7 @@
 import {
   createNotificationWebhook,
   notificationFailure,
+  parseNotificationServerUrl,
   serveNotificationWebhook,
 } from "../../_shared/notification-webhook";
 
@@ -18,31 +19,12 @@ export interface BarkOptions {
   now?: () => number;
 }
 
-function isLocalHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "localhost" || host.endsWith(".local")) return true;
-  if (/^127\./.test(host) || host === "::1") return true;
-  if (/^10\./.test(host) || /^192\.168\./.test(host)) return true;
-  const match = /^172\.(\d+)\./.exec(host);
-  return match !== null && Number(match[1]) >= 16 && Number(match[1]) <= 31;
-}
-
 /** Resolve the configured Bark server to its POST /push endpoint. */
 export function parseBarkServerUrl(value: string): URL | null {
-  const trimmed = value.trim() || BARK_DEFAULT_SERVER;
-  if (/[\s#\\\p{Cc}]/u.test(trimmed)) return null;
-  const url = URL.parse(trimmed);
-  if (!url || url.username || url.password || url.search) return null;
-  if (url.protocol === "http:") {
-    // Plain HTTP would expose the device key; only allow it on the local network
-    // where self-hosted bark-server instances commonly run without TLS.
-    if (!isLocalHost(url.hostname)) return null;
-  } else if (url.protocol !== "https:") {
-    return null;
-  }
-  const path = url.pathname.replace(/\/+$/, "");
-  url.pathname = path.endsWith("/push") ? path : `${path}/push`;
-  return url;
+  return parseNotificationServerUrl(value, {
+    defaultUrl: BARK_DEFAULT_SERVER,
+    pathSuffix: "/push",
+  });
 }
 
 export function isValidBarkDeviceKey(value: string): boolean {
@@ -96,10 +78,16 @@ export const createBarkWebhook = (options: BarkOptions) => {
           );
         }
         if (code === 400) {
-          return notificationFailure(String(code), "Bark 服务器拒绝了推送参数，请检查分组、铃声和级别设置。");
+          return notificationFailure(
+            String(code),
+            "Bark 服务器拒绝了推送参数，请检查分组、铃声和级别设置。"
+          );
         }
         if (code === 404) {
-          return notificationFailure(String(code), "Bark 服务器地址不对（找不到 /push 接口），请检查服务器地址。");
+          return notificationFailure(
+            String(code),
+            "Bark 服务器地址不对（找不到 /push 接口），请检查服务器地址。"
+          );
         }
       },
       isRateLimited: (code) => code === 429,
