@@ -9,7 +9,7 @@ import {
 } from "@outcomego/product-core/attachments";
 import type { DurableStagedAttachment } from "@outcomego/product-core/durable-delivery";
 import { clientErrorMessage } from "@outcomego/product-core/redaction";
-import { Paperclip, Target, X } from "lucide-react";
+import { LoaderCircle, Paperclip, Square, Target, X } from "lucide-react";
 import type {
   ClipboardEvent,
   FormEvent,
@@ -34,6 +34,7 @@ import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { fileDragContainsFiles, filesFromClipboard } from "../../lib/file-drop";
 import type { MentionOption } from "../../lib/mentions";
+import { composerTrailingAction } from "../../lib/stop-after-send";
 import { insertVoiceTranscript, voiceInsertionRange } from "../../lib/voice-insertion";
 import { FileGlyph, fileGlyphVariant, formatAttachmentSize } from "../outcomego/attachment-visuals";
 import { ImageAttachment } from "../outcomego/image-attachment";
@@ -93,6 +94,18 @@ export interface PromptInputHandle {
   takeDraft: () => PromptDraft | undefined;
 }
 
+/**
+ * Stop-after-send: while a bot is running and the composer is empty, the
+ * trailing button stops the run (or the whole group round) instead of
+ * starting a voice note. Labels arrive translated from the chat pane.
+ */
+export interface PromptStopAction {
+  label: string;
+  stoppingLabel: string;
+  stopping: boolean;
+  onStop: () => void;
+}
+
 export function PromptInput({
   focusRequest,
   draftRef,
@@ -116,6 +129,7 @@ export function PromptInput({
   goalMode = false,
   onCancelGoalMode,
   onSelectMode,
+  stopAction = null,
   mentionOptions = [],
   uploadCapabilities = CLIENT_CAPABILITIES.uploads,
   transcriptionConfigured = false,
@@ -132,6 +146,7 @@ export function PromptInput({
   goalMode?: boolean;
   onCancelGoalMode?: () => void;
   onSelectMode?: (option: MentionOption) => void;
+  stopAction?: PromptStopAction | null;
   recovery?: {
     id: string;
     message?: string;
@@ -326,6 +341,11 @@ export function PromptInput({
   const replyOpen = Boolean(reply);
   const hasText = value.trim().length > 0;
   const hasPayload = hasText || attachments.length > 0;
+  const trailingAction = composerTrailingAction({
+    hasPayload,
+    stopAvailable: Boolean(stopAction),
+    stopping: Boolean(stopAction?.stopping),
+  });
   const expanded =
     autoExpanded ||
     replyOpen ||
@@ -1071,6 +1091,7 @@ export function PromptInput({
                 className="absolute bottom-[7px] right-2 z-10 flex items-center"
                 data-composer-actions
                 data-has-payload={hasPayload ? "true" : "false"}
+                data-trailing-action={trailingAction}
                 ref={trailingRef}
               >
                 {
@@ -1104,6 +1125,37 @@ export function PromptInput({
                         <BotMicIcon className="size-3.5 animate-in fade-in-0 zoom-in-50 duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:animate-none" />
                       </Button>
                     </span>
+                    {stopAction && (trailingAction === "stop" || trailingAction === "stopping") ? (
+                      <Button
+                        aria-label={
+                          trailingAction === "stopping"
+                            ? stopAction.stoppingLabel
+                            : stopAction.label
+                        }
+                        title={
+                          trailingAction === "stopping"
+                            ? stopAction.stoppingLabel
+                            : stopAction.label
+                        }
+                        className={cn("composer-primary-action composer-stop-action relative", SEND_ACTION_CLASS)}
+                        data-composer-stop={trailingAction}
+                        // Stopping stays available even when sending is disabled
+                        // (for example inference dropped mid-run); only an
+                        // in-flight send or staging blocks it.
+                        disabled={trailingAction === "stopping" || submitting || staging}
+                        onClick={stopAction.onStop}
+                        onMouseDown={(event) => event.preventDefault()}
+                        size="icon"
+                        type="button"
+                        variant="default"
+                      >
+                        {trailingAction === "stopping" ? (
+                          <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" />
+                        ) : (
+                          <Square className="size-3 fill-current" strokeWidth={0} />
+                        )}
+                      </Button>
+                    ) : (
                     <Button
                       aria-label={
                         hasPayload
@@ -1151,6 +1203,7 @@ export function PromptInput({
                         )}
                       />
                     </Button>
+                    )}
                   </>
                 }
               </div>
