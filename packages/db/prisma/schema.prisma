@@ -1080,6 +1080,7 @@ model VoiceSession {
   provider String
   voice String
   participantBotIds String[]          @default([])
+  routeSummary Json?
   status VoiceSessionStatus @default(created)
   expiresAt DateTime
   endedAt DateTime?
@@ -1134,6 +1135,10 @@ model VoiceSettings {
   voice String   @default("")
   language String   @default("")
   narrationModel String   @default("")
+  interaction Json?
+  routing Json?
+  encryptedSttKey String?
+  encryptedTtsKey String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   @@map("outcomego_voice_settings")

@@ -5,16 +5,23 @@ import {
   VOICE_FRAME_MS,
   VOICE_MAX_TURN_MS,
   VOICE_PROTOCOL,
-  VOICE_PROTOCOL_VERSION,
-  VOICE_INPUT_SAMPLE_RATE,
   VOICE_OUTPUT_SAMPLE_RATE,
+  VOICE_INPUT_SAMPLE_RATE,
   decodeVoiceFrame,
   voiceMessageMetadata,
+  type VoiceCheckInput,
+  type VoiceCheckResultView,
   type VoiceClientPlatform,
+  type VoiceFeature,
+  type VoiceLocalModelActionInput,
+  type VoiceLocalModelsView,
   type VoiceProviderId,
   type VoiceSessionCreateInput,
+  type VoiceSessionRouteSummary,
   type VoiceSessionTicketView,
   type VoiceSessionView,
+  type VoiceSettingsInput,
+  type VoiceSettingsView,
   type VoiceTurnView,
 } from "@outcomego/contracts";
 import type { PrismaClient } from "@outcomego/db";
@@ -24,31 +31,74 @@ import type { ChannelService } from "./channel-service";
 import type { RunService } from "./run-service";
 import { VoiceReplySource } from "./voice-reply";
 import { VoiceSessionConnection, voiceInputConfig, voiceOutputConfig, type VoiceConnectionData } from "./voice-session";
-import { VoiceSettingsService } from "./voice-settings";
+import {
+  VoiceSettingsService,
+  resolveVoiceForTtsRoute,
+  type ResolvedVoiceRoute,
+  type VoiceRuntimeSettings,
+  type VoiceSettingsServiceOptions,
+} from "./voice-settings";
 import { VoiceProviderRegistry } from "./voice-provider-registry";
+import { VoiceLocalClient, type VoiceLocalClientOptions } from "./voice-local-client";
+import { encodePcm16Wav, type FetchLike } from "./voice-providers/compatible";
 import { NativeOpusCodec } from "./native-opus";
-import { PcmPreroll, VoiceVad } from "./voice-vad";
-import { isMeaningfulTranscript, normalizeVoiceText, stripVoiceMentions, unspokenRemainder } from "./voice-text";
+import { normalizeVoiceText, stripVoiceMentions, unspokenRemainder } from "./voice-text";
 import { pickGreeting, pickOpening } from "./voice-opening";
 import { WarmTtsPool } from "./voice-tts-warm";
-import type { StreamingStt, StreamingTts } from "./voice-provider";
+import type { StreamingTts } from "./voice-provider";
+import { createVoiceVadEngine } from "./voice-silero-vad";
+import { VoiceTurnController, type VoiceTurnTiming } from "./voice-turn-controller";
 
-type Ticket = { sessionId: string; ownerSessionId: string | null; origin: string | null; expiresAt: number };
+const SUPPORTED_VOICE_FEATURES: readonly VoiceFeature[] = [
+  "splitSpeech",
+  "pauseOutput",
+  "pushToTalk",
+  "managedModels",
+];
+
+type Ticket = {
+  sessionId: string;
+  ownerSessionId: string | null;
+  origin: string | null;
+  expiresAt: number;
+  settingsEpoch: number;
+};
+
+interface SessionSnapshot {
+  route: ResolvedVoiceRoute;
+  settingsEpoch: number;
+  voice: string;
+}
+
+export interface VoiceServiceOptions {
+  settingsOptions?: VoiceSettingsServiceOptions;
+  localClientOptions?: VoiceLocalClientOptions;
+  fetchImpl?: FetchLike;
+}
 
 const nativeOrigin = (value: string | null) => value === "null" || value === "file://" || value === "http://outcomego-vnc.invalid" ? null : value;
-const providerId = (value: string): VoiceProviderId => value === "deepgram" ? "deepgram" : "volcengine";
+const providerId = (value: string): VoiceProviderId => {
+  if (value === "deepgram" || value === "volcengine") return value;
+  throw new ApiError(400, "invalid_voice_settings", `Unsupported voice provider: ${value}`);
+};
 
 /** Sessions that have already been greeted, so a reconnect does not greet again. */
 const greeted = new Set<string>();
 
 export class VoiceService {
   readonly settings: VoiceSettingsService;
-  readonly providers = new VoiceProviderRegistry(provider => this.settings.runtime(provider));
+  readonly localModels: VoiceLocalClient;
+  readonly providers: VoiceProviderRegistry;
   readonly replies: VoiceReplySource;
   private readonly tickets = new Map<string, Ticket>();
   private readonly connections = new Map<string, VoiceSessionConnection>();
+  private readonly sessionSnapshots = new Map<string, SessionSnapshot>();
+  private readonly revokedSessionIds = new Set<string>();
+  private readonly activeOperations = new Set<AbortController>();
+  private settingsEpoch = 1;
+  private saveLock: Promise<void> = Promise.resolve();
+  private switchingSettings = false;
   private readonly groupAnswerSinks = new Map<string, (input: { text: string; generation: number; speakerBotId: string; voice: string; onAudible: () => void }) => Promise<void>>();
-  private readonly echoes = new Map<string, boolean>();
   /**
    * Sentences of a room reply already spoken while the model was still writing it, per run and tool call.
    * `onGroupDeliverySettled` reads this so the saved message is only read from where the stream stopped.
@@ -59,8 +109,26 @@ export class VoiceService {
   private groupDeliveryWatcherAbort: AbortController | null = null;
   private groupDeliveryWatcherPromise: Promise<void> | null = null;
 
-  constructor(private readonly prisma: PrismaClient, private readonly channels: ChannelService, private readonly runs: RunService) {
-    this.settings = new VoiceSettingsService(prisma);
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly channels: ChannelService,
+    private readonly runs: RunService,
+    options: VoiceServiceOptions = {},
+  ) {
+    this.localModels = new VoiceLocalClient({
+      ...options.localClientOptions,
+      ...(options.fetchImpl && !options.localClientOptions?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    this.settings = new VoiceSettingsService(prisma, {
+      ...options.settingsOptions,
+      managedV1BaseUrl: options.settingsOptions?.managedV1BaseUrl ?? (() => this.localModels.v1BaseUrl()),
+      managedToken: options.settingsOptions?.managedToken ?? (() => this.localModels.internalToken()),
+    });
+    this.providers = new VoiceProviderRegistry(provider => this.settings.runtime(provider), {
+      fetchImpl: options.fetchImpl,
+      managedV1BaseUrl: () => this.localModels.v1BaseUrl(),
+      managedToken: () => this.localModels.internalToken(),
+    });
     this.replies = new VoiceReplySource(prisma);
   }
 
@@ -119,8 +187,25 @@ export class VoiceService {
     await this.groupDeliveryWatcherPromise;
   }
 
-  private view(session: { id: string; botId: string; conversationId: string; channelId: string; participantBotIds: string[]; clientPlatform: string; provider: string; status: string; expiresAt: Date; createdAt: Date }): VoiceSessionView {
-    return { id: session.id, botId: session.botId, conversationId: session.conversationId, channelId: session.channelId, ...(session.participantBotIds.length > 0 ? { participantBotIds: session.participantBotIds } : {}), clientPlatform: session.clientPlatform as VoiceClientPlatform, provider: providerId(session.provider), status: session.status as VoiceSessionView["status"], expiresAt: session.expiresAt.toISOString(), createdAt: session.createdAt.toISOString(), input: voiceInputConfig(), output: voiceOutputConfig(), limits: { maxSessionMs: VOICE_MAX_SESSION_MS, maxTurnMs: VOICE_MAX_TURN_MS } };
+  private view(session: { id: string; botId: string; conversationId: string; channelId: string; participantBotIds: string[]; clientPlatform: string; provider: string; status: string; expiresAt: Date; createdAt: Date; routeSummary?: unknown }): VoiceSessionView {
+    return {
+      id: session.id,
+      botId: session.botId,
+      conversationId: session.conversationId,
+      channelId: session.channelId,
+      ...(session.participantBotIds.length > 0 ? { participantBotIds: session.participantBotIds } : {}),
+      clientPlatform: session.clientPlatform as VoiceClientPlatform,
+      provider: providerId(session.provider),
+      status: session.status as VoiceSessionView["status"],
+      expiresAt: session.expiresAt.toISOString(),
+      createdAt: session.createdAt.toISOString(),
+      input: voiceInputConfig(),
+      output: voiceOutputConfig(),
+      limits: { maxSessionMs: VOICE_MAX_SESSION_MS, maxTurnMs: VOICE_MAX_TURN_MS },
+      ...(session.routeSummary && typeof session.routeSummary === "object"
+        ? { routeSummary: session.routeSummary as VoiceSessionRouteSummary }
+        : {}),
+    };
   }
 
   private async authorizedSession(sessionId: string, ownerSessionId: string | null) {
@@ -129,17 +214,281 @@ export class VoiceService {
     return session;
   }
 
-  private async ticket(session: { id: string; ownerSessionId: string | null }, origin: string | null): Promise<[string, string]> {
+  private async ticket(session: { id: string; ownerSessionId: string | null }, origin: string | null, epoch = this.settingsEpoch): Promise<[string, string]> {
     const now = Date.now();
     for (const [key, value] of this.tickets) if (value.expiresAt <= now || value.sessionId === session.id) this.tickets.delete(key);
     const token = `ticket.${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`.slice(0, 50);
-    this.tickets.set(token, { sessionId: session.id, ownerSessionId: session.ownerSessionId, origin: nativeOrigin(origin), expiresAt: now + 30_000 });
+    this.tickets.set(token, { sessionId: session.id, ownerSessionId: session.ownerSessionId, origin: nativeOrigin(origin), expiresAt: now + 30_000, settingsEpoch: epoch });
     return [VOICE_PROTOCOL, token];
   }
 
+  /**
+   * Serialized settings update coordinated through VoiceService:
+   * blocks invalidated routes during transition, persists to DB (retaining previous settings on failure),
+   * and immediately revokes invalidated tickets, active connections, warm pools, and in-flight probes.
+   */
+  async saveSettings(input: VoiceSettingsInput): Promise<VoiceSettingsView> {
+    const run = async (): Promise<VoiceSettingsView> => {
+      const { previous, next } = await this.settings.prepareSave(input);
+      const shouldInvalidate = this.requiresImmediateInvalidation(previous, next);
+      const previousEpoch = this.settingsEpoch;
+      if (shouldInvalidate) {
+        this.switchingSettings = true;
+      }
+      try {
+        const savedView = await this.settings.save(input);
+        this.settingsEpoch = previousEpoch + 1;
+        if (next.routing?.retention && next.routing.retention !== previous.routing?.retention) {
+          void this.localModels.syncRetention(next.routing.retention);
+        }
+        if (shouldInvalidate) {
+          await this.invalidateAffectedSessions(previous, next);
+        }
+        return savedView;
+      } finally {
+        this.switchingSettings = false;
+      }
+    };
+    const nextRun = this.saveLock.catch(() => undefined).then(run);
+    this.saveLock = nextRun.then(() => undefined, () => undefined);
+    return nextRun;
+  }
+
+  private requiresImmediateInvalidation(previous: VoiceRuntimeSettings, next: VoiceRuntimeSettings): boolean {
+    // Only disable, enabling localOnly, or revoking an API key immediately terminates active sessions.
+    // Plain future route changes take effect on new sessions without disrupting compliant ongoing calls.
+    if (previous.enabled && !next.enabled) return true;
+    const prevLocalOnly = previous.routing?.localOnly ?? false;
+    const nextLocalOnly = next.routing?.localOnly ?? false;
+    if (!prevLocalOnly && nextLocalOnly) return true;
+    if (previous.volcengineApiKey && !next.volcengineApiKey) return true;
+    if (previous.deepgramApiKey && !next.deepgramApiKey) return true;
+    if (previous.sttApiKey && !next.sttApiKey) return true;
+    if (previous.ttsApiKey && !next.ttsApiKey) return true;
+    return false;
+  }
+
+  private async invalidateAffectedSessions(_previous: VoiceRuntimeSettings, next: VoiceRuntimeSettings): Promise<void> {
+    // 1. Abort all in-flight checks and prewarm operations.
+    for (const controller of this.activeOperations) controller.abort();
+    this.activeOperations.clear();
+
+    // 2. Determine which sessions violate the new policy / credentials.
+    const nextLocalOnly = next.routing?.localOnly ?? false;
+    const isSessionAffected = (snapshot: SessionSnapshot | undefined): boolean => {
+      if (!next.enabled) return true;
+      if (!snapshot) return true;
+      if (nextLocalOnly && (snapshot.route.stt.kind !== "managed" || snapshot.route.tts.kind !== "managed")) {
+        return true;
+      }
+      if (snapshot.route.stt.kind === "volcengine" && !next.volcengineApiKey) return true;
+      if (snapshot.route.tts.kind === "volcengine" && !next.volcengineApiKey) return true;
+      if (snapshot.route.stt.kind === "deepgram" && !next.deepgramApiKey) return true;
+      if (snapshot.route.tts.kind === "deepgram" && !next.deepgramApiKey) return true;
+      if (snapshot.route.stt.kind === "compatible" && snapshot.route.stt.apiKey && !next.sttApiKey) return true;
+      if (snapshot.route.tts.kind === "compatible" && snapshot.route.tts.apiKey && !next.ttsApiKey) return true;
+      return false;
+    };
+
+    const affectedSessionIds = new Set<string>();
+    for (const [sessionId, snapshot] of this.sessionSnapshots) {
+      if (isSessionAffected(snapshot)) affectedSessionIds.add(sessionId);
+    }
+    for (const sessionId of this.connections.keys()) {
+      if (isSessionAffected(this.sessionSnapshots.get(sessionId))) affectedSessionIds.add(sessionId);
+    }
+
+    // 3. Revoke tickets only for affected sessions (compliant ongoing sessions remain reconnectable).
+    for (const [token, ticket] of this.tickets) {
+      if (affectedSessionIds.has(ticket.sessionId)) {
+        this.tickets.delete(token);
+      }
+    }
+
+    // 4. Close affected connections (triggers onClose -> ttsPool.close(), cancelTts(), turnController.close()) and drop snapshots.
+    const failures: unknown[] = [];
+    for (const sessionId of affectedSessionIds) {
+      this.revokedSessionIds.add(sessionId);
+      this.sessionSnapshots.delete(sessionId);
+      const conn = this.connections.get(sessionId);
+      if (conn) {
+        try {
+          await conn.close(1008, "Voice settings changed");
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+    }
+    if (failures.length > 0) {
+      throw new ApiError(
+        500,
+        "voice_settings_cleanup_failed",
+        "Voice settings were saved, but closing one or more superseded sessions failed. Affected routes remain disabled.",
+      );
+    }
+  }
+
+  /**
+   * Tests the saved effective STT or TTS route independently using fixed short samples.
+   * Creates zero sessions, messages, or runs. Returns audio/wav when preview=true on TTS.
+   */
+  async check(input: VoiceCheckInput): Promise<VoiceCheckResultView | Response> {
+    if (this.settings.isEnterpriseWorkspace()) {
+      throw new ApiError(403, "enterprise_voice_managed", "Voice endpoint testing is managed by your enterprise workspace.");
+    }
+    if (this.switchingSettings) {
+      throw new ApiError(409, "voice_settings_switching", "Voice settings are updating; retry shortly.");
+    }
+    const route = this.settings.resolveEffectiveRoute();
+    const startedAt = Date.now();
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(new Error("Voice check timed out")), 10_000);
+    this.activeOperations.add(abort);
+
+    try {
+      if (input.stage === "stt") {
+        if (!route.effectiveRoute.stt.available) {
+          return {
+            stage: "stt",
+            ok: false,
+            latencyMs: Date.now() - startedAt,
+            code: route.effectiveRoute.stt.reason ?? "voice_stt_unconfigured",
+            message: "Voice STT is not configured",
+          };
+        }
+        const factory = this.providers.sttFactory(route.stt);
+        const stt = await factory.open({ language: route.stt.language, signal: abort.signal });
+        try {
+          // 400 ms fixed silent PCM16 sample at 16 kHz — no user recording ever touched.
+          const sample = new Int16Array(6_400);
+          await stt.pushPcm(sample);
+          await stt.finish();
+          return {
+            stage: "stt",
+            ok: true,
+            latencyMs: Date.now() - startedAt,
+            code: "ok",
+          };
+        } finally {
+          await stt.cancel().catch(() => undefined);
+        }
+      }
+
+      // TTS stage check or preview
+      if (!route.effectiveRoute.tts.available) {
+        return {
+          stage: "tts",
+          ok: false,
+          latencyMs: Date.now() - startedAt,
+          code: route.effectiveRoute.tts.reason ?? "voice_tts_unconfigured",
+          message: "Voice TTS is not configured",
+        };
+      }
+      const factory = this.providers.ttsFactory(route.tts);
+      const tts = await factory.open({
+        language: route.tts.language,
+        voice: route.tts.voice,
+        signal: abort.signal,
+      });
+      try {
+        const sampleText = route.tts.language.toLowerCase().startsWith("en")
+          ? "Voice synthesis test succeeded."
+          : "你好，语音合成连接正常。";
+        await tts.writeText(sampleText);
+        await tts.end();
+        const pcmParts: Uint8Array[] = [];
+        let totalBytes = 0;
+        for await (const chunk of tts.audio) {
+          if (abort.signal.aborted) break;
+          pcmParts.push(chunk);
+          totalBytes += chunk.byteLength;
+          if (!input.preview && totalBytes >= 1_920) break; // got playable audio
+          if (totalBytes > 4 * 1024 * 1024) break;
+        }
+        if (totalBytes === 0) {
+          return {
+            stage: "tts",
+            ok: false,
+            latencyMs: Date.now() - startedAt,
+            code: "voice_tts_empty",
+            message: "TTS returned no audio data",
+          };
+        }
+        if (input.preview) {
+          const merged = new Uint8Array(totalBytes);
+          let offset = 0;
+          for (const part of pcmParts) {
+            merged.set(part, offset);
+            offset += part.byteLength;
+          }
+          const wav = encodePcm16Wav(merged, VOICE_OUTPUT_SAMPLE_RATE, 1);
+          return new Response(wav as Uint8Array<ArrayBuffer>, {
+            status: 200,
+            headers: {
+              "content-type": "audio/wav",
+              "cache-control": "no-store",
+            },
+          });
+        }
+        return {
+          stage: "tts",
+          ok: true,
+          latencyMs: Date.now() - startedAt,
+          code: "ok",
+        };
+      } finally {
+        await tts.cancel().catch(() => undefined);
+      }
+    } catch (error) {
+      const code = error instanceof ApiError ? error.code : abort.signal.aborted ? "voice_check_timeout" : input.stage === "stt" ? "voice_stt_failed" : "voice_tts_failed";
+      const message = error instanceof Error ? error.message : "Voice check failed";
+      return {
+        stage: input.stage,
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        code,
+        message,
+      };
+    } finally {
+      clearTimeout(timer);
+      this.activeOperations.delete(abort);
+    }
+  }
+
+  async listLocalModels(): Promise<VoiceLocalModelsView> {
+    if (this.settings.isEnterpriseWorkspace()) {
+      throw new ApiError(403, "enterprise_voice_managed", "Local voice model management is unavailable in enterprise workspaces.");
+    }
+    const retention = this.settings.resolveEffectiveRoute().retention;
+    return this.localModels.listModels(retention);
+  }
+
+  async localModelAction(input: VoiceLocalModelActionInput): Promise<{ status: number; body: Record<string, unknown> }> {
+    if (this.settings.isEnterpriseWorkspace()) {
+      throw new ApiError(403, "enterprise_voice_managed", "Local voice model management is unavailable in enterprise workspaces.");
+    }
+    const retention = this.settings.resolveEffectiveRoute().retention;
+    return this.localModels.modelAction({ ...input, retention });
+  }
+
   async create(input: VoiceSessionCreateInput, ownerSessionId: string | null, origin: string | null): Promise<VoiceSessionTicketView> {
+    if (this.switchingSettings) {
+      throw new ApiError(409, "voice_settings_switching", "Voice settings are updating; retry shortly.");
+    }
+    if (this.settings.isEnterpriseWorkspace()) {
+      if (!this.settings.isEnterpriseVoiceAuthorized()) {
+        throw new ApiError(403, "enterprise_voice_unauthorized", "Enterprise voice authorization could not be confirmed.");
+      }
+      if (input.provider !== undefined) {
+        throw new ApiError(403, "enterprise_voice_managed", "Custom voice provider overrides are not allowed in enterprise workspaces.");
+      }
+    }
     const settings = this.settings.runtime();
     if (!settings.enabled) throw new ApiError(404, "voice_unavailable", "Realtime voice is not enabled");
+    const route = this.settings.resolveEffectiveRoute(settings, input.provider);
+    if (!route.effectiveRoute.stt.available || !route.effectiveRoute.tts.available) {
+      throw new ApiError(409, "voice_provider_unconfigured", "The selected voice STT or TTS route is not configured");
+    }
     const channel = await this.prisma.channel.findFirst({
       where: { id: input.channelId, archivedAt: null },
       include: {
@@ -177,8 +526,17 @@ export class VoiceService {
       const active = await this.prisma.voiceSession.count({ where: { ownerSessionId, status: { in: ["created", "active"] }, expiresAt: { gt: new Date() } } });
       if (active >= 3) throw new ApiError(429, "voice_concurrency_limit", "Too many active voice sessions");
     }
-    const provider = input.provider ?? settings.defaultProvider;
-    if (!this.settings.providerConfigured(provider)) throw new ApiError(409, "voice_provider_unconfigured", "The selected voice provider is not configured");
+
+    const effectiveVoice = resolveVoiceForTtsRoute(bot.voice, route.tts);
+    const routeSummary: VoiceSessionRouteSummary = {
+      localOnly: route.localOnly,
+      sttKind: route.stt.kind,
+      sttModel: route.stt.model,
+      ttsKind: route.tts.kind,
+      ttsModel: route.tts.model,
+      ttsVoice: effectiveVoice,
+      interaction: { ...route.interaction },
+    };
     const session = await this.prisma.voiceSession.create({
       data: {
         botId: input.botId,
@@ -187,19 +545,22 @@ export class VoiceService {
         ownerSessionId,
         clientPlatform: input.clientPlatform,
         clientInstanceId: input.clientInstanceId,
-        provider,
-        // Blank means "use the provider default"; it is resolved when speaking.
+        provider: route.legacyProvider,
+        // Blank means "use the provider default"; it is resolved safely per active TTS route when speaking.
         voice: bot.voice.trim(),
         participantBotIds,
+        routeSummary: routeSummary as never,
         status: "created",
         expiresAt: new Date(Date.now() + VOICE_MAX_SESSION_MS),
       },
     });
-    return this.ticketView(session, origin);
+    const epoch = this.settingsEpoch;
+    this.sessionSnapshots.set(session.id, { route, settingsEpoch: epoch, voice: effectiveVoice });
+    return this.ticketView(session, origin, epoch);
   }
 
-  private async ticketView(session: Parameters<VoiceService["view"]>[0], origin: string | null): Promise<VoiceSessionTicketView> {
-    const protocols = await this.ticket({ id: session.id, ownerSessionId: (session as { ownerSessionId?: string | null }).ownerSessionId ?? null }, origin);
+  private async ticketView(session: Parameters<VoiceService["view"]>[0], origin: string | null, epoch = this.settingsEpoch): Promise<VoiceSessionTicketView> {
+    const protocols = await this.ticket({ id: session.id, ownerSessionId: (session as { ownerSessionId?: string | null }).ownerSessionId ?? null }, origin, epoch);
     return { ...this.view(session), path: `/api/v0/voice/sessions/${encodeURIComponent(session.id)}/stream`, protocols: protocols as [typeof VOICE_PROTOCOL, string] };
   }
 
@@ -210,9 +571,16 @@ export class VoiceService {
   }
 
   async issueReconnectTicket(sessionId: string, ownerSessionId: string | null, origin: string | null) {
+    if (this.settings.isEnterpriseWorkspace() && !this.settings.isEnterpriseVoiceAuthorized()) {
+      throw new ApiError(403, "enterprise_voice_unauthorized", "Enterprise voice authorization could not be confirmed.");
+    }
     const session = await this.authorizedSession(sessionId, ownerSessionId);
     if (["ended", "failed", "closing"].includes(session.status)) throw new ApiError(409, "voice_session_ended", "Voice session has ended");
-    return this.ticketView(session, origin);
+    const snapshot = this.sessionSnapshots.get(sessionId);
+    if (!snapshot || this.revokedSessionIds.has(sessionId)) {
+      throw new ApiError(409, "voice_session_expired", "Voice session configuration expired. Start a new voice session.");
+    }
+    return this.ticketView(session, origin, snapshot.settingsEpoch);
   }
 
   async end(sessionId: string, ownerSessionId: string | null, reason = "stop") {
@@ -227,86 +595,87 @@ export class VoiceService {
     const ticket = token ? this.tickets.get(token) : undefined;
     if (token) this.tickets.delete(token);
     if (!ticket || !protocols.includes(VOICE_PROTOCOL) || ticket.sessionId !== sessionId || ticket.expiresAt <= Date.now() || ticket.origin !== nativeOrigin(request.headers.get("origin"))) return new Response("Voice access denied", { status: 403 });
+    if (this.settings.isEnterpriseWorkspace() && !this.settings.isEnterpriseVoiceAuthorized()) {
+      return new Response("Enterprise voice authorization revoked", { status: 403 });
+    }
+    if (this.switchingSettings || this.revokedSessionIds.has(sessionId)) {
+      return new Response("Voice session ticket invalidated by settings change", { status: 409 });
+    }
     const session = await this.prisma.voiceSession.findUnique({ where: { id: sessionId }, include: { channel: true } });
     if (!session || session.expiresAt <= new Date() || ["ended", "failed"].includes(session.status)) return new Response("Voice session has ended", { status: 409 });
+    const snapshot = this.sessionSnapshots.get(sessionId);
+    if (!snapshot) {
+      await this.prisma.voiceSession.updateMany({ where: { id: sessionId, status: { notIn: ["ended", "failed"] } }, data: { status: "ended", endedAt: new Date(), closeReason: "snapshot_expired" } });
+      return new Response("Voice session snapshot expired", { status: 409 });
+    }
     const previous = this.connections.get(sessionId);
     await previous?.close(1000, "Voice session reconnected");
     let inputCodec: NativeOpusCodec | null = null;
     let outputCodec: NativeOpusCodec | null = null;
-    let stt: StreamingStt | null = null;
     let activeTts: StreamingTts | null = null;
     let ttsChain = Promise.resolve();
     // Narration waiting in the chain that has not begun speaking. A real answer drops these;
     // a narration that already started is always read to the end.
     const queuedNarrations = new Set<{ dropped: boolean }>();
-    let currentTurn: { id: string; startedAt: number } | null = null;
-    let finalSttText = "";
     let echoCancellation = true;
-    const vad = new VoiceVad();
-    const preroll = new PcmPreroll();
     // Per-turn timestamps for one latency line: where the wait between speech and sound goes.
-    let timing: { turnId: string; endedAt: number; sttDoneAt?: number; acceptedAt?: number; firstTextAt?: number; openingAudioAt?: number; logged?: boolean } | null = null;
+    let activeTiming: VoiceTurnTiming | null = null;
     let lastOpening: string | null = null;
     const logLatency = (kind: string) => {
+      const timing = activeTiming;
       if (!timing || timing.logged) return;
       timing.logged = true;
       const at = Date.now();
-      const since = (value?: number) => (value === undefined ? null : value - timing!.endedAt);
-      console.info(JSON.stringify({ event: "voice.turn_latency", sessionId, turnId: timing.turnId, firstAudioKind: kind, sttFinalMs: since(timing.sttDoneAt), openingMs: since(timing.openingAudioAt), acceptedMs: since(timing.acceptedAt), firstTextMs: since(timing.firstTextAt), firstAudioMs: at - timing.endedAt }));
-    };
-    const provider = this.providers.get(providerId(session.provider));
-    const sessionProvider = providerId(session.provider);
-    const language = this.settings.runtime(sessionProvider).language;
-    // One synthesis connection is kept open ahead of time so the first spoken line skips the handshake.
-    const ttsPool = new WarmTtsPool(() => provider.tts({ language, voice: session.voice || this.settings.runtime(sessionProvider).voice }));
-    const startStt = async () => {
-      if (stt) return stt;
-      stt = await provider.stt({ language });
-      stt.onResult((event) => {
-        if (!currentTurn || event.isFinal) {
-          if (event.isFinal) finalSttText = event.text;
-          return;
-        }
-        connection.send({ type: "transcript.partial", turnId: currentTurn.id, text: event.text, isFinal: false });
-      });
-      return stt;
-    };
-    const finishTurn = async () => {
-      const turn = currentTurn;
-      if (!turn) return;
-      currentTurn = null;
-      const currentStt = stt;
-      stt = null;
-      timing = { turnId: turn.id, endedAt: Date.now() };
-      const result = await currentStt?.finish().catch(() => null);
-      timing.sttDoneAt = Date.now();
-      const text = (finalSttText || result?.text || "").trim();
-      finalSttText = "";
-      if (!text || !isMeaningfulTranscript(text)) {
-        // Noise or a stray sound: drop it and clear the partial text the client was showing.
-        if (text) console.info(JSON.stringify({ event: "voice.turn_discarded", sessionId, turnId: turn.id, reason: "not_meaningful", characters: text.length, durationMs: Date.now() - turn.startedAt }));
-        connection.send({ type: "transcript.partial", turnId: turn.id, text: "", isFinal: false });
-        return;
-      }
-      connection.send({ type: "transcript.final", turnId: turn.id, text, isFinal: true });
-      if (session.channel.kind === "bot_dm") {
-        // A fixed acknowledgement covers the wait while the agent starts. It is spoken like a queued
-        // narration, so the real answer replaces it if that arrives first.
-        const opening = pickOpening(text, lastOpening);
-        lastOpening = opening;
-        void speak(opening, connection.media.currentGeneration, "narration");
-      }
-      await this.acceptTranscript({
+      const since = (value?: number) => (value === undefined ? null : value - timing.endedAt);
+      console.info(JSON.stringify({
+        event: "voice.turn_latency",
         sessionId,
-        turnId: turn.id,
-        text,
-        durationMs: Date.now() - turn.startedAt,
-        onReply: (text, _generation, kind) => {
-          if (timing && kind === "answer") timing.firstTextAt ??= Date.now();
-          return speak(text, connection.media.currentGeneration, kind);
-        },
-      }, session.ownerSessionId);
-      if (timing?.turnId === turn.id) timing.acceptedAt = Date.now();
+        turnId: timing.turnId,
+        firstAudioKind: kind,
+        sttKind: snapshot.route.stt.kind,
+        ttsKind: snapshot.route.tts.kind,
+        sttFinalMs: since(timing.sttDoneAt),
+        openingMs: since(timing.openingAudioAt),
+        acceptedMs: since(timing.acceptedAt),
+        firstTextMs: since(timing.firstTextAt),
+        firstTtsSentMs: since(timing.firstTtsSentAt),
+        firstAudioMs: at - timing.endedAt,
+      }));
+    };
+    const sttFactory = this.providers.sttFactory(snapshot.route.stt);
+    const ttsFactory = this.providers.ttsFactory(snapshot.route.tts);
+    const language = snapshot.route.stt.language;
+    const ttsLanguage = snapshot.route.tts.language;
+    const interaction = snapshot.route.interaction;
+    const negotiatedFeatures = new Set<VoiceFeature>();
+    let turnController: VoiceTurnController | null = null;
+    // Only cloud WebSocket TTS pools warm connections ahead of time; HTTP adapters never open empty requests.
+    const ttsPool = ttsFactory.capabilities.warmable
+      ? new WarmTtsPool(() => ttsFactory.open({ language: ttsLanguage, voice: snapshot.voice }))
+      : null;
+    // Track session-scoped leases on managed local models so `retention: "release"` unloads at session end.
+    const heldLeases = new Set<string>();
+    const warmManagedModel = async (stage: "stt" | "tts"): Promise<boolean> => {
+      const stageRoute = stage === "stt" ? snapshot.route.stt : snapshot.route.tts;
+      if (stageRoute.kind !== "managed") return true;
+      const abort = new AbortController();
+      this.activeOperations.add(abort);
+      if (negotiatedFeatures.has("managedModels")) {
+        connection.send({ type: "model.status", stage, status: "loading", modelId: stageRoute.model });
+      }
+      try {
+        const ok = await this.localModels.warmModel(stageRoute.model, snapshot.route.retention, abort.signal);
+        if (ok && !heldLeases.has(stageRoute.model) && !connection.isClosed) {
+          const leased = await this.localModels.acquireLease(stageRoute.model, abort.signal);
+          if (leased) heldLeases.add(stageRoute.model);
+        }
+        if (negotiatedFeatures.has("managedModels") && !connection.isClosed) {
+          connection.send({ type: "model.status", stage, status: ok ? "ready" : "failed", modelId: stageRoute.model });
+        }
+        return ok;
+      } finally {
+        this.activeOperations.delete(abort);
+      }
     };
     const cancelTts = async () => {
       const stream = activeTts;
@@ -347,17 +716,24 @@ export class VoiceService {
           if (onAudible && await untilEarlierSpeechPlayed()) announce();
           return;
         }
-        const defaultVoice = session.voice || this.settings.runtime(sessionProvider).voice;
-        const selectedVoice = speakerVoice?.trim() || defaultVoice;
-        const useWarmPool = !speakerVoice || selectedVoice === defaultVoice;
-        // A warmed connection may have gone stale while idle; if it fails before any audio, retry once on a fresh one.
+        // Spec §4.3: without AEC or when interrupt is disabled, wait for any active recording turn to finish before starting playback.
+        if ((!echoCancellation || !interaction.allowInterrupt) && turnController?.hasActiveTurn) {
+          await turnController.waitUntilNoActiveTurn();
+          if (!outputCodec || generation !== connection.media.currentGeneration) return;
+        }
+        const routeDefaultVoice = snapshot.route.tts.voice;
+        const selectedVoice = resolveVoiceForTtsRoute(speakerVoice ?? snapshot.voice, snapshot.route.tts);
+        const useWarmPool = Boolean(ttsPool) && selectedVoice === snapshot.voice;
+        // Retry once on a fresh connection if a warmed WS went stale, OR once on the active route's default voice if a custom voice was rejected before any audio.
         for (let attempt = 0; attempt < 2; attempt += 1) {
-        const { stream, warmed } = attempt === 0 && useWarmPool
+        const attemptVoice = attempt === 0 ? selectedVoice : routeDefaultVoice;
+        const { stream, warmed } = attempt === 0 && useWarmPool && ttsPool
           ? await ttsPool.take()
-          : { stream: await provider.tts({ language, voice: selectedVoice }), warmed: false };
+          : { stream: await ttsFactory.open({ language: ttsLanguage, voice: attemptVoice }), warmed: false };
         activeTts = stream;
         let started = false;
         try {
+          if (kind === "answer" && activeTiming) activeTiming.firstTtsSentAt ??= Date.now();
           await stream.writeText(text);
           // Synthesis starts now, so this message is ready the moment the earlier one finishes playing.
           await stream.end();
@@ -380,7 +756,7 @@ export class VoiceService {
                 started = true;
                 connection.send({ type: "audio.started", turnId: "", generation, speakerBotId });
                 if (kind === "answer") logLatency(kind);
-                else if (timing) timing.openingAudioAt ??= Date.now();
+                else if (activeTiming) activeTiming.openingAudioAt ??= Date.now();
               }
               await connection.queueAudio(packet, Date.now());
             }
@@ -392,10 +768,21 @@ export class VoiceService {
           }
           return;
         } catch (error) {
-          if (warmed && !started && attempt === 0 && generation === connection.media.currentGeneration) continue;
+          const canFallbackVoice =
+            !started &&
+            attempt === 0 &&
+            attemptVoice !== routeDefaultVoice &&
+            generation === connection.media.currentGeneration &&
+            error instanceof ApiError &&
+            error.status === 400 &&
+            error.code !== "voice_format_unsupported";
+          if (((warmed && !started) || canFallbackVoice) && attempt === 0 && generation === connection.media.currentGeneration) {
+            continue;
+          }
           announce();
           // A rejected synthesis request must reach the user instead of leaving a silent call.
-          connection.send({ type: "error", code: "voice_tts_failed", message: error instanceof Error ? error.message : "Voice synthesis failed", retryable: true });
+          const errorCode = error instanceof ApiError ? error.code : "voice_tts_failed";
+          connection.send({ type: "error", code: errorCode, message: error instanceof Error ? error.message : "Voice synthesis failed", retryable: true });
           return;
         } finally {
           if (activeTts === stream) activeTts = null;
@@ -407,9 +794,89 @@ export class VoiceService {
     this.groupAnswerSinks.set(sessionId, ({ text, generation, speakerBotId, voice, onAudible }) =>
       speak(text, generation, "answer", speakerBotId, voice, onAudible)
     );
+    const createTurnController = async (initialInputMode: "open" | "hold") => {
+      const vadEngine = await createVoiceVadEngine({
+        mode: interaction.vad,
+        endSilenceMs: interaction.endSilenceMs,
+        maxTurnMs: VOICE_MAX_TURN_MS,
+      });
+      return new VoiceTurnController({
+        sessionId,
+        vadEngine,
+        initialInputMode,
+        allowInterrupt: interaction.allowInterrupt,
+        recoverNoise: interaction.recoverNoise,
+        supportsPauseOutput: () => negotiatedFeatures.has("pauseOutput"),
+        openStt: () => sttFactory.open({ language }),
+        isPlaybackActive: () => connection.media.bufferedMs > 0,
+        getOutputGeneration: () => connection.media.currentGeneration,
+        isEchoCancellationEnabled: () => echoCancellation,
+        onTurnStarted: turnId => {
+          connection.send({ type: "turn.started", turnId });
+          // The user is speaking, so a reply is coming; make sure a connection or local TTS model is ready for it.
+          ttsPool?.warm();
+          void warmManagedModel("tts");
+        },
+        onPartialTranscript: (turnId, text) => {
+          connection.send({ type: "transcript.partial", turnId, text, isFinal: false });
+        },
+        onFinalTranscript: (turnId, text) => {
+          connection.send({ type: "transcript.final", turnId, text, isFinal: true });
+        },
+        onTurnDiscarded: (turnId, reason, characters, durationMs) => {
+          if (characters > 0) {
+            console.info(JSON.stringify({ event: "voice.turn_discarded", sessionId, turnId, reason, characters, durationMs }));
+          }
+        },
+        onCandidateHold: (generation, turnId) => {
+          if (generation !== connection.media.currentGeneration) return;
+          connection.holdOutput();
+          connection.send({ type: "output.hold", generation, turnId });
+        },
+        onCandidateResume: (generation, turnId) => {
+          if (generation !== connection.media.currentGeneration) return;
+          connection.resumeOutput();
+          connection.send({ type: "output.resume", generation, turnId });
+        },
+        onBargeIn: async (turnId, expectedGeneration) => {
+          if (expectedGeneration !== undefined && expectedGeneration !== connection.media.currentGeneration) {
+            return;
+          }
+          const generation = connection.stopOutputGeneration();
+          // Emit barge_in & audio.stopped before awaiting cancelTts so they always precede transcript.final.
+          connection.send({ type: "barge_in", turnId, generation });
+          connection.send({ type: "audio.stopped", generation, reason: "barge_in" });
+          await cancelTts();
+        },
+        onAcceptTranscript: async ({ turnId, text, durationMs, timing }) => {
+          activeTiming = timing;
+          if (session.channel.kind === "bot_dm") {
+            // A fixed acknowledgement covers the wait while the agent starts. It is spoken like a queued
+            // narration, so the real answer replaces it if that arrives first.
+            const opening = pickOpening(text, lastOpening);
+            lastOpening = opening;
+            void speak(opening, connection.media.currentGeneration, "narration");
+          }
+          await this.acceptTranscript({
+            sessionId,
+            turnId,
+            text,
+            durationMs,
+            onReply: (replyText, _generation, kind) => {
+              if (timing && kind === "answer") timing.firstTextAt ??= Date.now();
+              return speak(replyText, connection.media.currentGeneration, kind);
+            },
+          }, session.ownerSessionId);
+          timing.acceptedAt = Date.now();
+        },
+        onError: (code, message, retryable) => {
+          connection.send({ type: "error", code, message, retryable });
+        },
+      });
+    };
     const connection = new VoiceSessionConnection({
       sessionId,
-      onHello: async echoCancellation => {
+      onHello: async (helloEchoCancellation, helloMessage) => {
         try {
           inputCodec = new NativeOpusCodec(VOICE_INPUT_SAMPLE_RATE);
           outputCodec = new NativeOpusCodec(VOICE_OUTPUT_SAMPLE_RATE);
@@ -418,11 +885,33 @@ export class VoiceService {
           await connection.close(1011, "Voice codec unavailable");
           return;
         }
-        echoCancellation = echoCancellation !== false;
-        this.echoes.set(sessionId, echoCancellation);
-        ttsPool.warm();
+        echoCancellation = helloEchoCancellation !== false;
+        negotiatedFeatures.clear();
+        for (const candidate of helloMessage.features ?? []) {
+          if ((SUPPORTED_VOICE_FEATURES as readonly string[]).includes(candidate)) {
+            negotiatedFeatures.add(candidate as VoiceFeature);
+          }
+        }
+        const initialInputMode =
+          negotiatedFeatures.has("pushToTalk") && helloMessage.inputMode === "hold" ? "hold" : "open";
+        if (turnController) await turnController.close();
+        turnController = await createTurnController(initialInputMode);
+        ttsPool?.warm();
+        // Spec §3.5: report loading status and wait for managed STT readiness before opening audio capture.
+        await warmManagedModel("stt");
         await this.prisma.voiceSession.update({ where: { id: sessionId }, data: { status: "active" } });
-        connection.send({ type: "ready", input: voiceInputConfig(), output: voiceOutputConfig(), echoCancellation });
+        const featuresList = Array.from(negotiatedFeatures);
+        connection.send({
+          type: "ready",
+          input: voiceInputConfig(),
+          output: voiceOutputConfig(),
+          echoCancellation,
+          ...(featuresList.length > 0 ? { features: featuresList, inputMode: initialInputMode } : {}),
+          vadMode: turnController.vadEngine.activeMode,
+          ...(turnController.vadEngine.fallbackReason
+            ? { vadFallbackReason: turnController.vadEngine.fallbackReason }
+            : {}),
+        });
       },
       onControl: async message => {
         if (message.type === "ping") connection.send({ type: "pong" });
@@ -438,49 +927,56 @@ export class VoiceService {
         if (message.type === "playback.ack") {
           connection.acknowledgePlayback(message.generation, message.frameSequence);
         }
-        if (message.type === "stop") await this.closeSession(sessionId, "stop");
-        if (message.type === "cancel_turn" && message.turnId) await this.cancelTurn(sessionId, message.turnId);
+        if (message.type === "input.mode" && negotiatedFeatures.has("pushToTalk") && turnController) {
+          const result = turnController.setInputMode(message.mode);
+          connection.send({
+            type: "input.mode_ack",
+            mode: result.mode,
+            accepted: result.accepted,
+            ...(result.reason ? { reason: result.reason } : {}),
+          });
+        }
+        if (message.type === "ptt.start" && negotiatedFeatures.has("pushToTalk") && turnController) {
+          await turnController.pttStart(message.pressId);
+        }
+        if (message.type === "ptt.end" && negotiatedFeatures.has("pushToTalk") && turnController) {
+          turnController.pttEnd(message.pressId);
+        }
+        if (message.type === "ptt.cancel" && negotiatedFeatures.has("pushToTalk") && turnController) {
+          await turnController.pttCancel(message.pressId);
+        }
+        if (message.type === "stop") {
+          turnController?.clearAllCandidates();
+          const stoppedGen = connection.stopOutputGeneration();
+          await cancelTts();
+          connection.send({ type: "audio.stopped", generation: stoppedGen, reason: "stop" });
+          await this.closeSession(sessionId, "stop");
+        }
+        if (message.type === "cancel_turn") {
+          turnController?.clearAllCandidates();
+          const stoppedGen = connection.stopOutputGeneration();
+          await cancelTts();
+          connection.send({ type: "audio.stopped", generation: stoppedGen, reason: "cancel" });
+          await turnController?.cancelActive();
+          if (message.turnId) await this.cancelTurn(sessionId, message.turnId);
+        }
       },
       onInputFrame: async bytes => {
         const frame = decodeVoiceFrame(bytes, "input");
-        if (!inputCodec) throw new Error("Voice codec is not ready");
+        if (!inputCodec || !turnController) throw new Error("Voice codec is not ready");
         const pcm = await inputCodec.decode(frame.payload);
         const sttPcm = resamplePcm16(pcm, VOICE_INPUT_SAMPLE_RATE, 16_000);
-        const events = vad.observe(sttPcm, connection.media.bufferedMs > 0, echoCancellation);
-        let turnOpened = false;
-        for (const event of events) {
-          if (event.type === "barge_in") {
-            const generation = connection.stopOutputGeneration();
-            await cancelTts();
-            connection.send({ type: "barge_in", turnId: currentTurn?.id ?? "", generation });
-            connection.send({ type: "audio.stopped", generation, reason: "barge_in" });
-            vad.reset();
-            continue;
-          }
-          if (event.type === "started") {
-            currentTurn = { id: crypto.randomUUID(), startedAt: Date.now() };
-            finalSttText = "";
-            turnOpened = true;
-            connection.send({ type: "turn.started", turnId: currentTurn.id });
-            // The user is speaking, so a reply is coming; make sure a connection is ready for it.
-            ttsPool.warm();
-            await startStt();
-          }
-          if (event.type === "ended") await finishTurn();
-        }
-        if (currentTurn) {
-          const currentStt = await startStt();
-          // The turn opens a few hundred ms after speech began; send that lead-in first.
-          if (turnOpened) for (const buffered of preroll.drain()) await currentStt.pushPcm(buffered);
-          await currentStt.pushPcm(sttPcm);
-        } else {
-          preroll.push(sttPcm);
-        }
+        await turnController.observePcm(sttPcm);
       },
       onClose: async () => {
-        await stt?.cancel().catch(() => undefined);
-        ttsPool.close();
+        await turnController?.close();
+        turnController = null;
+        ttsPool?.close();
         await cancelTts();
+        for (const modelId of heldLeases) {
+          await this.localModels.releaseLease(modelId);
+        }
+        heldLeases.clear();
         await inputCodec?.close();
         await outputCodec?.close();
         inputCodec = null;
@@ -505,6 +1001,12 @@ export class VoiceService {
     if (input.turnId) {
       const existing = await this.prisma.voiceTurn.findUnique({ where: { id: input.turnId } });
       if (existing) {
+        if (existing.sessionId !== session.id) {
+          throw new ApiError(409, "voice_turn_conflict", "Voice turn does not belong to this session");
+        }
+        if (existing.status === "failed") {
+          throw new ApiError(409, "voice_turn_failed", "Voice turn previously failed");
+        }
         return {
           accepted: true,
           turnId: existing.id,
@@ -513,7 +1015,36 @@ export class VoiceService {
         };
       }
     }
-    const turn = await this.prisma.voiceTurn.create({ data: { ...(input.turnId ? { id: input.turnId } : {}), sessionId: session.id, status: "processing", transcript: text, durationMs: input.durationMs, language: input.language, providerMetadata: { provider: session.provider } } });
+    let turn;
+    const sessionSnapshot = this.sessionSnapshots.get(session.id);
+    const providerMetadata = sessionSnapshot
+      ? {
+          provider: session.provider,
+          sttKind: sessionSnapshot.route.stt.kind,
+          ttsKind: sessionSnapshot.route.tts.kind,
+          localOnly: sessionSnapshot.route.localOnly,
+        }
+      : { provider: session.provider };
+    try {
+      turn = await this.prisma.voiceTurn.create({ data: { ...(input.turnId ? { id: input.turnId } : {}), sessionId: session.id, status: "processing", transcript: text, durationMs: input.durationMs, language: input.language, providerMetadata } });
+    } catch (error) {
+      if (input.turnId && (error as { code?: unknown })?.code === "P2002") {
+        const existing = await this.prisma.voiceTurn.findUnique({ where: { id: input.turnId } });
+        if (existing && existing.sessionId === session.id) {
+          if (existing.status === "failed") {
+            throw new ApiError(409, "voice_turn_failed", "Voice turn previously failed");
+          }
+          return {
+            accepted: true,
+            turnId: existing.id,
+            userMessageId: existing.userMessageId,
+            runId: existing.runId,
+          };
+        }
+        throw new ApiError(409, "voice_turn_conflict", "Voice turn does not belong to this session");
+      }
+      throw error;
+    }
     const clientId = `voice:${session.id}:${turn.id}`;
     try {
       const voice = voiceMessageMetadata({ sessionId: session.id, turnId: turn.id, durationMs: input.durationMs, provider: providerId(session.provider), language: input.language });
@@ -761,6 +1292,10 @@ export class VoiceService {
 
   private async closeSession(sessionId: string, reason: string) {
     greeted.delete(sessionId);
+    this.sessionSnapshots.delete(sessionId);
+    for (const [token, ticket] of this.tickets) {
+      if (ticket.sessionId === sessionId) this.tickets.delete(token);
+    }
     const connection = this.connections.get(sessionId);
     await connection?.close(1000, reason);
     for (const runId of this.sessionRuns.get(sessionId) ?? []) this.replies.unregister(runId);
