@@ -71,6 +71,7 @@
     "./library": "./src/library.ts",
     "./library-view": "./src/library-view.ts",
     "./task-overview": "./src/task-overview.ts",
+    "./activity-panel": "./src/activity-panel.ts",
     "./task-policy": "./src/task-policy.ts",
     "./outcome-view": "./src/outcome-view.ts",
     "./outcome-state": "./src/outcome-state.ts",
