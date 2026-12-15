@@ -96,6 +96,12 @@ export const api = {
     return outcomeGoClient.cancelPluginAuthentication(connectionId, state, local ? redirect! : undefined);
   },
   sendMessage: outcomeGoClient.sendDirectMessage,
+  /**
+   * Stops the whole active round in a group channel, naming the runs that
+   * were active at click time so a newer round is never stopped by mistake.
+   */
+  stopChannelRound: (channelId: string, expectedRunIds: readonly string[]) =>
+    outcomeGoClient.stopChannelRound(channelId, [...expectedRunIds]),
   voice: {
     createSession: (input: VoiceSessionCreateInput) => request<VoiceSessionTicketView>("/api/voice/sessions", { method: "POST", body: JSON.stringify(input) }),
     getSession: (sessionId: string) => request<{ session: VoiceSessionView; turns: unknown[] }>(`/api/voice/sessions/${encodeURIComponent(sessionId)}`),

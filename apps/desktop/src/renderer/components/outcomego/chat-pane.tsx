@@ -63,6 +63,7 @@ import {
   MessageCircle,
   Reply,
   Smile,
+  Square,
   Target,
   TriangleAlert,
   X,
@@ -110,6 +111,21 @@ const IdentityHistoryDialog = lazy(() =>
 );
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
+import {
+  channelActiveRunIds,
+  groupRoundStoppable,
+  mergeStoppedTraces,
+  performStop,
+  selectStoppableRun,
+  stopLeavesTrace,
+  stopSettled,
+  stoppedTracesFromRuns,
+  stopTargetFor,
+  withStopping,
+  withoutStopping,
+  type StoppedTrace,
+  type StoppingByChannel,
+} from "../../lib/stop-after-send";
 import {
   desktopDurableSendController,
   discardDesktopDeliveryStages,
@@ -1758,6 +1774,100 @@ export const ChatPane = memo(function ChatPane({
     committedGroupRuns.current = retained;
     return groupChatActivity(activeRuns, botById, itemsByRun, retained);
   }, [botById, channel.id, channel.kind, itemsByRun, runs]);
+  // Stop-after-send. A direct chat stops its active run; a group stops the
+  // whole round. The stopping state lasts until the targeted runs leave
+  // the snapshot, the request fails, or it takes implausibly long, so the
+  // button can never wedge disabled. It is keyed by channel: switching
+  // chats mid-stop neither overwrites nor clears another channel's stop.
+  const channelActiveIds = useMemo(
+    () => channelActiveRunIds(runs, channel.id),
+    [channel.id, runs]
+  );
+  const channelActiveIdSet = useMemo(() => new Set(channelActiveIds), [channelActiveIds]);
+  const stopTarget = stopTargetFor({
+    channelKind: channel.kind,
+    channelId: channel.id,
+    // Not the snapshot's activeRun: a routine run must never become the
+    // stop target ahead of the reply the user is watching.
+    activeRunId: selectStoppableRun(runs, channel.id)?.id,
+    // Only a round with a running member can be stopped; a queued-only
+    // round (for example a waiting routine) offers no stop.
+    groupRunning: channel.kind === "group" && groupRoundStoppable(runs, channel.id),
+    groupActiveRunIds: channelActiveIds,
+  });
+  const [stopping, setStopping] = useState<StoppingByChannel>(new Map());
+  const stoppingHere = stopping.get(channel.id);
+  useEffect(() => {
+    if (stoppingHere && stopSettled(stoppingHere, channelActiveIdSet))
+      setStopping((current) => withoutStopping(current, channel.id));
+  }, [channel.id, channelActiveIdSet, stoppingHere]);
+  useEffect(() => {
+    if (!stoppingHere) return;
+    const timer = window.setTimeout(() => {
+      setStopping((current) =>
+        current.get(channel.id) === stoppingHere
+          ? withoutStopping(current, channel.id)
+          : current
+      );
+      toast.warning(t("Stopping is taking longer than expected. You can try again."));
+    }, 30_000);
+    return () => window.clearTimeout(timer);
+  }, [channel.id, stoppingHere, t]);
+  // Local "Stopped by you" traces, keyed by channel. The derived traces
+  // come from this channel's recent finished runs once its channel state
+  // has loaded; until then (cold start, state not yet read) a stop made
+  // here is remembered in memory so the trace shows immediately. The local
+  // copy is session-only: unmounting the pane loses it, and the derived
+  // trace takes over on the next load.
+  const [localStoppedTraces, setLocalStoppedTraces] = useState<
+    ReadonlyMap<string, StoppedTrace[]>
+  >(new Map());
+  const stoppedTraces = useMemo(
+    () =>
+      mergeStoppedTraces(
+        [
+          ...stoppedTracesFromRuns(runs, channel.id),
+          ...(localStoppedTraces.get(channel.id) ?? []),
+        ],
+        mainMessages.map((message) => message.createdAt)
+      ),
+    [channel.id, localStoppedTraces, mainMessages, runs]
+  );
+  const stopGenerating = useCallback(() => {
+    if (!stopTarget || stoppingHere) return;
+    const runIds =
+      stopTarget.kind === "run" ? [stopTarget.runId] : [...stopTarget.expectedRunIds];
+    setStopping((current) => withStopping(current, channel.id, runIds));
+    void performStop(stopTarget, api)
+      .then((outcome) => {
+        // Only a stop the server confirms leaves a trace: a stale round,
+        // an empty group stop, or a run that finished on its own in the
+        // race was not stopped by the user.
+        if (stopLeavesTrace(stopTarget, outcome)) {
+          const trace: StoppedTrace = {
+            id: `stopped:local:${channel.id}:${Date.now()}`,
+            createdAt: new Date().toISOString(),
+          };
+          setLocalStoppedTraces((current) => {
+            const next = new Map(current);
+            next.set(channel.id, [...(next.get(channel.id) ?? []), trace]);
+            return next;
+          });
+        } else {
+          // Nothing was stopped on the user's behalf (the round had
+          // already ended or been replaced): silently re-enable the
+          // button so a fresh stop can target whatever is running now.
+          setStopping((current) => withoutStopping(current, channel.id));
+        }
+        if (outcome.backgroundWorkPending)
+          toast.warning(t("Background tasks may still be running."));
+      })
+      .catch(() => {
+        // Never claim it stopped: re-enable the button and say so.
+        setStopping((current) => withoutStopping(current, channel.id));
+        toast.error(t("Couldn’t stop. Try again."));
+      });
+  }, [channel.id, stopTarget, stoppingHere, t]);
   const lastImageRun = useRef<string | null>(null);
   const imageActivity = (() => {
     for (const run of runs) {
@@ -1865,19 +1975,34 @@ export const ChatPane = memo(function ChatPane({
       };
       transcriptTimeline = [...transcriptTimeline, entry];
     }
-    if (!thinkingMounted) return transcriptTimeline;
+    // "Stopped by you" traces sit where the thinking row was, ordered by
+    // when the stop landed relative to the messages around it.
+    const withStoppedTraces = stoppedTraces.length
+      ? [
+          ...transcriptTimeline,
+          ...stoppedTraces.map((trace) => ({
+            type: "stopped" as const,
+            id: trace.id,
+            createdAt: trace.createdAt,
+          })),
+        ].sort(
+          (left, right) =>
+            new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime()
+        )
+      : transcriptTimeline;
+    if (!thinkingMounted) return withStoppedTraces;
     return [
-      ...transcriptTimeline,
+      ...withStoppedTraces,
       {
         type: "thinking" as const,
         id: "thinking-slot",
         createdAt:
-          activeRun?.createdAt ?? transcriptTimeline.at(-1)?.createdAt ?? channel.createdAt,
+          activeRun?.createdAt ?? withStoppedTraces.at(-1)?.createdAt ?? channel.createdAt,
         phase: thinkingPhase,
         bot: imageActivity ? botById.get(imageActivity.botId) : activeRun ? botById.get(activeRun.botId) : selectedBot,
       },
     ];
-  }, [activeRun, botById, channel.createdAt, channel.id, imageActivity?.botId, selectedBot, thinkingMounted, thinkingPhase, timeline, visiblePreview]);
+  }, [activeRun, botById, channel.createdAt, channel.id, imageActivity?.botId, selectedBot, stoppedTraces, thinkingMounted, thinkingPhase, timeline, visiblePreview]);
   const latestEntry = renderedTimeline.at(visiblePreview && thinkingMounted ? -2 : -1);
   const messageGroups = latestEntry?.type === "message" && latestEntry.streaming
     ? [...mainMessages, latestEntry.message]
@@ -1995,7 +2120,7 @@ export const ChatPane = memo(function ChatPane({
                           {t("NEW")}
                         </div>
                       )}
-                      {entry.type !== "thinking" && !(entry.type === "message" && entry.streaming) &&
+                      {entry.type !== "thinking" && entry.type !== "stopped" && !(entry.type === "message" && entry.streaming) &&
                         shouldShowIdleGapTimestamp(
                           renderedTimeline[index - 1]?.createdAt,
                           entry.createdAt
@@ -2021,7 +2146,17 @@ export const ChatPane = memo(function ChatPane({
                             : "other"
                         }
                       >
-                        {entry.type === "thinking" ? (
+                        {entry.type === "stopped" ? (
+                          <div
+                            className="flex items-center justify-center gap-1.5 px-5 pb-3 pt-2 text-center text-xs leading-5 text-muted-foreground"
+                            data-channel-event="stopped-by-you"
+                            data-stopped-trace=""
+                            role="status"
+                          >
+                            <Square aria-hidden="true" className="size-2.5 fill-current" strokeWidth={0} />
+                            <span>{t("Stopped by you")}</span>
+                          </div>
+                        ) : entry.type === "thinking" ? (
                           <BotThinkingSlot
                             bot={entry.bot}
                             phase={entry.phase}
@@ -2250,6 +2385,19 @@ export const ChatPane = memo(function ChatPane({
               setComposerRecovery((current) => (current?.id === nonce ? null : current));
             }}
             onSubmit={submit}
+            stopAction={
+              stopTarget
+                ? {
+                    label:
+                      stopTarget.kind === "channel-round"
+                        ? t("Stop all replies")
+                        : t("Stop generating"),
+                    stoppingLabel: t("Stopping…"),
+                    stopping: Boolean(stoppingHere),
+                    onStop: stopGenerating,
+                  }
+                : null
+            }
             onStage={stageDesktopDeliveryFile}
             onDiscardStages={discardDesktopDeliveryStages}
             goalMode={goalMode}
