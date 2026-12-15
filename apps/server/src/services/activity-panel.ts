@@ -284,10 +284,6 @@ export function derivePanelTaskStatus(
     switch (display) {
       case "needs_owner":
         return "waiting_approval";
-      case "no_follow_up":
-      case "check_not_fired":
-      case "blocked":
-        return "stuck";
       case "waiting":
         return "submitted";
       case "in_progress":
@@ -295,6 +291,17 @@ export function derivePanelTaskStatus(
         return "running";
       case "completed":
         return "done";
+      case "no_follow_up":
+      case "check_not_fired":
+      case "blocked":
+        // Not waiting on the owner (that is waiting_approval above, and only
+        // that): report the run's real state instead. A run that already
+        // ended without completing the request is a failed task; an overdue
+        // external check is still submitted, awaiting its review.
+        if (input.runStatus === "failed" || input.runStatus === "interrupted") return "failed";
+        if (display === "check_not_fired") return "submitted";
+        if (input.runStatus === "completed") return "failed";
+        break;
     }
   }
   switch (input.runStatus) {
@@ -315,13 +322,12 @@ export function derivePanelTaskStatus(
 /** Anomaly-first ordering for task lists; same tier by recency, then id. */
 const TASK_RANK: Record<PanelTaskStatus, number> = {
   waiting_approval: 0,
-  stuck: 1,
-  failed: 2,
-  running: 3,
-  queued: 4,
-  submitted: 5,
-  done: 6,
-  stopped: 7,
+  failed: 1,
+  running: 2,
+  queued: 3,
+  submitted: 4,
+  done: 5,
+  stopped: 6,
 };
 
 export function comparePanelTasks(a: PanelTaskSummary, b: PanelTaskSummary): number {
@@ -336,7 +342,6 @@ export function sortPanelTasks(tasks: readonly PanelTaskSummary[]): PanelTaskSum
 
 const UNRESOLVED: ReadonlySet<PanelTaskStatus> = new Set([
   "waiting_approval",
-  "stuck",
   "failed",
   "running",
   "queued",
@@ -377,7 +382,6 @@ export interface BotSummaryInput {
 interface HeadlineCounts {
   pending: number;
   waiting: number;
-  stuck: number;
   running: number;
 }
 
@@ -394,10 +398,6 @@ const HEADLINE_TEXT: Record<
     counts.pending > 0
       ? `Waiting for your approval · ${counts.pending} to approve`
       : `Waiting for you · ${counts.waiting} task${counts.waiting === 1 ? "" : "s"} waiting`,
-  stuck: (input, counts) => {
-    const task = input.tasks.find((row) => row.status === "stuck");
-    return `Stuck · ${task?.detailLine || task?.title || `${counts.stuck} task${counts.stuck === 1 ? "" : "s"}`}`;
-  },
   failed: (input) => {
     const task = input.tasks.find((row) => row.status === "failed");
     return `Failed · ${task?.detailLine || task?.title || "Task failed"}`;
@@ -415,8 +415,9 @@ const HEADLINE_TEXT: Record<
 
 /**
  * A bot's headline and counts from its tasks and approval queue, one source so
- * badges and lists cannot disagree. Priority: waiting approval > stuck/failed
+ * badges and lists cannot disagree. Priority: waiting approval > failed
  * > running/queued > submitted > idle. Only the highest tier is reported.
+ * Waiting for approval is the only tier that waits on the owner.
  *
  * Counting: `pendingApprovals` counts approval objects only;
  * `waitingTasks` counts waiting tasks with no object behind them. A task
@@ -448,11 +449,9 @@ export function summarizeBot(input: BotSummaryInput): PanelBotSummary {
       )
       .map((task) => task.id)
   ).size;
-  const stuckTasks = input.tasks.filter((task) => task.status === "stuck");
   const failedTasks = input.tasks.filter(
     (task) => task.status === "failed" && new Date(task.updatedAt) >= input.failedCutoff
   );
-  const stuckCount = stuckTasks.length + failedTasks.length;
   const runningCount = input.tasks.filter((task) => task.status === "running").length;
 
   const tiers: Array<{ status: PanelHeadlineStatus; since: string[] }> = [
@@ -470,7 +469,6 @@ export function summarizeBot(input: BotSummaryInput): PanelBotSummary {
           .map((task) => task.updatedAt),
       ],
     },
-    { status: "stuck", since: stuckTasks.map((task) => task.updatedAt) },
     { status: "failed", since: failedTasks.map((task) => task.updatedAt) },
     {
       status: "running",
@@ -503,7 +501,6 @@ export function summarizeBot(input: BotSummaryInput): PanelBotSummary {
       HEADLINE_TEXT[headlineStatus](input, {
         pending: pendingApprovals,
         waiting: waitingTasks,
-        stuck: stuckCount,
         running: runningCount,
       }),
       TITLE_LIMIT,
@@ -512,13 +509,11 @@ export function summarizeBot(input: BotSummaryInput): PanelBotSummary {
     headlineParams: {
       pendingApprovals,
       waitingTasks,
-      stuck: stuckCount,
       running: runningCount,
     },
     sinceAt,
     pendingApprovals,
     waitingTasks,
-    stuckCount,
     runningCount,
   };
 }
@@ -526,12 +521,10 @@ export function summarizeBot(input: BotSummaryInput): PanelBotSummary {
 export function summarizeGlobal(bots: readonly PanelBotSummary[]): PanelGlobalSummary {
   const pendingApprovals = bots.reduce((sum, bot) => sum + bot.pendingApprovals, 0);
   const waitingTasks = bots.reduce((sum, bot) => sum + bot.waitingTasks, 0);
-  const stuckTotal = bots.reduce((sum, bot) => sum + bot.stuckCount, 0);
   return {
-    pendingTotal: pendingApprovals + waitingTasks + stuckTotal,
+    pendingTotal: pendingApprovals + waitingTasks,
     pendingApprovals,
     waitingTasks,
-    stuckTotal,
   };
 }
 // ---------------------------------------------------------------------------
@@ -549,13 +542,133 @@ const OP_TITLES: Record<string, string> = {
   approval: "Waiting for approval",
 };
 
+/**
+ * Tool purpose names: the left column shows what the tool is for, never its
+ * internal name (that rides along as `toolName` for the detail area only).
+ * Unknown tools fall back to the generic template.
+ */
+const TOOL_TITLES: Record<string, string> = {
+  SendToUser: "Send message",
+  SendToAgent: "Message a teammate",
+  MessageSubagent: "Message a subagent",
+  Task: "Delegate a task",
+  CheckSubagent: "Check a subagent",
+  StopSubagent: "Stop a subagent",
+  WakeParent: "Report to the main task",
+  ReportRequestProgress: "Report progress",
+  TodoWrite: "Update the task list",
+  Shell: "Run command",
+  AwaitShell: "Wait for a command",
+  Read: "Read a file",
+  WebSearch: "Search the web",
+  WebFetch: "Fetch a web page",
+  Computer: "Use the computer",
+  Screenshot: "Take a screenshot",
+  browser_navigate: "Open a web page",
+  browser_navigate_back: "Go back a page",
+  browser_snapshot: "Read the page",
+  browser_take_screenshot: "Take a screenshot",
+  browser_click: "Click on a page",
+  browser_type: "Type on a page",
+  browser_fill_form: "Fill a form",
+  browser_press_key: "Press a key",
+  browser_hover: "Hover on a page",
+  browser_drag: "Drag on a page",
+  browser_select_option: "Choose an option",
+  browser_file_upload: "Upload a file",
+  browser_wait_for: "Wait for the page",
+  browser_tabs: "Manage browser tabs",
+  browser_console_messages: "Read browser logs",
+  browser_find: "Find on the page",
+  browser_handle_dialog: "Handle a dialog",
+  browser_run_code: "Run page code",
+  UpdateProfile: "Update profile",
+  UpdateAvatar: "Update avatar",
+  UpdateMemory: "Update memory",
+  RecallMemory: "Recall memory",
+  UpdateRoutine: "Update a routine",
+  UpdateSkill: "Update a skill",
+  CreateAgent: "Create a teammate",
+  UpdateAgent: "Update a teammate",
+  CreateChannel: "Create a channel",
+  UpdateChannel: "Update a channel",
+  ListSections: "List sections",
+  ChatItems: "Read chat items",
+  ReadTranscript: "Read a transcript",
+  ReadAgentActivity: "Read agent activity",
+  DraftExternalMessage: "Draft a message",
+  RequestUserForm: "Ask you to fill a form",
+  RemapUserFormTargets: "Update form targets",
+  request_box_help: "Ask for computer help",
+  GetDynamicTools: "Find tools",
+  CallDynamicTool: "Use a connector tool",
+  AddMcpServer: "Add an MCP server",
+  AuthenticateMcpServer: "Sign in to an MCP server",
+  GetMcpServerStatus: "Check MCP status",
+  RemoveMcpAccount: "Remove an MCP account",
+  RenameMcpAccount: "Rename an MCP account",
+  RestartMcpServers: "Restart MCP servers",
+  SetMcpInstructions: "Set MCP instructions",
+  InstallPlugin: "Install a plugin",
+  UninstallPlugin: "Uninstall a plugin",
+  GetPlugin: "View a plugin",
+  SearchPlugins: "Search plugins",
+  ListCredentials: "List credentials",
+  GetCredentialProviderStatus: "Check credential status",
+  RequestCookieOriginApproval: "Request credential approval",
+  CopyToBox: "Copy a file to the computer",
+  CopyFromBox: "Copy a file from the computer",
+  UploadFile: "Upload a file",
+  DownloadFile: "Download a file",
+  ListMachines: "List computers",
+  FindContacts: "Find contacts",
+  FindIMessageChats: "Find message chats",
+  SearchIMessages: "Search messages",
+  SendIMessage: "Send an iMessage",
+  IMessageActivity: "Check message activity",
+  FetchIMessageAttachment: "Fetch a message attachment",
+  CheckIMessagePermissions: "Check message permissions",
+  ReactToMessage: "React to a message",
+  CreateBotShareJson: "Share a bot",
+  DisconnectChannel: "Disconnect a channel",
+  UpdateComputerNetworkPolicy: "Update network policy",
+  promptFingerprint: "Prepare context",
+};
+
 /** Left-column action name: a server template, never free text or command text. */
 export function panelOpTitle(kind: string, toolName?: string | null): string {
   if (kind === "tool") {
-    const safe = toolName && /^[A-Za-z0-9_.-]{1,64}$/.test(toolName) ? toolName : null;
-    return safe ? `Call tool ${safe}` : "Call tool";
+    return (toolName && TOOL_TITLES[toolName]) || "Call tool";
   }
   return OP_TITLES[kind] ?? "Run step";
+}
+
+/** A tool name safe to show in the detail area, or null. */
+export function panelToolName(toolName?: string | null): string | null {
+  return toolName && /^[A-Za-z0-9_.-]{1,64}$/.test(toolName) ? toolName : null;
+}
+
+/**
+ * Collapse consecutive thinking steps into one row carrying the count and
+ * the full time span, so a long think never floods the step list.
+ */
+export function mergeConsecutiveReasoning(ops: readonly PanelOp[]): PanelOp[] {
+  const merged: PanelOp[] = [];
+  for (const op of ops) {
+    const previous = merged.at(-1);
+    if (op.kind === "reasoning" && previous?.kind === "reasoning") {
+      previous.repeatCount = (previous.repeatCount ?? 1) + (op.repeatCount ?? 1);
+      previous.endedAt = op.endedAt ?? op.startedAt;
+      if (op.status === "running") previous.status = "running";
+      else if (op.status === "failed" && previous.status !== "running") previous.status = "failed";
+      else if (previous.status !== "running" && previous.status !== "failed")
+        previous.status = op.status;
+      if (!previous.detail && op.detail) previous.detail = op.detail;
+      continue;
+    }
+    merged.push({ ...op });
+  }
+  return merged;
 }
 
 export function panelOpStatus(runItemStatus: string): PanelOpStatus {
@@ -565,6 +678,8 @@ export function panelOpStatus(runItemStatus: string): PanelOpStatus {
     case "completed":
       return "done";
     case "failed":
+    // Legacy stored input only; the panel never reports this state itself.
+    case "stuck":
       return "failed";
     case "cancelled":
       return "stopped";
@@ -601,6 +716,9 @@ export function projectRunItem(row: RunItemRow, knownSecrets: readonly string[] 
     id: row.id,
     kind: row.kind,
     title: panelOpTitle(row.kind, toolName),
+    ...(row.kind === "tool" && panelToolName(toolName)
+      ? { toolName: panelToolName(toolName)! }
+      : {}),
     status: panelOpStatus(row.status),
     startedAt: (row.startedAt ?? row.createdAt).toISOString(),
     ...(row.completedAt ? { endedAt: row.completedAt.toISOString() } : {}),
@@ -698,7 +816,6 @@ const STATUS_DETAIL: Record<PanelTaskStatus, string> = {
   queued: "Queued",
   running: "Running",
   waiting_approval: "Waiting for your approval",
-  stuck: "Stuck, needs attention",
   failed: "Failed",
   submitted: "Submitted · waiting for review",
   done: "Done",
@@ -1523,7 +1640,7 @@ export class ActivityPanelService {
     );
     return {
       task,
-      ops,
+      ops: mergeConsecutiveReasoning(ops),
       truncated: total !== null && total > items.length,
       generatedAt: now.toISOString(),
     };
@@ -1644,7 +1761,7 @@ export class ActivityPanelService {
       ORIGIN_TITLES[row.origin] ||
       "Task";
     const detail =
-      (status === "failed" || status === "stuck" ? errorText(row.error) : null) ??
+      (status === "failed" ? errorText(row.error) : null) ??
       progress?.nextAction ??
       progress?.summary ??
       STATUS_DETAIL[status];

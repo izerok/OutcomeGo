@@ -1879,7 +1879,7 @@ export const ChatPane = memo(function ChatPane({
     >
       {active && (
         <Conversation contextRef={conversationRef}>
-          <ConversationTopDivider />
+          {channel.kind !== "bot_dm" && <ConversationTopDivider />}
           <ConversationTimestampPeek />
           <ConversationContent
             initialContentPending={initialHistoryPending}

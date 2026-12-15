@@ -8,7 +8,6 @@
 
 export type ActivityStatus =
   | "waiting_approval"
-  | "stuck"
   | "failed"
   | "running"
   | "verifying"
@@ -20,7 +19,6 @@ export type ActivityStatus =
 
 export const ACTIVITY_STATUSES: readonly ActivityStatus[] = [
   "waiting_approval",
-  "stuck",
   "failed",
   "running",
   "verifying",
@@ -34,12 +32,22 @@ export const ACTIVITY_STATUSES: readonly ActivityStatus[] = [
 export const isActivityStatus = (value: unknown): value is ActivityStatus =>
   typeof value === "string" && (ACTIVITY_STATUSES as readonly string[]).includes(value);
 
-/** Lower sorts first: waiting on the user, then stuck/failed, then live work. */
+/**
+ * Map a status from the wire to one the panel reports. An older server's
+ * legacy state is folded into the caller's real-state fallback (waiting when
+ * an approval object exists, otherwise running/failed/idle as appropriate);
+ * it is never shown as a state of its own.
+ */
+export const normalizeActivityStatus = (
+  value: unknown,
+  fallback: ActivityStatus = "idle"
+): ActivityStatus => (isActivityStatus(value) ? value : fallback);
+
+/** Lower sorts first: waiting on the user, then failed, then live work. */
 export const statusPriority = (status: ActivityStatus): number => {
   switch (status) {
     case "waiting_approval":
       return 0;
-    case "stuck":
     case "failed":
       return 1;
     case "running":
@@ -58,8 +66,6 @@ export const statusLabelKey = (status: ActivityStatus): string => {
   switch (status) {
     case "waiting_approval":
       return "Waiting for your approval";
-    case "stuck":
-      return "Stuck";
     case "failed":
       return "Failed";
     case "running":
@@ -80,7 +86,7 @@ export const statusLabelKey = (status: ActivityStatus): string => {
 };
 
 export const isExceptionStatus = (status: ActivityStatus): boolean =>
-  status === "waiting_approval" || status === "stuck" || status === "failed";
+  status === "waiting_approval" || status === "failed";
 
 export interface ActivityTaskLike {
   id: string;
@@ -104,16 +110,12 @@ export interface ActivityOpLike {
 }
 
 /**
- * The op a task dialog should open on: waiting, then failed/stuck, then
+ * The op a task drawer should open on: waiting, then failed, then
  * running, then the last op that is not merely queued. -1 for an empty log.
  */
 export const defaultOpIndex = (ops: readonly ActivityOpLike[]): number => {
   if (ops.length === 0) return -1;
-  const bands: ActivityStatus[][] = [
-    ["waiting_approval"],
-    ["failed", "stuck"],
-    ["running", "verifying"],
-  ];
+  const bands: ActivityStatus[][] = [["waiting_approval"], ["failed"], ["running", "verifying"]];
   for (const band of bands) {
     const index = ops.findIndex((op) => band.includes(op.status));
     if (index >= 0) return index;
@@ -349,6 +351,8 @@ export const goalStatusLabelKey = (status: string | undefined): string | null =>
 export const lastResultLabelKey = (result: string | undefined): string | null => {
   if (result === "completed" || result === "success" || result === "succeeded") return "Done";
   if (result === "skipped") return "Skipped";
+  // Legacy stored result only; shown as the failure it was.
+  if (result === "stuck") return "Failed";
   return isActivityStatus(result) ? statusLabelKey(result) : null;
 };
 
@@ -362,6 +366,8 @@ export const lastResultLabelKey = (result: string | undefined): string | null =>
  * segments that merely restate the status, in either language, and collapse
  * consecutive repeats.
  */
+// Includes the legacy status word an older server may still prefix, so it is
+// stripped here and never reaches the screen.
 const HEADLINE_STATUS_WORDS: ReadonlySet<string> = new Set([
   "等你批准",
   "卡住",
@@ -431,7 +437,6 @@ const PANEL_TEMPLATE_TEXTS: ReadonlySet<string> = new Set([
   "Queued",
   "Running",
   "Waiting for your approval",
-  "Stuck, needs attention",
   "Failed",
   "Submitted · waiting for review",
   "Done",
@@ -449,7 +454,90 @@ const PANEL_TEMPLATE_TEXTS: ReadonlySet<string> = new Set([
   "Goal task",
   "Goal discussion",
   "Task",
-  // Op titles
+  // Op titles (tool purpose names; internal tool names never appear here)
+  "Add an MCP server",
+  "Ask for computer help",
+  "Ask you to fill a form",
+  "Check MCP status",
+  "Check a subagent",
+  "Check credential status",
+  "Check message activity",
+  "Check message permissions",
+  "Choose an option",
+  "Click on a page",
+  "Copy a file from the computer",
+  "Copy a file to the computer",
+  "Create a channel",
+  "Create a teammate",
+  "Delegate a task",
+  "Disconnect a channel",
+  "Download a file",
+  "Draft a message",
+  "Drag on a page",
+  "Fetch a message attachment",
+  "Fetch a web page",
+  "Fill a form",
+  "Find contacts",
+  "Find message chats",
+  "Find on the page",
+  "Find tools",
+  "Go back a page",
+  "Handle a dialog",
+  "Hover on a page",
+  "Install a plugin",
+  "List computers",
+  "List credentials",
+  "List sections",
+  "Manage browser tabs",
+  "Message a subagent",
+  "Message a teammate",
+  "Open a web page",
+  "Prepare context",
+  "Press a key",
+  "React to a message",
+  "Read a file",
+  "Read a transcript",
+  "Read agent activity",
+  "Read browser logs",
+  "Read chat items",
+  "Read the page",
+  "Recall memory",
+  "Remove an MCP account",
+  "Rename an MCP account",
+  "Report progress",
+  "Report to the main task",
+  "Request credential approval",
+  "Restart MCP servers",
+  "Run command",
+  "Run page code",
+  "Search messages",
+  "Search plugins",
+  "Search the web",
+  "Send an iMessage",
+  "Send message",
+  "Set MCP instructions",
+  "Share a bot",
+  "Sign in to an MCP server",
+  "Stop a subagent",
+  "Take a screenshot",
+  "Type on a page",
+  "Uninstall a plugin",
+  "Update a channel",
+  "Update a routine",
+  "Update a skill",
+  "Update a teammate",
+  "Update avatar",
+  "Update form targets",
+  "Update memory",
+  "Update network policy",
+  "Update profile",
+  "Update the task list",
+  "Upload a file",
+  "Use a connector tool",
+  "Use the computer",
+  "View a plugin",
+  "Wait for a command",
+  "Wait for the page",
   "Run command",
   "Edit files",
   "Send message",
@@ -462,8 +550,11 @@ const PANEL_TEMPLATE_TEXTS: ReadonlySet<string> = new Set([
 ]);
 
 /** The i18n key for a known server template string, or null for free text. */
-export const panelTemplateLabelKey = (text: string): string | null =>
-  PANEL_TEMPLATE_TEXTS.has(text) ? text : null;
+export const panelTemplateLabelKey = (text: string): string | null => {
+  // Legacy detail line from an older server; shown as the failure it was.
+  if (text === "Stuck, needs attention") return "Failed";
+  return PANEL_TEMPLATE_TEXTS.has(text) ? text : null;
+};
 
 const APPROVAL_TITLE_PREFIXES: Record<string, string> = {
   "Approve credential read": "Approve credential read",
@@ -499,4 +590,66 @@ export const networkModeLabelKey = (mode: string | undefined): string | null => 
     default:
       return null;
   }
+};
+
+/* ------------------------------------------------------------------ */
+/* Live refresh: which product events can change the panel            */
+/* ------------------------------------------------------------------ */
+
+const ACTIVITY_REFRESH_PREFIXES: readonly string[] = [
+  "run.",
+  "run_item.",
+  "approval.",
+  "outcome.",
+  "goal.",
+  "routine.",
+  "automation.",
+  "bot.",
+  "channel.message.",
+  "channel.group_tasks.",
+  "plugin_work.",
+];
+
+/**
+ * Whether one product event (from the same SSE stream the chat consumes)
+ * can change a task, an approval, a goal or a scheduled run the panel
+ * shows. Streaming text deltas are excluded: they change no panel state
+ * and would refresh on every token.
+ */
+export const shouldRefreshActivityForTopic = (topic: string): boolean =>
+  topic === "snapshot.required" ||
+  ACTIVITY_REFRESH_PREFIXES.some((prefix) => topic.startsWith(prefix));
+
+/**
+ * Left-column subtitle for one op: the kind label, unless it merely repeats
+ * the title; merged thinking shows its count and span instead. Returns the
+ * pieces the row joins with "·"; empty when there is nothing to add.
+ */
+export const opListSubtitle = (op: {
+  kind: string;
+  titleKey: string;
+  repeatCount?: number;
+  durationSeconds?: number | null;
+}): { kindKey: string | null; repeatCount: number | null; durationSeconds: number | null } => {
+  const duration =
+    op.durationSeconds !== null && op.durationSeconds !== undefined && op.durationSeconds > 0
+      ? op.durationSeconds
+      : null;
+  if (op.kind === "reasoning") {
+    return {
+      kindKey: null,
+      repeatCount: (op.repeatCount ?? 1) > 1 ? (op.repeatCount ?? 1) : null,
+      durationSeconds: duration,
+    };
+  }
+  const kindKey = opKindLabelKey(op.kind);
+  // The purpose title already says it for tool calls, and a kind word the
+  // title contains ("Send message" / "Message") adds nothing: show the
+  // duration instead of repeating the category.
+  const redundant = op.kind === "tool" || op.titleKey.toLowerCase().includes(kindKey.toLowerCase());
+  return {
+    kindKey: redundant ? null : kindKey,
+    repeatCount: null,
+    durationSeconds: redundant ? duration : null,
+  };
 };

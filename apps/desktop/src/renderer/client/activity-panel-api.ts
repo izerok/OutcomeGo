@@ -1,4 +1,4 @@
-import { type ActivityStatus, isActivityStatus } from "../lib/activity-panel";
+import { type ActivityStatus, normalizeActivityStatus } from "../lib/activity-panel";
 import { request } from "./http";
 
 /**
@@ -26,7 +26,6 @@ export interface BotActivitySummary {
   headlineParams?: {
     pendingApprovals: number;
     waitingTasks: number;
-    stuck: number;
     running: number;
   };
   sinceAt?: string;
@@ -34,7 +33,6 @@ export interface BotActivitySummary {
   pendingApprovals: number;
   /** Tasks waiting on the user with no approval object; absent on old payloads. */
   waitingTasks?: number;
-  stuckCount: number;
   runningCount: number;
 }
 
@@ -43,7 +41,6 @@ export interface PanelSummary {
     pendingTotal: number;
     pendingApprovals: number;
     waitingTasks?: number;
-    stuckTotal: number;
   };
   bots: BotActivitySummary[];
   generatedAt?: string;
@@ -132,6 +129,10 @@ export interface ActivityOp {
   outputTruncated: boolean;
   exitCode?: number;
   status: ActivityStatus;
+  /** Original internal tool name; detail area only. */
+  toolName?: string;
+  /** Consecutive thinking steps merged into this row, when > 1. */
+  repeatCount?: number;
   startedAt: string;
   endedAt?: string;
   approvalId?: string;
@@ -180,24 +181,34 @@ const summaryOf = (value: unknown): BotActivitySummary | null => {
   const entry = record(value);
   const botId = text(entry.botId);
   if (!botId) return null;
+  const pendingApprovals = count(entry.pendingApprovals);
+  const waitingTasks = countOrUndefined(entry.waitingTasks);
+  const runningCount = count(entry.runningCount);
   return {
     botId,
-    headlineStatus: isActivityStatus(entry.headlineStatus) ? entry.headlineStatus : "idle",
+    // An older server's legacy headline folds into the real state its own
+    // counts describe: waiting on the owner, running, or idle.
+    headlineStatus: normalizeActivityStatus(
+      entry.headlineStatus,
+      pendingApprovals > 0 || (waitingTasks ?? 0) > 0
+        ? "waiting_approval"
+        : runningCount > 0
+          ? "running"
+          : "idle"
+    ),
     headlineText: text(entry.headlineText) ?? "",
     headlineParams:
       entry.headlineParams && typeof entry.headlineParams === "object"
         ? {
             pendingApprovals: count(record(entry.headlineParams).pendingApprovals),
             waitingTasks: count(record(entry.headlineParams).waitingTasks),
-            stuck: count(record(entry.headlineParams).stuck),
             running: count(record(entry.headlineParams).running),
           }
         : undefined,
     sinceAt: text(entry.sinceAt),
-    pendingApprovals: count(entry.pendingApprovals),
-    waitingTasks: countOrUndefined(entry.waitingTasks),
-    stuckCount: count(entry.stuckCount),
-    runningCount: count(entry.runningCount),
+    pendingApprovals,
+    waitingTasks,
+    runningCount,
   };
 };
 
@@ -209,7 +220,11 @@ const taskOf = (value: unknown): ActivityTask | null => {
     id,
     botId: text(entry.botId) ?? "",
     title: text(entry.title) ?? "",
-    status: isActivityStatus(entry.status) ? entry.status : "idle",
+    // Legacy status input folds into waiting (approval anchored) or running.
+    status: normalizeActivityStatus(
+      entry.status,
+      text(entry.approvalId) ? "waiting_approval" : entry.status === "stuck" ? "running" : "idle"
+    ),
     startedAt: text(entry.startedAt) ?? "",
     updatedAt: text(entry.updatedAt) ?? text(entry.startedAt) ?? "",
     detailLine: text(entry.detailLine),
@@ -224,7 +239,7 @@ const taskOf = (value: unknown): ActivityTask | null => {
 };
 
 export const EMPTY_PANEL_SUMMARY: PanelSummary = {
-  global: { pendingTotal: 0, pendingApprovals: 0, stuckTotal: 0 },
+  global: { pendingTotal: 0, pendingApprovals: 0 },
   bots: [],
   truncated: false,
 };
@@ -241,10 +256,14 @@ export const activityPanelApi = {
         : undefined);
     return {
       global: {
-        pendingTotal: count(global.pendingTotal),
+        // Recomputed from the two waiting counts so an older server's total
+        // (which folded in other work) never inflates the needs-you count.
+        pendingTotal:
+          waitingTasks !== undefined
+            ? count(global.pendingApprovals) + waitingTasks
+            : count(global.pendingTotal),
         pendingApprovals: count(global.pendingApprovals),
         waitingTasks,
-        stuckTotal: count(global.stuckTotal),
       },
       bots,
       generatedAt: text(payload.generatedAt),
@@ -341,7 +360,12 @@ export const activityPanelApi = {
                 typeof entry.exitCode === "number" && Number.isFinite(entry.exitCode)
                   ? entry.exitCode
                   : undefined,
-              status: isActivityStatus(entry.status) ? entry.status : "idle",
+              status: normalizeActivityStatus(
+                entry.status,
+                entry.status === "stuck" ? "failed" : "idle"
+              ),
+              toolName: text(entry.toolName),
+              repeatCount: countOrUndefined(entry.repeatCount),
               startedAt: text(entry.startedAt) ?? "",
               endedAt: text(entry.endedAt),
               approvalId: text(entry.approvalId),

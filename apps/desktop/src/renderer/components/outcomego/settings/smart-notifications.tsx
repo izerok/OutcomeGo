@@ -194,8 +194,10 @@ export function SmartNotificationSettings() {
         ) : null}
         <SettingsRow
           title={t("Needs-you alerts")}
-          description={t("Approvals, stuck and failed tasks alert you right away.")}
-          control={<span className="text-[12px] font-medium text-amber-700 dark:text-amber-400">P0</span>}
+          description={t("Approvals and failed tasks alert you right away.")}
+          control={
+            <span className="text-[12px] font-medium text-amber-700 dark:text-amber-400">P0</span>
+          }
         />
         <SettingsRow
           title={t("Results")}
