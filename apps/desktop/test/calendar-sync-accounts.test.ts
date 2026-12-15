@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createCalendarSyncApi } from "../src/renderer/client/calendar-sync-api";
-import { isLocalServerUrl, syncAccountNotices } from "../src/renderer/components/outcomego/settings/calendar-sync-model";
+import { CALENDAR_KINDS, connectionRows, isLocalServerUrl, KIND_LABELS, syncAccountNotices } from "../src/renderer/components/outcomego/settings/calendar-sync-model";
+import { missingKeys } from "../src/renderer/lib/i18n-catalog";
 
 test("the sync account panel stays hidden on a server that predates it", async () => {
   const missing = Object.assign(new Error("Not found"), { status: 404 });
@@ -41,4 +42,50 @@ test("a created account warns about plain http and about an address other device
   expect(syncAccountNotices({ serverUrl: "https://calendar.example.test/caldav/", insecureTransport: false })).toEqual([]);
   expect(syncAccountNotices({ serverUrl: "http://calendar.example.test/caldav/", insecureTransport: true })).toEqual(["insecure"]);
   expect(syncAccountNotices({ serverUrl: "http://localhost:8787/caldav/", insecureTransport: false })).toEqual(["local"]);
+});
+
+test("one form offers every item kind to both connection types", () => {
+  // A sync account reads the same items as a subscription; what it may change is decided by the server, not by this list.
+  expect(CALENDAR_KINDS).toContain("follow_up");
+  expect(CALENDAR_KINDS).toContain("routine_run");
+  expect(CALENDAR_KINDS.filter((kind) => !KIND_LABELS[kind])).toEqual([]);
+});
+
+test("subscription links and sync accounts share one list, links first", () => {
+  const feed = (id: string) => ({ id, name: `link ${id}`, kinds: ["todo"], includeLinks: false, createdAt: "2026-12-10T00:00:00Z", lastUsedAt: null }) as never;
+  const account = (id: string, writable: boolean) => ({ id, name: `account ${id}`, kinds: ["todo"], includeTasks: false, writable, includeLinks: false, createdAt: "2026-12-09T00:00:00Z", lastUsedAt: null }) as never;
+  expect(connectionRows([feed("f1"), feed("f2")], [account("a1", true)])).toEqual([
+    { mode: "subscription", id: "f1", name: "link f1" },
+    { mode: "subscription", id: "f2", name: "link f2" },
+    { mode: "account", id: "a1", name: "account a1", writable: true },
+  ]);
+  expect(connectionRows([], [])).toEqual([]);
+});
+
+test("a sync account request can carry the link setting a subscription already had", async () => {
+  const bodies: string[] = [];
+  const api = createCalendarSyncApi(async <T>(_path: string, init?: RequestInit) => { bodies.push(init?.body as string); return {} as T; });
+  await api.create({ name: "Phone", kinds: ["todo", "follow_up"], includeLinks: true, includeTasks: false, writable: false });
+  expect(JSON.parse(bodies[0] ?? "{}")).toEqual({ name: "Phone", kinds: ["todo", "follow_up"], includeLinks: true, includeTasks: false, writable: false });
+});
+
+test("every string of the merged calendar form is translated", () => {
+  expect(missingKeys([
+    "Connect your schedule to Apple Calendar, Google Calendar, Outlook or any CalDAV app, and manage existing connections.",
+    "Create a calendar connection",
+    "The address or password is shown once. External calendar events are never included.",
+    "Connection name",
+    "Name, for example iPhone",
+    "Connection type",
+    "Subscription link (ICS)",
+    "Read-only. Works with Apple Calendar, Google Calendar and Outlook.",
+    "Sync account (CalDAV)",
+    "Changes can be written back. Works with Apple Calendar, Thunderbird and DAVx5. Google Calendar cannot add it.",
+    "Subscription items",
+    "Include OutcomeGo links",
+    "Also publish a task list, so a to-do can be ticked done",
+    "Allow changes from the calendar app",
+    "Write-back",
+    ...Object.values(KIND_LABELS),
+  ] as string[])).toEqual([]);
 });

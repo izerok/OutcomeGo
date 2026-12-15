@@ -1,7 +1,36 @@
-import type { CalendarFeedKind, CreatedCalendarSyncAccount } from "@outcomego/contracts/task-overview";
+import type { CalendarFeedKind, CalendarFeedView, CalendarSyncAccountView, CreatedCalendarSyncAccount } from "@outcomego/contracts/task-overview";
 
-/** Kinds a CalDAV client may change, in the order the owner reads them. Order matches the subscription form. */
-export const SYNC_KINDS: readonly CalendarFeedKind[] = ["goal_due", "human_task", "work_item", "todo", "scheduled_once"];
+/**
+ * Items a subscription link or a sync account can carry, in the order the owner reads them. Both read the same items;
+ * which of them a CalDAV client may change is decided by the server (specs/004.13 design §3.3.3), not by this list.
+ */
+export const CALENDAR_KINDS: readonly CalendarFeedKind[] = ["goal_due", "human_task", "work_item", "todo", "follow_up", "routine_run", "scheduled_once"];
+
+export const KIND_LABELS: Partial<Record<CalendarFeedKind, string>> = {
+  goal_due: "Goal deadlines",
+  human_task: "Human tasks",
+  work_item: "Bot tasks",
+  todo: "To-dos",
+  follow_up: "Follow-ups",
+  routine_run: "Routines",
+  scheduled_once: "Upcoming work",
+};
+
+/** How a calendar app connects: a read-only ICS link, or a CalDAV account that can write changes back. */
+export type CalendarConnectionMode = "subscription" | "account";
+
+/** One line of the connection list, whichever way the connection was made. */
+export type CalendarConnectionRow =
+  | { mode: "subscription"; id: string; name: string }
+  | { mode: "account"; id: string; name: string; writable: boolean };
+
+/** Subscription links first, then sync accounts; each group keeps the order the server returned. */
+export function connectionRows(feeds: readonly CalendarFeedView[], accounts: readonly CalendarSyncAccountView[]): CalendarConnectionRow[] {
+  return [
+    ...feeds.map((feed): CalendarConnectionRow => ({ mode: "subscription", id: feed.id, name: feed.name })),
+    ...accounts.map((account): CalendarConnectionRow => ({ mode: "account", id: account.id, name: account.name, writable: account.writable })),
+  ];
+}
 
 /** The address is only reachable from this machine, so a phone or another computer cannot add the account. */
 export function isLocalServerUrl(serverUrl: string): boolean {

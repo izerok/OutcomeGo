@@ -15,7 +15,7 @@ export default function CalendarSubscriptionsDialog({ open, onOpenChange }: Cale
         <DialogHeader>
           <DialogTitle>{t("Calendar subscriptions")}</DialogTitle>
           <DialogDescription>
-            {t("Subscribe to your schedule from Apple Calendar, Google Calendar or Outlook, and manage existing links.")}
+            {t("Connect your schedule to Apple Calendar, Google Calendar, Outlook or any CalDAV app, and manage existing connections.")}
           </DialogDescription>
         </DialogHeader>
         <CalendarSettings />
