@@ -26,7 +26,11 @@ import {
 } from "@outcomego/contracts";
 import type { PrismaClient } from "@outcomego/db";
 import { Effect } from "effect";
-import { GROUP_MAX_MEMBERS, resolveVoiceResponders } from "@outcomego/messaging";
+import {
+  groupMaxMembers,
+  resolveCoordinatedVoiceResponderIds,
+  resolveVoiceResponders,
+} from "@outcomego/messaging";
 import type { ChannelService } from "./channel-service";
 import type { RunService } from "./run-service";
 import { VoiceReplySource } from "./voice-reply";
@@ -593,7 +597,7 @@ export class VoiceService {
       const activeIds = new Set(activeMembers.map((member) => member.botId));
       if (
         requestedIds.size < 1 ||
-        requestedIds.size > GROUP_MAX_MEMBERS ||
+        requestedIds.size > groupMaxMembers(channel.groupMode) ||
         requested.some((botId) => !activeIds.has(botId)) ||
         !requestedIds.has(input.botId)
       ) {
@@ -1320,11 +1324,27 @@ export class VoiceService {
       orderBy: { ordinal: "asc" },
       include: { bot: { select: { id: true, name: true } } },
     });
-    const responderIds = resolveVoiceResponders(
-      text,
-      members.map((member) => ({ id: member.bot.id, name: member.bot.name })),
-      session.botId
-    );
+    // specs/020: in a coordinated group a spoken transcript follows the same
+    // three-state wake as text — naming a participant wakes them, naming nobody
+    // follows the wake policy/coordinator among the call participants.
+    const channel = await this.prisma.channel.findUnique({
+      where: { id: session.channelId },
+      select: { groupMode: true, coordinatorBotId: true, wakePolicy: true },
+    });
+    const participants = members.map((member) => ({
+      id: member.bot.id,
+      name: member.bot.name,
+    }));
+    const responderIds =
+      channel?.groupMode === "coordinated"
+        ? resolveCoordinatedVoiceResponderIds(
+            text,
+            participants,
+            channel.coordinatorBotId,
+            channel.wakePolicy === "all_turns" ? "all_turns" : "chief_first",
+            session.botId
+          )
+        : resolveVoiceResponders(text, participants, session.botId);
     return Effect.runPromise(
       this.channels.sendGroupMessage(
         session.channelId,

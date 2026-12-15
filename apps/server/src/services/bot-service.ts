@@ -14,6 +14,7 @@ import {
   type AgentMessaging,
   appendAgentTimelineEvent,
   stopRequestProgress,
+  advanceGroupRoundsBestEffort,
   releaseGroupTasksForBots,
   lockAgentLifecycle,
   cleanupRetiredAgent,
@@ -524,7 +525,7 @@ export class BotService {
   archive = (botId: string, actor?: BotOwnershipActor) =>
     serviceEffect(async () => {
       if (actor) await assertBotOwnership(this.prisma, botId, actor, { operation: "bot.archive" });
-      const ownerIds = await this.prisma.$transaction(async (tx) => {
+      const { ownerIds, summaryRoundIds } = await this.prisma.$transaction(async (tx) => {
         await lockAgentLifecycle(tx, botId);
         const existing = await tx.bot.findUnique({
           where: { id: botId },
@@ -549,6 +550,20 @@ export class BotService {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bot-run-claim:${childBotId}`}))`;
         }
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`routine-bot:${botId}`}))`;
+        // specs/020: take every group channel lock (sorted, so concurrent archives
+        // and membership changes cannot deadlock) before releasing group tasks.
+        // Delegation and membership changes hold the same lock, so a delegation
+        // cannot be created for this bot while it is being archived, and the
+        // release below settles delegated subtasks and checks their fences with
+        // no interleaving. (A group joined after this read is still covered by
+        // the empty-delivery settlement in delegate.)
+        const groupMemberships = await tx.channelMember.findMany({
+          where: { botId, channel: { kind: "group", archivedAt: null } },
+          select: { channelId: true },
+        });
+        for (const channelId of [...new Set(groupMemberships.map((m) => m.channelId))].sort()) {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`channel:${channelId}`}))`;
+        }
         const deletedAt = new Date();
         // Persist cancellation before contacting the runtime. The worker heartbeat retries it if
         // the computer is temporarily unavailable, and archived bots cannot claim another wake.
@@ -638,8 +653,12 @@ export class BotService {
           where: { id: botId },
           data: { status: "archived", avatarPath: null },
         });
-        // An archived Bot cannot finish its group tasks; make them claimable again.
-        await releaseGroupTasksForBots(tx, [botId]);
+        // An archived Bot cannot finish its group tasks: ordinary tasks become
+        // claimable again, delegated subtasks settle blocked and their fences
+        // are checked. If this bot was the coordinator, the fence deliberately
+        // does not claim — the summary stays owed until a new coordinator is
+        // assigned and the resend scan delivers it.
+        const { summaryRoundIds } = await releaseGroupTasksForBots(tx, [botId]);
         await clearCurationRevisions(tx, botId);
         await tx.routine.updateMany({
           where: { botId, deletedAt: null },
@@ -665,8 +684,9 @@ export class BotService {
           });
         }
         await appendEvent(tx, "bot.archived", botId, { botId });
-        return ownerIds;
+        return { ownerIds, summaryRoundIds };
       });
+      if (this.messaging) await advanceGroupRoundsBestEffort(this.messaging, summaryRoundIds);
       await Promise.all(ownerIds.map(async (id) => {
         try {
           const warnings = await cleanupRetiredAgent(

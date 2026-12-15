@@ -19,7 +19,12 @@ import {
   type GroupTaskView,
 } from "@outcomego/contracts/group-tasks";
 import type { Prisma, PrismaClient } from "@outcomego/db";
-import { toGroupGoalView } from "./group-coordination";
+import {
+  checkDelegationFence,
+  isFenceSettledStatus,
+  LEFT_MEMBER_NOTE,
+  toGroupGoalView,
+} from "./group-coordination";
 
 /**
  * The shared task board of a group (specs/010-群任务看板). Every write holds the same per-group
@@ -92,12 +97,22 @@ interface Member {
 const lockChannel = (tx: Prisma.TransactionClient, channelId: string) =>
   tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`channel:${channelId}`}))`;
 
+interface GroupInfo {
+  name: string;
+  members: Member[];
+  /** specs/020: coordinated groups settle subtasks only through the delegation fence. */
+  coordinated: boolean;
+  coordinatorBotId: string | null;
+}
+
 /** The group's members. Null when the channel is not an active group. */
-async function groupMembers(db: Db, channelId: string): Promise<{ name: string; members: Member[] } | null> {
+async function groupMembers(db: Db, channelId: string): Promise<GroupInfo | null> {
   const channel = await db.channel.findFirst({
     where: { id: channelId, kind: "group", archivedAt: null },
     select: {
       name: true,
+      groupMode: true,
+      coordinatorBotId: true,
       members: {
         orderBy: { ordinal: "asc" },
         select: { bot: { select: { id: true, name: true, status: true } } },
@@ -107,6 +122,8 @@ async function groupMembers(db: Db, channelId: string): Promise<{ name: string; 
   if (!channel) return null;
   return {
     name: channel.name,
+    coordinated: channel.groupMode === "coordinated",
+    coordinatorBotId: channel.coordinatorBotId,
     members: channel.members.map(({ bot }) => ({ id: bot.id, name: bot.name, active: bot.status === "active" })),
   };
 }
@@ -271,6 +288,19 @@ export interface ListGroupTasksInput {
   parent?: number;
 }
 
+/**
+ * The delegated task a round trigger binds its delivery to (specs/020): a member's
+ * delegation round carries the subtask id, the coordinator's summary round the
+ * parent id. Null for every other trigger.
+ */
+export const delegationTriggerTaskId = (metadata: unknown): string | null => {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
+  const record = metadata as Record<string, unknown>;
+  if (record.kind !== "group-delegation" && record.kind !== "group-delegation-summary")
+    return null;
+  return typeof record.taskId === "string" ? record.taskId : null;
+};
+
 export class GroupTaskService {
   constructor(private readonly prisma: PrismaClient) {}
 
@@ -286,7 +316,41 @@ export class GroupTaskService {
       },
       select: { id: true },
     });
-    if (!run) throw new ApiError(409, "group_task_claim_required", GROUP_TASK_WORK_REQUIRED);
+    if (run) return;
+    // specs/020: a delegated turn is already claimed by its in-progress subtask
+    // (and the coordinator's summary turn by the in-progress parent), bound through
+    // the round trigger — the member must not have to register or claim anything
+    // before using work tools on the work they were handed.
+    const delegated = await this.prisma.run.findFirst({
+      where: {
+        id: runId,
+        status: "running",
+        botId,
+        channelId,
+        channel: {
+          kind: "group",
+          archivedAt: null,
+          groupMode: "coordinated",
+          members: { some: { botId, bot: { status: "active" } } },
+        },
+      },
+      select: {
+        delivery: {
+          select: { round: { select: { triggerMessage: { select: { metadata: true } } } } },
+        },
+      },
+    });
+    const taskId = delegationTriggerTaskId(
+      delegated?.delivery?.round.triggerMessage.metadata
+    );
+    if (taskId) {
+      const task = await this.prisma.groupTask.findFirst({
+        where: { id: taskId, channelId, assigneeBotId: botId, status: "in_progress" },
+        select: { id: true },
+      });
+      if (task) return;
+    }
+    throw new ApiError(409, "group_task_claim_required", GROUP_TASK_WORK_REQUIRED);
   };
 
   /** The live board. A Bot caller must be a member; the user (no botId) may read any active group. */
@@ -348,6 +412,17 @@ export class GroupTaskService {
 
       let parent: Row | null = null;
       if (input.parent !== undefined) {
+        // specs/020: subtasks in a coordinated group are delegated work only. A
+        // hand-made subtask under a delegation parent would never be woken, and
+        // one under any other parent would settle outside the fence, so the
+        // coordinator delegates with DelegateGroupWork and everyone else registers
+        // top-level work.
+        if (group.coordinated)
+          throw new ApiError(
+            409,
+            "group_task_subtask_delegated_only",
+            "Subtasks in a coordinated group are created only by the coordinator's DelegateGroupWork; register top-level work with CreateGroupTask (no parent) instead"
+          );
         parent = await findTask(tx, channelId, input.parent);
         if (registered && registered.id !== parent.id) throw requestConflict(registered);
         if (parent.parentId !== null)
@@ -403,8 +478,17 @@ export class GroupTaskService {
 
   claim = (channelId: string, botId: string, number: number, expectedRevision?: number, scope?: GroupTaskRunScope) =>
     this.prisma.$transaction(async (tx) => {
-      await openGroup(tx, channelId, { kind: "bot", botId });
+      const group = await openGroup(tx, channelId, { kind: "bot", botId });
       const row = await findTask(tx, channelId, number);
+      // specs/020: a delegated subtask belongs to the member it was delegated to.
+      // They may claim it to resume after reporting blocked; nobody else may take
+      // it over (the coordinator re-delegates or reports on their behalf instead).
+      if (group.coordinated && row.parentId && row.assigneeBotId !== botId)
+        throw new ApiError(
+          409,
+          "group_task_claimed",
+          `Task #${row.number} is delegated work owned by ${row.assignee?.name ?? "another member"}; it settles with ReportGroupWork, not by claiming. Leave it with its owner`
+        );
       const rootId = row.parentId ?? row.id;
       const registered = scope ? await requestTask(tx, scope) : null;
       if (registered && registered.id !== rootId) throw requestConflict(registered);
@@ -442,6 +526,32 @@ export class GroupTaskService {
       const row = await findTask(tx, channelId, number);
       staleRevision(row, input.expectedRevision);
 
+      // specs/020 fence integrity: in a coordinated group a subtask settles only
+      // through ReportGroupWork (or member-removal/unreported settlement), never
+      // through the legacy board update — settling it here would skip the fence
+      // check and the coordinator would never be woken to summarise. The same
+      // holds for closing a delegation parent before its fence has fired.
+      if (group.coordinated && row.parentId && (input.status !== undefined || input.assignTo !== undefined))
+        throw new ApiError(
+          409,
+          "group_task_delegated_settlement",
+          caller.kind === "bot"
+            ? `Task #${row.number} is delegated work; settle it with ReportGroupWork (done with evidence, or blocked with a note), not UpdateGroupTask`
+            : `Task #${row.number} is delegated work and cannot be released or cancelled directly; the coordinator settles it with ReportGroupWork, or removing the member settles it as blocked`
+        );
+      if (
+        group.coordinated &&
+        !row.parentId &&
+        !row.summaryWokenAt &&
+        (input.status === "done" || input.status === "cancelled") &&
+        (await tx.groupTask.count({ where: { parentId: row.id } })) > 0
+      )
+        throw new ApiError(
+          409,
+          "group_task_delegation_unsettled",
+          `Task #${row.number} is a delegation whose assignments have not all settled and been summarised yet; it can be closed once the coordinator has been woken with the summary`
+        );
+
       const title = input.title === undefined ? undefined : cleanTitle(input.title);
       const description = input.description?.trim();
       if (description !== undefined && description.length > GROUP_TASK_LIMITS.description)
@@ -460,9 +570,22 @@ export class GroupTaskService {
         ...(input.note !== undefined ? { note: input.note } : {}),
         ...(assignee !== undefined ? { assigneeBotId: assignee } : {}),
       };
+      // A coordinated parent whose fence already fired may close over blocked
+      // subtasks: blocked is a settled report the coordinator has summarised,
+      // not unfinished work. Open/in-progress subtasks still block closing.
       const openSubtasks =
         input.status === "done"
-          ? await tx.groupTask.count({ where: { parentId: row.id, status: { in: ACTIVE } } })
+          ? await tx.groupTask.count({
+              where: {
+                parentId: row.id,
+                status: {
+                  in:
+                    group.coordinated && row.summaryWokenAt
+                      ? ["open", "in_progress"]
+                      : ACTIVE,
+                },
+              },
+            })
           : 0;
       const plan = applyRule(row, () => planGroupTaskUpdate(stateOf(row), caller, change, openSubtasks));
 
@@ -517,7 +640,7 @@ export class GroupTaskService {
         archivedAt: null,
         members: { some: { botId, bot: { status: "active" } } },
       },
-      select: { name: true },
+      select: { name: true, groupMode: true },
     });
     if (!channel) return null;
     const [rows, counts] = await Promise.all([
@@ -529,30 +652,89 @@ export class GroupTaskService {
       }),
       countByStatus(this.prisma, channelId),
     ]);
-    return renderGroupTaskBoard({ groupName: channel.name, viewerBotId: botId, tasks: rows.map(toView), counts });
+    return renderGroupTaskBoard({
+      groupName: channel.name,
+      viewerBotId: botId,
+      tasks: rows.map(toView),
+      counts,
+      coordinated: channel.groupMode === "coordinated",
+    });
   };
+}
+
+export interface ReleaseGroupTasksResult {
+  /** Tasks released back to open plus delegated subtasks settled as blocked. */
+  released: number;
+  /** Delegation summary rounds created by fence checks; advance after commit. */
+  summaryRoundIds: string[];
 }
 
 /**
  * A Bot that leaves a group (or is archived) cannot finish what it owns. Releasing in the caller's
  * transaction keeps "every owner is a current member" true at all times. With no channel, releases
  * the Bot's tasks in every group.
+ *
+ * specs/020: a delegated subtask whose fence has not fired must not be released to
+ * open/unowned — nobody would ever settle it and the coordinator would never be
+ * summarised. It settles as blocked (member left) in place, keeping its assignee
+ * for the summary, and its parent's fence is checked in the same transaction.
+ * Already-blocked subtasks are settled already and keep their report note.
  */
 export async function releaseGroupTasksForBots(
   tx: Prisma.TransactionClient,
   botIds: readonly string[],
   channelId?: string
-): Promise<number> {
-  if (botIds.length === 0) return 0;
-  const released = await tx.groupTask.updateManyAndReturn({
+): Promise<ReleaseGroupTasksResult> {
+  if (botIds.length === 0) return { released: 0, summaryRoundIds: [] };
+  const owned = await tx.groupTask.findMany({
     where: {
       assigneeBotId: { in: [...botIds] },
       status: { in: ACTIVE },
       ...(channelId ? { channelId } : {}),
     },
-    data: { assigneeBotId: null, status: "open", note: null, revision: { increment: 1 } },
-    select: { channelId: true },
+    select: {
+      id: true,
+      channelId: true,
+      parentId: true,
+      status: true,
+      channel: { select: { groupMode: true } },
+      parent: { select: { summaryWokenAt: true } },
+    },
   });
-  for (const id of new Set(released.map((task) => task.channelId))) await notifyBoard(tx, id);
-  return released.length;
+  const delegatedAll = owned.filter(
+    (task) =>
+      task.parentId !== null &&
+      task.channel.groupMode === "coordinated" &&
+      !task.parent?.summaryWokenAt
+  );
+  // Already-blocked delegated subtasks are settled: leave them (and their report
+  // note) exactly as they are — releasing one to open would un-settle the fence.
+  const delegated = delegatedAll.filter((task) => !isFenceSettledStatus(task.status));
+  const delegatedIds = new Set(delegated.map((task) => task.id));
+  const delegatedAllIds = new Set(delegatedAll.map((task) => task.id));
+  const ordinaryIds = owned.filter((task) => !delegatedAllIds.has(task.id)).map((task) => task.id);
+  let released = 0;
+  if (ordinaryIds.length > 0) {
+    const result = await tx.groupTask.updateMany({
+      where: { id: { in: ordinaryIds } },
+      data: { assigneeBotId: null, status: "open", note: null, revision: { increment: 1 } },
+    });
+    released += result.count;
+  }
+  if (delegated.length > 0) {
+    const result = await tx.groupTask.updateMany({
+      where: { id: { in: [...delegatedIds] } },
+      data: { status: "blocked", note: LEFT_MEMBER_NOTE, revision: { increment: 1 } },
+    });
+    released += result.count;
+  }
+  for (const id of new Set(owned.map((task) => task.channelId))) await notifyBoard(tx, id);
+  const summaryRoundIds: string[] = [];
+  const parents = new Map<string, string>();
+  for (const task of delegatedAll) parents.set(task.parentId!, task.channelId);
+  for (const [parentId, parentChannelId] of parents) {
+    const roundId = await checkDelegationFence(tx, parentChannelId, parentId);
+    if (roundId) summaryRoundIds.push(roundId);
+  }
+  return { released, summaryRoundIds };
 }

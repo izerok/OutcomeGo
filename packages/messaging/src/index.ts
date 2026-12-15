@@ -126,9 +126,9 @@ import { AgentDataStore, type AgentPromptContext } from "./agent-data";
 import { AssetStore, MAX_MESSAGE_ASSETS, inlineTurnImages } from "./asset-store";
 import {
   COORDINATED_GROUP_MAX_MEMBERS,
-  GROUP_MAX_MEMBER_TURNS,
   GROUP_MAX_MESSAGES_PER_TURN,
   GROUP_MAX_ROUNDS,
+  groupMemberTurnCap,
   groupVisibilityClauses,
   isAddressedTurn,
   resolveCoordinatedResponderIds,
@@ -147,19 +147,25 @@ import { groupRoutineState } from "./group-routine-state";
 import { lockGroupExecution, lockGroupRound, lockGroupDelivery } from "./group-supersession";
 export { lockGroupExecution, supersedeGroupUserTurns } from "./group-supersession";
 export { groupRoutineState } from "./group-routine-state";
-export { GroupTaskService, releaseGroupTasksForBots, type CreateGroupTaskInput, type UpdateGroupTaskInput, type ListGroupTasksInput, type GroupTaskRunScope } from "./group-tasks";
+export { GroupTaskService, delegationTriggerTaskId, releaseGroupTasksForBots, type CreateGroupTaskInput, type ReleaseGroupTasksResult, type UpdateGroupTaskInput, type ListGroupTasksInput, type GroupTaskRunScope } from "./group-tasks";
 export {
   GroupCoordinationService,
   GROUP_COORDINATION_CHANGED_TOPIC,
   COORDINATION_MEMORY_MAX_LENGTH,
   GROUP_GOAL_LIMITS,
+  LEFT_MEMBER_NOTE,
   UNREPORTED_NOTE,
+  activeCoordinatorBotId,
+  advanceGroupRoundsBestEffort,
+  checkDelegationFence,
   fenceReady,
   isFenceSettledStatus,
+  nextGoalStatus,
   normalizeGoalStages,
   parseGroupGoalStages,
   planGoalStageReview,
   renderGroupCoordinationAmbient,
+  resendSettledDelegationSummaries,
   toGroupGoalView,
   type DelegateGroupWorkInput,
   type DelegateGroupWorkResult,
@@ -1703,12 +1709,14 @@ export class AgentMessaging {
         if (round.deliveries.some((delivery) => ["queued", "processing"].includes(delivery.status)))
           return false;
         const deliveredMessages = await groupMessageCount(tx, round.channelId, round.rootMessageId);
-        // specs/020: a coordinated round may seat 24 members, so its message budget scales
-        // with the deliveries in the round; the relay budget is unchanged.
+        // specs/020: the delivered-message budget is shared with settleGroupOutbox
+        // (groupMemberTurnCap) so a 24-member all_turns round is not truncated by
+        // one side while the other still expects replies.
         const coordinated = round.channel.groupMode === "coordinated";
-        const memberTurnCap = coordinated
-          ? Math.max(GROUP_MAX_MEMBER_TURNS, round.deliveries.length * GROUP_MAX_MESSAGES_PER_TURN)
-          : GROUP_MAX_MEMBER_TURNS;
+        const memberTurnCap = groupMemberTurnCap(
+          round.channel.groupMode,
+          round.deliveries.length
+        );
         if (deliveredMessages >= memberTurnCap) {
           await tx.channelDelivery.updateMany({ where: { roundId, status: "pending" }, data: { status: "skipped", completedAt: new Date() } });
           for (const pending of round.deliveries) if (pending.status === "pending") pending.status = "skipped";
@@ -1783,11 +1791,13 @@ export class AgentMessaging {
             });
           };
           const rootVoice = await groupRootVoice(tx, round.rootMessageId);
-          if (rootVoice) {
+          if (rootVoice && !coordinated) {
             // A spoken room has no free-running follow-up rounds. A reply that @-names another
             // participant hands that member the next turn. It starts as soon as the reply is
             // published, while the voice session is still speaking it, so thinking and speech overlap.
-            if (round.roundIndex + 1 >= GROUP_MAX_ROUNDS || deliveredMessages >= GROUP_MAX_MEMBER_TURNS) return null;
+            // specs/020: coordinated groups never relay — a bot reply wakes nobody,
+            // voice included; only the user or DelegateGroupWork wakes the next turn.
+            if (round.roundIndex + 1 >= GROUP_MAX_ROUNDS || deliveredMessages >= memberTurnCap) return null;
             const runIds = round.deliveries.flatMap((candidate) => (candidate.run ? [candidate.run.id] : []));
             const reply = runIds.length
               ? await tx.channelMessage.findFirst({

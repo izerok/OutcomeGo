@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { ApiError } from "@outcomego/contracts";
 import type { Prisma } from "@outcomego/db";
-import { GROUP_MAX_MEMBER_TURNS, GROUP_MAX_MESSAGES_PER_TURN } from "./group-routing";
+import { GROUP_MAX_MESSAGES_PER_TURN, groupMemberTurnCap } from "./group-routing";
 import { nextMessageAddress } from "./message-address";
 import { publishMessageNotification, runHasOpenWork } from "./notifications";
 
@@ -150,8 +150,16 @@ export async function settleGroupOutbox(
       archivedAt: null,
       members: { some: { botId: delivery.botId, bot: { status: "active" } } },
     },
+    select: { groupMode: true },
   });
-  const remaining = publish && channel ? Math.max(0, GROUP_MAX_MEMBER_TURNS - count) : 0;
+  // Same budget advanceRound enforces (groupMemberTurnCap): a coordinated
+  // all_turns round with up to 24 deliveries must not have its later replies
+  // silently dropped here at the relay cap of 10.
+  const deliveryCount = await tx.channelDelivery.count({ where: { roundId: delivery.roundId } });
+  const remaining =
+    publish && channel
+      ? Math.max(0, groupMemberTurnCap(channel.groupMode, deliveryCount) - count)
+      : 0;
   const createdAt = new Date();
   // The turn's last delivered message is its settlement once the run completed and no worker still
   // owes a result. A turn that sent nothing with end_turn (or fell back to its final text) is
