@@ -1,0 +1,15 @@
+{
+  "Anyone who has the application token can push to your devices, so keep it secret.": "拿到应用令牌的人都能往你的设备推送，请保密。",
+  "Application token": "应用令牌",
+  "Connect Gotify": "连接 Gotify",
+  "Create an application on the Apps page and copy its token.": "在 Apps 页面创建一个应用并复制它的令牌。",
+  "Enter the server address and application token here, then connect. Notification text is sent to your Gotify server.": "在这里填入服务器地址和应用令牌后连接。通知文本将发送到你的 Gotify 服务器。",
+  "Gotify Notifications": "Gotify 通知",
+  "Gotify is self-hosted. Notification text is sent to your Gotify server.": "Gotify 为自建服务。通知文本将发送到你的 Gotify 服务器。",
+  "Inbox & Collaboration": "收件箱与协作",
+  "Run a Gotify server and sign in to its web interface.": "运行 Gotify 服务器并登录其 Web 界面。",
+  "Send OutcomeGo notifications through your self-hosted Gotify server.": "通过自建 Gotify 服务器推送 OutcomeGo 通知。",
+  "Server address": "服务器地址",
+  "Token from the Gotify Apps page": "Gotify Apps 页面里的令牌",
+  "Your self-hosted Gotify server address. Plain HTTP is only accepted for local-network addresses.": "你的自建 Gotify 服务器地址。明文 HTTP 只接受局域网地址。"
+}

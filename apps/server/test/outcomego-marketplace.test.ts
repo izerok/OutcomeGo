@@ -10,14 +10,27 @@ describe("outcomeGo marketplace", () => {
     const source = new OutcomeGoMarketplaceSource(undefined, bundledOutcomeGoMarketplace);
     const plugins = await source.plugins();
 
-    expect(plugins).toHaveLength(33);
+    expect(plugins).toHaveLength(41);
     expect(plugins.map((plugin) => plugin.key)).toContain("home-assistant");
     expect(plugins.map((plugin) => plugin.key)).toContain("x-search");
     expect(plugins.map((plugin) => plugin.key)).toEqual(
-      expect.arrayContaining(["dingtalk-bot", "dingtalk-notify", "feishu-bot", "feishu-notify"])
+      expect.arrayContaining([
+        "dingtalk-bot",
+        "dingtalk-notify",
+        "discord-notify",
+        "feishu-bot",
+        "feishu-notify",
+        "gotify-notify",
+        "ntfy-notify",
+        "pushplus-notify",
+        "serverchan-notify",
+        "smtp-notify",
+        "telegram-notify",
+        "wecom-notify",
+      ])
     );
     expect(plugins.map((plugin) => plugin.key)).toContain("dsh-web");
-    expect(plugins.find(plugin => plugin.key === "1password")?.components).toEqual(["skills"]);
+    expect(plugins.find((plugin) => plugin.key === "1password")?.components).toEqual(["skills"]);
     expect(plugins.map((plugin) => plugin.key)).not.toContain("outcomego-utility-lab");
     expect(plugins.map((plugin) => plugin.key)).not.toContain("onedrive");
     expect(plugins.map((plugin) => plugin.key)).not.toContain("gmail");
@@ -38,7 +51,9 @@ describe("outcomeGo marketplace", () => {
     expect(plugins.map((plugin) => plugin.key)).not.toContain("imessage-ssh");
     // Upstream packages pin their own revision; unpinned packages use the catalog revision.
     expect(plugins.map((plugin) => plugin.sourceRevision)).toEqual(
-      bundledOutcomeGoMarketplace.plugins.map((plugin) => plugin.sourceRevision ?? bundledOutcomeGoMarketplace.revision)
+      bundledOutcomeGoMarketplace.plugins.map(
+        (plugin) => plugin.sourceRevision ?? bundledOutcomeGoMarketplace.revision
+      )
     );
   });
 
@@ -105,7 +120,8 @@ test("marketplace reads isolate mutable metadata and installation payload maps",
   const first = await source.plugins();
   const original = structuredClone(first);
   const files = first.find((plugin) => Object.keys(plugin.files ?? {}).length > 0)!.files!;
-  const binaries = first.find((plugin) => Object.keys(plugin.binaryFiles ?? {}).length > 0)!.binaryFiles!;
+  const binaries = first.find((plugin) => Object.keys(plugin.binaryFiles ?? {}).length > 0)!
+    .binaryFiles!;
   files[Object.keys(files)[0]!] = "changed";
   delete binaries[Object.keys(binaries)[0]!];
   first[0]!.components.length = 0;
