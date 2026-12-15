@@ -27,18 +27,6 @@
     "Team plugins": "团队插件"
   },
   "plugins": {
-    "1password": {
-      "Login and Credential Management": "登录与凭据管理",
-      "Bots sign in to websites with logins and one-time codes from the 1Password vaults you choose.": "Bot 使用你选择的 1Password 保管库中的登录信息和一次性验证码登录网站。",
-      "Put the logins bots should use in a 1Password vault other than Personal, Private, Employee, or the default Shared vault. Service accounts can't open those.": "将 Bot 需要使用的登录信息放在 Personal、Private、Employee 或默认 Shared 保管库之外的 1Password 保管库中。服务账户无法访问这些保管库。",
-      "On 1Password.com, go to Developer → Directory → Other → Create a Service Account. Add that vault with read access only, then copy the token. 1Password shows it only once.": "在 1Password.com 中进入 Developer → Directory → Other → Create a Service Account。为该服务账户添加此保管库的只读权限，然后复制令牌。1Password 只显示一次令牌。",
-      "Paste the token below and add the plugin. Every bot can then use those logins; passwords and codes a bot reads appear in its conversation.": "在下方粘贴令牌并添加插件。之后所有 Bot 都可以使用这些登录信息；Bot 读取的密码和验证码会出现在其对话中。",
-      "To rotate the token, paste the new one on this page. Uninstalling deletes it from OutcomeGo; delete the service account in 1Password to revoke access.": "要轮换令牌，请在此页面粘贴新令牌。卸载插件会从 OutcomeGo 中删除令牌；请在 1Password 中删除服务账户以撤销访问权限。",
-      "Service account token": "服务账户令牌",
-      "Shown once when you create the service account in step 2.": "创建服务账户的第 2 步只会显示一次。",
-      "Sign in to websites with the user's saved 1Password logins and one-time codes. Use whenever a site asks for a username, password, or verification code.": "使用用户保存的 1Password 登录信息和一次性验证码登录网站。当网站要求输入用户名、password 或验证码时使用。",
-      "skills": "技能"
-    },
     "amap": {
       "Amap": "高德地图",
       "Find places and nearby spots in China, and plan walking, cycling and driving routes with Amap Web Service APIs.": "使用高德 Web 服务 API 查找中国境内地点和附近去处，并规划步行、骑行和驾车路线。",
@@ -73,6 +61,18 @@
       "Amap returned no complete route geometry": "高德没有返回完整的路线几何数据。",
       "Amap tool failed": "高德地图工具失败",
       "Productivity": "效率",
+      "skills": "技能"
+    },
+    "1password": {
+      "Login and Credential Management": "登录与凭据管理",
+      "Bots sign in to websites with logins and one-time codes from the 1Password vaults you choose.": "Bot 使用你选择的 1Password 保管库中的登录信息和一次性验证码登录网站。",
+      "Put the logins bots should use in a 1Password vault other than Personal, Private, Employee, or the default Shared vault. Service accounts can't open those.": "将 Bot 需要使用的登录信息放在 Personal、Private、Employee 或默认 Shared 保管库之外的 1Password 保管库中。服务账户无法访问这些保管库。",
+      "On 1Password.com, go to Developer → Directory → Other → Create a Service Account. Add that vault with read access only, then copy the token. 1Password shows it only once.": "在 1Password.com 中进入 Developer → Directory → Other → Create a Service Account。为该服务账户添加此保管库的只读权限，然后复制令牌。1Password 只显示一次令牌。",
+      "Paste the token below and add the plugin. Every bot can then use those logins; passwords and codes a bot reads appear in its conversation.": "在下方粘贴令牌并添加插件。之后所有 Bot 都可以使用这些登录信息；Bot 读取的密码和验证码会出现在其对话中。",
+      "To rotate the token, paste the new one on this page. Uninstalling deletes it from OutcomeGo; delete the service account in 1Password to revoke access.": "要轮换令牌，请在此页面粘贴新令牌。卸载插件会从 OutcomeGo 中删除令牌；请在 1Password 中删除服务账户以撤销访问权限。",
+      "Service account token": "服务账户令牌",
+      "Shown once when you create the service account in step 2.": "创建服务账户的第 2 步只会显示一次。",
+      "Sign in to websites with the user's saved 1Password logins and one-time codes. Use whenever a site asks for a username, password, or verification code.": "使用用户保存的 1Password 登录信息和一次性验证码登录网站。当网站要求输入用户名、password 或验证码时使用。",
       "skills": "技能"
     },
     "bitwarden": {
@@ -124,6 +124,18 @@
       "skills": "技能",
       "running": "运行中",
       "open": "待处理"
+    },
+    "discord-notify": {
+      "Anyone who has the webhook URL can post to the channel, so keep it secret and delete the webhook if it leaks.": "拿到 Webhook 地址的人都能往频道发消息，请保密，泄露后删除该 Webhook。",
+      "Connect Discord": "连接 Discord",
+      "Create a webhook for the channel and copy its URL.": "为该频道创建一个 Webhook 并复制其地址。",
+      "Discord Notifications": "Discord 通知",
+      "In Discord, open the channel settings and go to Integrations, then Webhooks.": "在 Discord 里打开频道设置，进入「整合」再进入「Webhook」。",
+      "Inbox & Collaboration": "收件箱与协作",
+      "Paste the webhook URL here, then connect. Notifications are posted to that channel only.": "把 Webhook 地址粘贴到这里后连接。通知只会发送到该频道。",
+      "Send OutcomeGo notifications to a Discord channel through a webhook.": "通过 Webhook 将 OutcomeGo 通知发到 Discord 频道。",
+      "Use one connection per Discord channel. Notification text is posted to that channel.": "每个 Discord 频道使用一个连接。通知文本将发送到该频道。",
+      "Webhook URL": "Webhook 地址"
     },
     "dingtalk-bot": {
       "DingTalk App Bot": "钉钉应用机器人",
@@ -186,18 +198,6 @@
       "Prepare a weekly summary": "起草周报",
       "Use my DingTalk to-dos from [date range] and these authorized documents: [document links] to draft a weekly summary of completed work, blockers, and next steps. Show the draft before saving or sending it.": "根据我在[日期范围]内的钉钉待办，以及这些有权限的文档：[文档链接]，起草周报，包含已完成工作、阻塞事项和下一步计划。保存或发送前先展示草稿。",
       "skills": "技能"
-    },
-    "discord-notify": {
-      "Anyone who has the webhook URL can post to the channel, so keep it secret and delete the webhook if it leaks.": "拿到 Webhook 地址的人都能往频道发消息，请保密，泄露后删除该 Webhook。",
-      "Connect Discord": "连接 Discord",
-      "Create a webhook for the channel and copy its URL.": "为该频道创建一个 Webhook 并复制其地址。",
-      "Discord Notifications": "Discord 通知",
-      "In Discord, open the channel settings and go to Integrations, then Webhooks.": "在 Discord 里打开频道设置，进入「整合」再进入「Webhook」。",
-      "Inbox & Collaboration": "收件箱与协作",
-      "Paste the webhook URL here, then connect. Notifications are posted to that channel only.": "把 Webhook 地址粘贴到这里后连接。通知只会发送到该频道。",
-      "Send OutcomeGo notifications to a Discord channel through a webhook.": "通过 Webhook 将 OutcomeGo 通知发到 Discord 频道。",
-      "Use one connection per Discord channel. Notification text is posted to that channel.": "每个 Discord 频道使用一个连接。通知文本将发送到该频道。",
-      "Webhook URL": "Webhook 地址"
     },
     "email": {
       "Email": "邮件",
@@ -653,6 +653,25 @@
       "Read, search, edit blocks, manage daily notes, query attribute views, and upload assets in SiYuan Note. Use when working with the user's SiYuan knowledge base.": "在思源笔记中读取、搜索、块级编辑、管理每日笔记、查询属性视图数据库并上传附件资源。处理用户的思源知识库时使用。",
       "skills": "技能"
     },
+    "slack-stealth": {
+      "Inbox & Collaboration": "收件箱与协作",
+      "Search Slack, read channels and threads, send messages, and add reactions using your browser session.": "使用浏览器会话搜索 Slack、阅读频道和线程、发送消息并添加反应。",
+      "Install Slack (stealth) from Marketplace.": "从应用市场安装 Slack（隐身）。",
+      "Open account settings and save your Slack browser token and session cookie in the secret fields.": "打开账户设置，将 Slack 浏览器令牌和会话 Cookie 保存到密钥字段中。",
+      "Connect the account and verify a read tool returns data from the intended workspace.": "连接账户并验证读取工具返回的是目标工作区的数据。",
+      "Every Bot can use the connected account. Use Add Another Account for each additional Slack workspace.": "所有 Bot 都可以使用已连接的账户。每个额外的 Slack 工作区都请使用“添加其他账户”。",
+      "Connect your Slack session": "连接你的 Slack 会话",
+      "Use your signed-in Slack browser session. No Slack app registration or OAuth client is required.": "使用已登录的 Slack 浏览器会话。无需注册 Slack 应用或 OAuth 客户端。",
+      "Sign in to the Slack workspace you want to connect in your browser.": "在浏览器中登录要连接的 Slack 工作区。",
+      "Use the upstream authentication guide to find the workspace's browser token (xoxc-) and its d session cookie (xoxd-). Enter them only in the secret fields below, never in chat.": "按照上游认证指南找到工作区的浏览器令牌（xoxc-）和 d 会话 Cookie（xoxd-）。只在下方密钥字段中输入它们，绝不要在聊天中发送。",
+      "Save the account settings and choose Connect. Wait for the account to show Connected, then check its available tools.": "保存账户设置并选择连接。等待账户显示已连接，然后检查可用工具。",
+      "Test a small read, such as listing your channels. Messages and reactions act as your Slack user, within your account's access.": "执行一个简单的读取测试，例如列出你的频道。消息和反应会以你的 Slack 用户身份执行，并受账户权限限制。",
+      "If Slack expires or revokes the session, replace both secret fields with credentials from your current session and reconnect. Stealth refers to app-free setup; Slack and workspace security systems can still observe activity.": "如果 Slack 会话过期或被撤销，请用当前会话的凭据替换两个密钥字段并重新连接。隐身指无需应用的设置方式；Slack 和工作区安全系统仍可能观察到活动。",
+      "Slack browser token": "Slack 浏览器令牌",
+      "The browser token for this workspace, stored in your OutcomeGo account settings.": "此工作区的浏览器令牌，保存在你的 OutcomeGo 账户设置中。",
+      "Slack session cookie": "Slack 会话 Cookie",
+      "The value of Slack's d cookie. Treat it as a login credential.": "Slack d Cookie 的值。请将其视为登录凭据。"
+    },
     "slack": {
       "Inbox & Collaboration": "收件箱与协作",
       "Search channels, read threads, send messages, and work with canvases through an authorized Slack app.": "通过已授权的 Slack 应用搜索频道、阅读线程、发送消息并使用 Canvas。",
@@ -682,25 +701,6 @@
       "Use when a developer wants to test, try out, smoke-test, verify, or confirm that a Slack app built with the Slack CLI (or a plain Bolt app) actually works, by running it in a developer sandbox or a Free Team, never a workspace with real users, with `slack run` and exercising its real slash commands, shortcuts, events, actions, modals, App Home, and assistant surfaces. Also covers `slack doctor` and `slack manifest validate` health checks before hands-on testing.": "开发者想测试、试用、冒烟测试、验证或确认使用 Slack CLI 构建的 Slack 应用（或普通 Bolt 应用）确实可用时使用。应在开发者沙箱或 Free Team 中运行，不能在有真实用户的工作区中运行；使用 `slack run` 并测试真实斜杠命令、快捷方式、事件、操作、模态框、App Home 和助手界面。实际测试前也涵盖 `slack doctor` 和 `slack manifest validate` 健康检查。",
       "Paste the client secret": "粘贴客户端密钥",
       "skills": "技能"
-    },
-    "slack-stealth": {
-      "Inbox & Collaboration": "收件箱与协作",
-      "Search Slack, read channels and threads, send messages, and add reactions using your browser session.": "使用浏览器会话搜索 Slack、阅读频道和线程、发送消息并添加反应。",
-      "Install Slack (stealth) from Marketplace.": "从应用市场安装 Slack（隐身）。",
-      "Open account settings and save your Slack browser token and session cookie in the secret fields.": "打开账户设置，将 Slack 浏览器令牌和会话 Cookie 保存到密钥字段中。",
-      "Connect the account and verify a read tool returns data from the intended workspace.": "连接账户并验证读取工具返回的是目标工作区的数据。",
-      "Every Bot can use the connected account. Use Add Another Account for each additional Slack workspace.": "所有 Bot 都可以使用已连接的账户。每个额外的 Slack 工作区都请使用“添加其他账户”。",
-      "Connect your Slack session": "连接你的 Slack 会话",
-      "Use your signed-in Slack browser session. No Slack app registration or OAuth client is required.": "使用已登录的 Slack 浏览器会话。无需注册 Slack 应用或 OAuth 客户端。",
-      "Sign in to the Slack workspace you want to connect in your browser.": "在浏览器中登录要连接的 Slack 工作区。",
-      "Use the upstream authentication guide to find the workspace's browser token (xoxc-) and its d session cookie (xoxd-). Enter them only in the secret fields below, never in chat.": "按照上游认证指南找到工作区的浏览器令牌（xoxc-）和 d 会话 Cookie（xoxd-）。只在下方密钥字段中输入它们，绝不要在聊天中发送。",
-      "Save the account settings and choose Connect. Wait for the account to show Connected, then check its available tools.": "保存账户设置并选择连接。等待账户显示已连接，然后检查可用工具。",
-      "Test a small read, such as listing your channels. Messages and reactions act as your Slack user, within your account's access.": "执行一个简单的读取测试，例如列出你的频道。消息和反应会以你的 Slack 用户身份执行，并受账户权限限制。",
-      "If Slack expires or revokes the session, replace both secret fields with credentials from your current session and reconnect. Stealth refers to app-free setup; Slack and workspace security systems can still observe activity.": "如果 Slack 会话过期或被撤销，请用当前会话的凭据替换两个密钥字段并重新连接。隐身指无需应用的设置方式；Slack 和工作区安全系统仍可能观察到活动。",
-      "Slack browser token": "Slack 浏览器令牌",
-      "The browser token for this workspace, stored in your OutcomeGo account settings.": "此工作区的浏览器令牌，保存在你的 OutcomeGo 账户设置中。",
-      "Slack session cookie": "Slack 会话 Cookie",
-      "The value of Slack's d cookie. Treat it as a login credential.": "Slack d Cookie 的值。请将其视为登录凭据。"
     },
     "smtp-notify": {
       "App password or authorization code": "应用专用密码或授权码",
