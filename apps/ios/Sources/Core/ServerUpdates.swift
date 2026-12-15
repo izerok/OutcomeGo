@@ -50,12 +50,35 @@ public struct OutcomeGoVersion: Comparable, Sendable {
   }
 }
 
-public struct ServerRelease: Codable, Sendable {
+public struct ServerRelease: Codable, Equatable, Sendable {
   public let releaseVersion: String
   public let apiProtocolVersion: Int?
   public let minimumClientVersion: String?
   public let maximumClientVersionExclusive: String?
+  public let recommendedClientVersion: String?
   public let updateChannel: String?
+  public let serverKind: ServerKind?
+  public let instanceCapabilities: [String]?
+
+  public init(
+    releaseVersion: String,
+    apiProtocolVersion: Int?,
+    minimumClientVersion: String?,
+    maximumClientVersionExclusive: String?,
+    recommendedClientVersion: String? = nil,
+    updateChannel: String?,
+    serverKind: ServerKind? = nil,
+    instanceCapabilities: [String]? = nil
+  ) {
+    self.releaseVersion = releaseVersion
+    self.apiProtocolVersion = apiProtocolVersion
+    self.minimumClientVersion = minimumClientVersion
+    self.maximumClientVersionExclusive = maximumClientVersionExclusive
+    self.recommendedClientVersion = recommendedClientVersion
+    self.updateChannel = updateChannel
+    self.serverKind = serverKind
+    self.instanceCapabilities = instanceCapabilities
+  }
 }
 
 public struct ServerUpdateStatus: Codable, Sendable {
@@ -146,6 +169,36 @@ public struct ServerUpdatePolicy: Sendable {
     // is needed to bring an older compatible server up to this version.
     targetVersion = compatibility != .clientRequired && client > server ? client.normalized : nil
   }
+
+  /// Three-party enterprise compatibility gate across iOS client, employee instance, and Hub.
+  /// Personal servers keep using `ServerUpdatePolicy(clientVersion:release:)` untouched.
+  public static func evaluateEnterprise(
+    clientVersion: String,
+    clientCapabilities: [EnterpriseCapability] = EnterpriseCapability.iosClientCapabilities,
+    employeeInstance: EnterpriseInstanceCompatibilitySubject? = nil,
+    hubRequirement: EnterpriseCompatibilityRequirement?,
+    hubRelease: ServerRelease? = nil
+  ) -> EnterpriseCompatibilityResult {
+    let policy = hubRequirement.map {
+      EnterpriseHubCompatibilityPolicy(requirement: $0, hubRelease: hubRelease)
+    } ?? EnterpriseHubCompatibilityPolicy(
+      version: hubRelease?.releaseVersion,
+      apiProtocolVersion: hubRelease?.apiProtocolVersion,
+      minimumClientVersion: hubRelease?.minimumClientVersion,
+      maximumClientVersionExclusive: hubRelease?.maximumClientVersionExclusive,
+      recommendedClientVersion: hubRelease?.recommendedClientVersion
+    )
+    let client = EnterpriseClientCompatibilitySubject(
+      version: clientVersion,
+      apiProtocolVersion: OutcomeGoClientHeader.apiProtocolVersion,
+      capabilities: clientCapabilities.map(\.rawValue)
+    )
+    return evaluateEnterpriseCompatibility(
+      client: client,
+      employeeInstance: employeeInstance,
+      hub: policy
+    )
+  }
 }
 
 /// Only active progress is cached, scoped to the connected server. Live responses always win.
@@ -166,10 +219,33 @@ public struct ServerUpdateSnapshot: Codable, Sendable {
 
 public enum ServerUpdateCache {
   private static func key(_ server: String) -> String { "outcomego-server-update:" + server }
+  private static func partitionKey(_ partitionHash: String) -> String {
+    "outcomego-server-update:partition:" + partitionHash
+  }
   public static func load(server: String, defaults: UserDefaults = .standard, now: Date = Date())
     -> ServerUpdateSnapshot?
   {
-    guard let data = defaults.data(forKey: key(server)),
+    load(storageKey: key(server), defaults: defaults, now: now)
+  }
+  public static func load(
+    partitionHash: String, defaults: UserDefaults = .standard, now: Date = Date()
+  ) -> ServerUpdateSnapshot? {
+    load(storageKey: partitionKey(partitionHash), defaults: defaults, now: now)
+  }
+  public static func save(
+    _ snapshot: ServerUpdateSnapshot?, server: String, defaults: UserDefaults = .standard
+  ) {
+    save(snapshot, storageKey: key(server), defaults: defaults)
+  }
+  public static func save(
+    _ snapshot: ServerUpdateSnapshot?, partitionHash: String, defaults: UserDefaults = .standard
+  ) {
+    save(snapshot, storageKey: partitionKey(partitionHash), defaults: defaults)
+  }
+  private static func load(storageKey: String, defaults: UserDefaults, now: Date)
+    -> ServerUpdateSnapshot?
+  {
+    guard let data = defaults.data(forKey: storageKey),
       let snapshot = try? JSONDecoder().decode(ServerUpdateSnapshot.self, from: data),
       snapshot.update.updating,
       snapshot.update.targetVersion.flatMap(OutcomeGoVersion.init) != nil,
@@ -179,15 +255,15 @@ public enum ServerUpdateCache {
     else { return nil }
     return snapshot
   }
-  public static func save(
-    _ snapshot: ServerUpdateSnapshot?, server: String, defaults: UserDefaults = .standard
+  private static func save(
+    _ snapshot: ServerUpdateSnapshot?, storageKey: String, defaults: UserDefaults
   ) {
     guard let snapshot, snapshot.update.updating,
       let data = try? JSONEncoder().encode(snapshot)
     else {
-      defaults.removeObject(forKey: key(server))
+      defaults.removeObject(forKey: storageKey)
       return
     }
-    defaults.set(data, forKey: key(server))
+    defaults.set(data, forKey: storageKey)
   }
 }

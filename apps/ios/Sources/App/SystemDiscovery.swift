@@ -27,7 +27,7 @@ final class SystemDiscovery {
   }
 
   func update(session: SessionRecord, state: SavedState) {
-    let scope = SystemEntityID.scope(server: session.server, userID: session.userID)
+    let scope = SystemEntityID.scope(for: session)
     guard Self.enabled(scope: scope), let bootstrap = state.bootstrap else { return }
     debounce?.cancel()
     let epoch = revision
@@ -53,7 +53,7 @@ final class SystemDiscovery {
     // Intent callers retire the saved account before clearing its Keychain record.
     // Capture it now, before queued Spotlight work or a later account switch.
     let scope = transferScope ?? (removeTransfers ? (try? SecureSession.read()).map {
-      SystemEntityID.scope(server: $0.server, userID: $0.userID)
+      SystemEntityID.scope(for: $0)
     } : nil)
     let transfers = removeTransfers ? SystemTransferFiles.retiring(scope: scope,
       legacy: FileManager.default.temporaryDirectory.appendingPathComponent("OutcomeGoTransfers")) : []
@@ -86,7 +86,7 @@ final class SystemDiscovery {
   }
 
   func setEnabled(_ enabled: Bool, session: SessionRecord, state: SavedState) {
-    let scope = SystemEntityID.scope(server: session.server, userID: session.userID)
+    let scope = SystemEntityID.scope(for: session)
     UserDefaults.standard.set(enabled, forKey: "system-discovery-" + scope)
     clear()
     if enabled { update(session: session, state: state) }
@@ -111,7 +111,7 @@ final class SystemDiscovery {
   }
 
   private func validate(_ session: SessionRecord, epoch: UUID) throws {
-    let scope = SystemEntityID.scope(server: session.server, userID: session.userID)
+    let scope = SystemEntityID.scope(for: session)
     guard epoch == revision, Self.enabled(scope: scope),
       !UserDefaults.standard.bool(forKey: LocalDataReset.pendingKey),
       let current = try SecureSession.read(), current.sameCredentials(as: session) else { throw CancellationError() }
@@ -119,7 +119,7 @@ final class SystemDiscovery {
 
   private func publish(_ snapshot: SystemDiscoverySnapshot, session: SessionRecord, epoch: UUID) async throws {
     try validate(session, epoch: epoch)
-    let scope = SystemEntityID.scope(server: session.server, userID: session.userID)
+    let scope = SystemEntityID.scope(for: session)
     // Hash only the projection that is donated, never credentials or instructions.
     func signature(_ parts: [String]) -> String {
       SHA256.hash(data: Data(parts.joined(separator: "\u{0}").utf8)).map { String(format: "%02x", $0) }.joined()

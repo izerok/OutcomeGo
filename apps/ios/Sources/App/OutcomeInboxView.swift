@@ -1,7 +1,7 @@
 import SwiftUI
 
 private enum OutcomeDestination: Hashable {
-  case all, outcome(String), decision(String), human(String)
+  case all, outcome(String), decision(String), human(String), enterpriseCollab
 }
 
 struct OutcomeInboxView: View {
@@ -26,6 +26,10 @@ struct OutcomeInboxView: View {
       NeedsMeTodosSection()
       Section {
         NavigationLink("All outcomes", value: OutcomeDestination.all)
+        if store.isEnterpriseSpace {
+          NavigationLink("企业协作与模板", value: OutcomeDestination.enterpriseCollab)
+            .accessibilityIdentifier("outcome-inbox-enterprise-collab")
+        }
         Picker("Category", selection: $category) {
           Text("All categories").tag(Optional<String>.none)
           ForEach(["decision_pending", "acceptance_pending", "human_action_pending", "completed"], id: \.self) { key in
@@ -64,6 +68,7 @@ struct OutcomeInboxView: View {
       case .outcome(let id): OutcomeDetailView(id: id)
       case .decision(let id): OutcomeDecisionView(id: id)
       case .human(let id): OutcomeHumanActionView(id: id)
+      case .enterpriseCollab: EnterpriseCollabTemplateView()
       }
     }
     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }

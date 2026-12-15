@@ -9,12 +9,37 @@ struct AccountConnectionView: View {
           .accessibilityIdentifier("account-name")
       }
       Section("Connection") {
+        LabeledContent("Space", value: store.activeSpaceBadgeText)
+          .accessibilityIdentifier("account-space")
         LabeledContent("Server", value: store.accountServer)
           .textSelection(.enabled).accessibilityIdentifier("account-server")
-        LabeledContent("Connection", value: store.online ? "Connected" : "Offline")
+        let connectionText =
+          store.isEnterprisePausedOffline
+          ? "已安全暂停"
+          : (store.online ? L10n.text("Connected") : L10n.text("Offline"))
+        LabeledContent("Connection", value: connectionText)
           .accessibilityElement(children: .ignore).accessibilityLabel("Connection")
-          .accessibilityValue(store.online ? L10n.text("Connected") : L10n.text("Offline")).accessibilityIdentifier(
+          .accessibilityValue(connectionText).accessibilityIdentifier(
             "account-connection-status")
+      }
+      Section("切换空间") {
+        let others = store.savedPartitions.filter { $0.partitionHash != store.activePartitionHash }
+        ForEach(others, id: \.partitionHash) { saved in
+          Button {
+            store.switchToPartition(saved)
+          } label: {
+            VStack(alignment: .leading, spacing: 2) {
+              Text(saved.spaceDisplayLabel).foregroundStyle(NativePalette.text)
+              Text("\(saved.displayName) · \(ServerAddressText.authority(saved.server))")
+                .font(.caption)
+                .foregroundStyle(NativePalette.muted)
+            }
+          }
+        }
+        Button(store.isEnterpriseSpace ? "切换到个人服务器" : "连接到企业空间") {
+          store.switchToAnotherSpace(connectToEnterprise: !store.isEnterpriseSpace)
+        }
+        .accessibilityIdentifier("switch-space-button")
       }
       Section {
         Button("Re-auth", role: .destructive) {

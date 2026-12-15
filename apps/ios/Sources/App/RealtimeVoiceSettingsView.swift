@@ -48,7 +48,7 @@ struct RealtimeVoiceSettingsView: View {
             LoadingOrbLabel(title: "Loading…")
           }
         }
-      } else if let saved, saved.isEnterpriseWorkspace {
+      } else if let saved, saved.isEnterpriseWorkspace || store.hidesModelSettings {
         enterpriseWorkspaceSections(saved: saved)
       } else if let saved, saved.isLegacyServer {
         legacyServerSections(saved: saved)
@@ -802,7 +802,7 @@ struct RealtimeVoiceSettingsView: View {
       customSilenceText = String(nextDraft.interaction.endSilenceMs)
       usingCustomSilence = !VoiceInteractionSettings.endSilencePresetValues.contains(nextDraft.interaction.endSilenceMs)
       loaded = true
-      if view.supportsManagedModels {
+      if view.supportsManagedModels && !store.hidesModelSettings {
         await loadLocalModels(silent: true)
       }
     } catch {

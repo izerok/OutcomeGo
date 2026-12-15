@@ -422,7 +422,37 @@ struct HomeView: View {
         ZStack(alignment: .bottom) {
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-              if let banner = ModelStatusBanner(inference: store.runtime.inference) {
+              HStack(spacing: 8) {
+                SpaceIdentityBadge(
+                  isEnterprise: store.isEnterpriseSpace,
+                  label: store.activeSpaceBadgeText,
+                  compact: true
+                )
+                Spacer(minLength: 4)
+                Text(store.accountDisplayName)
+                  .font(.caption)
+                  .foregroundStyle(NativePalette.muted)
+                  .lineLimit(1)
+              }
+              .padding(.horizontal, 16)
+              .padding(.top, 4)
+              .padding(.bottom, 8)
+              .accessibilityIdentifier("home-space-identity-strip")
+              if store.isEnterprisePausedOffline {
+                EnterprisePausedOfflineBanner()
+                  .padding(.bottom, 8)
+              } else if store.isEnterpriseSpace,
+                store.activePolicyState == .restrictedExpired || store.activePolicyState == .exiting
+              {
+                EnterprisePolicyNoticeBanner(
+                  state: store.activePolicyState,
+                  enterpriseName: store.activeEnterpriseName
+                )
+                .padding(.bottom, 8)
+              }
+              if !store.hidesModelSettings,
+                let banner = ModelStatusBanner(inference: store.runtime.inference)
+              {
                 ModelStatusBannerView(banner: banner) {
                   settings = SettingsSheet(route: .model)
                 }.padding(.top, 4).padding(.bottom, 8)
@@ -578,15 +608,24 @@ struct HomeView: View {
           } label: {
             HStack(spacing: SidebarMetrics.accountGap) {
               SidebarAccountMark(name: store.accountDisplayName)
-              Text(store.accountDisplayName)
-                .font(
-                  portraitLayout ? .body.weight(.medium) : .system(size: SidebarMetrics.accountFont)
-                )
-                .lineLimit(1)
-                .foregroundStyle(accountHovered ? NativePalette.chatMuted : NativePalette.text)
-                .opacity(marketplaceHovered ? 0 : 1)
-                .blur(radius: marketplaceHovered && !reduceMotion ? 2 : 0)
-                .accessibilityIdentifier("sidebar-account-name")
+              VStack(alignment: .leading, spacing: 1) {
+                Text(store.accountDisplayName)
+                  .font(
+                    portraitLayout ? .body.weight(.medium) : .system(size: SidebarMetrics.accountFont)
+                  )
+                  .lineLimit(1)
+                  .foregroundStyle(accountHovered ? NativePalette.chatMuted : NativePalette.text)
+                  .accessibilityIdentifier("sidebar-account-name")
+                Text(store.activeSpaceBadgeText)
+                  .font(.caption2)
+                  .lineLimit(1)
+                  .foregroundStyle(
+                    store.isEnterpriseSpace ? NativePalette.link : NativePalette.muted
+                  )
+                  .accessibilityIdentifier("sidebar-space-label")
+              }
+              .opacity(marketplaceHovered ? 0 : 1)
+              .blur(radius: marketplaceHovered && !reduceMotion ? 2 : 0)
             }.frame(height: 44).contentShape(Rectangle())
           }.buttonStyle(.plain).accessibilityLabel("Settings, " + store.accountDisplayName)
             .accessibilityIdentifier("settings-button")

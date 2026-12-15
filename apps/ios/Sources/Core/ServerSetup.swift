@@ -261,7 +261,15 @@ public struct ModelStatusBanner: Equatable, Sendable {
 /// model. Established servers are remembered as finished the first time they're seen.
 public enum OnboardingDecision {
   public static func key(server: String) -> String { "onboarding-finished:" + server }
-  public static func needed(bots: Int, runtime: RuntimeStatus) -> Bool {
-    bots == 0 || runtime.inference == "missing"
+  public static func key(partitionHash: String) -> String {
+    "onboarding-finished:partition:" + partitionHash
+  }
+  public static func needed(
+    bots: Int, runtime: RuntimeStatus, spaceKind: SpaceKind = .personal
+  ) -> Bool {
+    if spaceKind == .enterprise {
+      return bots == 0
+    }
+    return bots == 0 || runtime.inference == "missing"
   }
 }
