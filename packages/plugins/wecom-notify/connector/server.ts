@@ -32,7 +32,11 @@ export const createWeComWebhook = (options: WeComOptions) =>
       rateLimitDelaySeconds: 60,
       request(url, secret, { title, body }) {
         url.searchParams.set("key", secret.trim());
-        return { msgtype: "text", text: { content: body ? `${title}\n\n${body}` : title } };
+        // WeCom text content is capped at 2048 bytes.
+        const full = body ? `${title}\n\n${body}` : title;
+        let content = full;
+        while (new TextEncoder().encode(content).length > 2048) content = content.slice(0, -16);
+        return { msgtype: "text", text: { content } };
       },
       responseCode(body) {
         return typeof body.errcode === "number" ? body.errcode : undefined;

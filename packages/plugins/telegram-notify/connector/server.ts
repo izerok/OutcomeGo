@@ -73,7 +73,7 @@ export const createTelegramWebhook = (options: TelegramOptions) => {
         url.pathname = `/bot${secret.trim()}/sendMessage`;
         return {
           chat_id: /^-?\d+$/.test(chatId) ? Number(chatId) : chatId,
-          text: body ? `${title}\n\n${body}` : title,
+          text: (body ? `${title}\n\n${body}` : title).slice(0, 4096),
           disable_web_page_preview: true,
         };
       },

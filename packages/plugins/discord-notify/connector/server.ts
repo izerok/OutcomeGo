@@ -47,7 +47,12 @@ export const createDiscordWebhook = (options: DiscordOptions) =>
       rateLimitDelaySeconds: 60,
       request(_url, _secret, { title, body }) {
         const content = body ? `**${title}**\n${body}` : `**${title}**`;
-        return { content: content.slice(0, 2000), username: "OutcomeGo" };
+        // Never let notification text ping @everyone/@here/roles/users.
+        return {
+          content: content.slice(0, 2000),
+          username: "OutcomeGo",
+          allowed_mentions: { parse: [] },
+        };
       },
       responseCode(body) {
         return typeof body.code === "number" ? body.code : undefined;

@@ -5,6 +5,7 @@ import type {
 } from "@outcomego/plugin-sdk";
 import {
   createDeliveryRateLimiter,
+  isLocalNotificationHost,
   notificationFailure,
   serveNotificationWebhook,
 } from "../../_shared/notification-webhook";
@@ -24,7 +25,7 @@ export interface SmtpOptions {
   createTransport?: typeof nodemailer.createTransport;
 }
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMAIL_PATTERN = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/;
 
 export function parseSmtpConfig(
   options: SmtpOptions
@@ -64,6 +65,13 @@ export function parseSmtpConfig(
     return {
       ok: false,
       message: "已填写 SMTP 用户名，还需要填写密码（多数服务商要求使用授权码或应用专用密码）。",
+    };
+  }
+  if (tls === "none" && password && !isLocalNotificationHost(host)) {
+    return {
+      ok: false,
+      message:
+        "加密方式为 none 时密码会明文传输，只允许用于局域网 SMTP 服务器；公网服务器请选择 starttls 或 ssl。",
     };
   }
   return { ok: true, host, port, tls, username, password, from, to };
@@ -140,7 +148,7 @@ export const createSmtpDeliver = (options: SmtpOptions) => {
       const info = await transport.sendMail({
         from: config.from,
         to: config.to,
-        subject: input.notification.title,
+        subject: input.notification.title.replace(/[\r\n]+/g, " ").slice(0, 200),
         text: input.notification.body,
       });
       if (info.rejected.length > 0 && info.accepted.length === 0) {

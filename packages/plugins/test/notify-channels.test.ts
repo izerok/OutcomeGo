@@ -416,6 +416,7 @@ describe("Discord notification delivery", () => {
     expect(captured[0]!.payload).toEqual({
       content: `**${delivery.notification.title}**\n${delivery.notification.body}`,
       username: "OutcomeGo",
+      allowed_mentions: { parse: [] },
     });
   });
 
@@ -506,10 +507,12 @@ describe("SMTP notification delivery", () => {
       port: 465,
       tls: "ssl",
     });
-    expect(parseSmtpConfig({ ...base, port: "2525", tls: "none" })).toMatchObject({
-      ok: true,
-      port: 2525,
-    });
+    expect(
+      parseSmtpConfig({ ...base, host: "192.168.1.10", port: "2525", tls: "none" })
+    ).toMatchObject({ ok: true, port: 2525 });
+    // Plaintext credentials to a public host are refused.
+    expect(parseSmtpConfig({ ...base, tls: "none" }).ok).toBe(false);
+    expect(parseSmtpConfig({ ...base, from: '"><x>@example.test' }).ok).toBe(false);
     for (const options of [
       { ...base, host: "not a host" },
       { ...base, port: "99999" },
@@ -660,5 +663,51 @@ describe("packaged notification channel plugins", () => {
     );
     expect(validateValues(setupFields, requiredValues)).toMatchObject(requiredValues);
     expect(plugin.files?.["connector/server.mjs"]).toContain("deliver_notification");
+  });
+});
+
+describe("review hardening", () => {
+  test("discord payload cannot ping mentions", async () => {
+    const { captured, fetch } = stubFetch(() => new Response(null, { status: 204 }));
+    const deliver = createDiscordWebhook({
+      webhookUrl: "https://discord.com/api/webhooks/123456789012345678/fixture-token",
+      fetch,
+    });
+    const evil = {
+      ...delivery,
+      notification: { ...delivery.notification, title: "@everyone hi", body: "@here <@123>" },
+    };
+    expect(await deliver(evil)).toEqual({ status: "sent" });
+    expect(captured[0]!.payload).toMatchObject({ allowed_mentions: { parse: [] } });
+  });
+
+  test("wecom content is truncated to 2048 bytes and telegram to 4096 chars", async () => {
+    const long = {
+      ...delivery,
+      notification: { ...delivery.notification, title: "题".repeat(100), body: "文".repeat(3000) },
+    };
+    const w = stubFetch(() => Response.json({ errcode: 0, errmsg: "ok" }));
+    await createWeComWebhook({ webhookKey: "fixture-key-1234", fetch: w.fetch })(long);
+    const content = (w.captured[0]!.payload as any).text.content as string;
+    expect(new TextEncoder().encode(content).length).toBeLessThanOrEqual(2048);
+    const t = stubFetch(() => Response.json({ ok: true, result: {} }));
+    await createTelegramWebhook({
+      botToken: "123456789:fixture-token-abcdefghij",
+      chatId: "42",
+      fetch: t.fetch,
+    })(long);
+    expect(((t.captured[0]!.payload as any).text as string).length).toBeLessThanOrEqual(4096);
+  });
+
+  test("retry-after is capped at one day", async () => {
+    const { fetch } = stubFetch(
+      () => new Response("slow down", { status: 429, headers: { "Retry-After": "99999999" } })
+    );
+    const deliver = createDiscordWebhook({
+      webhookUrl: "https://discord.com/api/webhooks/123456789012345678/fixture-token",
+      fetch,
+    });
+    const result = await deliver(delivery);
+    expect(result).toMatchObject({ status: "failed", retryable: true, retryAfterSeconds: 86_400 });
   });
 });

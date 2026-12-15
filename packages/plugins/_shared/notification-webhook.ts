@@ -66,10 +66,17 @@ export function parseWebhookUrl(value: string): URL | null {
 }
 
 export function isLocalNotificationHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/^::ffff:/, "");
   if (host === "localhost" || host.endsWith(".local")) return true;
   if (/^127\./.test(host) || host === "::1") return true;
   if (/^10\./.test(host) || /^192\.168\./.test(host)) return true;
+  // IPv6 unique-local (fc00::/7) self-hosted addresses. Link-local and
+  // cloud-metadata addresses (169.254.0.0/16, fe80::/10) deliberately stay
+  // non-local so plain HTTP to them is rejected.
+  if (/^f[cd][0-9a-f]{2}:/.test(host)) return true;
   const match = /^172\.(\d+)\./.exec(host);
   return match !== null && Number(match[1]) >= 16 && Number(match[1]) <= 31;
 }
@@ -169,7 +176,7 @@ function retryAfter(header: string | null, now: number): number | undefined {
   const seconds = /^\d+$/.test(header)
     ? Number(header)
     : Math.ceil((Date.parse(header) - now) / 1000);
-  if (Number.isSafeInteger(seconds)) return Math.max(1, seconds);
+  if (Number.isSafeInteger(seconds)) return Math.min(86_400, Math.max(1, seconds));
 }
 
 export function createNotificationWebhook(provider: NotificationWebhook, options: WebhookOptions) {
@@ -220,7 +227,7 @@ export function createNotificationWebhook(provider: NotificationWebhook, options
         const delay =
           retryAfter(response.headers.get("Retry-After"), receivedAt) ??
           (fromBody !== undefined && Number.isSafeInteger(fromBody)
-            ? Math.max(1, fromBody)
+            ? Math.min(86_400, Math.max(1, fromBody))
             : undefined) ??
           provider.rateLimitDelaySeconds;
         limiter.block(delay, receivedAt);
