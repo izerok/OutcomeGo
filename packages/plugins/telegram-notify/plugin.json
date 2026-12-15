@@ -1,0 +1,86 @@
+{
+  "category": "Inbox & Collaboration",
+  "components": ["mcp"],
+  "connections": [
+    {
+      "auth": "none",
+      "configuration": {
+        "args": ["${PLUGIN_ROOT}/connector/server.mjs"],
+        "command": "bun",
+        "env": {
+          "TELEGRAM_BOT_TOKEN": "${TELEGRAM_BOT_TOKEN}",
+          "TELEGRAM_CHAT_ID": "${TELEGRAM_CHAT_ID}",
+          "TELEGRAM_PROXY_URL": "${TELEGRAM_PROXY_URL}"
+        }
+      },
+      "endpoint": "",
+      "key": "telegram",
+      "name": "Telegram Notifications",
+      "notifications": {
+        "deliverTool": "deliver_notification",
+        "maxTextChars": 2000,
+        "platform": "telegram"
+      },
+      "tools": [],
+      "transport": "stdio"
+    }
+  ],
+  "description": "Send OutcomeGo notifications to a Telegram chat through your own bot.",
+  "featured": false,
+  "homepageUrl": "https://core.telegram.org/bots",
+  "icon": "assets/icon.png",
+  "installationSteps": [
+    "Create a bot with @BotFather in Telegram and copy its token.",
+    "Send the bot a message first (or add it to a group), then find the chat ID, for example from @userinfobot or the getUpdates API.",
+    "Enter the bot token and chat ID here, then connect. This connection only sends notifications; it does not read your messages.",
+    "If this server cannot reach Telegram directly, fill in a proxy address. Keep the bot token secret; anyone who has it controls the bot."
+  ],
+  "key": "telegram-notify",
+  "name": "Telegram Notifications",
+  "publisher": "OutcomeGo",
+  "schemaVersion": 1,
+  "setup": {
+    "connectionKey": "telegram",
+    "description": "Notifications are sent by your bot to one chat. This connection does not read messages.",
+    "documentationUrl": "https://core.telegram.org/bots/tutorial",
+    "fields": [
+      {
+        "key": "TELEGRAM_BOT_TOKEN",
+        "label": "Bot token",
+        "placeholder": "123456789:AA...",
+        "required": true,
+        "secret": true,
+        "type": "string"
+      },
+      {
+        "helpText": "Numeric chat ID (group IDs are negative) or a public channel name like @mychannel. Message the bot once before connecting.",
+        "key": "TELEGRAM_CHAT_ID",
+        "label": "Chat ID",
+        "placeholder": "123456789",
+        "required": true,
+        "secret": false,
+        "type": "string"
+      },
+      {
+        "helpText": "Optional. http, https or socks5 proxy used to reach api.telegram.org, for example http://127.0.0.1:7890.",
+        "key": "TELEGRAM_PROXY_URL",
+        "label": "Proxy address",
+        "placeholder": "http://127.0.0.1:7890",
+        "required": false,
+        "secret": true,
+        "type": "string"
+      }
+    ],
+    "kind": "none",
+    "requiredScopes": [],
+    "steps": [
+      "Create a bot with @BotFather in Telegram and copy its token.",
+      "Send the bot a message first (or add it to a group), then find the chat ID, for example from @userinfobot or the getUpdates API.",
+      "Enter the bot token and chat ID here, then connect. This connection only sends notifications; it does not read your messages.",
+      "If this server cannot reach Telegram directly, fill in a proxy address. Keep the bot token secret; anyone who has it controls the bot."
+    ],
+    "title": "Connect Telegram"
+  },
+  "skills": [],
+  "version": "0.1.0"
+}

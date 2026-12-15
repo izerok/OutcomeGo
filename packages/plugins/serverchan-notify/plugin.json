@@ -1,0 +1,64 @@
+{
+  "category": "Inbox & Collaboration",
+  "components": ["mcp"],
+  "connections": [
+    {
+      "auth": "none",
+      "configuration": {
+        "args": ["${PLUGIN_ROOT}/connector/server.mjs"],
+        "command": "bun",
+        "env": { "SERVERCHAN_SENDKEY": "${SERVERCHAN_SENDKEY}" }
+      },
+      "endpoint": "",
+      "key": "serverchan",
+      "name": "ServerChan Notifications",
+      "notifications": {
+        "deliverTool": "deliver_notification",
+        "maxTextChars": 2000,
+        "platform": "serverchan"
+      },
+      "tools": [],
+      "transport": "stdio"
+    }
+  ],
+  "description": "Send OutcomeGo notifications to WeChat through ServerChan.",
+  "featured": false,
+  "homepageUrl": "https://sct.ftqq.com",
+  "icon": "assets/icon.png",
+  "installationSteps": [
+    "Sign in to ServerChan and bind a WeChat account to receive messages.",
+    "Copy your SendKey from the ServerChan console.",
+    "Paste the SendKey here, then connect. Notification text passes through ServerChan servers before reaching WeChat.",
+    "Anyone who has the SendKey can push messages to you, so keep it secret and reset it if it leaks."
+  ],
+  "key": "serverchan-notify",
+  "name": "ServerChan Notifications",
+  "publisher": "OutcomeGo",
+  "schemaVersion": 1,
+  "setup": {
+    "connectionKey": "serverchan",
+    "description": "Notification text passes through ServerChan servers before reaching WeChat.",
+    "documentationUrl": "https://sct.ftqq.com",
+    "fields": [
+      {
+        "key": "SERVERCHAN_SENDKEY",
+        "label": "SendKey",
+        "placeholder": "SCT...",
+        "required": true,
+        "secret": true,
+        "type": "string"
+      }
+    ],
+    "kind": "none",
+    "requiredScopes": [],
+    "steps": [
+      "Sign in to ServerChan and bind a WeChat account to receive messages.",
+      "Copy your SendKey from the ServerChan console.",
+      "Paste the SendKey here, then connect. Notification text passes through ServerChan servers before reaching WeChat.",
+      "Anyone who has the SendKey can push messages to you, so keep it secret and reset it if it leaks."
+    ],
+    "title": "Connect ServerChan"
+  },
+  "skills": [],
+  "version": "0.1.0"
+}

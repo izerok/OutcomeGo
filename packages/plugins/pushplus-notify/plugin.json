@@ -1,0 +1,64 @@
+{
+  "category": "Inbox & Collaboration",
+  "components": ["mcp"],
+  "connections": [
+    {
+      "auth": "none",
+      "configuration": {
+        "args": ["${PLUGIN_ROOT}/connector/server.mjs"],
+        "command": "bun",
+        "env": { "PUSHPLUS_TOKEN": "${PUSHPLUS_TOKEN}" }
+      },
+      "endpoint": "",
+      "key": "pushplus",
+      "name": "PushPlus Notifications",
+      "notifications": {
+        "deliverTool": "deliver_notification",
+        "maxTextChars": 2000,
+        "platform": "pushplus"
+      },
+      "tools": [],
+      "transport": "stdio"
+    }
+  ],
+  "description": "Send OutcomeGo notifications to WeChat through PushPlus.",
+  "featured": false,
+  "homepageUrl": "https://www.pushplus.plus",
+  "icon": "assets/icon.png",
+  "installationSteps": [
+    "Sign in to PushPlus and follow its WeChat official account to receive messages.",
+    "Copy your token from the PushPlus personal center.",
+    "Paste the token here, then connect. Notification text passes through PushPlus servers before reaching WeChat.",
+    "Anyone who has the token can push messages to you, so keep it secret and reset it if it leaks."
+  ],
+  "key": "pushplus-notify",
+  "name": "PushPlus Notifications",
+  "publisher": "OutcomeGo",
+  "schemaVersion": 1,
+  "setup": {
+    "connectionKey": "pushplus",
+    "description": "Notification text passes through PushPlus servers before reaching WeChat.",
+    "documentationUrl": "https://www.pushplus.plus/doc",
+    "fields": [
+      {
+        "key": "PUSHPLUS_TOKEN",
+        "label": "Token",
+        "placeholder": "Token from the PushPlus personal center",
+        "required": true,
+        "secret": true,
+        "type": "string"
+      }
+    ],
+    "kind": "none",
+    "requiredScopes": [],
+    "steps": [
+      "Sign in to PushPlus and follow its WeChat official account to receive messages.",
+      "Copy your token from the PushPlus personal center.",
+      "Paste the token here, then connect. Notification text passes through PushPlus servers before reaching WeChat.",
+      "Anyone who has the token can push messages to you, so keep it secret and reset it if it leaks."
+    ],
+    "title": "Connect PushPlus"
+  },
+  "skills": [],
+  "version": "0.1.0"
+}
