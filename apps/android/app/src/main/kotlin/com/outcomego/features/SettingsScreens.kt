@@ -109,12 +109,17 @@ fun SettingsScreen(
     savedServers: List<com.outcomego.android.data.SavedServer> = emptyList(),
     onSwitchServer: (String) -> Unit = {},
     onRemoveSavedServer: (String) -> Unit = {},
+    onAddServer: () -> Unit = {},
+    onReauthenticateServer: (com.outcomego.android.data.SavedServer) -> Unit = {},
+    /** True while a connect/switch is in flight; server actions are disabled. */
+    authBusy: Boolean = false,
 ) {
     val haptic = LocalAppHaptics.current
     val settingsScope = rememberCoroutineScope()
     var calendarAvailable by remember(server) { mutableStateOf(false) }
     LaunchedEffect(server) { calendarAvailable = calendarSupported() }
     var confirmSignOut by remember { mutableStateOf(false) }
+    var pendingRemoval by remember { mutableStateOf<com.outcomego.android.data.SavedServer?>(null) }
     var streamEnabled by remember(server) { mutableStateOf<Boolean?>(null) }
     var streamSettingBusy by remember(server) { mutableStateOf(false) }
     var streamSettingError by remember(server) { mutableStateOf(false) }
@@ -180,28 +185,57 @@ fun SettingsScreen(
                     }
                 }
 
-                                if (savedServers.isNotEmpty()) {
-                    item { SettingsSectionTitle(text("Saved servers", "已保存的服务器")) }
-                    item {
-                        SettingsGroup {
-                            savedServers.forEach { saved ->
-                                SettingsRow(
-                                    saved.server,
-                                    when {
-                                        saved.active -> text("Current server", "当前服务器")
-                                        saved.accountName.isNotBlank() -> saved.accountName
-                                        else -> ""
-                                    },
-                                ) {
-                                    if (!saved.active) {
-                                        TextButton(onClick = { onSwitchServer(saved.accountKey) }) {
+                item { SettingsSectionTitle(text("Saved servers", "已保存的服务器")) }
+                item {
+                    SettingsGroup {
+                        savedServers.forEach { saved ->
+                            SettingsRow(
+                                saved.server,
+                                when {
+                                    saved.active -> text("Current server", "当前服务器")
+                                    saved.expired -> text(
+                                        "Sign-in expired — sign in again to reconnect",
+                                        "登录已过期 — 重新登录以连接",
+                                    )
+                                    saved.username.isNotBlank() -> saved.username
+                                    else -> com.outcomego.android.data.serverHostLabel(saved.server)
+                                },
+                            ) {
+                                if (!saved.active) {
+                                    if (saved.expired) {
+                                        TextButton(
+                                            onClick = { onReauthenticateServer(saved) },
+                                            enabled = !authBusy,
+                                        ) {
+                                            Text(text("Sign in again", "重新登录"))
+                                        }
+                                    } else {
+                                        TextButton(
+                                            onClick = { onSwitchServer(saved.accountKey) },
+                                            enabled = !authBusy,
+                                        ) {
                                             Text(text("Switch", "切换"))
                                         }
-                                        TextButton(onClick = { onRemoveSavedServer(saved.accountKey) }) {
-                                            Text(text("Remove", "移除"))
-                                        }
+                                    }
+                                    TextButton(
+                                        onClick = { pendingRemoval = saved },
+                                        enabled = !authBusy,
+                                    ) {
+                                        Text(text("Remove", "移除"))
                                     }
                                 }
+                            }
+                            SettingsDivider()
+                        }
+                        SettingsRow(
+                            text("Add server", "添加服务器"),
+                            text(
+                                "Sign in to another server without signing out of this one",
+                                "登录另一台服务器，无需退出当前服务器",
+                            ),
+                        ) {
+                            TextButton(onClick = onAddServer, enabled = !authBusy) {
+                                Text(text("Add", "添加"))
                             }
                         }
                     }
@@ -482,6 +516,29 @@ item { SettingsSectionTitle(text("Appearance", "外观")) }
         }
     }
 
+    pendingRemoval?.let { saved ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoval = null },
+            containerColor = SpatialTheme.colors.glassOverlay,
+            title = { Text(text("Remove saved server?", "移除已保存的服务器？")) },
+            text = {
+                Text(
+                    text(
+                        "The saved sign-in for ${saved.server} and its local drafts, queued messages and search index on this device will be deleted.",
+                        "将删除 ${saved.server} 的已保存登录，以及本机上该服务器的草稿、待发消息与搜索索引。",
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { pendingRemoval = null; onRemoveSavedServer(saved.accountKey) }) {
+                    Text(text("Remove", "移除"), color = SpatialTheme.colors.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoval = null }) { Text(text("Cancel", "取消")) }
+            },
+        )
+    }
     if (confirmSignOut) {
         AlertDialog(
             onDismissRequest = { confirmSignOut = false },

@@ -215,11 +215,46 @@ export const authHeaders = (): HeadersInit => {
   return currentToken ? { authorization: `Bearer ${currentToken}` } : {};
 };
 
+/**
+ * Startup reconciliation: the main process's active saved server is the
+ * truth, the configured base in localStorage is only its mirror. If they
+ * disagree (an interrupted switch, a base written before sign-in finished),
+ * fix the mirror and reload before any request can carry the active
+ * server's token to the wrong base. Returns true when assessment must not
+ * run in this page load. A storage failure throws, so refresh fails closed
+ * without sending the token anywhere.
+ */
+const reconcileConfiguredBase = async (generation: number): Promise<boolean> => {
+  const bridge = authBridge();
+  if (!bridge?.listServers) return false;
+  const servers = await listSavedServers();
+  if (generation !== credentialGeneration) return true;
+  const active = servers.find((server) => server.active);
+  if (!active) return false;
+  const activeBase = normalizeBaseUrl(active.baseUrl);
+  if (activeBase === normalizeBaseUrl(API_BASE)) return false;
+  saveConfiguredApiBase(localStorage, activeBase);
+  cacheUser(
+    active.userId
+      ? {
+          id: active.userId,
+          username: active.username || null,
+          name: active.username,
+          email: "",
+          image: null,
+        }
+      : null
+  );
+  window.location.reload();
+  return true;
+};
+
 export const refreshAuthSession = (): Promise<OutcomeGoAuthSnapshot> => {
   if (refreshRequest) return refreshRequest;
   const generation = credentialGeneration;
   authStore.publish({ ...authStore.getSnapshot(), status: "checking", error: null });
   refreshRequest = (async () => {
+    if (await reconcileConfiguredBase(generation)) return authStore.getSnapshot();
     const assessment = await assessOutcomeGoAuthSession({
       client: authClient(),
       loadToken: loadAuthToken,
@@ -418,14 +453,20 @@ export const listSavedServers = async (): Promise<SavedServerView[]> => {
   });
 };
 
+/**
+ * Records the server just connected to (`baseUrl`, which may differ from this
+ * page load's API_BASE) as active. Auth-disabled servers have no account, so
+ * they must not inherit the previous server's cached user.
+ */
 export const rememberCurrentServer = async (
-  mode: "required" | "disabled"
+  mode: "required" | "disabled",
+  baseUrl: string = API_BASE
 ): Promise<void> => {
   const bridge = authBridge();
   if (!bridge?.rememberServer) return;
-  const user = readCachedUser();
+  const user = mode === "required" && baseUrl === API_BASE ? readCachedUser() : null;
   await bridge.rememberServer({
-    baseUrl: API_BASE,
+    baseUrl,
     username: user?.username ?? undefined,
     userId: user?.id,
     mode,

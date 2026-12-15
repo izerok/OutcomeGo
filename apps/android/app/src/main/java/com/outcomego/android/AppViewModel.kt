@@ -20,6 +20,8 @@ import com.outcomego.android.data.MobileGateway
 import com.outcomego.android.data.MobileFeatureApi
 import com.outcomego.android.data.MessageAttachment
 import com.outcomego.android.data.MobileSession
+import com.outcomego.android.data.SavedServer
+import com.outcomego.android.data.accountScopeKey
 import com.outcomego.android.data.OutgoingShare
 import com.outcomego.android.data.OutboxStore
 import com.outcomego.android.data.PendingSend
@@ -122,7 +124,12 @@ import java.net.URLDecoder
 
 data class AppState(
     val session: MobileSession? = null,
-    val savedServers: List<com.outcomego.android.data.SavedServer> = emptyList(),
+    val savedServers: List<SavedServer> = emptyList(),
+    /** True while a connect/switch is in flight; auth actions are mutually exclusive. */
+    val authBusy: Boolean = false,
+    /** Prefill for the add-server / re-authentication login flow. */
+    val prefillServer: String? = null,
+    val prefillUsername: String? = null,
     /** True until the saved session has been read, so the UI does not flash the sign-in screen. */
     val restoringSession: Boolean = true,
     val conversations: List<Conversation> = emptyList(),
@@ -206,6 +213,16 @@ class AppViewModel @JvmOverloads constructor(
     val outcomeReadGateway: FeatureGateway get() = activeFeatureGateway
     internal val pluginFeatureApi: MobileFeatureApi? get() = activeGateway as? MobileFeatureApi
     private var searchGeneration = 0L
+
+    /**
+     * Epoch of the live session. Bumped whenever a connect/switch/sign-out
+     * starts; loaders capture it and drop results that land after the
+     * session they were fetched for is gone.
+     */
+    private var sessionGeneration = 0L
+
+    /** The in-flight connect/switch, if any; auth actions do not overlap. */
+    private var authJob: Job? = null
     private var syncJob: Job? = null
     private var directoryRefreshJob: Job? = null
     private var activityJob: Job? = null
@@ -319,23 +336,12 @@ class AppViewModel @JvmOverloads constructor(
             val restored = runCatching { gateway.restoreSession() }.getOrNull()
             if (restored == null) {
                 mutableState.update { it.copy(restoringSession = false) }
+                // The saved list must be visible on the sign-in screen even
+                // when nothing could be restored (e.g. the entry expired).
+                refreshSavedServers()
                 return@launch
             }
-            activeGateway = gateway
-            indexedAccount = accountScope(restored)
-            mutableState.update {
-                it.copy(
-                    session = restored,
-                    restoringSession = false,
-                    outbox = outboxStore.read(accountScope(restored)),
-                )
-            }
-            refreshSavedServers()
-            loadDirectory()
-            loadFeatureData()
-            refreshServerUpdate()
-            startLiveSync()
-            flushOutbox()
+            activateSession(gateway, restored)
         }
     }
 
@@ -515,44 +521,150 @@ class AppViewModel @JvmOverloads constructor(
         mutableState.update { it.copy(validatedServer = null, error = null) }
     }
 
-    private fun connect(target: MobileGateway, server: String, username: String, credential: String) {
-        mutableState.update { it.copy(loading = true, error = null) }
-        viewModelScope.launch {
-            target.signIn(server, username, credential).fold(
-                onSuccess = { session ->
-                    indexedAccount?.takeIf { it != accountScope(session) }?.let { previousAccount ->
-                        runLocalIndexUpdate("SQLite search") { systemSearch.clear(previousAccount) }
-                    }
-                    indexedAccount = accountScope(session)
-                    activeGateway = target
-                    routineOwnerId = null
-                    confirmedSidebarVersion = SidebarVersion()
-                    activeFeatureGateway = featureGateway
-                        ?: (target as? MobileFeatureApi)?.let(::LiveFeatureGateway)
-                        ?: UnsupportedFeatureGateway
-                    mutableState.update {
-                        it.copy(
-                            session = session,
-                            loading = false,
-                            memoryRefresh = emptyMap(),
-                            unseenMemoryBots = emptySet(),
-                            features = it.features.copy(
-                                routines = FeatureLoadState.Loading,
-                                routinesByBotId = emptyMap(),
-                                libraryByChannelId = emptyMap(),
-                            ),
-                        )
-                    }
-                    loadDirectory()
-                    loadFeatureData()
-                    refreshServerUpdate()
-                    mutableState.update { it.copy(outbox = outboxStore.read(accountScope(session))) }
-                    startLiveSync()
-                    flushOutbox()
-                },
-                onFailure = { error -> mutableState.update { it.copy(loading = false, error = error.message) } },
+    /**
+     * Opens the login flow to add another server (or re-authenticate an
+     * expired entry) without touching the live session or the saved list.
+     * The current session stays usable until the new sign-in verifies.
+     */
+    fun beginAddServer(server: String? = null, username: String? = null) {
+        if (authJob?.isActive == true) return
+        mutableState.update {
+            it.copy(
+                prefillServer = server?.takeIf(String::isNotBlank),
+                prefillUsername = username?.takeIf(String::isNotBlank),
+                validatedServer = server?.takeIf(String::isNotBlank),
+                authChecking = false,
+                error = null,
             )
         }
+    }
+
+    fun cancelAddServer() {
+        mutableState.update {
+            it.copy(prefillServer = null, prefillUsername = null, validatedServer = null, error = null)
+        }
+    }
+
+    private fun connect(target: MobileGateway, server: String, username: String, credential: String) {
+        val generation = beginAuthTransition() ?: return
+        authJob = viewModelScope.launch {
+            target.signIn(server, username, credential).fold(
+                onSuccess = { session ->
+                    if (generation == sessionGeneration) activateSession(target, session)
+                },
+                onFailure = { error -> failAuthTransition(generation, error) },
+            )
+        }
+    }
+
+    /**
+     * Starts a connect/switch: refuses to overlap another auth action, bumps
+     * the session epoch so in-flight loaders from the old server drop their
+     * results, and stops sync/outbox before the target server is touched.
+     * Returns the epoch for this transition, or null if one is in flight.
+     */
+    private fun beginAuthTransition(): Long? {
+        if (authJob?.isActive == true) return null
+        val generation = ++sessionGeneration
+        stopSessionJobs()
+        mutableState.update { it.copy(loading = true, authBusy = true, error = null) }
+        return generation
+    }
+
+    /** A failed connect/switch leaves the previous session live; resume it. */
+    private fun failAuthTransition(generation: Long, error: Throwable) {
+        if (generation != sessionGeneration) return
+        mutableState.update { it.copy(loading = false, authBusy = false, error = error.message) }
+        // A 401 on switch cleared the saved token; show the entry as expired.
+        refreshSavedServers()
+        if (mutableState.value.session != null) {
+            // Loaders from before the transition dropped their results with
+            // the epoch bump; re-read the still-live server's data.
+            loadDirectory()
+            mutableState.value.activeConversationId?.let(::scheduleConversationRefresh)
+            scheduleActivityRefresh()
+            startLiveSync()
+            flushOutbox()
+        }
+    }
+
+    private fun stopSessionJobs() {
+        syncJob?.cancel()
+        outboxJob?.cancel()
+        directoryRefreshJob?.cancel()
+        activityJob?.cancel()
+        conversationRefreshJob?.cancel()
+        directoryRefreshQueued = false
+        activityQueued = false
+        conversationRefreshQueued = null
+    }
+
+    /**
+     * Shared reset + activate tail for restore, connect and switch: every
+     * per-server slice of state is cleared before the new session's data
+     * loads, so nothing from the previous server can show through. Local
+     * appearance/language settings survive; they are device preferences.
+     */
+    private fun activateSession(target: MobileGateway, session: MobileSession) {
+        stopSessionJobs()
+        searchGeneration += 1
+        indexedAccount?.takeIf { it != accountScope(session) }?.let { previousAccount ->
+            runLocalIndexUpdate("SQLite search") { systemSearch.clear(previousAccount) }
+            launchAppSearch { clear(previousAccount) }
+        }
+        indexedAccount = accountScope(session)
+        activeGateway = target
+        routineOwnerId = null
+        confirmedSidebarVersion = SidebarVersion()
+        activeFeatureGateway = featureGateway
+            ?: (target as? MobileFeatureApi)?.let(::LiveFeatureGateway)
+            ?: UnsupportedFeatureGateway
+        inFlightLibraryDownloads.clear()
+        inFlightChatDownloads.clear()
+        mutableState.update {
+            it.copy(
+                session = session,
+                restoringSession = false,
+                loading = false,
+                authBusy = false,
+                prefillServer = null,
+                prefillUsername = null,
+                validatedServer = null,
+                authChecking = false,
+                conversations = emptyList(),
+                hiddenConversations = emptyList(),
+                searchResults = emptyList(),
+                searchLoading = false,
+                searchError = null,
+                sidebar = SidebarPreferences(),
+                activeConversationId = null,
+                activeMessageId = null,
+                messages = emptyList(),
+                threadContext = emptyList(),
+                threadContextTruncated = false,
+                historyBeforeSequence = null,
+                hasMoreHistory = false,
+                historyLoading = false,
+                activity = null,
+                pendingAttachments = emptyList(),
+                draft = "",
+                replyingTo = null,
+                error = null,
+                liveVoice = AndroidLiveVoiceSnapshot(),
+                liveVoiceConversationId = null,
+                liveVoiceDefaultSpeakerId = null,
+                outbox = outboxStore.read(accountScope(session)),
+                features = FeatureState(settings = it.features.settings),
+                memoryRefresh = emptyMap(),
+                unseenMemoryBots = emptySet(),
+            )
+        }
+        refreshSavedServers()
+        loadDirectory()
+        loadFeatureData()
+        refreshServerUpdate()
+        startLiveSync()
+        flushOutbox()
     }
 
     fun loadDirectory() {
@@ -602,18 +714,19 @@ class AppViewModel @JvmOverloads constructor(
             activityQueued = true
             return
         }
+        val generation = sessionGeneration
         activityJob = viewModelScope.launch {
             do {
                 activityQueued = false
                 val id = mutableState.value.activeConversationId ?: break
                 val live = activeGateway as? LiveMessagingApi ?: break
                 runCatching { live.channelActivity(id) }.onSuccess { activity ->
-                    if (mutableState.value.activeConversationId == id) {
+                    if (generation == sessionGeneration && mutableState.value.activeConversationId == id) {
                         mutableState.update { it.copy(activity = activity) }
                     }
                 }
                 if (activityQueued) delay(150)
-            } while (activityQueued && isActive)
+            } while (activityQueued && isActive && generation == sessionGeneration)
         }
     }
 
@@ -628,32 +741,48 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     private suspend fun loadDirectoryNow() {
+        val generation = sessionGeneration
+        val gatewayAtStart = activeGateway
+        val sessionAtStart = mutableState.value.session
         run {
-            runCatching { activeGateway.conversations() }
+            runCatching { gatewayAtStart.conversations() }
                 .onSuccess { rows ->
+                    if (generation != sessionGeneration) return@onSuccess
                     mutableState.update { it.copy(conversations = rows) }
                     if (routineOwnerId == null) loadRoutines()
                     val searchItems = rows.map { row ->
                         SearchableItem(row.id, row.title, row.subtitle, row.preview.orEmpty(), android.net.Uri.parse("outcomego://chat/${android.net.Uri.encode(row.id)}"))
                     }
-                    mutableState.value.session?.let { session ->
+                    sessionAtStart?.let { session ->
                         launchAppSearch { replace(accountScope(session), searchItems) }
                     }
                     runLocalIndexUpdate("launcher shortcuts") {
                         launcherShortcuts.publish(rows, currentRoutines())
                     }
-                    mutableState.value.session?.let { session ->
+                    sessionAtStart?.let { session ->
                         runLocalIndexUpdate("SQLite search") {
                             systemSearch.replace(accountScope(session), searchItems)
                         }
                     }
                 }
-                .onFailure { error -> mutableState.update { it.copy(error = error.message) } }
+                .onFailure { error ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(error = error.message) }
+                    }
+                }
+            if (generation != sessionGeneration) return
             // Load pins and grouping after the directory so both requests settle in order.
-            runCatching { activeGateway.sidebarPreferences() }
-                .onSuccess(::adoptServerSidebar)
-            runCatching { activeGateway.hiddenConversations() }
-                .onSuccess { hidden -> mutableState.update { it.copy(hiddenConversations = hidden) } }
+            runCatching { gatewayAtStart.sidebarPreferences() }
+                .onSuccess { preferences ->
+                    if (generation == sessionGeneration) adoptServerSidebar(preferences)
+                }
+            if (generation != sessionGeneration) return
+            runCatching { gatewayAtStart.hiddenConversations() }
+                .onSuccess { hidden ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(hiddenConversations = hidden) }
+                    }
+                }
         }
     }
 
@@ -665,10 +794,12 @@ class AppViewModel @JvmOverloads constructor(
             return
         }
         mutableState.update { it.copy(searchLoading = true, searchError = null) }
+        val sessionEpoch = sessionGeneration
+        val gatewayAtStart = activeGateway
         viewModelScope.launch {
-            runCatching { activeGateway.search(normalized, category) }
+            runCatching { gatewayAtStart.search(normalized, category) }
                 .onSuccess { results ->
-                    if (generation != searchGeneration) return@onSuccess
+                    if (generation != searchGeneration || sessionEpoch != sessionGeneration) return@onSuccess
                     mutableState.update {
                         it.copy(searchResults = results, searchLoading = false, searchError = null)
                     }
@@ -682,7 +813,7 @@ class AppViewModel @JvmOverloads constructor(
                     }
                 }
                 .onFailure { error ->
-                    if (generation != searchGeneration) return@onFailure
+                    if (generation != searchGeneration || sessionEpoch != sessionGeneration) return@onFailure
                     mutableState.update {
                         it.copy(searchResults = emptyList(), searchLoading = false, searchError = error.message)
                     }
@@ -697,9 +828,13 @@ class AppViewModel @JvmOverloads constructor(
 
     /** Refreshes server-stored pins and section grouping for the conversation list. */
     fun loadSidebar() {
+        val generation = sessionGeneration
+        val gatewayAtStart = activeGateway
         viewModelScope.launch {
-            runCatching { activeGateway.sidebarPreferences() }
-                .onSuccess(::adoptServerSidebar)
+            runCatching { gatewayAtStart.sidebarPreferences() }
+                .onSuccess { preferences ->
+                    if (generation == sessionGeneration) adoptServerSidebar(preferences)
+                }
         }
     }
 
@@ -794,9 +929,13 @@ class AppViewModel @JvmOverloads constructor(
         }
         if (!ownerId.isNullOrBlank()) loadRoutines(ownerId)
         scheduleActivityRefresh()
+        val generation = sessionGeneration
+        val gatewayAtStart = activeGateway
         viewModelScope.launch {
-            runCatching { activeGateway.historyPage(id) }
+            runCatching { gatewayAtStart.historyPage(id) }
                 .onSuccess { page ->
+                    if (generation != sessionGeneration) return@onSuccess
+                    if (mutableState.value.activeConversationId != id) return@onSuccess
                     mutableState.update {
                         it.copy(
                             messages = page.messages,
@@ -807,7 +946,7 @@ class AppViewModel @JvmOverloads constructor(
                             historyLoading = false,
                         )
                     }
-                    mutableState.value.session?.let { activeSession ->
+                    session?.let { activeSession ->
                         launchAppSearch {
                             upsert(
                                 accountScope(activeSession),
@@ -817,7 +956,11 @@ class AppViewModel @JvmOverloads constructor(
                     }
                     markConversationRead(id, page.messages)
                 }
-                .onFailure { error -> mutableState.update { it.copy(error = error.message) } }
+                .onFailure { error ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(error = error.message) }
+                    }
+                }
         }
     }
 
@@ -827,9 +970,13 @@ class AppViewModel @JvmOverloads constructor(
         val before = current.historyBeforeSequence ?: return
         if (!current.hasMoreHistory || current.historyLoading) return
         mutableState.update { it.copy(historyLoading = true, error = null) }
+        val generation = sessionGeneration
+        val gatewayAtStart = activeGateway
         viewModelScope.launch {
-            runCatching { activeGateway.historyPage(conversationId, before, 60) }
+            runCatching { gatewayAtStart.historyPage(conversationId, before, 60) }
                 .onSuccess { page ->
+                    if (generation != sessionGeneration) return@onSuccess
+                    if (mutableState.value.activeConversationId != conversationId) return@onSuccess
                     mutableState.update { state ->
                         state.copy(
                             messages = ChatHistoryPage.merge(state.messages, page.messages),
@@ -840,8 +987,10 @@ class AppViewModel @JvmOverloads constructor(
                     }
                 }
                 .onFailure { error ->
-                    mutableState.update {
-                        it.copy(historyLoading = false, error = error.message ?: "Could not load older messages.")
+                    if (generation == sessionGeneration) {
+                        mutableState.update {
+                            it.copy(historyLoading = false, error = error.message ?: "Could not load older messages.")
+                        }
                     }
                 }
         }
@@ -987,15 +1136,20 @@ class AppViewModel @JvmOverloads constructor(
 
     private fun flushOutbox() {
         if (outboxJob?.isActive == true) return
+        val generation = sessionGeneration
+        val gatewayAtStart = activeGateway
         outboxJob = viewModelScope.launch {
-            val live = activeGateway as? LiveMessagingApi ?: return@launch
-            while (isActive) {
+            val live = gatewayAtStart as? LiveMessagingApi ?: return@launch
+            while (isActive && generation == sessionGeneration) {
                 val pending = mutableState.value.outbox.firstOrNull { it.failure == null } ?: return@launch
                 val delivery = try {
                     live.deliveryStatus(pending.channelId, pending.id)
                 } catch (_: Throwable) {
                     return@launch
                 }
+                // The session changed while checking: this queue belongs to
+                // the previous server and must not be persisted or sent here.
+                if (generation != sessionGeneration) return@launch
                 val delivered = delivery?.message
                 when {
                     delivered != null -> acceptQueuedMessage(pending.id, live.toChatMessage(delivered))
@@ -1005,19 +1159,23 @@ class AppViewModel @JvmOverloads constructor(
                         return@launch
                     }
                     else -> {
-                        activeGateway.send(
+                        gatewayAtStart.send(
                             pending.channelId,
                             pending.content,
                             pending.id,
                             pending.attachments,
                             pending.replyToMessageId,
                         ).fold(
-                            onSuccess = { acceptQueuedMessage(pending.id, it) },
+                            onSuccess = {
+                                if (generation == sessionGeneration) acceptQueuedMessage(pending.id, it)
+                            },
                             onFailure = {
-                                failQueuedMessage(
-                                    pending.id,
-                                    it.message ?: "Message could not be sent. Retry when connected.",
-                                )
+                                if (generation == sessionGeneration) {
+                                    failQueuedMessage(
+                                        pending.id,
+                                        it.message ?: "Message could not be sent. Retry when connected.",
+                                    )
+                                }
                                 return@launch
                             },
                         )
@@ -1061,11 +1219,14 @@ class AppViewModel @JvmOverloads constructor(
     private fun startLiveSync() {
         syncJob?.cancel()
         val live = activeGateway as? LiveMessagingApi ?: return
+        val generation = sessionGeneration
         syncJob = viewModelScope.launch {
             var failureDelay = 500L
-            while (isActive && mutableState.value.session != null) {
+            while (isActive && generation == sessionGeneration && mutableState.value.session != null) {
                 try {
-                    live.syncEvents(::handleProductEvent)
+                    live.syncEvents { event ->
+                        if (generation == sessionGeneration) handleProductEvent(event)
+                    }
                     if (failureDelay > 500L) refreshMemoryAfterReconnect()
                     flushOutbox()
                     failureDelay = 500L
@@ -1165,10 +1326,14 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     private suspend fun refreshConversationNow(conversationId: String) {
+        val generation = sessionGeneration
+        val gatewayAtStart = activeGateway
+        val sessionAtStart = mutableState.value.session
         run {
-            runCatching { activeGateway.historyPage(conversationId) }
+            runCatching { gatewayAtStart.historyPage(conversationId) }
                 .onSuccess { page ->
-                    // The user may have switched chats while this request was in flight.
+                    // The user may have switched chats or servers while this request was in flight.
+                    if (generation != sessionGeneration) return@onSuccess
                     if (mutableState.value.activeConversationId != conversationId) return@onSuccess
                     mutableState.update {
                         it.copy(
@@ -1180,7 +1345,7 @@ class AppViewModel @JvmOverloads constructor(
                             historyLoading = false,
                         )
                     }
-                    mutableState.value.session?.let { session ->
+                    sessionAtStart?.let { session ->
                         val items = searchableItems(emptyList(), page.messages)
                         launchAppSearch { upsert(accountScope(session), items) }
                     }
@@ -1192,9 +1357,11 @@ class AppViewModel @JvmOverloads constructor(
     private fun markConversationRead(conversationId: String, messages: List<ChatMessage>) {
         val live = activeGateway as? LiveMessagingApi ?: return
         val through = messages.lastOrNull()?.sequence?.takeIf(String::isNotBlank) ?: return
+        val generation = sessionGeneration
         viewModelScope.launch {
             runCatching { live.markRead(conversationId, through) }
                 .onSuccess {
+                    if (generation != sessionGeneration) return@onSuccess
                     mutableState.update { state ->
                         state.copy(
                             conversations = state.conversations.map {
@@ -1610,15 +1777,22 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     fun loadMessageContext(messageId: String) {
+        val generation = sessionGeneration
+        val gatewayAtStart = activeGateway
         viewModelScope.launch {
-            runCatching { activeGateway.messageContext(messageId) }
+            runCatching { gatewayAtStart.messageContext(messageId) }
                 .onSuccess { page ->
+                    if (generation != sessionGeneration) return@onSuccess
                     mutableState.update { state ->
                         val merged = (state.messages + page.messages + page.threadContext).distinctBy { it.id }.sortedWith(compareBy({ it.sequence.isBlank() }, { it.sequence }, { it.createdAt }))
                         state.copy(messages = merged, threadContext = page.threadContext, threadContextTruncated = page.threadContextTruncated, activeMessageId = messageId, error = null)
                     }
                 }
-                .onFailure { error -> mutableState.update { it.copy(error = error.message ?: "Could not load message context") } }
+                .onFailure { error ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(error = error.message ?: "Could not load message context") }
+                    }
+                }
         }
     }
 
@@ -1638,60 +1812,61 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     fun switchServer(accountKey: String) {
-        mutableState.update { it.copy(loading = true, error = null) }
-        viewModelScope.launch {
+        val generation = beginAuthTransition() ?: return
+        authJob = viewModelScope.launch {
             gateway.switchServer(accountKey).fold(
                 onSuccess = { session ->
-                    syncJob?.cancel()
-                    outboxJob?.cancel()
-                    indexedAccount?.takeIf { it != accountScope(session) }?.let { previous ->
-                        runLocalIndexUpdate("SQLite search") { systemSearch.clear(previous) }
-                    }
-                    indexedAccount = accountScope(session)
-                    activeGateway = gateway
-                    routineOwnerId = null
-                    confirmedSidebarVersion = SidebarVersion()
-                    mutableState.update {
-                        it.copy(
-                            session = session,
-                            loading = false,
-                            conversations = emptyList(),
-                            activeConversationId = null,
-                            messages = emptyList(),
-                            memoryRefresh = emptyMap(),
-                            unseenMemoryBots = emptySet(),
-                        )
-                    }
-                    refreshSavedServers()
-                    loadDirectory()
-                    loadFeatureData()
-                    refreshServerUpdate()
-                    mutableState.update { it.copy(outbox = outboxStore.read(accountScope(session))) }
-                    startLiveSync()
-                    flushOutbox()
+                    if (generation == sessionGeneration) activateSession(gateway, session)
                 },
-                onFailure = { error ->
-                    mutableState.update { it.copy(loading = false, error = error.message) }
-                },
+                onFailure = { error -> failAuthTransition(generation, error) },
             )
         }
     }
 
+    /**
+     * Removes a saved entry and everything scoped to it on this device:
+     * token and username (gateway), sync cursor (gateway), drafts, outbox,
+     * library pins and both search indexes. Delivery records keyed by digest
+     * cannot be enumerated by account and stay as inert rows.
+     */
     fun removeSavedServer(accountKey: String) {
+        if (authJob?.isActive == true) return
+        val saved = mutableState.value.savedServers.firstOrNull { it.accountKey == accountKey }
+        if (saved?.active == true) return
         viewModelScope.launch {
             runCatching { gateway.removeSavedServer(accountKey) }
+            saved?.takeIf { it.userId.isNotBlank() }?.let {
+                val scope = accountScopeKey(it.server, it.userId)
+                drafts.clearAccount(scope)
+                outboxStore.clear(scope)
+                clearLibraryPinsForAccount(scope)
+                runLocalIndexUpdate("SQLite search") { systemSearch.clear(scope) }
+                launchAppSearch { clear(scope) }
+                if (indexedAccount == scope) indexedAccount = null
+            }
             refreshSavedServers()
         }
     }
 
+    /**
+     * Ends the live session only. The saved entry stays (token cleared,
+     * marked expired) with its drafts and outbox, so signing in again picks
+     * up where the user left off; removing the entry is what erases local
+     * data. The system search index is cleared either way: it exposes
+     * message content outside the app.
+     */
     fun signOut() {
+        // Sign-out wins over an in-flight connect/switch.
+        val pendingAuth = authJob
+        authJob?.cancel()
+        authJob = null
+        sessionGeneration += 1
+        searchGeneration += 1
+        stopSessionJobs()
         AndroidLiveVoiceForeground.stop(getApplication())
         AndroidNetworkProvider.stop(getApplication())
         mutableState.value.session?.let {
             val scope = accountScope(it)
-            drafts.clearAccount(scope)
-            outboxStore.clear(scope)
-            clearLibraryPinsForAccount(scope)
             runLocalIndexUpdate("SQLite search") { systemSearch.clear(scope) }
             launchAppSearch { clear(scope) }
             indexedAccount = null
@@ -1699,13 +1874,36 @@ class AppViewModel @JvmOverloads constructor(
         inFlightLibraryDownloads.clear()
         inFlightChatDownloads.clear()
         runLocalIndexUpdate("launcher shortcuts") { launcherShortcuts.clear() }
-        syncJob?.cancel()
-        outboxJob?.cancel()
-        viewModelScope.launch { runCatching { activeGateway.signOut() } }
+        val gatewayToSignOut = activeGateway
+        viewModelScope.launch {
+            // Let a cancelled connect/switch settle first, so it cannot
+            // re-activate a session after sign-out cleared it.
+            pendingAuth?.join()
+            runCatching { gatewayToSignOut.signOut() }
+            // A connect that landed after sign-out started may have written
+            // a fresh session into the real gateway; expire that too. With
+            // no auth in flight, signing out of the preview must not touch
+            // the saved real session.
+            if (pendingAuth != null && gatewayToSignOut !== gateway) {
+                runCatching { gateway.signOut() }
+            }
+            refreshSavedServers()
+        }
         activeGateway = gateway
+        activeFeatureGateway = featureGateway
+            ?: (gateway as? MobileFeatureApi)?.let(::LiveFeatureGateway)
+            ?: UnsupportedFeatureGateway
+        routineOwnerId = null
         confirmedSidebarVersion = SidebarVersion()
         serverUpdateController.reset()
-        mutableState.value = AppState()
+        val previous = mutableState.value
+        mutableState.value = AppState(
+            restoringSession = false,
+            savedServers = previous.savedServers.map {
+                if (it.active) it.copy(active = false, expired = true) else it
+            },
+            features = FeatureState(settings = previous.features.settings),
+        )
     }
 
     fun startVoice() {
@@ -2176,9 +2374,12 @@ class AppViewModel @JvmOverloads constructor(
             val resolvedPins = if (current.pinnedItems.isNotEmpty()) current.pinnedItems else pinnedItems
             current.copy(pinnedItems = resolvedPins, loading = true, error = null)
         }
+        val generation = sessionGeneration
+        val featureGatewayAtStart = activeFeatureGateway
         viewModelScope.launch {
-            activeFeatureGateway.loadChannelLibrary(channelId, before = cursor)
+            featureGatewayAtStart.loadChannelLibrary(channelId, before = cursor)
                 .onSuccess { page ->
+                    if (generation != sessionGeneration) return@onSuccess
                     val hydratedPage = page.items.map(::hydrateLibraryItemCache)
                     updateChannelLibraryState(channelId) { current ->
                         val resolvedPins = if (current.pinnedItems.isNotEmpty()) current.pinnedItems else pinnedItems
@@ -2193,6 +2394,7 @@ class AppViewModel @JvmOverloads constructor(
                     }
                 }
                 .onFailure { error ->
+                    if (generation != sessionGeneration) return@onFailure
                     updateChannelLibraryState(channelId) { current ->
                         current.copy(
                             loading = false,
@@ -2347,7 +2549,10 @@ class AppViewModel @JvmOverloads constructor(
         val owner = ownerId?.takeIf { it.isNotBlank() } ?: routineOwnerId()
         if (owner.isNullOrBlank()) return
         routineOwnerId = owner
+        val generation = sessionGeneration
+        val featureGatewayAtStart = activeFeatureGateway
         viewModelScope.launch {
+            if (generation != sessionGeneration) return@launch
             mutableState.update { current ->
                 val cached = current.features.routinesByBotId[owner]
                 val keepCached = cached is FeatureLoadState.Ready || cached is FeatureLoadState.Empty
@@ -2363,7 +2568,8 @@ class AppViewModel @JvmOverloads constructor(
                     ),
                 )
             }
-            activeFeatureGateway.listRoutines(owner).onSuccess { value ->
+            featureGatewayAtStart.listRoutines(owner).onSuccess { value ->
+                if (generation != sessionGeneration) return@onSuccess
                 val loaded = if (value.isEmpty()) {
                     FeatureLoadState.Empty("No routines yet")
                 } else {
@@ -2383,6 +2589,7 @@ class AppViewModel @JvmOverloads constructor(
                     }
                 }
             }.onFailure { error ->
+                if (generation != sessionGeneration) return@onFailure
                 val failure = FeatureLoadState.Failure<List<Routine>>(error.message ?: "Could not load routines")
                 mutableState.update { current ->
                     val existing = current.features.routinesByBotId[owner]
@@ -2421,16 +2628,30 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     private fun loadAccountMemory() {
+        val generation = sessionGeneration
+        val featureGatewayAtStart = activeFeatureGateway
         viewModelScope.launch {
             mutableState.update { it.copy(features = it.features.copy(account = FeatureLoadState.Loading)) }
-            activeFeatureGateway.loadAccountMemory().onSuccess { value -> mutableState.update { it.copy(features = it.features.copy(account = FeatureLoadState.Ready(value))) } }
-                .onFailure { error -> mutableState.update { it.copy(features = it.features.copy(account = FeatureLoadState.Failure(error.message ?: "Could not load account"))) } }
+            featureGatewayAtStart.loadAccountMemory()
+                .onSuccess { value ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(features = it.features.copy(account = FeatureLoadState.Ready(value))) }
+                    }
+                }
+                .onFailure { error ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(features = it.features.copy(account = FeatureLoadState.Failure(error.message ?: "Could not load account"))) }
+                    }
+                }
         }
     }
 
     private fun loadSettings() {
+        val generation = sessionGeneration
+        val featureGatewayAtStart = activeFeatureGateway
         viewModelScope.launch {
-            activeFeatureGateway.loadSettings().onSuccess { value ->
+            featureGatewayAtStart.loadSettings().onSuccess { value ->
+                if (generation != sessionGeneration) return@onSuccess
                 val appearance = when (settingsPreferences.getString("appearance", null)) {
                     AppSettings.Appearance.Light.name -> AppSettings.Appearance.Light
                     AppSettings.Appearance.Dark.name -> AppSettings.Appearance.Dark
@@ -2472,48 +2693,99 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     private fun loadProviders() {
+        val generation = sessionGeneration
+        val featureGatewayAtStart = activeFeatureGateway
         viewModelScope.launch {
             mutableState.update { it.copy(features = it.features.copy(providers = FeatureLoadState.Loading)) }
-            activeFeatureGateway.listProviderConnections().onSuccess { value -> mutableState.update { it.copy(features = it.features.copy(providers = if (value.isEmpty()) FeatureLoadState.Empty("No providers configured") else FeatureLoadState.Ready(value))) } }
-                .onFailure { error -> mutableState.update { it.copy(features = it.features.copy(providers = FeatureLoadState.Failure(error.message ?: "Could not load providers"))) } }
+            featureGatewayAtStart.listProviderConnections()
+                .onSuccess { value ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(features = it.features.copy(providers = if (value.isEmpty()) FeatureLoadState.Empty("No providers configured") else FeatureLoadState.Ready(value))) }
+                    }
+                }
+                .onFailure { error ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(features = it.features.copy(providers = FeatureLoadState.Failure(error.message ?: "Could not load providers"))) }
+                    }
+                }
         }
     }
 
     private fun loadWebProviders() {
+        val generation = sessionGeneration
+        val featureGatewayAtStart = activeFeatureGateway
         viewModelScope.launch {
             mutableState.update { it.copy(features = it.features.copy(webProviders = FeatureLoadState.Loading)) }
-            activeFeatureGateway.loadWebProviders().onSuccess { value -> mutableState.update { it.copy(features = it.features.copy(webProviders = FeatureLoadState.Ready(value))) } }
-                .onFailure { error -> mutableState.update { it.copy(features = it.features.copy(webProviders = FeatureLoadState.Failure(error.message ?: "Could not load web providers"))) } }
+            featureGatewayAtStart.loadWebProviders()
+                .onSuccess { value ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(features = it.features.copy(webProviders = FeatureLoadState.Ready(value))) }
+                    }
+                }
+                .onFailure { error ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(features = it.features.copy(webProviders = FeatureLoadState.Failure(error.message ?: "Could not load web providers"))) }
+                    }
+                }
         }
     }
 
     private fun loadVoiceSettings() {
+        val generation = sessionGeneration
+        val featureGatewayAtStart = activeFeatureGateway
         viewModelScope.launch {
             mutableState.update { it.copy(features = it.features.copy(voiceSettings = FeatureLoadState.Loading)) }
-            activeFeatureGateway.loadVoiceSettings()
-                .onSuccess { value -> mutableState.update { it.copy(features = it.features.copy(voiceSettings = FeatureLoadState.Ready(value))) } }
-                .onFailure { error -> mutableState.update { it.copy(features = it.features.copy(voiceSettings = FeatureLoadState.Failure(error.message ?: "Could not load realtime voice settings"))) } }
+            featureGatewayAtStart.loadVoiceSettings()
+                .onSuccess { value ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(features = it.features.copy(voiceSettings = FeatureLoadState.Ready(value))) }
+                    }
+                }
+                .onFailure { error ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(features = it.features.copy(voiceSettings = FeatureLoadState.Failure(error.message ?: "Could not load realtime voice settings"))) }
+                    }
+                }
         }
     }
 
     private fun loadPlugins() {
+        val generation = sessionGeneration
+        val featureGatewayAtStart = activeFeatureGateway
         viewModelScope.launch {
             mutableState.update { it.copy(features = it.features.copy(plugins = FeatureLoadState.Loading)) }
-            activeFeatureGateway.listPlugins().onSuccess { value -> mutableState.update { it.copy(features = it.features.copy(plugins = if (value.isEmpty()) FeatureLoadState.Empty("No plugins available") else FeatureLoadState.Ready(value))) } }
-                .onFailure { error -> mutableState.update { it.copy(features = it.features.copy(plugins = FeatureLoadState.Failure(error.message ?: "Could not load plugins"))) } }
+            featureGatewayAtStart.listPlugins()
+                .onSuccess { value ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(features = it.features.copy(plugins = if (value.isEmpty()) FeatureLoadState.Empty("No plugins available") else FeatureLoadState.Ready(value))) }
+                    }
+                }
+                .onFailure { error ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(features = it.features.copy(plugins = FeatureLoadState.Failure(error.message ?: "Could not load plugins"))) }
+                    }
+                }
         }
     }
 
     private fun runFeatureOperation(operation: suspend () -> Unit) {
+        val generation = sessionGeneration
         mutableState.update { it.copy(features = it.features.copy(operation = FeatureOperationState.Pending)) }
         viewModelScope.launch {
+            // An operation queued for the previous server must not run (or
+            // report) against the new one.
+            if (generation != sessionGeneration) return@launch
             runCatching { operation() }
                 .onSuccess {
-                    if (mutableState.value.features.operation == FeatureOperationState.Pending) {
+                    if (generation == sessionGeneration &&
+                        mutableState.value.features.operation == FeatureOperationState.Pending
+                    ) {
                         mutableState.update { it.copy(features = it.features.copy(operation = FeatureOperationState.Succeeded())) }
                     }
                 }
-                .onFailure(::reportFeatureFailure)
+                .onFailure { error ->
+                    if (generation == sessionGeneration) reportFeatureFailure(error)
+                }
         }
     }
 
@@ -2529,8 +2801,8 @@ class AppViewModel @JvmOverloads constructor(
 
     private fun emptyRoutine() = Routine("", "", "", RoutineSchedule(timeZone = java.util.TimeZone.getDefault().id))
 
-    private fun accountScope(session: MobileSession) =
-        "${session.server.trimEnd('/').lowercase()}|${session.accountName.lowercase()}"
+    /** Canonical server + stable user id; identical on sign-in, restore and switch. */
+    private fun accountScope(session: MobileSession) = accountScopeKey(session.server, session.userId)
 }
 
 private fun URI.getQueryParameterCompat(name: String): String? = rawQuery.orEmpty().split('&')

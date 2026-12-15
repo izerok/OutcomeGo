@@ -13,6 +13,7 @@ import com.outcomego.android.ui.LaunchSplash
 import com.outcomego.android.ui.OutcomeGoApp
 import com.outcomego.android.ui.OutcomeGoTheme
 import com.outcomego.android.data.AndroidSecureSessionStore
+import com.outcomego.android.data.canonicalServerUrl
 import com.outcomego.platform.AndroidPlatformRuntime
 import java.security.MessageDigest
 import kotlinx.coroutines.launch
@@ -85,7 +86,7 @@ class MainActivity : ComponentActivity() {
                     localNotificationSessionKey = null
                     return@collect
                 }
-                val sessionKey = "${state.session.server}|${state.session.accountName}"
+                val sessionKey = "${state.session.server}|${state.session.userId}"
                 if (localNotificationSessionKey != sessionKey) {
                     localNotificationSessionKey = sessionKey
                     localNotificationCursors = null
@@ -148,6 +149,6 @@ class MainActivity : ComponentActivity() {
 
     private fun notificationScope(server: String, userId: String): String =
         MessageDigest.getInstance("SHA-256")
-            .digest((server + "\n" + userId).toByteArray())
+            .digest((canonicalServerUrl(server) + "\n" + userId).toByteArray())
             .joinToString("") { "%02x".format(it) }
 }

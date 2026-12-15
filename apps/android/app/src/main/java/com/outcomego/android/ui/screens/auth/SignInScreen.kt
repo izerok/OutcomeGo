@@ -92,10 +92,19 @@ internal fun SignInScreen(
     onClearValidation: () -> Unit,
     onContinue: (String, String, String) -> Unit,
     onPreview: (String, String, String) -> Unit,
+    /** Prefill for add-server / re-authentication; a known server skips to credentials. */
+    initialServer: String? = null,
+    initialUsername: String? = null,
+    savedServers: List<com.outcomego.android.data.SavedServer> = emptyList(),
+    onSelectSavedServer: (com.outcomego.android.data.SavedServer) -> Unit = {},
+    /** Non-null when adding a server on top of a live session: back keeps that session. */
+    onBack: (() -> Unit)? = null,
 ) {
-    var step by remember { mutableStateOf(SignInStep.WELCOME) }
-    var server by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
+    var step by remember(initialServer) {
+        mutableStateOf(if (initialServer.isNullOrBlank()) SignInStep.WELCOME else SignInStep.CREDENTIALS)
+    }
+    var server by remember(initialServer) { mutableStateOf(initialServer.orEmpty()) }
+    var username by remember(initialUsername) { mutableStateOf(initialUsername.orEmpty()) }
     var credential by remember { mutableStateOf("") }
     var showingPassword by remember { mutableStateOf(false) }
     var showingInstall by remember { mutableStateOf(false) }
@@ -127,6 +136,13 @@ internal fun SignInScreen(
             Column(verticalArrangement = Arrangement.spacedBy(SpatialSpacing.md)) {
                 when (currentStep) {
                     SignInStep.WELCOME -> {
+                        if (onBack != null) {
+                            Row(Modifier.fillMaxWidth()) {
+                                TextButton(onClick = onBack, enabled = !loading) {
+                                    Text(localizedText("Back", "返回"), color = colors.textSecondary)
+                                }
+                            }
+                        }
                         SpatialWizardHero(stage = "server")
                         Column(verticalArrangement = Arrangement.spacedBy(SpatialSpacing.xs)) {
                             Text(
@@ -177,6 +193,68 @@ internal fun SignInScreen(
                                 }
                             }
                         }
+                        if (savedServers.isNotEmpty()) {
+                            Text(
+                                text = localizedText("Saved servers", "已保存的服务器"),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                            )
+                            SpatialGlassSurface(
+                                tier = GlassTier.Card,
+                                shape = RoundedCornerShape(SpatialRadii.lg),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(Modifier.padding(SpatialSpacing.md)) {
+                                    savedServers.forEach { saved ->
+                                        Row(
+                                            Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    text = saved.server,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = colors.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    text = when {
+                                                        saved.active -> localizedText("Current server", "当前服务器")
+                                                        saved.expired -> localizedText(
+                                                            "Sign-in expired — sign in again",
+                                                            "登录已过期 — 重新登录",
+                                                        )
+                                                        saved.username.isNotBlank() -> saved.username
+                                                        else -> com.outcomego.android.data.serverHostLabel(saved.server)
+                                                    },
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = colors.textSecondary,
+                                                    maxLines = 1,
+                                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            if (!saved.active) {
+                                                TextButton(
+                                                    onClick = { onSelectSavedServer(saved) },
+                                                    enabled = !loading,
+                                                ) {
+                                                    Text(
+                                                        if (saved.expired) {
+                                                            localizedText("Sign in again", "重新登录")
+                                                        } else {
+                                                            localizedText("Switch", "切换")
+                                                        },
+                                                        color = colors.accent,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Spacer(Modifier.height(SpatialSpacing.xxs))
                         SpatialPrimaryButton(
                             label = stringResource(R.string.login_get_started),
@@ -202,7 +280,9 @@ internal fun SignInScreen(
                                     color = colors.textSecondary,
                                 )
                             }
-                            TextButton(
+                            // The sample workspace replaces the session; it is
+                            // not offered while adding a server to a live one.
+                            if (onBack == null) TextButton(
                                 onClick = { onPreview("", "", "") },
                                 modifier = Modifier
                                     .fillMaxWidth()

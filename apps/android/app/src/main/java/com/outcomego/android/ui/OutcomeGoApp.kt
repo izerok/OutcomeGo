@@ -299,7 +299,9 @@ fun OutcomeGoApp(
                 microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
             }
         } else if (navController.currentDestination?.route == LOGIN) {
-            navController.navigate(DIRECTORY) { popUpTo(LOGIN) { inclusive = true } }
+            // Also covers add-server: the login page sits on top of settings,
+            // and a verified sign-in lands on a fresh directory root.
+            navController.navigate(DIRECTORY) { popUpTo(navController.graph.id) { inclusive = true } }
         }
     }
     LaunchedEffect(state.pendingShare != null, state.session, state.restoringSession) {
@@ -422,6 +424,24 @@ fun OutcomeGoApp(
                         onClearValidation = appViewModel::clearServerValidation,
                         onContinue = appViewModel::signIn,
                         onPreview = appViewModel::signInPreview,
+                        initialServer = state.prefillServer,
+                        initialUsername = state.prefillUsername,
+                        savedServers = state.savedServers,
+                        onSelectSavedServer = { saved ->
+                            if (saved.expired) {
+                                appViewModel.beginAddServer(saved.server, saved.username)
+                            } else {
+                                appViewModel.switchServer(saved.accountKey)
+                            }
+                        },
+                        onBack = if (state.session != null) {
+                            {
+                                appViewModel.cancelAddServer()
+                                navController.popBackStack()
+                            }
+                        } else {
+                            null
+                        },
                     )
                 }
                 spatialComposable(DIRECTORY) { entry ->
@@ -834,6 +854,15 @@ fun OutcomeGoApp(
                             navController.popBackStack()
                         },
                         onRemoveSavedServer = appViewModel::removeSavedServer,
+                        onAddServer = {
+                            appViewModel.beginAddServer()
+                            navController.navigate(LOGIN)
+                        },
+                        onReauthenticateServer = { saved ->
+                            appViewModel.beginAddServer(saved.server, saved.username)
+                            navController.navigate(LOGIN)
+                        },
+                        authBusy = state.authBusy,
                     )
                 }
                 spatialComposable(CALENDAR_SETTINGS) {

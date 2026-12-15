@@ -30,7 +30,7 @@ struct AccountConnectionView: View {
           store.beginAddServer()
         } label: {
           Label("Add server", systemImage: "plus")
-        }.accessibilityIdentifier("add-server")
+        }.disabled(store.connecting).accessibilityIdentifier("add-server")
       } header: {
         Text("Servers")
       } footer: {
@@ -40,7 +40,8 @@ struct AccountConnectionView: View {
         Button("Re-auth", role: .destructive) {
           NativeHaptics.play(.light, source: "settings.re-auth")
           store.beginReauthentication()
-        }.foregroundStyle(NativePalette.destructive).accessibilityIdentifier("re-auth")
+        }.disabled(store.connecting)
+          .foregroundStyle(NativePalette.destructive).accessibilityIdentifier("re-auth")
       } footer: {
         Text("Clear all local data, then sign in again or change your server.")
       }
@@ -118,7 +119,7 @@ struct AccountConnectionView: View {
       }.contentShape(Rectangle())
     }.buttonStyle(.plain)
       .disabled(store.connecting)
-      .accessibilityIdentifier("saved-server-" + entry.server)
+      .accessibilityIdentifier("saved-server-" + entry.server + "-" + entry.userID)
       .contextMenu {
         Button {
           renameText = entry.name

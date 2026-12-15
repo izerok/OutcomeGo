@@ -60,8 +60,9 @@ enum SecureSession {
     try writeData(try JSONEncoder().encode(record), account: currentAccount)
   }
 
-  /// Clears only the current session. Saved servers survive sign-out and
-  /// session expiry so switching back stays one tap; `clearAll` is the wipe.
+  /// Clears only the current-session item. What happens to the saved-server
+  /// list is the caller's call: sign-out removes its entry, expiry keeps it
+  /// for prefill, and `clearAll` is the full wipe.
   static func clear() throws {
     try delete(account: currentAccount)
   }
@@ -74,8 +75,11 @@ enum SecureSession {
   // The share extension compiles this file for the current session only;
   // the saved-server list is main-app state.
   #if !SHARE_EXTENSION
-  static func readServers() throws -> [SavedServer] {
-    guard let data = try readData(account: serversAccount) else { return [] }
+  /// nil when no list was ever saved (not an error); throws on a Keychain
+  /// or decode failure so callers never mistake that for an empty list and
+  /// overwrite the stored one.
+  static func readServers() throws -> [SavedServer]? {
+    guard let data = try readData(account: serversAccount) else { return nil }
     return try JSONDecoder().decode([SavedServer].self, from: data)
   }
 

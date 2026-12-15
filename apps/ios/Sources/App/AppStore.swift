@@ -47,7 +47,13 @@ final class AppStore {
   }
   /// True while the sign-in screens are adding/reauthenticating a server on
   /// top of a live session the user can still return to.
-  var canReturnToSession: Bool { record != nil && phase == .signedOut }
+  var canReturnToSession: Bool {
+    record != nil && api != nil && disk != nil && phase == .signedOut
+  }
+  /// The saved-server list could not be read (Keychain/decode failure, as
+  /// opposed to no list yet). While set, persisting is blocked so a broken
+  /// read never overwrites the stored list with a partial one.
+  private var savedServersLoadFailed = false
   var state = SavedState()
   private(set) var sidebarPluginsVerified = false
   @ObservationIgnored private var sidebarPluginsRefresh: (id: UUID, epoch: UUID, task: Task<Void, Never>)?
@@ -396,14 +402,57 @@ final class AppStore {
   }
   private func loadSavedServers() {
     guard !testing else { return }
-    savedServers = (try? SecureSession.readServers()) ?? []
+    do {
+      // nil means no list was ever saved; that is not an error.
+      savedServers = try SecureSession.readServers() ?? []
+      savedServersLoadFailed = false
+    } catch {
+      // A Keychain or decode failure must not look like an empty list:
+      // keep the stored list untouched (persisting stays blocked) and say so.
+      savedServers = []
+      savedServersLoadFailed = true
+      self.error = UserFacingError.message(error)
+    }
   }
 
-  private func persistSavedServers() {
-    guard !testing else { return }
-    do { try SecureSession.saveServers(savedServers) } catch {
-      authError = UserFacingError.message(error)
+  /// Returns whether the list reached Keychain. Failures go to the global
+  /// error presenter, not only the sign-in screen, so remove/sign-out/rename
+  /// from Settings cannot fail silently.
+  @discardableResult
+  private func persistSavedServers() -> Bool {
+    guard !testing else { return true }
+    guard !savedServersLoadFailed else {
+      self.error = L10n.text(
+        "Your saved servers could not be read, so this change was not saved. Restart the app and try again.")
+      return false
     }
+    do {
+      try SecureSession.saveServers(savedServers)
+      return true
+    } catch {
+      self.error = UserFacingError.message(error)
+      return false
+    }
+  }
+
+  /// A pending Re-auth wipe outranks every saved entry: finish it before any
+  /// switch/add/re-authenticate path can resurrect an erased server. Returns
+  /// true when a wipe was pending (the caller must not proceed with the
+  /// entry it captured); the outcome is surfaced either way.
+  private func finishPendingResetBeforeSavedServerAction() -> Bool {
+    guard UserDefaults.standard.bool(forKey: LocalDataReset.pendingKey) else { return false }
+    do {
+      try finishPendingLocalReset()
+      authError = nil
+    } catch {
+      authError = UserFacingError.message(error)
+      self.error = authError
+    }
+    server = ""
+    validatedServer = nil
+    authPath = [.endpoint]
+    phase = .signedOut
+    return true
   }
 
   /// Upgrade path: the pre-multi-server single session becomes list entry one.
@@ -457,6 +506,7 @@ final class AppStore {
   /// the live session, so a dead token or unreachable server changes nothing.
   func switchServer(_ entry: SavedServer) async {
     guard entry.id != currentServerID, !connecting else { return }
+    if finishPendingResetBeforeSavedServerAction() { return }
     guard entry.mode != "required" || entry.token != nil else {
       beginServerReauthentication(entry)
       return
@@ -467,22 +517,46 @@ final class AppStore {
     defer { if authGeneration == epoch { connecting = false } }
     do {
       let next = entry.sessionRecord()
-      let bootstrap = try await API(server: next.server, token: next.token).get(
+      let candidate = try API(server: next.server, token: next.token)
+      if entry.mode == "required" {
+        // The token must still belong to the account this entry names; a
+        // token now issued to someone else must not silently switch identity.
+        let session = try await candidate.request("/api/auth/get-session")
+        guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
+        if session["session"] == .null {
+          throw APIError(L10n.text("Your session expired. Sign in again."), status: 401)
+        }
+        guard !entry.userID.isEmpty, session["user"]["id"].string == entry.userID else {
+          // Not an expiry: keep the token and the live session untouched.
+          throw APIError(
+            L10n.text(
+              "The saved sign-in for \(entry.name) belongs to a different account. Remove it and sign in again."))
+        }
+      }
+      let bootstrap = try await candidate.get(
         "/api/v0/client-bootstrap", as: Bootstrap.self)
-      guard authGeneration == epoch, !Task.isCancelled else { return }
+      guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
       try await activateVerified(next, bootstrap: bootstrap, epoch: epoch)
+      // Only a switch that actually landed refreshes the entry.
+      guard currentServerID == entry.id else { throw CancellationError() }
       rememberServer(next, username: entry.username)
     } catch {
       guard authGeneration == epoch, !UserFacingError.isCancelled(error) else { return }
       if let failure = error as? APIError, [401, 403].contains(failure.status) {
         // The saved token is dead; keep the entry, drop the token, and let
         // the list offer sign-in again with address and username prefilled.
+        // A server that turned auth on since this entry was saved (mode
+        // "disabled", no token) must become re-authenticatable here, not
+        // loop on a dead one-tap switch.
+        var persisted = true
         if let index = savedServers.firstIndex(where: { $0.id == entry.id }) {
           savedServers[index].token = nil
-          persistSavedServers()
+          savedServers[index].mode = "required"
+          persisted = persistSavedServers()
         }
-        self.error = L10n.text(
+        let expired = L10n.text(
           "Your saved sign-in for \(entry.name) expired. Sign in again to reconnect.")
+        self.error = persisted ? expired : expired + "\n" + (self.error ?? "")
       } else {
         self.error = UserFacingError.message(error)
       }
@@ -492,6 +566,9 @@ final class AppStore {
   /// Opens the existing sign-in flow to add another server. The live session
   /// stays intact until the new connection verifies; the user can go back.
   func beginAddServer() {
+    // Bump the auth epoch so an in-flight switch cannot land after this.
+    cancelAuthentication()
+    if finishPendingResetBeforeSavedServerAction() { return }
     authError = nil
     validatedServer = nil
     server = ""
@@ -501,6 +578,9 @@ final class AppStore {
 
   /// Sign-in again for a saved server whose token expired, prefilled.
   func beginServerReauthentication(_ entry: SavedServer) {
+    cancelAuthentication()
+    // Never prefill from an entry a pending wipe was meant to erase.
+    if finishPendingResetBeforeSavedServerAction() { return }
     authError = nil
     server = entry.server
     validatedServer = entry.server
@@ -512,7 +592,7 @@ final class AppStore {
   }
 
   func returnToSession() {
-    guard let record else { return }
+    guard canReturnToSession, let record else { return }
     cancelAuthentication()
     server = record.server
     authPath = []
@@ -639,7 +719,7 @@ final class AppStore {
     // Verify a product response before saving or replacing a working account.
     let bootstrap = try await API(server: next.server, token: next.token).get(
       "/api/v0/client-bootstrap", as: Bootstrap.self)
-    guard authGeneration == epoch, !Task.isCancelled else { return }
+    guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
     try await activateVerified(next, bootstrap: bootstrap, epoch: epoch)
     rememberServer(next, username: username)
   }
@@ -649,13 +729,16 @@ final class AppStore {
   private func activateVerified(
     _ next: SessionRecord, bootstrap: Bootstrap, epoch: UUID
   ) async throws {
+    guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
     #if canImport(UIKit)
-      if let previous = record,
-        previous.server != next.server || previous.userID != next.userID
-      {
+      var previous: SessionRecord?
+      if let current = record, current.server != next.server || current.userID != next.userID {
+        previous = current
+      }
+      if let previous {
         do {
           try await NativeNotifications.shared.retire()
-          guard authGeneration == epoch, !Task.isCancelled else { return }
+          guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
         } catch {
           NativeNotifications.shared.bind(previous)
           Task { await NativeNotifications.shared.resume() }
@@ -663,9 +746,21 @@ final class AppStore {
         }
       }
     #endif
-    // The notification prompt waits until first-run setup is finished.
-    try activate(next, persistSession: !testing, requestPushPermission: false)
-    apply(bootstrap)
+    do {
+      // The notification prompt waits until first-run setup is finished.
+      try activate(next, persistSession: !testing, requestPushPermission: false)
+      apply(bootstrap)
+    } catch {
+      #if canImport(UIKit)
+        // Retire already dropped the old registration; if the old session is
+        // still the live one, put its push binding back before rethrowing.
+        if let previous, record?.server == previous.server, record?.userID == previous.userID {
+          NativeNotifications.shared.bind(previous)
+          Task { await NativeNotifications.shared.resume() }
+        }
+      #endif
+      throw error
+    }
     #if canImport(UIKit)
       if launchComplete, onboarding != .showing {
         Task { await NativeNotifications.shared.resume(requestPermission: true) }
@@ -2535,6 +2630,10 @@ final class AppStore {
         }
       }
       if !testing { try SecureSession.clear() }
+      // Sign-out removes this server's saved entry too, unlike expiry which
+      // keeps it for prefill; clearing the current session alone would leave
+      // the entry and its token behind. A persist failure surfaces through
+      // the global error presenter (see persistSavedServers).
       if let currentServerID {
         savedServers.removeAll { $0.id == currentServerID }
         persistSavedServers()
@@ -2584,6 +2683,9 @@ final class AppStore {
   func beginReauthentication() {
     let defaults = UserDefaults.standard
     defaults.set(true, forKey: LocalDataReset.pendingKey)
+    // The saved list goes first: even if the wipe below throws, the sign-in
+    // screen must not still offer the servers being erased.
+    savedServers = []
     clearSystemContent()
     lifecycle?.cancel()
     lifecycle = nil
@@ -2638,8 +2740,11 @@ final class AppStore {
     let defaults = UserDefaults.standard
     guard defaults.bool(forKey: LocalDataReset.pendingKey) else { return }
     do {
-      if !testing { try SecureSession.clearAll() }
+      // Clear the in-memory list before the Keychain wipe: if clearAll
+      // throws, no erased server may remain tappable in memory.
       savedServers = []
+      if !testing { try SecureSession.clearAll() }
+      savedServersLoadFailed = false
       var directories = [testDirectory]
       #if canImport(UIKit)
         if !testing {
@@ -2689,11 +2794,18 @@ final class AppStore {
       awaitingInitialSync = false
       navigation = []
       landing = nil
-      // Keep the saved entry for prefill, but its token is dead.
+      // Keep the saved entry for prefill, but its token is dead. A server
+      // that turned auth on since saving must offer sign-in, not loop.
+      var persisted = true
       if let index = savedServers.firstIndex(where: { $0.id == currentServerID }) {
         savedServers[index].token = nil
-        persistSavedServers()
+        savedServers[index].mode = "required"
+        persisted = persistSavedServers()
       }
+      // The session is dead: drop the record (api/disk are already gone
+      // above) so "Back to ..." cannot resurrect it.
+      record = nil
+      userName = ""
       try? SecureSession.clear()
       validatedServer = server
       authPath = [.endpoint, .credentials]
@@ -2702,7 +2814,8 @@ final class AppStore {
         onboarding == .showing
         ? "You were signed out. Sign in again to continue."
         : "Your session expired. Sign in again. Your drafts are saved on this iPhone."
-      self.error = nil
+      // A persist failure above already set the global error; keep it visible.
+      if persisted { self.error = nil }
     } else {
       if error is URLError || ((error as? APIError)?.status ?? 0) >= 500 {
         // A timed-out long poll or a failing endpoint does not establish an

@@ -178,8 +178,12 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
     try {
       if (connectedApiBase === API_BASE) {
         await signIn(username, password);
+        saveConfiguredApiBase(localStorage, connectedApiBase);
       } else {
         await signInToServer(connectedApiBase, username, password);
+        // The configured base mirrors the active server only once sign-in
+        // has succeeded; writing it earlier would strand the old session.
+        saveConfiguredApiBase(localStorage, connectedApiBase);
         setLeaving(true);
         await new Promise((resolve) => window.setTimeout(resolve, 260));
         reloadInto(connectedApiBase);
@@ -216,12 +220,13 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
       if (!current()) return;
       const serverChanged = connection.baseUrl !== API_BASE;
       // Saved servers keep their sign-ins; connecting elsewhere no longer
-      // forgets the previous server.
-      saveConfiguredApiBase(localStorage, connection.baseUrl);
+      // forgets the previous server. The configured base is written only
+      // after sign-in/activation succeeds, never at connect time.
       setServerUrl(connection.baseUrl);
       setConnectedApiBase(connection.baseUrl);
       if (connection.mode === "disabled") {
-        await rememberCurrentServer("disabled").catch(() => undefined);
+        await rememberCurrentServer("disabled", connection.baseUrl);
+        saveConfiguredApiBase(localStorage, connection.baseUrl);
         if (serverChanged) reloadInto(connection.baseUrl);
         else await refreshAuthSession();
         return;

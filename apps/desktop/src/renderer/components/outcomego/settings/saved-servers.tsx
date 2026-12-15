@@ -7,7 +7,6 @@ import {
   renameSavedServer,
   switchToSavedServer,
 } from "../../../client/auth";
-import { API_BASE } from "../../../client/http";
 import { isHostedWebMode } from "../../../client/runtime-url";
 import { useI18n } from "../../../lib/i18n";
 import { IconActionButton } from "./local-service/icon-action-button";
@@ -31,9 +30,9 @@ export default function SavedServersSettings() {
     try {
       setServers(await listSavedServers());
     } catch {
-      // The section simply stays empty when storage is unavailable.
+      setError(t("Could not load your saved servers."));
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     void refresh();
@@ -41,8 +40,10 @@ export default function SavedServersSettings() {
 
   if (isHostedWebMode() || !window.outcomego?.auth?.listServers) return null;
 
-  const isCurrent = (server: SavedServerView) =>
-    server.active || server.baseUrl === API_BASE;
+  // Only the active entry is current: another account on the same server
+  // must stay switchable and removable.
+  const isCurrent = (server: SavedServerView) => server.active;
+  const busy = busyId !== null;
 
   const switchTo = async (server: SavedServerView) => {
     if (busyId) return;
@@ -88,19 +89,25 @@ export default function SavedServersSettings() {
                     className="flex items-center gap-2"
                     onSubmit={(event) => {
                       event.preventDefault();
-                      void renameSavedServer(server.id, renameText).then((next) => {
-                        setServers(next);
-                        setRenamingId(null);
-                      });
+                      if (busy) return;
+                      setError(null);
+                      void renameSavedServer(server.id, renameText)
+                        .then((next) => {
+                          setServers(next);
+                          setRenamingId(null);
+                        })
+                        .catch(() => setError(t("Could not rename this server.")));
                     }}
                   >
                     <input
                       aria-label={t("Server name")}
                       className={`${settingsInput} flex-1`}
+                      disabled={busy}
                       onChange={(event) => setRenameText(event.target.value)}
                       value={renameText}
                     />
                     <IconActionButton
+                      disabled={busy}
                       icon={<Check size={13} />}
                       label={t("Save")}
                       type="submit"
@@ -141,6 +148,7 @@ export default function SavedServersSettings() {
                   />
                 ) : null}
                 <IconActionButton
+                  disabled={busy}
                   icon={<Pencil size={13} />}
                   label={t("Rename server")}
                   onClick={() => {
@@ -151,18 +159,23 @@ export default function SavedServersSettings() {
                 {!current ? (
                   confirmRemoveId === server.id ? (
                     <IconActionButton
+                      disabled={busy}
                       icon={<Trash2 size={13} />}
                       label={t("Confirm remove server")}
-                      onClick={() =>
-                        void removeSavedServer(server.id).then((next) => {
-                          setServers(next);
-                          setConfirmRemoveId(null);
-                        })
-                      }
+                      onClick={() => {
+                        setError(null);
+                        void removeSavedServer(server.id)
+                          .then((next) => {
+                            setServers(next);
+                            setConfirmRemoveId(null);
+                          })
+                          .catch(() => setError(t("Could not remove this server.")));
+                      }}
                       variant="danger"
                     />
                   ) : (
                     <IconActionButton
+                      disabled={busy}
                       icon={<Trash2 size={13} />}
                       label={t("Remove server")}
                       onClick={() => setConfirmRemoveId(server.id)}
@@ -181,6 +194,7 @@ export default function SavedServersSettings() {
             </div>
           </div>
           <IconActionButton
+            disabled={busy}
             icon={<Plus size={14} />}
             label={t("Add server")}
             onClick={() => beginAddServer()}

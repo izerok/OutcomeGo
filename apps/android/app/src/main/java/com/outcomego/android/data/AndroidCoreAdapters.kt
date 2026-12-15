@@ -38,6 +38,7 @@ class AndroidSecureSessionStore(context: Context) : SecureSessionStore {
     override suspend fun clear(accountKey: String) {
         preferences.edit().also { edit ->
             edit.remove(accountKey)
+            edit.remove(usernameKey(accountKey))
             if (preferences.getString(ACTIVE_ACCOUNT_KEY, null) == accountKey) edit.remove(ACTIVE_ACCOUNT_KEY)
         }.apply()
     }
@@ -52,7 +53,7 @@ class AndroidSecureSessionStore(context: Context) : SecureSessionStore {
     /** Every saved sign-in, for the server switcher. Tokens stay in the store. */
     fun listSessions(): List<Pair<String, Session>> =
         preferences.all.entries
-            .filter { it.key != ACTIVE_ACCOUNT_KEY }
+            .filter { it.key != ACTIVE_ACCOUNT_KEY && !it.key.startsWith(USERNAME_KEY_PREFIX) }
             .mapNotNull { (key, value) ->
                 (value as? String)?.let {
                     runCatching { mobileJson.decodeFromString<Session>(it) }.getOrNull()
@@ -63,8 +64,41 @@ class AndroidSecureSessionStore(context: Context) : SecureSessionStore {
         preferences.edit().putString(ACTIVE_ACCOUNT_KEY, accountKey).apply()
     }
 
+    /**
+     * Drops the token but keeps the entry (and its username) so the server
+     * list can offer sign-in again. Used by sign-out and by a 401 on switch;
+     * removing the entry entirely is [clear].
+     */
+    suspend fun clearToken(accountKey: String) {
+        val saved = read(accountKey) ?: return
+        if (saved.token.isBlank()) return
+        preferences.edit()
+            .putString(accountKey, mobileJson.encodeToString(saved.copy(token = "")))
+            .apply()
+    }
+
+    /** Forgets which entry is live without touching the entries themselves. */
+    fun clearActive() {
+        preferences.edit().remove(ACTIVE_ACCOUNT_KEY).apply()
+    }
+
+    /**
+     * The shared [Session] record has no username field, so the login name
+     * lives beside it under a prefixed key in the same encrypted store.
+     */
+    fun writeUsername(accountKey: String, username: String) {
+        if (username.isBlank()) return
+        preferences.edit().putString(usernameKey(accountKey), username).apply()
+    }
+
+    fun username(accountKey: String): String =
+        preferences.getString(usernameKey(accountKey), null).orEmpty()
+
+    private fun usernameKey(accountKey: String) = "$USERNAME_KEY_PREFIX$accountKey"
+
     companion object {
         private const val ACTIVE_ACCOUNT_KEY = "__active_account_key__"
+        private const val USERNAME_KEY_PREFIX = "__username__:"
     }
 }
 
@@ -96,6 +130,15 @@ class AndroidMobileStateStore(context: Context) : com.outcomego.mobile.core.Mobi
         preferences.edit()
             .putString(deliveryKey(accountKey, record.clientId), mobileJson.encodeToString(record))
             .apply()
+    }
+
+    /**
+     * Drops the sync cursor for a removed account. Delivery records are keyed
+     * by a digest of account + client id, so they cannot be enumerated by
+     * account; they stay behind as inert rows no live session will read.
+     */
+    fun clearAccount(accountKey: String) {
+        preferences.edit().remove(cursorKey(accountKey)).apply()
     }
 
     private fun cursorKey(accountKey: String) = "cursor:${digest(accountKey)}"
@@ -245,14 +288,15 @@ class AndroidOutcomeGoTransport : OutcomeGoTransport {
 
 internal fun normalizeServer(raw: String): String {
     val value = raw.trim()
-    if (value.isEmpty() || Regex("^[A-Za-z][A-Za-z0-9+.-]*://").containsMatchIn(value)) return value
+    if (value.isEmpty()) return value
+    if (Regex("^[A-Za-z][A-Za-z0-9+.-]*://").containsMatchIn(value)) return canonicalServerUrl(value)
     val authority = value.substringBefore('/').substringBefore('?').substringBefore('#')
     val host = authority.substringBefore(':').lowercase(Locale.ROOT)
     val localHost = host == "localhost" || host.endsWith(".local") || !host.contains('.') ||
         host.matches(Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$"))
     val hasNonTlsPort = authority.substringAfter(':', "").takeIf { ':' in authority }
         ?.toIntOrNull()?.let { it != 443 } == true
-    return (if (localHost || hasNonTlsPort) "http://" else "https://") + value
+    return canonicalServerUrl((if (localHost || hasNonTlsPort) "http://" else "https://") + value)
 }
 
 private fun encryptedPreferences(context: Context, name: String) = EncryptedSharedPreferences.create(

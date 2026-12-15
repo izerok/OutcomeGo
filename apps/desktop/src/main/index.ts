@@ -45,7 +45,10 @@ import {
 import { createOutcomeGoClient } from "@outcomego/client-core";
 import { DesktopPluginOAuth } from "./plugin-oauth";
 import { ProviderSignInCallback } from "./provider-sign-in";
-import { DesktopAuthTokenStore } from "./auth-token-store";
+import {
+  DesktopAuthTokenStore,
+  normalizeSavedServerBaseUrl,
+} from "./auth-token-store";
 import { resolveControlToken } from "./control-token";
 import {
   MAX_IMAGE_SAVE_BYTES,
@@ -631,7 +634,12 @@ ipcMain.handle("outcomego:updates:status", (event) => {
 });
 
 const requireAuthTokenStore = (event: Electron.IpcMainInvokeEvent) => {
-  if (!mainWindow || event.sender !== mainWindow.webContents || !authTokenStore) {
+  if (
+    !mainWindow ||
+    event.sender !== mainWindow.webContents ||
+    event.senderFrame !== mainWindow.webContents.mainFrame ||
+    !authTokenStore
+  ) {
     throw new Error("Secure authentication storage is unavailable");
   }
   return authTokenStore;
@@ -643,8 +651,14 @@ ipcMain.handle("outcomego:auth-token:write", (event, value: unknown, meta: unkno
     throw new Error("Authentication token is invalid");
   }
   const store = requireAuthTokenStore(event);
+  const parsedMeta = savedServerMeta(meta);
+  // Meta that was sent but is invalid must not degrade into an unattributed
+  // legacy token.
+  if (meta !== undefined && meta !== null && !parsedMeta) {
+    throw new Error("Saved server is invalid");
+  }
   pluginOAuth.closeAll();
-  return store.write(value, savedServerMeta(meta));
+  return store.write(value, parsedMeta);
 });
 const retireAuthSideEffects = async () => {
   pluginOAuth.closeAll();
@@ -663,13 +677,22 @@ ipcMain.handle("outcomego:auth-token:clear", async (event) => {
 const savedServerMeta = (value: unknown) => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const raw = value as Record<string, unknown>;
-  if (typeof raw.baseUrl !== "string" || !raw.baseUrl.trim() || raw.baseUrl.length > 8192) {
+  // http(s) only, bounded length, no embedded credentials/query/fragment;
+  // the store re-normalizes, this rejects bad meta at the IPC boundary.
+  const baseUrl = normalizeSavedServerBaseUrl(raw.baseUrl);
+  if (!baseUrl) return undefined;
+  const bounded = (field: unknown) =>
+    typeof field === "string" && field.length <= 512 ? field : undefined;
+  if (
+    (raw.username !== undefined && bounded(raw.username) === undefined) ||
+    (raw.userId !== undefined && bounded(raw.userId) === undefined)
+  ) {
     return undefined;
   }
   return {
-    baseUrl: raw.baseUrl,
-    username: typeof raw.username === "string" ? raw.username : undefined,
-    userId: typeof raw.userId === "string" ? raw.userId : undefined,
+    baseUrl,
+    username: bounded(raw.username),
+    userId: bounded(raw.userId),
     mode: raw.mode === "disabled" ? ("disabled" as const) : ("required" as const),
   };
 };
@@ -682,20 +705,36 @@ ipcMain.handle("outcomego:servers:remember", (event, meta: unknown) => {
   if (!parsed) throw new Error("Saved server is invalid");
   return requireAuthTokenStore(event).rememberServer(parsed);
 });
-ipcMain.handle("outcomego:servers:activate", async (event, id: unknown) => {
-  if (typeof id !== "string" || !id) throw new Error("Saved server is invalid");
-  const store = requireAuthTokenStore(event);
-  const entry = await store.peekServer(id);
-  if (!entry) throw new Error("Saved server was not found.");
-  // Verify before replacing the live session: a dead token or unreachable
-  // server must leave the current sign-in untouched.
-  const check = await desktopVerifyBootstrap(entry.baseUrl, entry.token);
-  if (!check.ok) {
-    if (check.expired) await store.expireServer(id);
-    throw new Error(check.expired ? "saved-sign-in-expired" : check.message);
+// Activations serialize end to end (peek \u2192 verify \u2192 activate): a second
+// switch queues behind the first instead of interleaving verification with
+// the first switch's commit.
+let serverActivationChain: Promise<unknown> = Promise.resolve();
+ipcMain.handle("outcomego:servers:activate", (event, id: unknown) => {
+  if (typeof id !== "string" || !id || id.length > 8192) {
+    throw new Error("Saved server is invalid");
   }
-  await retireAuthSideEffects();
-  return store.activateServer(id);
+  requireAuthTokenStore(event);
+  const activation = serverActivationChain
+    .catch(() => undefined)
+    .then(async () => {
+      const store = requireAuthTokenStore(event);
+      const entry = await store.peekServer(id);
+      if (!entry) throw new Error("Saved server was not found.");
+      // Verify before replacing the live session: a dead token or unreachable
+      // server must leave the current sign-in untouched.
+      const check = await desktopVerifyBootstrap(entry.baseUrl, entry.token);
+      if (!check.ok) {
+        if (check.expired) await store.expireServer(id);
+        throw new Error(check.expired ? "saved-sign-in-expired" : check.message);
+      }
+      const activated = await store.activateServer(id);
+      // Retire the old session's side effects only once the switch has
+      // committed; a failure here must not report the switch as failed.
+      await retireAuthSideEffects().catch(() => undefined);
+      return activated;
+    });
+  serverActivationChain = activation.catch(() => undefined);
+  return activation;
 });
 ipcMain.handle("outcomego:servers:rename", (event, id: unknown, name: unknown) => {
   if (typeof id !== "string" || typeof name !== "string") {
