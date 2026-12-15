@@ -236,12 +236,18 @@ export class RunService {
     run: { backgroundWorkPending?: boolean } | null
   ): Promise<boolean> {
     if (run?.backgroundWorkPending) return true;
-    const items = await this.prisma.runItem.findMany({
-      where: { runId },
-      select: { content: true },
-      orderBy: { createdAt: "asc" },
-    });
-    return backgroundWorkPendingFromItems(items);
+    try {
+      const items = await this.prisma.runItem.findMany({
+        where: { runId },
+        select: { content: true },
+        orderBy: { createdAt: "asc" },
+      });
+      return backgroundWorkPendingFromItems(items);
+    } catch {
+      // Advisory only: a failed derivation must not fail the cancellation
+      // itself. Unknown reads as "may still be running", never as clean.
+      return true;
+    }
   }
 
   /** Whether background shells this run started have not reported back yet. */

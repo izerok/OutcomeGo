@@ -305,6 +305,15 @@ export class SubagentService {
     return { delivered: true, subagent_id: botSubagentId(subagent.id), run_id: dispatch.runId };
   }
 
+  /** Advisory background-shell flag; derivation failure reads as unknown, never as clean or as a failed stop. */
+  private async backgroundWorkPending(runId: string): Promise<boolean> {
+    try {
+      return await this.runs.backgroundWorkPendingFor(runId);
+    } catch {
+      return true;
+    }
+  }
+
   /** The worker turn a parent's message superseded stops; its cut-off calls say they were interrupted. */
   private async interruptForMessage(runId: string): Promise<void> {
     const run = await this.prisma.run.findUnique({ where: { id: runId }, select: { status: true } });
@@ -339,7 +348,7 @@ export class SubagentService {
           ok: true as const,
           status: (await this.prisma.run.findUnique({ where: { id: runId }, select: { status: true } }))?.status ?? "cancelled",
           // Derived for this run; other runs of the group may hold their own.
-          backgroundWorkPending: await this.runs.backgroundWorkPendingFor(runId),
+          backgroundWorkPending: await this.backgroundWorkPending(runId),
         };
       }
       const callId = `user-stop:${runId}`;
@@ -352,7 +361,7 @@ export class SubagentService {
         return {
           ok: true as const,
           status: current?.status ?? "cancelled",
-          backgroundWorkPending: await this.runs.backgroundWorkPendingFor(runId),
+          backgroundWorkPending: await this.backgroundWorkPending(runId),
         };
       }
       await this.prisma.$transaction(tx => stopRequestProgress(tx, run.botId, ["queued", "running"].includes(run.status) ? undefined : runId));
@@ -387,7 +396,7 @@ export class SubagentService {
           return {
             ok: true as const,
             status: current.status,
-            backgroundWorkPending: await this.runs.backgroundWorkPendingFor(runId),
+            backgroundWorkPending: await this.backgroundWorkPending(runId),
           };
         throw cancellation.error;
       }
