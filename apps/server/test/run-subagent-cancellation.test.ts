@@ -84,6 +84,7 @@ function fixture() {
       },
     },
     approval: { updateMany: async () => ({ count: 1 }) },
+    runItem: { findMany: async () => [] },
     event: { create: async ({ data }: any) => events.push(data) },
   };
   db.$transaction = async (fn: any) => fn(db);
