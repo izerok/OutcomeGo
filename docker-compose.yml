@@ -190,6 +190,9 @@ services:
       OUTCOMEGO_AGENT_DATA_ROOT: /home/box/agent-data
       OUTCOMEGO_ASSET_ROOT: /asset-store
       OUTCOMEGO_MARKETPLACE_FILE: ${OUTCOMEGO_MARKETPLACE_FILE:-}
+      OUTCOMEGO_VOICE_LOCAL_URL: ${OUTCOMEGO_VOICE_LOCAL_URL:-http://voice-local:8795}
+      OUTCOMEGO_VOICE_LOCAL_TOKEN: ${OUTCOMEGO_VOICE_LOCAL_TOKEN:-local-voice-internal-token}
+      OUTCOMEGO_SILERO_VAD_MODEL_PATH: ${OUTCOMEGO_SILERO_VAD_MODEL_PATH:-/voice-models/silero-vad-v5/current/silero_vad.onnx}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -209,6 +212,7 @@ services:
       - outcomego_agent_data:/home/box/agent-data
       - outcomego_assets:/asset-store
       - outcomego_workspace:/workspace:ro
+      - outcomego_voice_models:/voice-models:ro
 
   worker:
     labels: *outcomego-labels
@@ -251,6 +255,26 @@ services:
       - outcomego_assets:/asset-store
       - outcomego_workspace:/workspace:ro
 
+  voice-local:
+    labels: *outcomego-labels
+    profiles: ["voice-local"]
+    build:
+      context: .
+      dockerfile: docker/voice-local.Dockerfile
+    environment:
+      VOICE_LOCAL_PORT: 8795
+      VOICE_LOCAL_MODELS_DIR: /models
+      VOICE_LOCAL_TOKEN: ${OUTCOMEGO_VOICE_LOCAL_TOKEN:-local-voice-internal-token}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:8795/health', timeout=2); sys.exit(0 if r.status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      start_period: 5s
+      retries: 12
+    restart: unless-stopped
+    volumes:
+      - outcomego_voice_models:/models
+
 volumes:
   outcomego_postgres:
   outcomego_computer_home:
@@ -259,3 +283,4 @@ volumes:
   outcomego_assets:
   outcomego_workspace:
   outcomego_box_store:
+  outcomego_voice_models:
