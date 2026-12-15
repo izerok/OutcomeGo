@@ -11,10 +11,20 @@ After=network.target outcomego-firstboot.service
 [Service]
 Type=simple
 User=root
+# Primary group box (not root): directories the root supervisor creates under
+# the shared agent data root must stay group-accessible to the box server /
+# worker, otherwise they hit EACCES scanning agents/<id>/automations.
+Group=box
 WorkingDirectory=/workspace
 EnvironmentFile=/etc/outcomego/outcomego.env
 Environment=OUTCOMEGO_AGENT_UID=1000
 Environment=OUTCOMEGO_AGENT_GID=1000
+# Repair pre-fix root:root agent directories on every start: group box +
+# group rwx on agents/ and its first/second-level subdirectories (agent id,
+# automations, ...). /home/box/agent-data is a symlink to sand-data, so this
+# covers the real data directory. Leading "-" ignores failure when the
+# directory does not exist yet. Never chmod 777.
+ExecStartPre=-/usr/bin/find /home/box/sand-data/agents -maxdepth 2 -type d -exec chgrp box {} + -exec chmod g+rwx {} +
 ExecStart=/usr/lib/outcomego/bin/bun /opt/outcomego/current/apps/computer/dist/main.js
 Restart=on-failure
 RestartSec=3

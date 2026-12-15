@@ -193,7 +193,24 @@ jobs:
           EOS
           curl -fsS http://127.0.0.1:18787/api/v0/health; echo
           curl -fsS http://127.0.0.1:18787/ | grep -qi '<html' && echo WEB_UI_SERVED
-          $SSH 'ls /opt/outcomego/src-*/apps/server/src/services/activity-panel.ts /opt/outcomego/src-*/apps/desktop/src/renderer/components/outcomego/activity-panel.tsx >/dev/null && echo ACTIVITY_PANEL_PRESENT'
+          $SSH 'ls /opt/outcomego/src-*/apps/server/src/services/activity-panel.ts /opt/outcomego/src-*/apps/desktop/src/renderer/components/outcomego/activity-panel.tsx /opt/outcomego/src-*/apps/desktop/src/renderer/lib/activity-events.ts >/dev/null && echo ACTIVITY_PANEL_PRESENT'
+          $SSH '! grep -q "卡住" /opt/outcomego/src-*/apps/desktop/src/renderer/components/outcomego/activity-panel.tsx /opt/outcomego/src-*/apps/server/src/services/activity-panel.ts /opt/outcomego/src-*/apps/desktop/src/renderer/lib/i18n-catalog.ts && echo NO_STUCK_LABEL'
+          # EACCES regression: pre-fix root:root 0700 agent dirs must be
+          # repaired by outcomego-computer (Group=box + ExecStartPre) so the
+          # box server user can scan agents/<id>/automations (agent-data is
+          # a symlink to sand-data).
+          $SSH 'bash -s' <<'EOS'
+          set -eu
+          test "$(systemctl show -p Group --value outcomego-computer)" = "box"
+          install -d -o root -g root -m 0700 /home/box/sand-data/agents/smoke-eacces-agent/automations
+          systemctl restart outcomego-computer
+          for i in $(seq 1 30); do systemctl is-active --quiet outcomego-computer && break; sleep 2; done
+          systemctl is-active --quiet outcomego-computer
+          runuser -u box -- ls /home/box/agent-data/agents/smoke-eacces-agent/automations >/dev/null
+          runuser -u box -- ls /home/box/sand-data/agents/smoke-eacces-agent/automations >/dev/null
+          test "$(stat -c %G /home/box/sand-data/agents/smoke-eacces-agent/automations)" = "box"
+          echo EACCES_AUTOMATIONS_OK
+          EOS
           $SSH 'for plugin in bark-notify ntfy-notify telegram-notify wecom-notify gotify-notify pushplus-notify serverchan-notify discord-notify smtp-notify; do ls /opt/outcomego/src-*/packages/plugins/$plugin/plugin.json >/dev/null || { echo MISSING_PLUGIN_$plugin; exit 1; }; done; echo PLUGINS_PRESENT'
           $SSH 'systemctl poweroff' || true
           for i in $(seq 1 60); do kill -0 "$(cat smoke.pid)" 2>/dev/null || break; sleep 5; done

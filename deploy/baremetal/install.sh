@@ -8,8 +8,8 @@ set -euo pipefail
 
 OG_VERSION="${OUTCOMEGO_VERSION:-0.1.9}"
 REPO_URL="${OUTCOMEGO_REPO_URL:-https://github.com/izerok/OutcomeGo.git}"
-# Pinned fork commit: server switching + custom MCP JSON + 8 notify channels + Bark + activity panel (beta).
-REPO_REF="${OUTCOMEGO_REPO_REF:-c0784ca097a2a45f22fd3f292596dbb33a1124d5}"
+# Pinned fork commit: server switching + custom MCP JSON + 8 notify channels + Bark + activity panel (beta, right-drawer fixes).
+REPO_REF="${OUTCOMEGO_REPO_REF:-8d5e199e217b8e6effa0eace312e5b420c0f70c7}"
 BUN_VERSION="1.4.2"          # packageManager in upstream package.json
 NODE_VERSION="22.14.0"       # worker image is node:22-bookworm-slim
 PREFIX=/opt/outcomego
