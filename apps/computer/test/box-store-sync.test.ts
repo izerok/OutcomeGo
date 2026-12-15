@@ -15,7 +15,7 @@ afterEach(async () => {
 });
 
 describe("OutcomeGo-compatible box-store synchronization", () => {
-  test("snapshots stop at nested filesystem boundaries", async () => {
+  test("snapshots and startup cleanup stop at nested filesystem boundaries", async () => {
     root = await mkdtemp(join(tmpdir(), "outcomego-box-store-mount-"));
     const home = join(root, "home");
     const sandRoot = join(home, "sand-data");
@@ -32,6 +32,7 @@ describe("OutcomeGo-compatible box-store synchronization", () => {
     await sync.snapshotOut();
     await writeFile(join(sandRoot, "local.txt"), "sand");
     await writeFile(join(share, "movie"), "remote media");
+    await writeFile(join(share, ".box-store-part-remote"), "remote temp");
     await writeFile(join(agents, "one", "profile.json"), "remote profile");
     await writeFile(mountedFile, "remote file");
 
@@ -47,6 +48,8 @@ describe("OutcomeGo-compatible box-store synchronization", () => {
       return info;
     }) as typeof fs.lstat);
     try {
+      await sync.start();
+      expect(await readFile(join(share, ".box-store-part-remote"), "utf8")).toBe("remote temp");
       const before = sync.diagnostics();
       const full = await sync.snapshotOut();
       expect(full.files.map(({ path }) => path)).toEqual([

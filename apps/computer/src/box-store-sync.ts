@@ -885,6 +885,8 @@ export class BoxStoreSync {
   }
 
   private async repairTemporaryTree(root: string, recursive: boolean): Promise<void> {
+    const rootInfo = await lstat(root, { bigint: true }).catch(() => null);
+    if (!rootInfo?.isDirectory()) return;
     const pending = [root];
     while (pending.length > 0) {
       const directory = pending.pop();
@@ -893,16 +895,14 @@ export class BoxStoreSync {
       for (const entry of await readdir(directory, { withFileTypes: true }).catch(() => [])) {
         this.metrics.repairEntriesInspected += 1;
         const path = join(directory, entry.name);
-        if (temporaryName(entry.name)) {
-          await rm(path, { recursive: true, force: true });
-          continue;
-        }
-        if (
-          recursive &&
-          entry.isDirectory() &&
-          !entry.isSymbolicLink() &&
-          !EXCLUDED_DIRECTORY_NAMES.has(entry.name)
-        ) {
+        const temporary = temporaryName(entry.name);
+        const descend = recursive && entry.isDirectory() && !EXCLUDED_DIRECTORY_NAMES.has(entry.name);
+        if (!temporary && !descend) continue;
+        const info = await lstat(path, { bigint: true }).catch(() => null);
+        if (!info || info.dev !== rootInfo.dev || info.isSymbolicLink()) continue;
+        if (temporary && info.isFile()) {
+          await rm(path, { force: true });
+        } else if (descend && info.isDirectory()) {
           pending.push(path);
         }
       }
