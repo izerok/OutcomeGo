@@ -21,8 +21,21 @@ import type {
 } from "@outcomego/contracts";
 import { MAX_TURN_INLINE_IMAGE_BYTES, MAX_TURN_INLINE_IMAGES, SEND_TO_USER_REPLY_NUDGE_PROMPT } from "@outcomego/contracts";
 import { isOutcomeResearchTurn, type TurnAccessMode } from "@outcomego/contracts/outcome-plan";
-import { CLIENT_CAPABILITIES, formatPiModelRef, normalizePiReasoningLevel } from "@outcomego/contracts";
-import { checkComputerModelAvailable, resolveRunInference, resolveUtilityInference } from "./inference-selection";
+import {
+  CLIENT_CAPABILITIES,
+  DEFAULT_RUNTIME_ENGINE,
+  formatPiModelRef,
+  isRuntimeEngine,
+  normalizePiReasoningLevel,
+} from "@outcomego/contracts";
+import {
+  checkComputerModelAvailable,
+  classifyEnterpriseRunError,
+  fetchEnterpriseWorkspaceImagePolicy,
+  HUB_MANAGED_PROVIDER_SENTINEL,
+  selectModelResolutionStrategy,
+  type HubInvocationAuthorizer,
+} from "./inference-selection";
 import {
   canClaimThreadTurn,
   countThreadLeasesByRole,
@@ -31,7 +44,16 @@ import {
 } from "./thread-concurrency";
 import { selectTaskConfiguration, parseTaskConfiguration, subagentUsesParentConnectors, type TaskConfiguration, type TaskCapabilities } from "@outcomego/contracts/task-configuration";
 import { finalizeInterruptedItems } from "./interrupted-progress";
-import { dispatchComputerTurn } from "./runtime-dispatch";
+import {
+  buildWorkerComputerHeaders,
+  resolveWorkerComputerConnection,
+} from "./execution-environment";
+import {
+  defaultEnterpriseExecutionGuard,
+  dispatchComputerTurn,
+  type EnterpriseExecutionGuard,
+} from "./runtime-dispatch";
+import { WorkerTemplateScheduleGuard } from "./template-schedule-guard";
 import { memoryCurationInstructions } from "./memory-curation-instructions";
 import { subagentTitle } from "@outcomego/contracts/subagent-dispatch";
 import {
@@ -593,8 +615,21 @@ export class WakeWorker {
   private pendingAgentStoreRecords = new Map<string, AgentDirectoryRecord>();
   private readonly transcriptFingerprints = new TranscriptFingerprintCache();
   private outputMaterialization?: Promise<void>;
+  private readonly hubFetch?: typeof fetch;
+  private readonly authorizeEnterpriseInvocation?: HubInvocationAuthorizer;
+  private readonly templateScheduleGuard: WorkerTemplateScheduleGuard;
+  enterpriseExecutionGuard: EnterpriseExecutionGuard = defaultEnterpriseExecutionGuard;
 
-  constructor() {
+  constructor(options?: {
+    enterpriseExecutionGuard?: EnterpriseExecutionGuard;
+    hubFetch?: typeof fetch;
+    authorizeEnterpriseInvocation?: HubInvocationAuthorizer;
+  }) {
+    if (options?.enterpriseExecutionGuard) {
+      this.enterpriseExecutionGuard = options.enterpriseExecutionGuard;
+    }
+    this.hubFetch = options?.hubFetch;
+    this.authorizeEnterpriseInvocation = options?.authorizeEnterpriseInvocation;
     const databaseUrl = process.env.DATABASE_URL ?? "";
     this.prisma = createPrismaClient(databaseUrl);
     this.boss = new PgBoss({ connectionString: databaseUrl, useListenNotify: true });
@@ -602,53 +637,95 @@ export class WakeWorker {
     this.controlToken = process.env.OUTCOMEGO_CONTROL_TOKEN ?? "local-compose-only-change-me";
     this.workspaceRoot = process.env.OUTCOMEGO_WORKSPACE_ROOT ?? "/workspace";
     this.agentData = new AgentDataStore(this.prisma, {
-      // Memory extraction uses the configured utility model when available, falling back to global inference.
+      // Memory extraction uses the configured utility model in personal space, and Hub 003 utility slot in enterprise space.
       memoryInference: async (request) => {
-        const [globalInference, featureSettings] = await Promise.all([
-          this.agentData.loadInferenceSettings(),
-          readFeatureSettings(this.prisma).catch(() => null),
-        ]);
-        const inference = await resolveUtilityInference({
-          utilityModel: featureSettings?.utilityModel ?? null,
-          fallback: globalInference,
-          checkAvailability: (candidate) =>
-            checkComputerModelAvailable(this.computerUrl, this.controlToken, candidate),
+        const strategy = selectModelResolutionStrategy(undefined, process.env, {
+          fetchImpl: this.hubFetch,
+          authorizeInvocation: this.authorizeEnterpriseInvocation,
         });
-        const { signal, ...inferenceRequest } = request;
-        const response = await fetch(`${this.computerUrl}${COMPUTER_API_PATHS.inference}`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${this.controlToken}`,
-            "content-type": "application/json",
+        const [globalInference, featureSettings] =
+          strategy.mode === "enterprise"
+            ? [
+                { providerId: "hub-managed", modelId: "utility", reasoning: "off" as const },
+                null,
+              ]
+            : await Promise.all([
+                this.agentData.loadInferenceSettings(),
+                readFeatureSettings(this.prisma).catch(() => null),
+              ]);
+        const connection = await resolveWorkerComputerConnection(this.prisma, {
+          defaultComputerUrl: this.computerUrl,
+        });
+        const resolved = await strategy.resolveUtility(
+          {
+            utilityModel: featureSettings?.utilityModel ?? null,
+            fallback: globalInference,
+            checkAvailability: (candidate) =>
+              checkComputerModelAvailable(connection.endpointUrl, this.controlToken, candidate),
           },
+          strategy.mode === "enterprise"
+            ? {
+                spaceId: process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() || "enterprise",
+                enterpriseId: process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() || "enterprise",
+                capability: "utility",
+              }
+            : undefined
+        );
+        const { signal, ...inferenceRequest } = request;
+        const response = await fetch(`${connection.endpointUrl}${COMPUTER_API_PATHS.inference}`, {
+          method: "POST",
+          headers: buildWorkerComputerHeaders(this.controlToken, connection.targetContext),
           body: JSON.stringify({
             ...inferenceRequest,
-            model: formatPiModelRef(inference),
-            reasoning: inference.reasoning,
+            model: formatPiModelRef(resolved.settings),
+            reasoning: resolved.settings.reasoning,
+            ...(connection.targetContext
+              ? { targetComputerContext: connection.targetContext }
+              : {}),
+            ...(resolved.mode === "enterprise"
+              ? {
+                  enterprisePolicy: resolved.enterprisePolicy,
+                  retryBudget: resolved.retryBudget,
+                }
+              : {}),
           }),
           signal: AbortSignal.any([
             AbortSignal.timeout(request.timeoutMs),
             ...(signal ? [signal] : []),
           ]),
         });
-        const body = (await response.json()) as { text?: unknown; error?: unknown };
-        if (!response.ok || typeof body.text !== "string") {
+        const body = (await response.json().catch(() => null)) as {
+          text?: unknown;
+          error?: unknown;
+        } | null;
+        if (!response.ok || typeof body?.text !== "string") {
+          const errorCode =
+            body?.error && typeof body.error === "object" && "code" in body.error
+              ? String((body.error as { code?: unknown }).code ?? "")
+              : "";
           throw new Error(
-            typeof body.error === "string"
-              ? body.error
-              : `Memory inference failed (${response.status})`
+            resolved.mode === "enterprise"
+              ? errorCode || `Enterprise memory inference failed (${response.status})`
+              : typeof body?.error === "string"
+                ? body.error
+                : `Memory inference failed (${response.status})`
           );
         }
         return body.text;
       },
     });
-    this.projection = new Projection(this.prisma, this.agentData);
+    this.projection = new Projection(this.prisma, this.agentData, { hubFetch: this.hubFetch });
     this.messaging = new AgentMessaging(this.prisma, this.boss, this.agentData);
     this.agentData.setTimelineEventSink((tx, input) =>
       appendAgentTimelineEvent(tx, this.messaging, input)
     );
     this.memoryCuration = new MemoryCurationService(this.prisma, this.messaging, this.agentData);
-    this.routines = new RoutineService(this.prisma, this.messaging, this.agentData);
+    this.templateScheduleGuard = new WorkerTemplateScheduleGuard(this.prisma, {
+      fetchImpl: this.hubFetch,
+    });
+    this.routines = new RoutineService(this.prisma, this.messaging, this.agentData, {
+      enterprisePreflightGuard: this.templateScheduleGuard.createRoutinePreflightGuard(),
+    });
     this.messaging.onGroupRoutineSettled = (settled) => this.routines.afterGroupExecution(settled);
     this.pushNotifications = new PushNotificationDispatcher(this.prisma);
     this.boss.on("error", (error) => console.error("pg-boss", error));
@@ -755,7 +832,9 @@ export class WakeWorker {
    * routine pass or startup recovery: one failing source must not take the others down.
    */
   private async releaseDueScheduledWork(): Promise<void> {
-    await dispatchDueScheduledOutcomes(this.prisma, this.messaging).catch((error) => console.error("scheduled-outcome-release", error));
+    await dispatchDueScheduledOutcomes(this.prisma, this.messaging, new Date(), {
+      enterprisePreflightGuard: this.templateScheduleGuard.createOutcomePreflightGuard(),
+    }).catch((error) => console.error("scheduled-outcome-release", error));
     await dispatchDueOutcomeAdvice(this.prisma, this.messaging).catch((error) => console.error("outcome-advice-release", error));
     try {
       await dispatchDueScheduledWorkItems(this.prisma, this.messaging);
@@ -1084,11 +1163,15 @@ export class WakeWorker {
     const stale = await this.prisma.run.findMany({
       where: { origin: "outcome", outcomeId: { not: null }, outcomeWorkItemId: null, status: "running",
         NOT: { lease: { is: { expiresAt: { gt: now } } } } },
-      orderBy: [{ updatedAt: "asc" }, { id: "asc" }], take: 50, select: { id: true, botId: true },
+      orderBy: [{ updatedAt: "asc" }, { id: "asc" }], take: 50, select: { id: true, botId: true, targetComputerId: true },
     });
     for (const run of stale) {
       try {
-        const response = await this.computerFetch(COMPUTER_API_PATHS.turnCancel(run.id), { method: "POST", body: JSON.stringify({ recovery: true }) });
+        const response = await this.computerFetch(
+          COMPUTER_API_PATHS.turnCancel(run.id),
+          { method: "POST", body: JSON.stringify({ recovery: true }) },
+          { botId: run.botId, computerId: run.targetComputerId }
+        );
         if (!response.ok && !(response.status === 400 && (await response.text()).includes("Run is not actively executing"))) continue;
         await this.prisma.$transaction(async (tx) => {
           await lockAgentLifecycle(tx, run.botId);
@@ -1250,12 +1333,16 @@ export class WakeWorker {
           { OR: [{ lease: null }, { lease: { expiresAt: { lte: new Date() } } }] },
         ],
         ...(this.outcomeRecoveryCursor ? { outcomeWorkItem: { id: { gt: this.outcomeRecoveryCursor } } } : {}) },
-      orderBy: { outcomeWorkItemId: "asc" }, take: 100, select: { id: true },
+      orderBy: { outcomeWorkItemId: "asc" }, take: 100, select: { id: true, botId: true, targetComputerId: true },
     });
     const confirmedStoppedRunIds = new Set<string>();
-    for (const { id: runId } of stale) {
+    for (const { id: runId, botId, targetComputerId } of stale) {
       try {
-        const response = await this.computerFetch(COMPUTER_API_PATHS.turnCancel(runId), { method: "POST", body: JSON.stringify({ recovery: true }) });
+        const response = await this.computerFetch(
+          COMPUTER_API_PATHS.turnCancel(runId),
+          { method: "POST", body: JSON.stringify({ recovery: true }) },
+          { botId, computerId: targetComputerId }
+        );
         if (response.ok || response.status === 400 && (await response.text()).includes("Run is not actively executing")) confirmedStoppedRunIds.add(runId);
       } catch { /* Keep the old facts until the computer confirms the turn stopped. */ }
     }
@@ -1371,18 +1458,24 @@ export class WakeWorker {
     });
     if (!bot || bot.status === "archived" || bot.status === "active") return;
     if (bot.status === "failed") return;
+    if (bot.spaceType === "enterprise" && bot.enterpriseLifecycleStatus !== "active") return;
 
     try {
-      const response = await this.computerFetch(`/v1/workspaces/${bot.id}`, {
-        method: "PUT",
-        body: JSON.stringify({ path: bot.defaultDirectory }),
-        signal: AbortSignal.timeout(3 * 60_000),
-      });
+      const response = await this.computerFetch(
+        `/v1/workspaces/${bot.id}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ path: bot.defaultDirectory }),
+          signal: AbortSignal.timeout(3 * 60_000),
+        },
+        { botId: bot.id, computerId: bot.assignedComputerId }
+      );
       if (!response.ok) throw new Error(await response.text());
       await this.prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`provision:${botId}`}))`;
         const current = await tx.bot.findUnique({ where: { id: botId } });
         if (!current || current.status === "archived") return;
+        if (current.spaceType === "enterprise" && current.enterpriseLifecycleStatus !== "active") return;
         await tx.bot.update({
           where: { id: botId },
           data: { status: "active", provisioningError: Prisma.DbNull },
@@ -1427,6 +1520,7 @@ export class WakeWorker {
       await this.prisma.$transaction(async (tx) => {
         const current = await tx.bot.findUnique({ where: { id: botId } });
         if (!current || current.status === "archived") return;
+        if (current.spaceType === "enterprise" && current.enterpriseLifecycleStatus !== "active") return;
         await tx.bot.update({
           where: { id: botId },
           data: {
@@ -1505,14 +1599,19 @@ export class WakeWorker {
       where: { id: job.data.botId },
     });
     if (!bot || bot.status === "archived") return;
+    if (bot.spaceType === "enterprise" && bot.enterpriseLifecycleStatus !== "active") return;
     const transcript = await buildSafeTranscript(this.prisma, bot.id);
     const fingerprint = transcriptEventsFingerprint(transcript.events);
     if (this.transcriptFingerprints.matches(bot.id, fingerprint)) return;
-    const response = await this.computerFetch(`/v1/transcripts/${bot.id}`, {
-      method: "PUT",
-      body: JSON.stringify(transcript),
-      signal: AbortSignal.timeout(30_000),
-    });
+    const response = await this.computerFetch(
+      `/v1/transcripts/${bot.id}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(transcript),
+        signal: AbortSignal.timeout(30_000),
+      },
+      { botId: bot.id, computerId: bot.assignedComputerId }
+    );
     if (!response.ok) throw new Error(`Transcript projection failed: ${await response.text()}`);
     this.transcriptFingerprints.remember(bot.id, fingerprint);
   }
@@ -1586,7 +1685,10 @@ export class WakeWorker {
               { status: "processing", claimedAt: { lt: staleAt } },
             ],
             availableAt: { lte: new Date() },
-            bot: { status: "active" },
+            bot: {
+              status: "active",
+              OR: [{ spaceType: "personal" }, { enterpriseLifecycleStatus: "active" }],
+            },
             run: {
               status: { in: ["queued", "running"] },
               // Expired Outcome execution is fenced by recovery before a new turn
@@ -2016,23 +2118,69 @@ export class WakeWorker {
       const { goalThread, borrowedBot } = claimed;
       const research = claimed.accessMode === "research_readonly";
       const skillAgent = pluginSkillAgent(claimed.runtimeProfile, claimed.subagentType);
+      const botInferenceRow = await this.prisma.bot.findUnique({
+        where: { id: claimed.botId },
+        select: {
+          inferenceProvider: true,
+          inferenceModel: true,
+          inferenceReasoning: true,
+          spaceType: true,
+          enterpriseId: true,
+          ownerUserId: true,
+          ownershipEpoch: true,
+          runtimeEngine: true,
+          runtimeAdapterId: true,
+          imageGenerationEnabled: true,
+        },
+      });
+      const resolutionStrategy = selectModelResolutionStrategy(
+        {
+          spaceType: botInferenceRow?.spaceType,
+          enterpriseId: botInferenceRow?.enterpriseId,
+        },
+        process.env,
+        {
+          fetchImpl: this.hubFetch,
+          authorizeInvocation: this.authorizeEnterpriseInvocation,
+        }
+      );
+      const enterpriseMode = resolutionStrategy.mode === "enterprise";
       const [pluginContext, inference, configuredTasks, capabilities, outcomeFiles, imageGeneration] = await Promise.all([
         subagentLoadsPluginContext(claimed.subagentType)
           ? pluginRuntimeContext(this.prisma, claimed.pluginBotId, skillAgent, research ? { borrowedBotId: borrowedBot?.id } : undefined)
           : pluginSkillInstructions(this.prisma, claimed.pluginBotId, skillAgent).then((skillInstructions) => ({
               dynamicNamespaces: [], skillInstructions, pluginRuntimePackages: [],
             })),
-        this.agentData.loadInferenceSettings(),
+        enterpriseMode
+          ? Promise.resolve({
+              providerId: HUB_MANAGED_PROVIDER_SENTINEL,
+              modelId: "chat",
+              reasoning: "medium" as const,
+            })
+          : this.agentData.loadInferenceSettings(),
         this.agentData.loadTaskConfiguration(),
-        this.loadTaskCapabilities(),
+        this.loadTaskCapabilities(claimed.botId),
         claimed.unmaterializedOutcomeAttachments?.length
           ? this.agentData.materializeAttachments(claimed.botId, claimed.clientId, claimed.unmaterializedOutcomeAttachments)
           : Promise.resolve([]),
-        resolveTurnImageGeneration(this.prisma, {
-          botId: claimed.botId,
-          subagentType: claimed.subagentType,
-          parentBotId: claimed.attachmentOwnerBotId === claimed.botId ? null : claimed.attachmentOwnerBotId,
-        }),
+        (async () => {
+          const enterpriseImagePolicy = enterpriseMode
+            ? botInferenceRow?.imageGenerationEnabled || Boolean(claimed.subagentType)
+              ? await fetchEnterpriseWorkspaceImagePolicy({
+                  enterpriseId: botInferenceRow?.enterpriseId,
+                  ownerUserId: botInferenceRow?.ownerUserId,
+                  fetchImpl: this.hubFetch,
+                })
+              : { policyConfirmed: false, enabledCapabilities: [] }
+            : null;
+          return resolveTurnImageGeneration(this.prisma, {
+            botId: claimed.botId,
+            subagentType: claimed.subagentType,
+            parentBotId: claimed.attachmentOwnerBotId === claimed.botId ? null : claimed.attachmentOwnerBotId,
+            spaceMode: enterpriseMode ? "enterprise" : "personal",
+            enterprisePolicy: enterpriseImagePolicy,
+          });
+        })(),
         this.reconcileContextState(claimed),
       ]);
       const taskConfiguration = selectTaskConfiguration(claimed.taskConfiguration ?? configuredTasks, capabilities);
@@ -2103,16 +2251,12 @@ export class WakeWorker {
       const narrationSetting = voiceTurn && !claimed.subagentType && claimed.origin === "user"
         ? (await this.prisma.voiceSettings.findUnique({ where: { id: "global" }, select: { narrationModel: true } }))?.narrationModel.trim() ?? ""
         : null;
-      // Subagents run on the parent run's recorded model and reasoning, so a
-      // settings change mid-run never switches models inside one task tree.
-      const [inferenceParent, botInferenceRow, activeThreadTurn, featureSettings, routineExecution] = await Promise.all([
+      // Subagents run on the parent run's recorded model and reasoning in personal mode.
+      // In enterprise mode, all Bot/Routine/FeatureSettings/VoiceSettings local model fields are ignored.
+      const [inferenceParent, activeThreadTurn, featureSettings, routineExecution] = await Promise.all([
         claimed.inferenceParentRunId
           ? this.prisma.run.findUnique({ where: { id: claimed.inferenceParentRunId } })
           : null,
-        this.prisma.bot.findUnique({
-          where: { id: claimed.botId },
-          select: { inferenceProvider: true, inferenceModel: true, inferenceReasoning: true },
-        }),
         claimed.outcomeThreadId
           ? this.prisma.outcomeThreadTurn.findUnique({
               where: { runId: claimed.runId },
@@ -2144,40 +2288,74 @@ export class WakeWorker {
         activeThreadTurn?.model && typeof activeThreadTurn.model === "object" && !Array.isArray(activeThreadTurn.model)
           ? (activeThreadTurn.model as { providerId?: string | null; modelId?: string | null; reasoning?: string | null })
         : null;
-      const resolvedInference = await resolveRunInference({
-        parentRun: inferenceParent,
-        routineModel: routineExecution?.routine ?? null,
-        routineDefaultModel: routineExecution ? (featureSettings?.routineModel ?? null) : null,
-        turnModel,
-        botModel: botInferenceRow,
-        globalInference: inference,
-        checkAvailability: (candidate) =>
-          checkComputerModelAvailable(this.computerUrl, this.controlToken, candidate),
-      });
+      const runtimeEngine = isRuntimeEngine(botInferenceRow?.runtimeEngine)
+        ? botInferenceRow.runtimeEngine
+        : DEFAULT_RUNTIME_ENGINE;
+      const enterpriseContext = enterpriseMode
+        ? {
+            spaceId:
+              botInferenceRow?.enterpriseId?.trim() ||
+              process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() ||
+              "enterprise",
+            enterpriseId:
+              botInferenceRow?.enterpriseId?.trim() ||
+              process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() ||
+              "enterprise",
+            ownerUserId: botInferenceRow?.ownerUserId ?? null,
+            botId: claimed.botId,
+            ownershipEpoch: botInferenceRow?.ownershipEpoch ?? 1,
+            runId: claimed.runId,
+            runtimeEngine,
+            adapterId: botInferenceRow?.runtimeAdapterId ?? null,
+            subagentType: claimed.subagentType,
+            origin: claimed.origin,
+          }
+        : undefined;
+      const resolvedInference = await resolutionStrategy.resolveRun(
+        {
+          parentRun: inferenceParent,
+          routineModel: routineExecution?.routine ?? null,
+          routineDefaultModel: routineExecution ? (featureSettings?.routineModel ?? null) : null,
+          turnModel,
+          botModel: botInferenceRow,
+          globalInference: inference,
+          checkAvailability: (candidate) =>
+            checkComputerModelAvailable(this.computerUrl, this.controlToken, candidate),
+        },
+        enterpriseContext
+      );
       const selectedInference = resolvedInference.settings;
-      const narrationModelRef =
+      const narrationResolution =
         narrationSetting === null
           ? null
-          : narrationSetting ||
-            formatPiModelRef(
-              await resolveUtilityInference({
+          : await resolutionStrategy.resolveVoiceNarration(
+              {
+                narrationModel: narrationSetting,
                 utilityModel: featureSettings?.utilityModel ?? null,
                 fallback: selectedInference,
                 checkAvailability: (candidate) =>
                   checkComputerModelAvailable(this.computerUrl, this.controlToken, candidate),
-              })
+              },
+              enterpriseContext
             );
+      const narrationModelRef = narrationResolution ? narrationResolution.modelRef : null;
       await this.prisma.$transaction(async (tx) => {
         await lockWakeAttempt(tx, claimed);
         if (!(await ownsWakeAttempt(tx, claimed))) throw new Error("Wake attempt was superseded before dispatch");
         await tx.run.update({ where: { id: claimed.runId }, data: {
-          inferenceProvider: selectedInference.providerId,
-          inferenceModel: selectedInference.modelId,
-          inferenceReasoning: selectedInference.reasoning,
-          inferenceFallback: resolvedInference.fallback ? JSON.parse(JSON.stringify(resolvedInference.fallback)) : Prisma.DbNull,
+          inferenceProvider: enterpriseMode ? null : selectedInference.providerId,
+          inferenceModel: enterpriseMode ? null : selectedInference.modelId,
+          inferenceReasoning: enterpriseMode ? null : selectedInference.reasoning,
+          inferenceFallback:
+            !enterpriseMode && resolvedInference.fallback
+              ? JSON.parse(JSON.stringify(resolvedInference.fallback))
+              : Prisma.DbNull,
+          runtimeEngine,
+          ...(botInferenceRow?.runtimeAdapterId ? { runtimeAdapterId: botInferenceRow.runtimeAdapterId } : {}),
+          ...(enterpriseMode ? { ownershipEpoch: botInferenceRow?.ownershipEpoch ?? 1 } : {}),
           taskConfiguration: JSON.parse(JSON.stringify(taskConfiguration)),
         } });
-        if (resolvedInference.fallback) {
+        if (!enterpriseMode && resolvedInference.fallback) {
           await tx.event.create({
             data: {
               topic: "run.inference_fallback",
@@ -2269,17 +2447,46 @@ export class WakeWorker {
         ...(imageGeneration ? { imageGeneration } : {}),
         dynamicNamespaces: pluginContext.dynamicNamespaces,
         pluginRuntimePackages: pluginContext.pluginRuntimePackages,
+        runtimeEngine,
+        ...(resolvedInference.mode === "enterprise"
+          ? {
+              enterprisePolicy: resolvedInference.enterprisePolicy,
+              retryBudget: resolvedInference.retryBudget,
+            }
+          : {}),
       } satisfies ComputerTurnRequest;
       const streamAbort = new AbortController();
-      const response = await dispatchComputerTurn(this.prisma, claimed.runId, (dispatchSignal) => fetch(`${this.computerUrl}${COMPUTER_API_PATHS.turns}`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${this.controlToken}`,
-          "content-type": "application/json",
+      const response = await dispatchComputerTurn(
+        this.prisma,
+        claimed.runId,
+        (dispatchSignal, envTarget) => {
+          const endpointUrl = envTarget?.endpointUrl ?? this.computerUrl;
+          const headers = buildWorkerComputerHeaders(
+            envTarget?.controlToken ?? this.controlToken,
+            envTarget?.targetContext
+          );
+          const payload: ComputerTurnRequest = {
+            ...turnRequest,
+            ...(envTarget?.targetContext ? { targetComputerContext: envTarget.targetContext } : {}),
+          };
+          return fetch(`${endpointUrl}${COMPUTER_API_PATHS.turns}`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(payload),
+            signal: AbortSignal.any([
+              streamAbort.signal,
+              dispatchSignal,
+              AbortSignal.timeout(24 * 60 * 60_000),
+            ]),
+          });
         },
-        body: JSON.stringify(turnRequest),
-        signal: AbortSignal.any([streamAbort.signal, dispatchSignal, AbortSignal.timeout(24 * 60 * 60_000)]),
-      }), 60_000, claimed);
+        60_000,
+        claimed,
+        {
+          enterpriseExecutionGuard: this.enterpriseExecutionGuard,
+          defaultComputerUrl: this.computerUrl,
+        }
+      );
       if (!response.ok || !response.body) {
         throw new Error(`Computer rejected turn: ${response.status} ${await response.text()}`);
       }
@@ -2308,7 +2515,7 @@ export class WakeWorker {
     } catch (error) {
       // Without a completion the computer never settled the turn: it was
       // unreachable or went away mid-stream. A reported failure is final.
-      await this.fail(claimed, error, !completion);
+      await this.fail(claimed, error, !completion, completion);
     } finally {
       clearInterval(heartbeat);
     }
@@ -2424,9 +2631,11 @@ export class WakeWorker {
   }
 
   private async reconcileContextState(claimed: Claimed): Promise<void> {
-    const response = await this.computerFetch(`/v1/context-sessions/${claimed.contextSessionId}`, {
-      method: "GET",
-    });
+    const response = await this.computerFetch(
+      `/v1/context-sessions/${claimed.contextSessionId}`,
+      { method: "GET" },
+      { botId: claimed.botId }
+    );
     if (!response.ok) {
       throw new Error(
         `Context-state preflight failed: ${response.status} ${await response.text()}`
@@ -2441,8 +2650,12 @@ export class WakeWorker {
     }
   }
 
-  private async loadTaskCapabilities(): Promise<TaskCapabilities> {
-    const response = await this.computerFetch("/v1/task-capabilities", { method: "GET" });
+  private async loadTaskCapabilities(botId?: string): Promise<TaskCapabilities> {
+    const response = await this.computerFetch(
+      "/v1/task-capabilities",
+      { method: "GET" },
+      botId ? { botId } : undefined
+    );
     if (!response.ok) throw new Error("Could not determine Task computer capabilities");
     const capabilities = await response.json() as TaskCapabilities;
     if (typeof capabilities.desktopAvailable !== "boolean" || typeof capabilities.boxAvailable !== "boolean") {
@@ -2452,11 +2665,18 @@ export class WakeWorker {
   }
 
   private async heartbeat(claimed: Claimed): Promise<void> {
-    const run = await this.prisma.run.findUnique({ where: { id: claimed.runId }, select: { status: true } });
+    const run = await this.prisma.run.findUnique({
+      where: { id: claimed.runId },
+      select: { status: true, targetComputerId: true },
+    });
     if (run?.status === "cancelled") {
       // Retry a durable cancellation if the server's first dispatch raced setup
       // or its response was lost. Keep the lease until execute/fail settles it.
-      await this.computerFetch(COMPUTER_API_PATHS.turnCancel(claimed.runId), { method: "POST" }).catch(() => undefined);
+      await this.computerFetch(
+        COMPUTER_API_PATHS.turnCancel(claimed.runId),
+        { method: "POST" },
+        { botId: claimed.botId, computerId: run.targetComputerId }
+      ).catch(() => undefined);
     }
     const renewed = await this.prisma.botRunLease.updateMany({
       where: { botId: claimed.botId, ownerId: claimed.ownerId, expiresAt: { gt: new Date() },
@@ -2467,21 +2687,31 @@ export class WakeWorker {
       },
     });
     if ((claimed.origin === "outcome" || claimed.origin === "outcome_thread") && renewed.count === 0)
-      await this.computerFetch(COMPUTER_API_PATHS.turnCancel(claimed.runId), { method: "POST", body: JSON.stringify({ recovery: true }) }).catch(() => undefined);
+      await this.computerFetch(
+        COMPUTER_API_PATHS.turnCancel(claimed.runId),
+        { method: "POST", body: JSON.stringify({ recovery: true }) },
+        { botId: claimed.botId, computerId: run?.targetComputerId }
+      ).catch(() => undefined);
   }
 
-  private computerFetch(path: string, init: RequestInit): Promise<Response> {
-    return fetch(`${this.computerUrl}${path}`, {
+  private async computerFetch(
+    path: string,
+    init: RequestInit,
+    target?: { botId?: string | null; computerId?: string | null }
+  ): Promise<Response> {
+    const connection = await resolveWorkerComputerConnection(this.prisma, {
+      defaultComputerUrl: this.computerUrl,
+      botId: target?.botId,
+      computerId: target?.computerId,
+    });
+    const headers = buildWorkerComputerHeaders(
+      connection.controlToken ?? this.controlToken,
+      connection.targetContext,
+      init.headers
+    );
+    return fetch(`${connection.endpointUrl}${path}`, {
       ...init,
-      headers: {
-        authorization: `Bearer ${this.controlToken}`,
-        "content-type": "application/json",
-        // Reconciliation must recover cleanly after the computer firewall or
-        // container route is recreated; stale pooled sockets can otherwise
-        // turn a transient disconnect into repeated timeouts.
-        connection: "close",
-        ...init.headers,
-      },
+      headers,
       signal: init.signal ?? AbortSignal.timeout(10_000),
     });
   }
@@ -2644,8 +2874,15 @@ export class WakeWorker {
     if (run?.origin === "routine") await lockAgentLifecycle(tx, run.botId);
   }
 
-  private async fail(claimed: SettlementClaim, error: unknown, interrupted = false): Promise<void> {
+  private async fail(
+    claimed: SettlementClaim,
+    error: unknown,
+    interrupted = false,
+    completion?: Extract<ComputerEvent, { type: "turn.completed" }> | null
+  ): Promise<void> {
+    const disposition = classifyEnterpriseRunError(error, completion);
     if (
+      !disposition.nonRetryableByQueue &&
       interrupted &&
       claimed.origin === "bootstrap" &&
       (await this.requeueInterruptedBootstrap(claimed, error))
@@ -2653,7 +2890,11 @@ export class WakeWorker {
       void this.wakeBootstrapWhenComputerReady(claimed.botId);
       return;
     }
-    if (!(error instanceof TurnStoppedError) && automationRetryDelay(claimed.inboxType, claimed.attempt) !== null) {
+    if (
+      !disposition.nonRetryableByQueue &&
+      !(error instanceof TurnStoppedError) &&
+      automationRetryDelay(claimed.inboxType, claimed.attempt) !== null
+    ) {
       const delay = await this.prisma.$transaction(async (tx) => {
         await lockWakeAttempt(tx, claimed);
         if (!(await ownsWakeAttempt(tx, claimed))) return null;
@@ -2671,10 +2912,16 @@ export class WakeWorker {
         return;
       }
     }
-    const details = {
-      code: "runtime_interrupted",
-      message: error instanceof Error ? error.message : String(error),
-    } satisfies Prisma.InputJsonObject;
+    const details = disposition.nonRetryableByQueue
+      ? ({
+          code: disposition.code ?? "enterprise_paused",
+          message: disposition.sanitizedMessage,
+          nonRetryableByQueue: true,
+        } satisfies Prisma.InputJsonObject)
+      : ({
+          code: "runtime_interrupted",
+          message: error instanceof Error ? error.message : String(error),
+        } satisfies Prisma.InputJsonObject);
     let priorityInterrupted = false;
     let projectedCompletion = false;
     let ignored = false;
@@ -2697,21 +2944,45 @@ export class WakeWorker {
         select: { id: true },
       });
       const explicitlyStopped = error instanceof TurnStoppedError || (!!current && requestIsStopped(current));
-      priorityInterrupted = !explicitlyStopped && (currentError?.code === "priority_peer_interrupt" ||
+      priorityInterrupted = !explicitlyStopped && !disposition.nonRetryableByQueue && (currentError?.code === "priority_peer_interrupt" ||
         (Boolean(supersededByUser) && current?.status !== "failed"));
       const cancellationDetails = current?.status === "cancelled" && currentError?.code !== "priority_peer_interrupt" ? currentError : null;
       const failureDetails = explicitlyStopped
         ? cancellationDetails ?? { code: "cancelled_by_user", message: error instanceof Error ? error.message : "The user stopped this turn" }
-        : (priorityInterrupted || current?.status === "cancelled") && currentError ? currentError : details;
+        : disposition.nonRetryableByQueue
+          ? details
+          : (priorityInterrupted || current?.status === "cancelled") && currentError ? currentError : details;
       const finalStatus =
         current?.status === "cancelled" || (explicitlyStopped && current?.status !== "failed")
           ? "cancelled"
-          : current?.status === "failed"
-            ? "failed"
-            : "interrupted";
+          : disposition.nonRetryableByQueue
+            ? disposition.runStatus
+            : current?.status === "failed"
+              ? "failed"
+              : "interrupted";
       await tx.run.update({
         where: { id: claimed.runId },
-        data: { status: finalStatus, error: failureDetails, completedAt: new Date() },
+        data: {
+          status: finalStatus,
+          error: failureDetails,
+          completedAt: new Date(),
+          ...(disposition.pauseReasonCode ? { pauseReasonCode: disposition.pauseReasonCode } : {}),
+          ...(disposition.needsVerification ? { externalSideEffectState: "pending_verify" } : {}),
+          ...(disposition.nonRetryableByQueue
+            ? {
+                pauseSummary: {
+                  state:
+                    disposition.runStatus === "cancelled"
+                      ? "cancelled"
+                      : disposition.needsVerification
+                        ? "paused_needs_verification"
+                        : "paused_safe",
+                  reasonCode: disposition.pauseReasonCode ?? disposition.code ?? "paused_safe",
+                  message: disposition.sanitizedMessage,
+                },
+              }
+            : {}),
+        },
       });
       await finalizeInterruptedItems(tx, claimed.runId, finalStatus === "cancelled");
       await tx.inboxEvent.update({
@@ -2792,6 +3063,7 @@ export class WakeWorker {
           channel &&
           !lastMessage &&
           finalStatus !== "cancelled" &&
+          !disposition.nonRetryableByQueue &&
           runOwesUserDelivery(claimed.origin) &&
           claimed.inboxType !== "ack.redrive"
         ) {
