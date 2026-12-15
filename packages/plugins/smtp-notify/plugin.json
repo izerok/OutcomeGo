@@ -1,0 +1,123 @@
+{
+  "category": "Inbox & Collaboration",
+  "components": ["mcp"],
+  "connections": [
+    {
+      "auth": "none",
+      "configuration": {
+        "args": ["${PLUGIN_ROOT}/connector/server.mjs"],
+        "command": "bun",
+        "env": {
+          "SMTP_FROM": "${SMTP_FROM}",
+          "SMTP_HOST": "${SMTP_HOST}",
+          "SMTP_PASSWORD": "${SMTP_PASSWORD}",
+          "SMTP_PORT": "${SMTP_PORT}",
+          "SMTP_TLS": "${SMTP_TLS}",
+          "SMTP_TO": "${SMTP_TO}",
+          "SMTP_USERNAME": "${SMTP_USERNAME}"
+        }
+      },
+      "endpoint": "",
+      "key": "smtp",
+      "name": "SMTP Email Notifications",
+      "notifications": {
+        "deliverTool": "deliver_notification",
+        "maxTextChars": 5000,
+        "platform": "smtp"
+      },
+      "tools": [],
+      "transport": "stdio"
+    }
+  ],
+  "description": "Send OutcomeGo notifications as email through an SMTP server.",
+  "featured": false,
+  "homepageUrl": "https://www.rfc-editor.org/rfc/rfc5321",
+  "icon": "assets/icon.png",
+  "installationSteps": [
+    "Get the SMTP host, port and encryption settings from your mail provider.",
+    "Most providers require an app password or authorization code instead of your account password.",
+    "Fill in the server and addresses here, then connect. Notifications are sent as plain-text email.",
+    "This connection only sends notification email; it does not read your inbox. Use the Email plugin for a full mailbox."
+  ],
+  "key": "smtp-notify",
+  "name": "SMTP Email Notifications",
+  "publisher": "OutcomeGo",
+  "schemaVersion": 1,
+  "setup": {
+    "connectionKey": "smtp",
+    "description": "Notifications are sent as plain-text email. This connection does not read your inbox.",
+    "documentationUrl": "https://www.rfc-editor.org/rfc/rfc5321",
+    "fields": [
+      {
+        "key": "SMTP_HOST",
+        "label": "SMTP host",
+        "placeholder": "smtp.example.com",
+        "required": true,
+        "secret": false,
+        "type": "string"
+      },
+      {
+        "helpText": "Optional. Leave empty for 587, or 465 with SSL encryption.",
+        "key": "SMTP_PORT",
+        "label": "Port",
+        "placeholder": "587",
+        "required": false,
+        "secret": false,
+        "type": "string"
+      },
+      {
+        "enum": ["starttls", "ssl", "none"],
+        "helpText": "Optional. STARTTLS on port 587 fits most providers; SSL usually uses port 465.",
+        "key": "SMTP_TLS",
+        "label": "Encryption",
+        "required": false,
+        "secret": false,
+        "type": "string"
+      },
+      {
+        "key": "SMTP_USERNAME",
+        "label": "Username",
+        "placeholder": "you@example.com",
+        "required": false,
+        "secret": false,
+        "type": "string"
+      },
+      {
+        "helpText": "Most providers require an app password or authorization code instead of your account password.",
+        "key": "SMTP_PASSWORD",
+        "label": "Password",
+        "placeholder": "App password or authorization code",
+        "required": false,
+        "secret": true,
+        "type": "string"
+      },
+      {
+        "key": "SMTP_FROM",
+        "label": "From address",
+        "placeholder": "you@example.com",
+        "required": true,
+        "secret": false,
+        "type": "string"
+      },
+      {
+        "key": "SMTP_TO",
+        "label": "To address",
+        "placeholder": "you@example.com",
+        "required": true,
+        "secret": false,
+        "type": "string"
+      }
+    ],
+    "kind": "none",
+    "requiredScopes": [],
+    "steps": [
+      "Get the SMTP host, port and encryption settings from your mail provider.",
+      "Most providers require an app password or authorization code instead of your account password.",
+      "Fill in the server and addresses here, then connect. Notifications are sent as plain-text email.",
+      "This connection only sends notification email; it does not read your inbox. Use the Email plugin for a full mailbox."
+    ],
+    "title": "Connect SMTP Email"
+  },
+  "skills": [],
+  "version": "0.1.0"
+}

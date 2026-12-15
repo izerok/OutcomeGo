@@ -8,6 +8,11 @@ import type {
 } from "@outcomego/contracts";
 import type { ConfigValue } from "@outcomego/plugin-sdk";
 import {
+  maskMcpArgs,
+  maskMcpServersJson,
+  parseMcpServersJson,
+} from "@outcomego/plugin-sdk/mcp-json";
+import {
   GOOGLE_PLUGIN_KEYS,
   pluginAuthorization,
 } from "@outcomego/product-core/plugin-authorization";
@@ -133,24 +138,28 @@ const catalogPluginForInstall = (install: PluginInstallView): PluginCatalogItemV
   setup: null,
 });
 
+export interface CustomMcpInput {
+  name: string;
+  url?: string;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  auth: "none" | "token" | "oauth";
+  alias: string;
+}
+
 export function CustomMcpView({
   busy,
+  existingNames = [],
   onBack,
   onSubmit,
 }: {
   busy: boolean;
+  existingNames?: string[];
   onBack: () => void;
-  onSubmit: (input: {
-    name: string;
-    url?: string;
-    command?: string;
-    args?: string[];
-    cwd?: string;
-    env?: Record<string, string>;
-    headers?: Record<string, string>;
-    auth: "none" | "token" | "oauth";
-    alias: string;
-  }) => void;
+  onSubmit: (inputs: CustomMcpInput[]) => void;
 }) {
   const { t } = useI18n();
   const [transport, setTransport] = useState<"http" | "stdio">("http");
@@ -161,6 +170,34 @@ export function CustomMcpView({
   const [configuration, setConfiguration] = useState("");
   const [auth, setAuth] = useState<"none" | "token" | "oauth">("none");
   const [alias, setAlias] = useState("default");
+  const [mode, setMode] = useState<"form" | "json">("form");
+  const [jsonText, setJsonText] = useState("");
+  const [overrides, setOverrides] = useState<
+    Record<number, { selected?: boolean; name?: string }>
+  >({});
+  const [stdioAck, setStdioAck] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const parsedJson = useMemo(
+    () => parseMcpServersJson(jsonText, existingNames),
+    [jsonText, existingNames]
+  );
+  const previewServers = parsedJson.servers.map((server, index) => ({
+    ...server,
+    name: overrides[index]?.name ?? server.name,
+    selected: overrides[index]?.selected ?? server.selected,
+  }));
+  const selectedServers = previewServers.filter((server) => server.selected);
+  const selectedNames = selectedServers.map((server) => server.name.trim().toLowerCase());
+  const nameConflict =
+    new Set(selectedNames).size !== selectedNames.length ||
+    selectedNames.some((name) =>
+      existingNames.some((existing) => existing.trim().toLowerCase() === name)
+    );
+  const jsonValid =
+    selectedServers.length > 0 &&
+    selectedServers.every((server) => server.name.trim().length >= 2) &&
+    !nameConflict &&
+    (!selectedServers.some((server) => server.transport === "stdio") || stdioAck);
   const field =
     "h-9 w-full rounded-[8px] border border-black/10 bg-black/[0.035] px-3 text-[13px] outline-none focus:border-black/20 dark:border-white/10 dark:bg-[#222] dark:focus:border-white/20";
   const parsedConfiguration = (() => {
@@ -197,8 +234,27 @@ export function CustomMcpView({
       className="bot-scrollbar min-h-0 flex-1 overflow-y-auto px-8 pb-8 pt-2 max-sm:px-5"
       onSubmit={(event) => {
         event.preventDefault();
+        if (mode === "json") {
+          if (!jsonValid) return;
+          onSubmit(
+            selectedServers.map((server) => ({
+              name: server.name.trim(),
+              ...(server.transport === "http"
+                ? { url: server.url, headers: server.headers }
+                : {
+                    command: server.command,
+                    args: server.args,
+                    cwd: server.cwd,
+                    env: server.env,
+                  }),
+              auth: server.auth,
+              alias: alias.trim() || "default",
+            }))
+          );
+          return;
+        }
         if (!valid) return;
-        onSubmit({
+        onSubmit([{
           name: name.trim(),
           ...(transport === "http"
             ? { url: location.trim() }
@@ -212,7 +268,7 @@ export function CustomMcpView({
             : { headers: parsedConfiguration ?? undefined }),
           auth,
           alias: alias.trim() || "default",
-        });
+        }]);
       }}
     >
       <div className="mb-6">
@@ -223,6 +279,147 @@ export function CustomMcpView({
           {t("Connect a remote MCP server or run one on your Bot’s computer.")}
         </p>
       </div>
+      <div className="mb-4 inline-flex rounded-[8px] bg-black/[0.06] p-0.5 dark:bg-black/30">
+        {(
+          [
+            ["form", t("Form")],
+            ["json", t("Paste JSON")],
+          ] as const
+        ).map(([value, label]) => (
+          <button
+            className={cn(
+              "h-7 rounded-[6px] px-3 text-[12px]",
+              mode === value && "bg-background shadow-sm"
+            )}
+            key={value}
+            onClick={() => setMode(value)}
+            type="button"
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {mode === "json" ? (
+        <div className="space-y-4 rounded-[14px] bg-[#77777717] p-4">
+          <label className="block text-[12px] text-foreground-secondary">
+            {t("MCP configuration JSON")}
+            <textarea
+              aria-label={t("MCP configuration JSON")}
+              className={cn(field, "mt-1.5 h-44 resize-y py-2 font-mono text-[12px]")}
+              onChange={(e) => {
+                setJsonText(e.target.value);
+                setOverrides({});
+                setStdioAck(false);
+                setCopied(false);
+              }}
+              placeholder={
+                '{\n  "mcpServers": {\n    "example": { "url": "https://example.com/mcp" }\n  }\n}'
+              }
+              spellCheck={false}
+              value={jsonText}
+            />
+          </label>
+          <p className="text-[12px] leading-5 text-foreground-secondary">
+            {t(
+              "Paste an mcpServers configuration from another MCP client. Secret values are masked in the preview and stored with the connection, never in the plugin definition."
+            )}
+          </p>
+          {parsedJson.errors.map((error) => (
+            <p className="text-[12px] text-red-600 dark:text-red-400" key={error} role="alert">
+              {error}
+            </p>
+          ))}
+          {previewServers.map((server, index) => (
+            <div
+              className="min-w-0 rounded-[10px] bg-background/70 p-3 dark:bg-white/[0.04]"
+              key={index}
+            >
+              <div className="flex items-center gap-2">
+                <input
+                  aria-label={t("Import {name}", { name: server.name })}
+                  checked={server.selected}
+                  onChange={(e) => {
+                    // Adding another stdio server needs a fresh acknowledgement.
+                    if (server.transport === "stdio" && e.target.checked) setStdioAck(false);
+                    setOverrides((prev) => ({
+                      ...prev,
+                      [index]: { ...prev[index], selected: e.target.checked },
+                    }));
+                  }}
+                  type="checkbox"
+                />
+                <input
+                  aria-label={t("Name")}
+                  className={cn(field, "h-8 min-w-0 flex-1")}
+                  onChange={(e) =>
+                    setOverrides((prev) => ({
+                      ...prev,
+                      [index]: { ...prev[index], name: e.target.value },
+                    }))
+                  }
+                  value={server.name}
+                />
+                <span className="shrink-0 rounded-full bg-black/[0.06] px-2 py-0.5 text-[11px] dark:bg-white/10">
+                  {server.transport === "http" ? t("Remote HTTP") : t("Local stdio")}
+                </span>
+              </div>
+              <p className="mt-1.5 break-all font-mono text-[11px] text-foreground-secondary">
+                {server.transport === "http"
+                  ? server.url
+                  : [server.command, ...maskMcpArgs(server.args)].join(" ")}
+              </p>
+              {(Object.keys(server.env).length > 0 || server.cwd) && (
+                <p className="mt-1 text-[11px] text-foreground-secondary">
+                  {Object.keys(server.env).length > 0 &&
+                    `${t("Environment")}: ${Object.keys(server.env).join(", ")}`}
+                  {server.cwd && ` · cwd: ${server.cwd}`}
+                </p>
+              )}
+              {server.secretKeys.length > 0 && (
+                <p className="mt-1 text-[11px] text-foreground-secondary">
+                  {t("Secrets")}: {server.secretKeys.map((key) => `${key}=••••`).join(", ")}
+                </p>
+              )}
+              {server.warnings.map((warning) => (
+                <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300" key={warning}>
+                  {warning}
+                </p>
+              ))}
+            </div>
+          ))}
+          {nameConflict && selectedServers.length > 0 && (
+            <p className="text-[12px] text-red-600 dark:text-red-400" role="alert">
+              {t("Selected servers must have unique names that are not already installed.")}
+            </p>
+          )}
+          {selectedServers.some((server) => server.transport === "stdio") && (
+            <label className="flex items-start gap-2 text-[12px] leading-5 text-amber-700 dark:text-amber-300">
+              <input
+                checked={stdioAck}
+                className="mt-1"
+                onChange={(e) => setStdioAck(e.target.checked)}
+                type="checkbox"
+              />
+              {t(
+                "Local stdio servers run commands on your Bot's computer. Only import configurations you trust."
+              )}
+            </label>
+          )}
+          {previewServers.length > 0 && (
+            <button
+              className={secondaryButton}
+              onClick={() => {
+                void navigator.clipboard
+                  ?.writeText(maskMcpServersJson(previewServers))
+                  .then(() => setCopied(true));
+              }}
+              type="button"
+            >
+              {copied ? t("Copied masked JSON") : t("Copy masked JSON")}
+            </button>
+          )}
+        </div>
+      ) : (
       <div className="space-y-4 rounded-[14px] bg-[#77777717] p-4">
         <label className="block text-[12px] text-foreground-secondary">
           {t("Name")}
@@ -333,13 +530,20 @@ export function CustomMcpView({
           />
         </label>
       </div>
+      )}
       <div className="sticky bottom-0 mt-5 flex justify-end gap-2 bg-background py-3">
         <button className={secondaryButton} onClick={onBack} type="button">
           {t("Cancel")}
         </button>
-        <button className={primaryButton} disabled={!valid || busy} type="submit">
+        <button
+          className={primaryButton}
+          disabled={busy || (mode === "json" ? !jsonValid : !valid)}
+          type="submit"
+        >
           {busy ? <LoadingOrb aria-hidden size={12} /> : <Plus className="size-3" />}{" "}
-          {t("Add server")}
+          {mode === "json"
+            ? t("Import {count} servers", { count: selectedServers.length })
+            : t("Add server")}
         </button>
       </div>
     </form>

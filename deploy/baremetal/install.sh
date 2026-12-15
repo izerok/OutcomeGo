@@ -7,14 +7,16 @@
 set -euo pipefail
 
 OG_VERSION="${OUTCOMEGO_VERSION:-0.1.9}"
-REPO_URL="${OUTCOMEGO_REPO_URL:-https://github.com/jingyi0605/OutcomeGo.git}"
+REPO_URL="${OUTCOMEGO_REPO_URL:-https://github.com/izerok/OutcomeGo.git}"
+# Pinned fork commit: server switching + custom MCP JSON + 8 notify channels + Bark.
+REPO_REF="${OUTCOMEGO_REPO_REF:-dd7175f0cd19c31f0589c814b72b983222b9a050}"
 BUN_VERSION="1.4.2"          # packageManager in upstream package.json
 NODE_VERSION="22.14.0"       # worker image is node:22-bookworm-slim
 PREFIX=/opt/outcomego
 ETC=/etc/outcomego
 ENV_FILE="$ETC/outcomego.env"
 RELEASE_DIR="$PREFIX/releases/$OG_VERSION"
-SRC_DIR="$PREFIX/src-$OG_VERSION"
+SRC_DIR="$PREFIX/src-$OG_VERSION-${REPO_REF:0:7}"
 PUBLIC_HOST="${OUTCOMEGO_PUBLIC_HOST:-}"
 WITH_OFFICE=0
 RESET_ACCOUNT=0
@@ -112,11 +114,22 @@ fi
 
 # ------------------------------------------------------------------ source
 if [ ! -d "$SRC_DIR/.git" ]; then
-  log "Cloning OutcomeGo v$OG_VERSION"
-  git clone --depth 1 --branch "v$OG_VERSION" "$REPO_URL" "$SRC_DIR"
+  log "Cloning OutcomeGo v$OG_VERSION at $REPO_REF from $REPO_URL"
+  git init -q "$SRC_DIR"
+  git -C "$SRC_DIR" remote add origin "$REPO_URL"
+  git -C "$SRC_DIR" fetch -q --depth 1 origin "$REPO_REF"
+  git -C "$SRC_DIR" checkout -q FETCH_HEAD
 else
-  log "Source tree for v$OG_VERSION already present"
+  log "Source tree for v$OG_VERSION ($REPO_REF) already present"
 fi
+# Fail loud if the baked source is not the pinned fork commit (a wrong
+# source silently ships without fork plugins such as Bark).
+ACTUAL_REF=$(git -C "$SRC_DIR" rev-parse HEAD)
+[ "$ACTUAL_REF" = "$REPO_REF" ] || { echo "source ref mismatch: $ACTUAL_REF != $REPO_REF" >&2; exit 1; }
+for plugin in bark-notify ntfy-notify telegram-notify wecom-notify gotify-notify pushplus-notify serverchan-notify discord-notify smtp-notify; do
+  [ -f "$SRC_DIR/packages/plugins/$plugin/plugin.json" ] || { echo "missing plugin $plugin in source tree" >&2; exit 1; }
+done
+echo "SOURCE_REF_OK $ACTUAL_REF"
 
 # ------------------------------------------------------------------- build
 # Same filters/build commands as docker/app.Dockerfile + computer.Dockerfile.

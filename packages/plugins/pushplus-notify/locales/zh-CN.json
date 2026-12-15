@@ -1,0 +1,13 @@
+{
+  "Anyone who has the token can push messages to you, so keep it secret and reset it if it leaks.": "拿到 token 的人都能给你推送消息，请保密，泄露后重置。",
+  "Connect PushPlus": "连接 PushPlus",
+  "Copy your token from the PushPlus personal center.": "从 PushPlus 个人中心复制你的 token。",
+  "Inbox & Collaboration": "收件箱与协作",
+  "Notification text passes through PushPlus servers before reaching WeChat.": "通知文本会先经过 PushPlus 服务器，再到达微信。",
+  "Paste the token here, then connect. Notification text passes through PushPlus servers before reaching WeChat.": "把 token 粘贴到这里后连接。通知文本会先经过 PushPlus 服务器，再到达微信。",
+  "PushPlus Notifications": "PushPlus 通知",
+  "Send OutcomeGo notifications to WeChat through PushPlus.": "通过 PushPlus 将 OutcomeGo 通知推送到微信。",
+  "Sign in to PushPlus and follow its WeChat official account to receive messages.": "登录 PushPlus 并关注其微信公众号以接收消息。",
+  "Token": "Token",
+  "Token from the PushPlus personal center": "PushPlus 个人中心里的 token"
+}

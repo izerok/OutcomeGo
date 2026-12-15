@@ -1,0 +1,16 @@
+{
+  "Bot token": "Bot token",
+  "Chat ID": "Chat ID",
+  "Connect Telegram": "连接 Telegram",
+  "Create a bot with @BotFather in Telegram and copy its token.": "在 Telegram 里通过 @BotFather 创建一个 bot 并复制它的 token。",
+  "Enter the bot token and chat ID here, then connect. This connection only sends notifications; it does not read your messages.": "在这里填入 bot token 和 chat ID 后连接。此连接只发送通知，不会读取你的消息。",
+  "If this server cannot reach Telegram directly, fill in a proxy address. Keep the bot token secret; anyone who has it controls the bot.": "如果这台服务器无法直连 Telegram，请填写代理地址。bot token 请保密，拿到它的人就能控制这个 bot。",
+  "Inbox & Collaboration": "收件箱与协作",
+  "Notifications are sent by your bot to one chat. This connection does not read messages.": "通知由你的 bot 发送到一个会话。此连接不会读取你的消息。",
+  "Numeric chat ID (group IDs are negative) or a public channel name like @mychannel. Message the bot once before connecting.": "数字 chat ID（群聊为负数）或 @频道名。连接前先给 bot 发一条消息。",
+  "Optional. http, https or socks5 proxy used to reach api.telegram.org, for example http://127.0.0.1:7890.": "可选。用于访问 api.telegram.org 的 http、https 或 socks5 代理，例如 http://127.0.0.1:7890。",
+  "Proxy address": "代理地址",
+  "Send OutcomeGo notifications to a Telegram chat through your own bot.": "通过你自己的 Telegram bot 将 OutcomeGo 通知发到指定会话。",
+  "Send the bot a message first (or add it to a group), then find the chat ID, for example from @userinfobot or the getUpdates API.": "先给 bot 发一条消息（或把 bot 拉进群聊），再获取 chat ID，例如通过 @userinfobot 或 getUpdates 接口。",
+  "Telegram Notifications": "Telegram 通知"
+}

@@ -1,0 +1,12 @@
+{
+  "Anyone who has the webhook URL can post to the channel, so keep it secret and delete the webhook if it leaks.": "拿到 Webhook 地址的人都能往频道发消息，请保密，泄露后删除该 Webhook。",
+  "Connect Discord": "连接 Discord",
+  "Create a webhook for the channel and copy its URL.": "为该频道创建一个 Webhook 并复制其地址。",
+  "Discord Notifications": "Discord 通知",
+  "In Discord, open the channel settings and go to Integrations, then Webhooks.": "在 Discord 里打开频道设置，进入「整合」再进入「Webhook」。",
+  "Inbox & Collaboration": "收件箱与协作",
+  "Paste the webhook URL here, then connect. Notifications are posted to that channel only.": "把 Webhook 地址粘贴到这里后连接。通知只会发送到该频道。",
+  "Send OutcomeGo notifications to a Discord channel through a webhook.": "通过 Webhook 将 OutcomeGo 通知发到 Discord 频道。",
+  "Use one connection per Discord channel. Notification text is posted to that channel.": "每个 Discord 频道使用一个连接。通知文本将发送到该频道。",
+  "Webhook URL": "Webhook 地址"
+}
