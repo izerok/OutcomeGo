@@ -615,13 +615,13 @@ function decideFixture() {
         network.status = "denied";
       return { accepted: true };
     },
-    mutateExternalDraft: async (messageId: string, input: { action: string }) => {
+    mutateExternalDraft: async (messageId: string, input: { action: "send" | "cancel" }) => {
       calls.push(["mutateDraft", messageId, input]);
       const metadata = draftCard.metadata as Record<string, unknown>;
       metadata.cardState = input.action === "send" ? "sent" : "dismissed";
       return { accepted: true };
     },
-    wakeAfterRejection: async (input: Record<string, unknown>) => {
+    wakeAfterRejection: async (input: object) => {
       calls.push(["wake", input]);
     },
     approveOutcome: async (...args: unknown[]) => {
