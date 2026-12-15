@@ -374,6 +374,15 @@ export class AppService {
       (runId) => Effect.runPromise(this.runs.cancel(runId)).then(() => undefined),
       activityDigests,
       this.pluginWorkSyncer,
+      {
+        // Panel approvals decide through the existing card/goal mechanisms.
+        respondToWidget: (messageId, input) =>
+          Effect.runPromise(this.richMessages.respondToWidget(messageId, input)),
+        dismissWidget: (messageId, input) =>
+          Effect.runPromise(this.richMessages.dismissWidget(messageId, input)),
+        approveOutcome: (outcomeId, revisionNumber, input, actor) =>
+          Effect.runPromise(this.outcomes.approve(outcomeId, revisionNumber, input, actor)),
+      },
     );
     this.schedule = new ScheduleService(this.prisma);
     this.calendarFeeds = new CalendarFeedService(this.prisma, this.schedule);

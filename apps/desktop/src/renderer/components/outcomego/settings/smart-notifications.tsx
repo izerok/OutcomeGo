@@ -192,6 +192,27 @@ export function SmartNotificationSettings() {
             }
           />
         ) : null}
+        <SettingsRow
+          title={t("Needs-you alerts")}
+          description={t("Approvals, stuck and failed tasks alert you right away.")}
+          control={<span className="text-[12px] font-medium text-amber-700 dark:text-amber-400">P0</span>}
+        />
+        <SettingsRow
+          title={t("Results")}
+          description={t("Finished tasks alert you only while you're away.")}
+          control={<span className="text-[12px] font-medium text-foreground-secondary">P1</span>}
+        />
+        <SettingsRow
+          title={t("Digest")}
+          description={t("Routine progress is logged, never pushed.")}
+          control={<span className="text-[12px] font-medium text-foreground-secondary">P2</span>}
+        />
+        <SettingsRow
+          title={t("Channels and recent deliveries")}
+          description={t(
+            "Choose channels in each plugin connection; its last delivery and errors show there."
+          )}
+        />
         {error && (
           <p role="alert" className="pb-3 text-xs text-destructive">
             {error}
