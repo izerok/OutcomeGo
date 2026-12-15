@@ -193,6 +193,7 @@ jobs:
           EOS
           curl -fsS http://127.0.0.1:18787/api/v0/health; echo
           curl -fsS http://127.0.0.1:18787/ | grep -qi '<html' && echo WEB_UI_SERVED
+          $SSH 'ls /opt/outcomego/src-*/apps/server/src/services/activity-panel.ts /opt/outcomego/src-*/apps/desktop/src/renderer/components/outcomego/activity-panel.tsx >/dev/null && echo ACTIVITY_PANEL_PRESENT'
           $SSH 'for plugin in bark-notify ntfy-notify telegram-notify wecom-notify gotify-notify pushplus-notify serverchan-notify discord-notify smtp-notify; do ls /opt/outcomego/src-*/packages/plugins/$plugin/plugin.json >/dev/null || { echo MISSING_PLUGIN_$plugin; exit 1; }; done; echo PLUGINS_PRESENT'
           $SSH 'systemctl poweroff' || true
           for i in $(seq 1 60); do kill -0 "$(cat smoke.pid)" 2>/dev/null || break; sleep 5; done
