@@ -1132,7 +1132,7 @@ export class ActivityPanelService {
     if (!live || row.expiresAt <= now) {
       if (live)
         await this.prisma.computerNetworkPolicyApproval.updateMany({
-          where: { id: row.id, status: row.status },
+          where: { id: row.id, status: { in: ["verification_pending", "approval_pending"] } },
           data: { status: "expired" },
         });
       throw new ApiError(409, "approval_expired", "This firewall approval has expired");
@@ -1145,7 +1145,7 @@ export class ActivityPanelService {
         });
       else
         await this.prisma.computerNetworkPolicyApproval.updateMany({
-          where: { id: row.id, status: row.status },
+          where: { id: row.id, status: { in: ["verification_pending", "approval_pending"] } },
           data: { status: "denied" },
         });
       const settled = await this.settledNetwork(row.id, action);
