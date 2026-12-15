@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { readManifest, type InstallationPaths } from "./config";
 import { readReusableCredential, type LoginDetectionOptions } from "./detected-logins";
 import { requireComposeProject } from "./docker";
+import { assertPersonalInstallationForModelMutation } from "./enterprise-guard";
 import { CliError } from "./errors";
 import type { CommandRunner } from "./process";
 
@@ -238,22 +239,36 @@ export const createProviderConnectionAPI = (
     return result.body;
   };
   const sessionPath = (id: string) => "/v1/inference/auth-sessions/" + encodeURIComponent(id);
+  const guardEnterprise = (action: string) => {
+    assertPersonalInstallationForModelMutation(paths, action, detection.env ?? process.env);
+  };
   return {
-    start: async (provider, authType) =>
-      parseAuthSession(
+    start: async (provider, authType) => {
+      guardEnterprise("provider login");
+      return parseAuthSession(
         await request(
           "/v1/inference/providers/" + encodeURIComponent(provider) + "/auth-sessions",
           "POST",
           { authType }
         )
-      ),
-    read: async (id) => parseAuthSession(await request(sessionPath(id))),
-    respond: async (id, promptId, value) =>
-      parseAuthSession(await request(sessionPath(id) + "/respond", "POST", { promptId, value })),
+      );
+    },
+    read: async (id) => {
+      guardEnterprise("provider login");
+      return parseAuthSession(await request(sessionPath(id)));
+    },
+    respond: async (id, promptId, value) => {
+      guardEnterprise("provider login");
+      return parseAuthSession(
+        await request(sessionPath(id) + "/respond", "POST", { promptId, value })
+      );
+    },
     cancel: async (id) => {
+      guardEnterprise("provider login");
       await request(sessionPath(id), "DELETE", undefined, true);
     },
     importLogin: async (provider, signal) => {
+      guardEnterprise("host login import");
       signal?.throwIfAborted();
       if (
         provider !== "claude-code" &&
@@ -261,7 +276,7 @@ export const createProviderConnectionAPI = (
         provider !== "google-ai-ultra"
       )
         throw new CliError("This provider does not support importing a local login.");
-      let found = readReusableCredential(provider, { ...detection, runner: undefined });
+      let found = readReusableCredential(provider, { ...detection, paths, runner: undefined });
       // A Keychain prompt must not block the terminal event loop; cancellation remains usable.
       if (
         !found &&
@@ -281,6 +296,7 @@ export const createProviderConnectionAPI = (
           );
           found = readReusableCredential(provider, {
             ...detection,
+            paths,
             runner: { run: () => ({ status: 0, stdout: raw, stderr: "" }) },
           });
         } catch {

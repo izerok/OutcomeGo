@@ -581,6 +581,41 @@ const simplifiedChinese: Record<string, string> = {
   "↑/↓ choose · Enter confirm · ← back · Esc cancel": "↑/↓ 选择 · Enter 确认 · ← 返回 · Esc 取消",
   "↑/↓ choose · Enter confirm · ←/→ step · Esc cancel":
     "↑/↓ 选择 · Enter 确认 · ←/→ 切换步骤 · Esc 取消",
+
+  // enterprise guard, space mode, and read-only token usage
+  "enterprise_model_managed_by_hub: Enterprise workspace models are managed centrally by OutcomeGo Hub. CLI cannot add, modify, select models, or import host login credentials ({action}). Use outcomego model usage to view your personal read-only token usage.":
+    "enterprise_model_managed_by_hub：企业空间模型由 OutcomeGo Hub 统一管理，CLI 禁止添加、修改、选择模型或导入宿主机登录凭据（当前操作：{action}）。请使用 outcomego model usage 查看本人在当前企业的只读 Token 用量。",
+  "enterprise_model_managed_by_hub: Enterprise workspace models are managed centrally by OutcomeGo Hub. CLI cannot add, modify, select models, or import host login credentials. Use outcomego model usage to view your personal read-only token usage.":
+    "enterprise_model_managed_by_hub：企业空间模型由 OutcomeGo Hub 统一管理，CLI 禁止添加、修改、选择模型或导入宿主机登录凭据。请使用 outcomego model usage 查看本人在当前企业的只读 Token 用量。",
+  "Enterprise employee instance": "企业员工实例",
+  "Personal standalone server": "个人独立服务器",
+  "Managed by OutcomeGo Hub": "由 OutcomeGo Hub 统一管理",
+  Space: "空间模式",
+  "Enterprise workspace models are managed centrally by OutcomeGo Hub. View your personal read-only token usage with:":
+    "企业空间模型由 OutcomeGo Hub 统一管理。可使用以下命令查看本人只读 Token 用量：",
+  "For deeper database, queue, and storage checks:": "如需更深入的数据库、队列和存储检查：",
+  "Enterprise workspace models are managed centrally by OutcomeGo Hub. Run {command} to view your personal read-only token usage.":
+    "企业空间模型由 OutcomeGo Hub 统一管理。请运行 {command} 查看本人的只读 Token 用量。",
+  "Current window": "当前统计周期",
+  Updating: "统计更新中",
+  "Enterprise workspace models are managed centrally by OutcomeGo Hub. Open Settings → Token Usage in the OutcomeGo app to view your personal read-only token usage.":
+    "企业空间模型由 OutcomeGo Hub 统一管理。请在 OutcomeGo 应用中打开“设置 → Token 用量”查看本人在当前企业的只读 Token 用量。",
+  "Token usage summary is unavailable from the server right now. Check Settings → Token Usage in the OutcomeGo app or ensure the server is running.":
+    "当前无法从服务器获取 Token 用量汇总。请在 OutcomeGo 应用中查看“设置 → Token 用量”，或确认服务器正在运行。",
+  "Personal enterprise token usage is read-only and managed by OutcomeGo Hub.":
+    "本人企业 Token 用量仅供只读查看，由 OutcomeGo Hub 统一管理。",
+  Window: "统计周期",
+  "Total tokens": "Token 总量",
+  "Input tokens": "输入 Token",
+  "Output tokens": "输出 Token",
+  "Updated at": "更新时间",
+  "TOKEN USAGE": "Token 用量",
+  "Enterprise employee instance detected. Models are managed centrally by OutcomeGo Hub; host logins and personal API keys are never scanned or imported.":
+    "检测到企业员工实例。模型由 OutcomeGo Hub 统一管理，不会扫描或导入宿主机登录态或个人 API 密钥。",
+  'Next: open the OutcomeGo app, enable "Connect to Enterprise", and sign in with your enterprise account.':
+    "下一步：打开 OutcomeGo 应用，勾选“连接到企业”，并使用你的企业账户登录。",
+  "Models are managed centrally by OutcomeGo Hub; no local model setup is required.":
+    "模型由 OutcomeGo Hub 统一管理，无需在本地配置模型。",
 };
 
 /** Translates one CLI interface string; unknown keys fall back to English. */

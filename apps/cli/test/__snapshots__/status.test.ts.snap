@@ -22,6 +22,7 @@ exports[`status and health reports healthy: All containers healthy: healthy 1`] 
 
   CONNECTION ────────────────────────────────────────────────────────────────────────────
     Server                  http://127.0.0.1:8787
+    Space                   Personal standalone server
     Username                owner
     Access                  This machine only
     Version                 1.2.3
@@ -59,6 +60,7 @@ exports[`status and health reports live-ready: Live dependencies healthy: live-r
 
   CONNECTION ────────────────────────────────────────────────────────────────────────────
     Server                  http://127.0.0.1:8787
+    Space                   Personal standalone server
     Username                owner
     Access                  This machine only
     Version                 1.2.3
@@ -101,6 +103,7 @@ exports[`status and health reports database-unavailable: Database is unreachable
 
   CONNECTION ────────────────────────────────────────────────────────────────────────────
     Server                  http://127.0.0.1:8787
+    Space                   Personal standalone server
     Username                owner
     Access                  This machine only
     Version                 1.2.3
@@ -133,6 +136,7 @@ exports[`status and health reports not-installed: OutcomeGo not installed: not-i
 
   CONNECTION ────────────────────────────────────────────────────────────────────────────
     Server                  Not checked
+    Space                   Personal standalone server
     Access                  Not checked
     Version                 Unknown
     Installation            /tmp/status-preview/installation's space
@@ -166,6 +170,7 @@ exports[`status and health reports invalid-json: Docker returns malformed contai
 
   CONNECTION ────────────────────────────────────────────────────────────────────────────
     Server                  http://127.0.0.1:8787
+    Space                   Personal standalone server
     Username                owner
     Access                  This machine only
     Version                 1.2.3
@@ -199,6 +204,7 @@ exports[`status and health reports stopped: All containers stopped cleanly: stop
 
   CONNECTION ────────────────────────────────────────────────────────────────────────────
     Server                  http://127.0.0.1:8787
+    Space                   Personal standalone server
     Username                owner
     Access                  This machine only
     Version                 1.2.3
@@ -251,6 +257,8 @@ exports[`status and health reports starting: Container health checks starting: s
   CONNECTION ──────────────────────────
     Server
       http://127.0.0.1:8787
+    Space
+      Personal standalone server
     Username
       owner
     Access
@@ -296,6 +304,7 @@ exports[`status and health reports job-failed: Database migration failed: job-fa
 
   CONNECTION ────────────────────────────────────────────────────────────────────────────
     Server                  http://127.0.0.1:8787
+    Space                   Personal standalone server
     Username                owner
     Access                  This machine only
     Version                 1.2.3

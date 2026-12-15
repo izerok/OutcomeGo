@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import type { InstallationPaths } from "./config";
 import { parseEnvironment } from "./config";
+import { assertPersonalInstallationForModelMutation } from "./enterprise-guard";
 import { CliError } from "./errors";
 import { healthUrl } from "./health";
 
@@ -70,6 +71,7 @@ export const writeRuntimeInferenceSettings = async (
   paths: InstallationPaths,
   settings: RuntimeInferenceSettings
 ): Promise<RuntimeInferenceSettings> => {
+  assertPersonalInstallationForModelMutation(paths, "model use");
   const body = await request(paths, internalSettingsUrl(paths, "/inference"), {
     method: "PATCH",
     headers: { "content-type": "application/json" },
