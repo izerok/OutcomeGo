@@ -117,7 +117,7 @@ import {
 import { Input } from "../ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
-import { ActivityBotBadges, ActivityPendingEntry } from "./activity-panel";
+import { ActivityPendingEntry } from "./activity-panel";
 import { BotName, BotRenameContext } from "./bot-name";
 import { DesktopUpdateCard } from "./desktop-update-card";
 import { SidebarCollapseMotion, SidebarMotion } from "./sidebar-motion";
@@ -982,7 +982,6 @@ const ChannelRow = memo(function ChannelRow({
           )}
         </span>
       </span>
-      {bot ? <ActivityBotBadges botId={bot.id} /> : null}
       {unread && !needsAttention && !channel.notificationsMuted ? <SidebarUnreadDot /> : null}
     </Button>
   );
@@ -1983,11 +1982,6 @@ function CompactChannelTile({
       </TooltipTrigger>
       <ChannelPreviewTooltipContent botById={botById} row={row} />
     </Tooltip>
-    {channel.kind === "bot_dm" && channel.members[0] ? (
-      <span className="pointer-events-none absolute -right-1 -top-1 z-20">
-        <ActivityBotBadges botId={channel.members[0].botId} />
-      </span>
-    ) : null}
     <WorkThreadAvatarTrigger
       active={Boolean(row.hasActiveThread)}
       channel={channel}

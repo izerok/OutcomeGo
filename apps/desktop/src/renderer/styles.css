@@ -265,6 +265,10 @@ details.animated-disclosure[open]::details-content {
 @utility slide-in-from-right-2 {
   --tw-enter-translate-x: 0.5rem;
 }
+
+@utility slide-in-from-right-full {
+  --tw-enter-translate-x: 100%;
+}
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 /* The screenbot overlay is its own page with its own stylesheet (screenbot/screenbot.css). */
 @source not "./screenbot";

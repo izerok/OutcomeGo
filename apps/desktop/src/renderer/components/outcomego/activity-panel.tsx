@@ -10,7 +10,6 @@ import {
   LoaderCircle,
   Square,
   Target,
-  TriangleAlert,
   X,
 } from "lucide-react";
 import {
@@ -24,6 +23,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import {
   type ActivityApproval,
@@ -55,11 +55,17 @@ import {
   lastResultLabelKey,
   networkModeLabelKey,
   opKindLabelKey,
+  opListSubtitle,
   panelTemplateLabelKey,
   resolveWaitingTasks,
   sortActivityTasks,
   statusLabelKey,
 } from "../../lib/activity-panel";
+import {
+  isActivityStreamHealthy,
+  subscribeActivityRefresh,
+  subscribeActivityStreamHealth,
+} from "../../lib/activity-events";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { BotAvatar } from "./avatar";
@@ -124,16 +130,15 @@ export function ActivityPanelProvider({
       });
   }, []);
 
+  useActivityLiveRefresh(refresh);
   useEffect(() => {
     refresh();
-    const timer = window.setInterval(refresh, 15_000);
     const onVisible = () => {
       if (document.visibilityState === "visible") refresh();
     };
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", refresh);
     return () => {
-      window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", refresh);
     };
@@ -160,8 +165,7 @@ export function ActivityPanelProvider({
 const statusTone = (status: ActivityStatus): string => {
   switch (status) {
     case "waiting_approval":
-      return "text-amber-700 dark:text-amber-400";
-    case "stuck":
+      return "text-emerald-700 dark:text-emerald-300";
     case "failed":
       return "text-red-600 dark:text-red-400";
     case "running":
@@ -175,8 +179,7 @@ const statusTone = (status: ActivityStatus): string => {
 const statusDot = (status: ActivityStatus): string => {
   switch (status) {
     case "waiting_approval":
-      return "bg-amber-500";
-    case "stuck":
+      return "bg-emerald-500";
     case "failed":
       return "bg-red-500";
     case "running":
@@ -201,8 +204,6 @@ export function ActivityStatusIcon({
     case "waiting_approval":
     case "submitted":
       return <Clock aria-hidden className={classes} strokeWidth={1.8} />;
-    case "stuck":
-      return <TriangleAlert aria-hidden className={classes} strokeWidth={1.8} />;
     case "failed":
       return <X aria-hidden className={classes} strokeWidth={2} />;
     case "running":
@@ -230,6 +231,37 @@ const useNow = (intervalMs: number): number => {
     return () => window.clearInterval(timer);
   }, [intervalMs]);
   return now;
+};
+
+/**
+ * Event-driven refresh for one activity surface: live product events
+ * (debounced 300ms to coalesce bursts) drive updates while the stream is
+ * healthy; a 3s poll runs only while it is disconnected and stops the
+ * moment the stream reconnects.
+ */
+const useActivityLiveRefresh = (refresh: () => void) => {
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+  useEffect(() => {
+    let debounce: number | undefined;
+    const unsubscribe = subscribeActivityRefresh(() => {
+      window.clearTimeout(debounce);
+      debounce = window.setTimeout(() => refreshRef.current(), 300);
+    });
+    let timer: number | undefined;
+    const syncPoll = (healthy: boolean) => {
+      window.clearInterval(timer);
+      timer = healthy ? undefined : window.setInterval(() => refreshRef.current(), 3_000);
+    };
+    syncPoll(isActivityStreamHealthy());
+    const unsubscribeHealth = subscribeActivityStreamHealth(syncPoll);
+    return () => {
+      window.clearTimeout(debounce);
+      window.clearInterval(timer);
+      unsubscribe();
+      unsubscribeHealth();
+    };
+  }, []);
 };
 
 /** Headline copy shared by the floating card and the panel status line. */
@@ -270,6 +302,10 @@ const headlineLine = (
 
 type Translate = (key: string, values?: Record<string, string | number>) => string;
 
+/** Frosted light-green surface for the waiting-for-approval prompt. */
+const WAITING_PILL =
+  "border border-emerald-600/25 bg-emerald-400/15 text-emerald-800 shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-md dark:border-emerald-300/25 dark:bg-emerald-300/15 dark:text-emerald-200";
+
 /** Translate a known server template string; free text passes through. */
 const templateText = (text: string, t: Translate): string => {
   const key = panelTemplateLabelKey(text);
@@ -304,55 +340,24 @@ const trapTabKey = (event: ReactKeyboardEvent<HTMLElement>) => {
 };
 
 /* ------------------------------------------------------------------ */
-/* Sidebar badges + global pending entry                               */
+/* Global pending entry                               */
 /* ------------------------------------------------------------------ */
-
-/** Amber approval count and/or red stuck count for one bot row. */
-export function ActivityBotBadges({ botId }: { botId: string }) {
-  const { t } = useI18n();
-  const { byBot } = useActivityPanel();
-  const summary = byBot.get(botId);
-  if (!summary || (summary.pendingApprovals === 0 && summary.stuckCount === 0)) return null;
-  return (
-    <span className="flex shrink-0 items-center gap-1" data-activity-badges="">
-      {summary.pendingApprovals > 0 && (
-        <span
-          aria-label={t("{count} waiting for your approval", { count: summary.pendingApprovals })}
-          className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[11px] font-semibold leading-none text-white dark:text-black"
-          role="img"
-        >
-          {summary.pendingApprovals > 99 ? "99+" : summary.pendingApprovals}
-        </span>
-      )}
-      {summary.stuckCount > 0 && (
-        <span
-          aria-label={t("{count} stuck or failed", { count: summary.stuckCount })}
-          className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-red-500 px-1 text-[11px] font-semibold leading-none text-white"
-          role="img"
-        >
-          {summary.stuckCount > 99 ? "99+" : summary.stuckCount}
-        </span>
-      )}
-    </span>
-  );
-}
 
 /** Global "needs you" entry at the top of the sidebar; hidden when clear. */
 export function ActivityPendingEntry({ compact = false }: { compact?: boolean }) {
   const { t } = useI18n();
   const { summary, openBotPanel } = useActivityPanel();
   const waitingTasks = summary.global.waitingTasks ?? 0;
-  // The needs-you total covers actionable approvals, waiting tasks with no
-  // approval object, and stuck work; never report less than their sum.
+  // The needs-you total covers actionable approvals and waiting tasks with
+  // no approval object; never report less than their sum.
   const total = Math.max(
     summary.global.pendingTotal,
-    summary.global.pendingApprovals + waitingTasks + summary.global.stuckTotal
+    summary.global.pendingApprovals + waitingTasks
   );
   if (total <= 0) return null;
   const first =
     summary.bots.find((bot) => bot.pendingApprovals > 0) ??
-    summary.bots.find((bot) => (bot.waitingTasks ?? 0) > 0) ??
-    summary.bots.find((bot) => bot.stuckCount > 0);
+    summary.bots.find((bot) => (bot.waitingTasks ?? 0) > 0);
   const open = () => {
     if (first) openBotPanel(first.botId, approvalLandingTab(first.pendingApprovals));
   };
@@ -396,11 +401,6 @@ export function ActivityPendingEntry({ compact = false }: { compact?: boolean })
         {waitingTasks > 0 && (
           <span className="shrink-0 text-[12px] tabular-nums text-amber-700 dark:text-amber-400">
             {t("{count} waiting on you", { count: waitingTasks })}
-          </span>
-        )}
-        {summary.global.stuckTotal > 0 && (
-          <span className="shrink-0 text-[12px] tabular-nums text-red-600 dark:text-red-400">
-            {t("{count} stuck", { count: summary.global.stuckTotal })}
           </span>
         )}
       </button>
@@ -459,9 +459,11 @@ export function ActivityFloatingCard({
         <span
           className={cn(
             "mt-[3px] max-w-[300px] truncate text-[12px] tabular-nums",
-            isExceptionStatus(status)
-              ? cn("font-semibold", statusTone(status))
-              : "text-muted-foreground"
+            status === "waiting_approval"
+              ? cn("rounded-full px-2.5 py-0.5 font-semibold", WAITING_PILL)
+              : isExceptionStatus(status)
+                ? cn("font-semibold", statusTone(status))
+                : "text-muted-foreground"
           )}
         >
           {line}
@@ -497,9 +499,11 @@ export function ApprovalConfirmDialog({
     return () => restoreRef.current?.focus?.({ preventScroll: true });
   }, []);
 
-  return (
+  // Portaled to <body>: the inspector column is transformed, which would
+  // otherwise trap this fixed overlay inside its 340px width.
+  return createPortal(
     <div
-      className="fixed inset-0 z-[70] grid place-items-center bg-black/40 p-4"
+      className="fixed inset-0 z-[70] flex items-center justify-end bg-black/40 p-4 max-[760px]:items-end max-[760px]:p-0"
       data-activity-confirm=""
       onClick={(event) => {
         if (event.target === event.currentTarget && !busy) onCancel();
@@ -517,7 +521,7 @@ export function ApprovalConfirmDialog({
       <div
         aria-label={t("Review before approving")}
         aria-modal="true"
-        className="flex max-h-[86vh] w-full max-w-[560px] flex-col overflow-hidden rounded-[18px] bg-background shadow-2xl max-[760px]:max-h-[92dvh] max-[760px]:self-end max-[760px]:rounded-b-none"
+        className="flex max-h-[86vh] w-full max-w-[480px] flex-col overflow-hidden rounded-[18px] bg-background shadow-2xl max-[760px]:max-h-[92dvh] max-[760px]:max-w-full max-[760px]:rounded-b-none"
         role="dialog"
       >
         <div className="border-b border-border px-5 py-4">
@@ -617,12 +621,13 @@ export function ApprovalConfirmDialog({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
 
 /* ------------------------------------------------------------------ */
-/* Task dialog: left is only status + action + kind + time; every     */
+/* Task drawer (right edge, full height): left is only status + action + kind + time; every     */
 /* command, exit code, output and file detail lives on the right.     */
 /* ------------------------------------------------------------------ */
 
@@ -646,8 +651,8 @@ const taskTime = (iso: string, locale: string): string => {
 
 function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
   const { locale, t } = useI18n();
-  const [outputOpen, setOutputOpen] = useState(false);
-  useEffect(() => setOutputOpen(false), [op.id]);
+  const [outputOpen, setOutputOpen] = useState(true);
+  useEffect(() => setOutputOpen(true), [op.id]);
   const duration =
     op.endedAt && op.startedAt
       ? Math.max(0, Math.round((Date.parse(op.endedAt) - Date.parse(op.startedAt)) / 1000))
@@ -661,7 +666,7 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
         <span>{botName}</span>
         <span aria-hidden>·</span>
         <span>{taskTime(op.startedAt, locale)}</span>
-        {op.kind && (
+        {op.kind && t(opKindLabelKey(op.kind)) !== templateText(op.title, t) && (
           <>
             <span aria-hidden>·</span>
             <span>{t(opKindLabelKey(op.kind))}</span>
@@ -681,7 +686,23 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
 
       {op.detail && (
         <p className="mt-4 whitespace-pre-wrap break-words text-[13px] leading-relaxed">
-          {op.detail}
+          {op.kind === "approval" ? approvalTitleText(op.detail, t) : op.detail}
+        </p>
+      )}
+
+      {op.toolName && (
+        <p className="mt-4 text-[12px] text-muted-foreground">
+          {t("Tool name")}{" "}
+          <span className="font-mono text-[12px] text-foreground">{op.toolName}</span>
+        </p>
+      )}
+
+      {op.kind === "reasoning" && !op.detail && !op.command && !op.output && (
+        <p className="mt-4 text-[13px] leading-relaxed text-muted-foreground">
+          {(op.repeatCount ?? 1) > 1
+            ? `${t("{count} times", { count: op.repeatCount ?? 1 })} · `
+            : ""}
+          {t("Thinking is shown as time only; no separate content is stored.")}
         </p>
       )}
 
@@ -821,7 +842,7 @@ export function ActivityTaskDialog({
     return () => restoreRef.current?.focus?.({ preventScroll: true });
   }, []);
 
-  // Load once, then keep the open dialog fresh on the panel's 15s rhythm
+  // Load once, then keep the open drawer fresh on live events (3s poll only while disconnected)
   // without blanking the log or stealing the selected step. A sequence
   // ticket keeps a slow earlier response from resurrecting stale ops.
   const loadOps = useCallback(
@@ -862,13 +883,12 @@ export function ActivityTaskDialog({
     setSelectedOpId(null);
     selectedOpIdRef.current = null;
     loadOps(true);
-    const timer = window.setInterval(() => loadOps(false), 15_000);
     return () => {
-      window.clearInterval(timer);
       loadSeq.current += 1;
     };
   }, [loadOps]);
 
+  useActivityLiveRefresh(() => loadOps(false));
   const selectedOp = ops?.find((op) => op.id === selectedOpId) ?? null;
   const taskIndex = tasks.findIndex((entry) => entry.id === task.id);
   const stepTask = useCallback(
@@ -892,9 +912,10 @@ export function ActivityTaskDialog({
     if (next) setSelectedOpId(next.id);
   };
 
-  return (
+  // Portaled to <body> for the same transformed-ancestor reason as above.
+  return createPortal(
     <div
-      className="fixed inset-0 z-[60] grid place-items-center bg-black/40 p-4 max-[760px]:p-0"
+      className="fixed inset-0 z-[60] flex justify-end bg-black/40"
       data-activity-task-dialog=""
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
@@ -924,13 +945,9 @@ export function ActivityTaskDialog({
       <div
         aria-label={templateText(task.title, t)}
         aria-modal="true"
-        className="flex max-h-[min(86vh,760px)] min-h-[420px] w-full max-w-[900px] flex-col overflow-hidden rounded-[18px] bg-background shadow-2xl max-[760px]:max-h-[94dvh] max-[760px]:min-h-0 max-[760px]:self-end max-[760px]:rounded-b-none"
+        className="flex h-full w-full max-w-[min(900px,92vw)] flex-col overflow-hidden rounded-l-[18px] bg-background shadow-2xl motion-safe:animate-in motion-safe:slide-in-from-right-full max-[760px]:max-w-full max-[760px]:rounded-none"
         role="dialog"
       >
-        <div
-          aria-hidden
-          className="mx-auto mt-2 hidden h-1 w-10 shrink-0 rounded-full bg-foreground-tertiary/50 max-[760px]:block"
-        />
         <div className="flex items-start gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0 flex-1">
             <h3 className="break-words text-[17px] font-semibold leading-snug">
@@ -951,11 +968,12 @@ export function ActivityTaskDialog({
               <span aria-hidden>·</span>
               <span>{taskTime(task.startedAt, locale)}</span>
             </p>
-            {task.detailLine && (
-              <p className="mt-0.5 truncate text-[12.5px] text-muted-foreground">
-                {templateText(task.detailLine, t)}
-              </p>
-            )}
+            {task.detailLine &&
+              templateText(task.detailLine, t) !== t(statusLabelKey(task.status)) && (
+                <p className="mt-0.5 truncate text-[12.5px] text-muted-foreground">
+                  {templateText(task.detailLine, t)}
+                </p>
+              )}
           </div>
           <button
             aria-label={t("Close")}
@@ -1048,11 +1066,36 @@ export function ActivityTaskDialog({
                       <span className="block truncate text-[13.5px] leading-tight max-[760px]:max-w-[140px]">
                         {templateText(op.title, t)}
                       </span>
-                      {op.kind && (
-                        <span className="block truncate text-[11px] leading-tight text-muted-foreground max-[760px]:hidden">
-                          {t(opKindLabelKey(op.kind))}
-                        </span>
-                      )}
+                      {(() => {
+                        const subtitle = opListSubtitle({
+                          kind: op.kind,
+                          titleKey: op.title,
+                          repeatCount: op.repeatCount,
+                          durationSeconds:
+                            op.endedAt && op.startedAt
+                              ? Math.max(
+                                  0,
+                                  Math.round(
+                                    (Date.parse(op.endedAt) - Date.parse(op.startedAt)) / 1000
+                                  )
+                                )
+                              : null,
+                        });
+                        const parts = [
+                          subtitle.kindKey ? t(subtitle.kindKey) : null,
+                          subtitle.repeatCount
+                            ? t("{count} times", { count: subtitle.repeatCount })
+                            : null,
+                          subtitle.durationSeconds
+                            ? formatElapsedCoarse(subtitle.durationSeconds)
+                            : null,
+                        ].filter(Boolean);
+                        return parts.length > 0 ? (
+                          <span className="block truncate text-[11px] leading-tight text-muted-foreground max-[760px]:hidden">
+                            {parts.join(" · ")}
+                          </span>
+                        ) : null;
+                      })()}
                     </span>
                     <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
                       {opTime(op.startedAt, locale)}
@@ -1076,7 +1119,7 @@ export function ActivityTaskDialog({
         {approval && (
           <div className="flex flex-wrap items-center gap-2 border-t border-border px-5 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
             <span className="min-w-0 flex-1 truncate text-[13px]">
-              <span className="font-medium text-amber-700 dark:text-amber-400">
+              <span className="font-medium text-emerald-700 dark:text-emerald-300">
                 {t("Waiting for your approval")}
               </span>
               <span className="text-muted-foreground">
@@ -1103,7 +1146,8 @@ export function ActivityTaskDialog({
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
 
@@ -1155,12 +1199,18 @@ function TaskRow({
 }) {
   const { locale, t } = useI18n();
   const now = useNow(30_000);
-  const waiting = task.status === "waiting_approval" || task.status === "stuck";
+  const waiting = task.status === "waiting_approval";
   // Only a server-reported wait start may be called waiting time; without
   // one the honest label is how long the task has been running.
   const waited = waiting ? elapsedSeconds(task.waitingSince, now) : null;
   const ranFor = waiting && waited === null ? elapsedSeconds(task.startedAt, now) : null;
   const elapsed = waited ?? ranFor;
+  // A detail line that only repeats the status pill ("Running" under
+  // 运行中) adds nothing; keep only real detail.
+  const detailText =
+    task.detailLine && templateText(task.detailLine, t) !== t(statusLabelKey(task.status))
+      ? templateText(task.detailLine, t)
+      : null;
   return (
     <button
       className="flex min-h-[57px] w-full items-center gap-2.5 rounded-[10px] px-2 py-2 text-left outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
@@ -1178,9 +1228,8 @@ function TaskRow({
             className={cn(
               "shrink-0 rounded-full px-1.5 py-px text-[11px] font-medium leading-[15px]",
               task.status === "waiting_approval" &&
-                "bg-amber-500/15 text-amber-700 dark:text-amber-400",
-              (task.status === "stuck" || task.status === "failed") &&
-                "bg-red-500/12 text-red-600 dark:text-red-400",
+                "border border-emerald-600/25 bg-emerald-400/15 text-emerald-800 backdrop-blur-md dark:border-emerald-300/25 dark:bg-emerald-300/15 dark:text-emerald-200",
+              task.status === "failed" && "bg-red-500/12 text-red-600 dark:text-red-400",
               !isExceptionStatus(task.status) &&
                 "bg-black/[0.05] text-muted-foreground dark:bg-white/[0.08]"
             )}
@@ -1188,15 +1237,13 @@ function TaskRow({
             {t(statusLabelKey(task.status))}
           </span>
         </span>
-        {(task.detailLine || elapsed !== null) && (
+        {(detailText || elapsed !== null) && (
           <span className="mt-0.5 block truncate text-[12.5px] leading-tight text-muted-foreground">
-            {task.detailLine ? templateText(task.detailLine, t) : task.detailLine}
-            {task.detailLine && elapsed !== null ? " · " : ""}
+            {detailText}
+            {detailText && elapsed !== null ? " · " : ""}
             {elapsed !== null &&
               (waited !== null
-                ? task.status === "waiting_approval"
-                  ? t("waiting {duration}", { duration: formatElapsedCoarse(elapsed) })
-                  : t("stuck for {duration}", { duration: formatElapsedCoarse(elapsed) })
+                ? t("waiting {duration}", { duration: formatElapsedCoarse(elapsed) })
                 : t("running for {duration}", { duration: formatElapsedCoarse(elapsed) }))}
           </span>
         )}
@@ -1271,10 +1318,7 @@ export function BotActivityPanel({
   }, [load]);
 
   // Keep the open panel fresh without stealing scroll or selection.
-  useEffect(() => {
-    const timer = window.setInterval(load, 15_000);
-    return () => window.clearInterval(timer);
-  }, [load]);
+  useActivityLiveRefresh(load);
 
   const summary = data?.summary ?? byBot.get(bot.id);
   const status = summary?.headlineStatus ?? "idle";
@@ -1357,8 +1401,12 @@ export function BotActivityPanel({
 
   // Only the approval anchored to this exact task may ride in its dialog;
   // a lone queue entry belonging to something else is never attached.
-  const approvalForTask = openTask?.approvalId
-    ? (approvals.find((approval) => approval.id === openTask.approvalId) ?? null)
+  // The drawer header follows the live task row, not the click-time snapshot.
+  const openTaskLive = openTask
+    ? (allTasks.find((entry) => entry.id === openTask.id) ?? openTask)
+    : null;
+  const approvalForTask = openTaskLive?.approvalId
+    ? (approvals.find((approval) => approval.id === openTaskLive.approvalId) ?? null)
     : null;
 
   return (
@@ -1409,16 +1457,6 @@ export function BotActivityPanel({
                   />
                 </span>
                 <span className="max-w-[110px] truncate">{candidate.name}</span>
-                {candidateSummary && candidateSummary.pendingApprovals > 0 && (
-                  <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[11px] font-semibold leading-none text-white dark:text-black">
-                    {candidateSummary.pendingApprovals}
-                  </span>
-                )}
-                {candidateSummary && candidateSummary.stuckCount > 0 && (
-                  <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-red-500 px-1 text-[11px] font-semibold leading-none text-white">
-                    {candidateSummary.stuckCount}
-                  </span>
-                )}
               </button>
             );
           })}
@@ -1453,9 +1491,11 @@ export function BotActivityPanel({
           <p
             className={cn(
               "mt-1 max-w-full truncate text-[14px] tabular-nums",
-              isExceptionStatus(status)
-                ? cn("font-medium", statusTone(status))
-                : "text-muted-foreground"
+              status === "waiting_approval"
+                ? cn("rounded-full px-3 py-1 font-medium", WAITING_PILL)
+                : isExceptionStatus(status)
+                  ? cn("font-medium", statusTone(status))
+                  : "text-muted-foreground"
             )}
             title={headlineLine(summary, now, t, { unknown: headlineUnknown, stale: panelStale })}
           >
@@ -1514,12 +1554,6 @@ export function BotActivityPanel({
                             : summary?.pendingApprovals}
                       </span>
                     )}
-                  {id === "activity" && (summary?.stuckCount ?? 0) > 0 && (
-                    <span
-                      aria-hidden
-                      className="absolute -right-1.5 -top-0.5 size-2 rounded-full bg-red-500"
-                    />
-                  )}
                 </span>
                 <span className="text-[11px] font-medium leading-none">{t(labelKey)}</span>
               </button>
@@ -1561,7 +1595,12 @@ export function BotActivityPanel({
         ) : tab === "activity" ? (
           <div className="mt-4">
             {waitingTasks > 0 && (
-              <p className="mb-2 rounded-[10px] border border-amber-500/30 bg-amber-500/[0.07] px-3 py-2.5 text-[13px] leading-snug">
+              <p
+                className={cn(
+                  "mb-2 rounded-[10px] px-3 py-2.5 text-[13px] leading-snug",
+                  WAITING_PILL
+                )}
+              >
                 {t(
                   "{count} task(s) are waiting on you, with nothing to approve directly. They are listed below.",
                   { count: waitingTasks }
@@ -1811,7 +1850,7 @@ export function BotActivityPanel({
         )}
       </div>
 
-      {openTask && (
+      {openTaskLive && (
         <ActivityTaskDialog
           approval={approvalForTask}
           botName={bot.name}
@@ -1823,7 +1862,7 @@ export function BotActivityPanel({
           }}
           onReject={(approval) => void decide(approval, "reject")}
           onSelectTask={setOpenTask}
-          task={openTask}
+          task={openTaskLive}
           tasks={allTasks}
         />
       )}

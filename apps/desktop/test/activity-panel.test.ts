@@ -13,8 +13,12 @@ import {
   goalStatusLabelKey,
   headlineRest,
   lastResultLabelKey,
+  normalizeActivityStatus,
   opKindLabelKey,
+  opListSubtitle,
+  panelTemplateLabelKey,
   resolveWaitingTasks,
+  shouldRefreshActivityForTopic,
   sortActivityTasks,
   statusPriority,
 } from "../src/renderer/lib/activity-panel";
@@ -27,8 +31,8 @@ const task = (id: string, status: ActivityStatus, updatedAt: string): ActivityTa
 });
 
 describe("activity panel ordering", () => {
-  test("waiting beats stuck beats running beats done", () => {
-    expect(statusPriority("waiting_approval")).toBeLessThan(statusPriority("stuck"));
+  test("waiting beats failed beats running beats done", () => {
+    expect(statusPriority("waiting_approval")).toBeLessThan(statusPriority("failed"));
     expect(statusPriority("failed")).toBeLessThan(statusPriority("running"));
     expect(statusPriority("verifying")).toBeLessThan(statusPriority("done"));
   });
@@ -38,12 +42,12 @@ describe("activity panel ordering", () => {
       task("done", "done", "2026-12-15T12:00:00Z"),
       task("run-old", "running", "2026-12-15T10:00:00Z"),
       task("wait", "waiting_approval", "2026-12-15T09:00:00Z"),
-      task("stuck", "stuck", "2026-12-15T11:00:00Z"),
+      task("failed", "failed", "2026-12-15T11:00:00Z"),
       task("run-new", "running", "2026-12-15T11:30:00Z"),
     ]);
     expect(sorted.map((entry) => entry.id)).toEqual([
       "wait",
-      "stuck",
+      "failed",
       "run-new",
       "run-old",
       "done",
@@ -143,7 +147,8 @@ describe("enum labels never leak raw English", () => {
 describe("headline de-duplication", () => {
   test("the server status word is not repeated after the client label", () => {
     expect(headlineRest("等你批准 · 2 项待批", "等你批准")).toBe("2 项待批");
-    expect(headlineRest("卡住 · CI 排队超时", "卡住")).toBe("CI 排队超时");
+    // A legacy headline prefix from an older server is stripped, never shown.
+    expect(headlineRest("卡住 · CI 排队超时", "失败")).toBe("CI 排队超时");
     expect(headlineRest("运行中 · 3 个任务", "运行中")).toBe("3 个任务");
     expect(headlineRest("Running · syncing", "Running")).toBe("syncing");
     expect(headlineRest("发送邮件给客户", "等你批准")).toBe("发送邮件给客户");
@@ -180,5 +185,76 @@ describe("waiting tasks without an approval object", () => {
   test("landing never opens an empty approvals queue", () => {
     expect(approvalLandingTab(1)).toBe("approvals");
     expect(approvalLandingTab(0)).toBe("activity");
+  });
+});
+
+describe("legacy status input folds into a real state", () => {
+  test("normalize maps unknown and legacy values to the caller fallback", () => {
+    expect(normalizeActivityStatus("running", "idle")).toBe("running");
+    expect(normalizeActivityStatus("stuck", "running")).toBe("running");
+    expect(normalizeActivityStatus("stuck", "waiting_approval")).toBe("waiting_approval");
+    expect(normalizeActivityStatus("mystery", "idle")).toBe("idle");
+    expect(normalizeActivityStatus(undefined)).toBe("idle");
+  });
+
+  test("legacy templates and results show as failed", () => {
+    expect(panelTemplateLabelKey("Stuck, needs attention")).toBe("Failed");
+    expect(lastResultLabelKey("stuck")).toBe("Failed");
+  });
+});
+
+describe("live refresh topics", () => {
+  test("work-changing events refresh; streaming deltas do not", () => {
+    for (const topic of [
+      "run_item.started",
+      "run_item.completed",
+      "run.completed",
+      "approval.created",
+      "goal.status.changed",
+      "routine.updated",
+      "channel.message.created",
+      "snapshot.required",
+    ]) {
+      expect(shouldRefreshActivityForTopic(topic)).toBe(true);
+    }
+    for (const topic of ["message.delta", "memory.changed", "notification.presence.changed"]) {
+      expect(shouldRefreshActivityForTopic(topic)).toBe(false);
+    }
+  });
+});
+
+describe("op list subtitle", () => {
+  test("kind never repeats the title; tool rows show duration instead", () => {
+    expect(
+      opListSubtitle({ kind: "agent_message", titleKey: "Send message", durationSeconds: 12 })
+    ).toEqual({ kindKey: null, repeatCount: null, durationSeconds: 12 });
+    expect(
+      opListSubtitle({ kind: "tool", titleKey: "Delegate a task", durationSeconds: 65 })
+    ).toEqual({ kindKey: null, repeatCount: null, durationSeconds: 65 });
+    expect(
+      opListSubtitle({ kind: "approval", titleKey: "Waiting for approval", durationSeconds: 5 })
+    ).toEqual({ kindKey: null, repeatCount: null, durationSeconds: 5 });
+    expect(
+      opListSubtitle({ kind: "file_change", titleKey: "Edit files", durationSeconds: 5 })
+    ).toEqual({ kindKey: "File change", repeatCount: null, durationSeconds: null });
+  });
+
+  test("merged thinking shows count and span, not a repeated kind", () => {
+    expect(
+      opListSubtitle({
+        kind: "reasoning",
+        titleKey: "Thinking",
+        repeatCount: 4,
+        durationSeconds: 95,
+      })
+    ).toEqual({ kindKey: null, repeatCount: 4, durationSeconds: 95 });
+    expect(
+      opListSubtitle({
+        kind: "reasoning",
+        titleKey: "Thinking",
+        repeatCount: 1,
+        durationSeconds: 3,
+      })
+    ).toEqual({ kindKey: null, repeatCount: null, durationSeconds: 3 });
   });
 });
