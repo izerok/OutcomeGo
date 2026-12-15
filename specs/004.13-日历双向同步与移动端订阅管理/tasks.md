@@ -429,7 +429,7 @@
 ## 阶段 5：客户端管理界面
 
 - [x] 5.1 桌面端同步账号管理
-  - 状态：DONE（`bun test apps/desktop/test/calendar-sync-accounts.test.ts` 与 `bun run typecheck` 通过；设置页人工走查随 6.1 一并进行；新增 `calendar-sync-accounts.tsx`、`calendar-sync-model.ts`、`client/calendar-sync-api.ts`）
+  - 状态：DONE（`bun test apps/desktop/test/calendar-sync-accounts.test.ts` 与 `bun run typecheck` 通过；设置页人工走查随 6.1 一并进行；新增 `calendar-sync-accounts.tsx`、`calendar-sync-model.ts`、`client/calendar-sync-api.ts`。界面布局已被任务 5.5 取代：`calendar-sync-accounts.tsx` 改名为 `calendar-connections.tsx`，订阅与同步账号合并为一个表单和列表）
   - 这一步到底做什么：在桌面端日历设置里增加同步账号区。
   - 做完你能看到什么：能创建、查看、修改可写开关、轮换、撤销同步账号，创建结果一次性显示并可复制。
   - 先依赖什么：3.1
@@ -454,7 +454,7 @@
   - 对应设计：`design.md` §3.4
 
 - [x] 5.2 Android 订阅与同步账号管理
-  - 状态：DONE（`bash scripts/android/package-debug.sh --test` 通过，新增 `CalendarSettingsTest` 8 项；APK `apps/android/app/build/outputs/apk/debug/androidApp-debug.apk`，SHA-256 `9925e3dbd7ac34b780b293fca7dcb5d92dc38345564115bebd1c70506d67e7af`；新增 `CalendarSettings.kt`，入口接入 `SettingsScreens.kt`/`OutcomeGoApp.kt`/`AppViewModel.kt`；真机验收由所有者安排，合并到 6.1）
+  - 状态：DONE（`bash scripts/android/package-debug.sh --test` 通过，新增 `CalendarSettingsTest` 8 项；APK `apps/android/app/build/outputs/apk/debug/androidApp-debug.apk`，SHA-256 `9925e3dbd7ac34b780b293fca7dcb5d92dc38345564115bebd1c70506d67e7af`；新增 `CalendarSettings.kt`，入口接入 `SettingsScreens.kt`/`OutcomeGoApp.kt`/`AppViewModel.kt`；真机验收由所有者安排，合并到 6.1。“只读订阅”“同步账号”两区的布局已被任务 5.5 取代）
   - 这一步到底做什么：在 Android 设置里新增“日历”页，管理 ICS 订阅与同步账号。
   - 做完你能看到什么：手机上能创建、复制、分享、轮换、撤销订阅和同步账号，旧服务端上入口自动隐藏。
   - 先依赖什么：3.1
@@ -479,7 +479,7 @@
   - 对应设计：`design.md` §3.5
 
 - [ ] 5.3 iOS 订阅与同步账号管理
-  - 状态：IN_REVIEW（`swift test -c release --filter CalendarSettingsTests` 9 项通过；`CalendarSettingsView.swift` 单文件类型检查通过，`check-native-config.py` 通过。整包 xcodebuild 因本机缺少 Metal Toolchain 无法完成，UI 测试与真机验收尚未执行，合并到 6.1；`Tests/UITests` 的创建与降级用例待补）
+  - 状态：IN_REVIEW（`swift test -c release --filter CalendarSettingsTests` 9 项通过；`CalendarSettingsView.swift` 单文件类型检查通过，`check-native-config.py` 通过。整包 xcodebuild 因本机缺少 Metal Toolchain 无法完成，UI 测试与真机验收尚未执行，合并到 6.1；`Tests/UITests` 的创建与降级用例待补。两区布局已被任务 5.5 取代）
   - 这一步到底做什么：在 iOS 设置里新增“日历”页，功能与 Android 对齐，并支持把订阅一键交给系统日历。
   - 做完你能看到什么：能创建订阅并点“添加到日历”，能创建同步账号并看到系统里添加 CalDAV 账户的步骤。
   - 先依赖什么：3.1
@@ -504,13 +504,45 @@
   - 对应需求：`requirements.md` 需求 11、12
   - 对应设计：`design.md` §3.6
 
+- [x] 5.5 三端合并订阅与同步账号界面
+  - 状态：DONE（2026 年 12 月 15 日；`bun test apps/desktop/test/calendar-connections.test.tsx apps/desktop/test/calendar-sync-accounts.test.ts apps/desktop/test/i18n-catalog.test.ts`（新增 `calendar-connections.test.tsx` 6 项交互测试，覆盖合并列表、两种创建请求、按类型轮换与撤销、旧服务端降级）、桌面端全量 `bun run test`（1699 项通过）、`bun run typecheck`、`bun run check:architecture` 通过；iOS `swift test -c release --filter CalendarSettingsTests` 11 项通过，`CalendarSettingsView.swift` 单文件类型检查通过（退出码 0、无警告），`check-native-config.py` 通过；Android `bash scripts/android/package-debug.sh --test` 通过，`CalendarSettingsTest` 10 项通过，APK `apps/android/app/build/outputs/apk/debug/androidApp-debug.apk`，SHA-256 `e1ce3210696e7497bb0db47fb7676e83108ba4eba290cfda1150b240116f4e89`。设置页与弹层的人工走查、iOS UI 测试与真机验收随 6.1 进行）
+  - 这一步到底做什么：把三端“创建 ICS 订阅”和“创建同步账号”两个独立表单合并成一个“创建连接”表单，把两个列表合并成一个列表；创建时选连接方式，条目类型和“包含 OutcomeGo 链接”两种方式共用。服务端接口和数据表不变。
+  - 做完你能看到什么：桌面端“日历订阅”弹窗里只有一个创建表单和一个列表，列表每条标明 ICS 或 CalDAV；同步账号的条目类型多出“跟进时间”“例程”，表单多出“包含 OutcomeGo 链接”（此前只有订阅有，与需求 1.2 不符）；iOS、Android 的“日历”页同样是一个列表加“新建连接”，弹层里选连接方式；旧服务端上不显示连接方式，只创建订阅链接。
+  - 先依赖什么：5.1、5.2、5.3
+  - 开始前先看：
+    - `requirements.md` 需求 1.2、9.7、9.8、10.9、11.1
+    - `design.md` §3.4、§3.5、§3.6
+    - `apps/desktop/src/renderer/components/outcomego/settings/calendar-settings.tsx`
+    - `apps/ios/Sources/App/CalendarSettingsView.swift`
+    - `apps/android/app/src/main/kotlin/com/outcomego/features/CalendarSettings.kt`
+  - 主要改哪里：
+    - `apps/desktop/src/renderer/components/outcomego/settings/calendar-connections.tsx`（由 `calendar-sync-accounts.tsx` 改名并合并）、`calendar-settings.tsx`、`calendar-sync-model.ts`
+    - `apps/desktop/src/renderer/components/outcomego/outcomes/calendar/calendar-subscriptions-dialog.tsx`（说明文字）
+    - `apps/desktop/src/renderer/lib/i18n-catalog.ts`
+    - `apps/ios/Sources/App/CalendarSettingsView.swift`、`Sources/Core/CalendarSettings.swift`、`Sources/Localizable.xcstrings`
+    - `apps/android/app/src/main/kotlin/com/outcomego/features/CalendarSettings.kt`、`FeatureContracts.kt`、`LiveFeatureGateway.kt`
+    - 三端对应的单元测试
+  - 这一步先不做什么：不合并服务端接口和数据表；不改 CalDAV 回写范围；不加新的条目类型。
+  - 怎么算完成：
+    1. 三端都是一个列表加一个创建入口，每条标明类型；创建时先选连接方式，旧服务端上不出现连接方式。
+    2. 两种连接方式的条目类型可选范围相同，“包含 OutcomeGo 链接”两种方式都能选，且随请求发给服务端。
+    3. 待办集合与回写开关只在选同步账号时出现；轮换、撤销仍按类型使用各自的二次确认文案；创建结果仍只放内存。
+    4. 新增和改动的文案中英文齐全，旧文案不再残留。
+  - 怎么验证：
+    - 桌面端：`bun test apps/desktop/test/calendar-connections.test.tsx apps/desktop/test/calendar-sync-accounts.test.ts`、`bun run typecheck`、`bun run check:architecture`。
+    - iOS：`swift test -c release --filter CalendarSettingsTests`（`DEVELOPER_DIR` 指向 Xcode）、视图单文件类型检查、`python3 apps/ios/scripts/check-native-config.py`。
+    - Android：`bash scripts/android/package-debug.sh --test`，报告 APK 路径与 SHA-256。
+    - 人工走查三端的创建与列表；旧服务端组合随 6.1。
+  - 对应需求：`requirements.md` 需求 1.2、9、10、11
+  - 对应设计：`design.md` §3.4、§3.5、§3.6
+
 ### 阶段检查
 
 - [ ] 5.4 阶段 5 检查点
   - 状态：IN_REVIEW（三端代码与单元测试已完成；互相可见与新旧服务端组合需要真机，合并到 6.1）
   - 这一步到底做什么：确认三端管理界面行为一致。
   - 做完你能看到什么：同一服务端上，三端都能管理同一批订阅和账号，互相可见。
-  - 先依赖什么：5.1、5.2、5.3
+  - 先依赖什么：5.1、5.2、5.3、5.5
   - 开始前先看：
     - `requirements.md`
     - `design.md`
@@ -598,7 +630,7 @@
 
 | 需求 | 主要任务 | 设计章节 |
 | --- | --- | --- |
-| 需求 1 | 1.2、3.1 | §3.2.1、§3.3.1、§3.3.6 |
+| 需求 1 | 1.2、3.1、5.5 | §3.2.1、§3.3.1、§3.3.6 |
 | 需求 2 | 2.1、3.3、3.4 | §2.3.1、§3.3.2、§3.3.4、§3.3.5 |
 | 需求 3 | 2.2、4.1 | §2.3.2、§3.3.3、§3.3.4 |
 | 需求 4 | 2.2、4.1 | §3.3.3、§3.3.4 |
@@ -606,7 +638,7 @@
 | 需求 6 | 4.3 | §2.3.4、§3.3.3 |
 | 需求 7 | 4.1、4.4 | §2.3.5、§3.3.5、§6 |
 | 需求 8 | 3.2、4.3、4.4 | §3.3.6、§6.6 |
-| 需求 9 | 5.1 | §3.4 |
-| 需求 10 | 5.2 | §3.5 |
-| 需求 11 | 5.3 | §3.6 |
+| 需求 9 | 5.1、5.5 | §3.4 |
+| 需求 10 | 5.2、5.5 | §3.5 |
+| 需求 11 | 5.3、5.5 | §3.6 |
 | 需求 12 | 3.1、5.2、5.3、6.2 | §3.3.1、§8.1 |

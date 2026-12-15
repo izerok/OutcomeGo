@@ -20,6 +20,7 @@ OutcomeGo 的日历（Spec 004.10）目前只能通过 ICS 订阅在第三方日
 - **TimeItem**：时间线、日历和订阅共用的只读投影，定义在 `packages/contracts/src/task-overview.ts`（Spec 004.10）。
 - **ICS 订阅**：现有的只读订阅地址 `/calendar/feed/<令牌>.ics`，由 `CalendarFeedToken` 支撑。
 - **同步账号（CalDAV 账号）**：本规格新增，一组用户名加密码，供日历应用以 HTTP Basic 认证访问 CalDAV 端点。
+- **连接**：ICS 订阅与同步账号的统称。三端界面里用同一个表单创建、同一个列表管理，创建时选择“订阅链接（ICS）”或“同步账号（CalDAV）”；服务端仍是两组独立的接口和数据表（需求 9.7、10.9、11.1）。
 - **日程集合**：同步账号下的 CalDAV 日历集合，内容为 `VEVENT`。
 - **待办集合**：同步账号下可选的 CalDAV 日历集合，内容为 `VTODO`，只含所有者自己的待办。
 - **回写**：客户端通过 `PUT` 或 `DELETE` 提交的改动，经服务端映射后写入 OutcomeGo 的目标、任务、待办等真实记录。
@@ -166,12 +167,14 @@ OutcomeGo 的日历（Spec 004.10）目前只能通过 ICS 订阅在第三方日
 
 #### 验收标准
 
-1. WHEN 打开桌面端“设置 → 日历” THEN System SHALL 在现有 ICS 订阅旁显示同步账号区，列出名称、类型、可写状态、最近使用时间。
+1. WHEN 打开桌面端“设置 → 日历” THEN System SHALL 在同一个列表里列出 ICS 订阅与同步账号，每条标明类型（ICS 或 CalDAV）、名称、最近使用时间，同步账号另显示可写状态。
 2. WHEN 创建同步账号 THEN System SHALL 显示服务地址、用户名、密码一次，并提供复制按钮和“密码不会再次显示”的提示。
 3. WHEN 轮换或撤销 THEN System SHALL 先二次确认，说明已配置的日历应用会停止同步。
 4. WHEN 开启回写 THEN System SHALL 明确说明哪些改动会写回 OutcomeGo，哪些会被忽略。
 5. WHEN 服务地址取自请求来源而非公开地址配置 THEN System SHALL 提示所有者核对地址能被日历应用访问。
 6. WHEN 设置页文案新增 THEN System SHALL 同步更新桌面端中英文资源。
+7. WHEN 所有者创建连接 THEN System SHALL 用同一个表单：先选连接方式（订阅链接 ICS、同步账号 CalDAV），再填名称、选条目类型、选是否含应用链接；待办集合与“允许日历应用修改”只在选同步账号时出现。两种连接方式的条目类型可选范围相同（与需求 1.2 一致），“含应用链接”两种都提供。
+8. WHEN 服务端不支持同步账号 THEN System SHALL 隐藏连接方式选项，表单只创建订阅链接，列表只含订阅。
 
 ### 需求 10：Android 订阅与同步账号管理
 
@@ -179,14 +182,15 @@ OutcomeGo 的日历（Spec 004.10）目前只能通过 ICS 订阅在第三方日
 
 #### 验收标准
 
-1. WHEN 打开 Android 设置 THEN System SHALL 提供“日历”入口，进入后分为“只读订阅”和“同步账号”两区。
+1. WHEN 打开 Android 设置 THEN System SHALL 提供“日历”入口，进入后在一个列表里显示订阅链接与同步账号，每条标明类型，列表末尾有“新建连接”入口。
 2. WHEN 创建 ICS 订阅 THEN System SHALL 支持填写名称、选择条目类型、选择是否含应用链接，创建后一次性显示地址并提供复制和系统分享。
 3. WHEN 轮换或撤销订阅 THEN System SHALL 先确认，再调用现有 `/api/calendar/feeds` 接口并刷新列表。
 4. WHEN 创建同步账号 THEN System SHALL 支持与需求 1.2 相同的选项，创建后一次性显示服务地址、用户名、密码，并提供分别复制。
-5. WHEN 服务端版本不支持同步账号接口 THEN System SHALL 隐藏同步账号区，只显示订阅区；订阅接口也不存在时隐藏整个“日历”入口。
+5. WHEN 服务端版本不支持同步账号接口 THEN System SHALL 隐藏同步账号：列表只含订阅链接，新建时没有连接方式选项；订阅接口也不存在时隐藏整个“日历”入口。
 6. WHEN 网络失败或接口返回错误 THEN System SHALL 显示可理解的原因，并不丢失已填写的内容。
 7. WHEN 用户离开创建结果页 THEN System SHALL 清除内存里的地址和密码，不写入本地存储、日志或截图缓存。
 8. WHEN 新增 UI 文案 THEN System SHALL 提供中英文，并沿用现有设置页风格。
+9. WHEN 所有者点“新建连接” THEN System SHALL 在同一个底部弹层里先选连接方式（订阅链接 ICS、同步账号 CalDAV），再填名称、选条目类型、选是否含应用链接；待办集合与回写开关只在选同步账号时出现。两种连接方式的条目类型可选范围相同（与需求 1.2 一致）。
 
 ### 需求 11：iOS 订阅与同步账号管理
 
@@ -194,7 +198,7 @@ OutcomeGo 的日历（Spec 004.10）目前只能通过 ICS 订阅在第三方日
 
 #### 验收标准
 
-1. WHEN 打开 iOS 设置 THEN System SHALL 提供“日历”入口，分为“只读订阅”和“同步账号”两区，功能与需求 10.2 至 10.7 对齐。
+1. WHEN 打开 iOS 设置 THEN System SHALL 提供“日历”入口，列表、新建连接表单与需求 10.1、10.9 一致，功能与需求 10.2 至 10.7 对齐。
 2. WHEN 创建订阅成功 THEN System SHALL 提供“添加到日历”动作，用 `webcal://` 地址交给系统处理，同时保留复制地址。
 3. WHEN 创建同步账号成功 THEN System SHALL 显示服务地址、用户名、密码，并给出在系统“设置 → 日历 → 账户 → 添加其他账户 → 添加 CalDAV 账户”里填写的步骤说明。
 4. WHEN 服务端版本不支持相应接口 THEN System SHALL 与需求 10.5 一样降级。
