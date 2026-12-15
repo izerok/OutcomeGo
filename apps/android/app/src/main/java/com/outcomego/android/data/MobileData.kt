@@ -75,6 +75,12 @@ enum class ChannelActivity {
     OrganizingContext, Working, Background,
 }
 
+/** The open channel's activity plus its queued/running runs, from one client-state read. */
+data class ChannelRunState(
+    val activity: ChannelActivity? = null,
+    val activeRuns: List<com.outcomego.features.ChannelRun> = emptyList(),
+)
+
 data class SearchResult(
     val id: String,
     val kind: String,

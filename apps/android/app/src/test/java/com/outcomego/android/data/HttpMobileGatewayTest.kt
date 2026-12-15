@@ -159,6 +159,26 @@ class HttpMobileGatewayTest {
     }
 
     @Test
+    fun channelRunsCarryOnlyActiveRunsOfTheChannel() {
+        val state = Json.parseToJsonElement(
+            """
+            {"runs":[
+              {"id":"r1","channelId":"c1","status":"running","origin":"user","createdAt":"2026-12-15T00:00:00Z"},
+              {"id":"r2","channelId":"c1","status":"queued","origin":"routine","createdAt":"2026-12-15T00:01:00Z"},
+              {"id":"r3","channelId":"c1","status":"cancelled","origin":"user"},
+              {"id":"r4","channelId":"other","status":"running","origin":"group"},
+              {"id":"","channelId":"c1","status":"running","origin":"user"}
+            ]}
+            """.trimIndent(),
+        ).jsonObject
+
+        val runs = channelRunsFrom("c1", state)
+        assertEquals(listOf("r1", "r2"), runs.map { it.id })
+        assertEquals("routine", runs[1].origin)
+        assertEquals("2026-12-15T00:00:00Z", runs[0].createdAt)
+    }
+
+    @Test
     fun parsesTopLevelSecretRequestFromLiveAndProjectedMetadata() {
         val liveMetadata = Json.parseToJsonElement(
             """

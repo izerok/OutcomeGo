@@ -38,7 +38,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -105,6 +107,7 @@ import com.outcomego.features.HapticEffect
 import kotlin.math.abs
 import com.outcomego.features.LocalAppHaptics
 import com.outcomego.features.MessageAction
+import com.outcomego.features.StoppedNotice
 import com.outcomego.features.localizedText
 import com.outcomego.platform.AndroidLiveVoiceSnapshot
 import com.outcomego.platform.AndroidLiveVoiceState
@@ -172,6 +175,12 @@ internal fun ChatScreen(
     threadContextTruncated: Boolean,
     activity: ChannelActivity? = null,
     bot: Conversation? = null,
+    stopAvailable: Boolean = false,
+    stopping: Boolean = false,
+    stopIsGroup: Boolean = false,
+    onStop: () -> Unit = {},
+    stopWarning: String? = null,
+    stoppedNotice: StoppedNotice? = null,
 ) {
     val listState = rememberLazyListState()
     val context = LocalContext.current
@@ -250,8 +259,12 @@ internal fun ChatScreen(
     }
     var focusedAgentMessageId by remember(conversationId) { mutableStateOf<String?>(null) }
     var hasPositionedInitialMessages by remember(conversationId) { mutableStateOf(false) }
+    // The stop's trace sits where the activity row was, until newer work
+    // supersedes it; it expires rather than trailing the chat indefinitely.
+    val stoppedTraceVisible = visibleActivity == null && stoppedNotice != null &&
+        System.currentTimeMillis() - stoppedNotice.atMillis < 3_600_000
     val lastItemIndex = (if (hasMoreHistory) 1 else 0) + (if (contextRows.isNotEmpty()) 1 else 0) +
-        displayedRows.size + 1
+        displayedRows.size + 1 + (if (stoppedTraceVisible) 1 else 0)
     val currentLastItemIndex by rememberUpdatedState(lastItemIndex)
     val currentTargetMessageId by rememberUpdatedState(targetMessageId)
     val bottomThresholdPx = with(LocalDensity.current) { 48.dp.toPx() }
@@ -603,6 +616,7 @@ internal fun ChatScreen(
                 highlightedMessageId = highlightedMessageId,
                 operation = operation,
                 activity = visibleActivity,
+                stoppedNotice = if (stoppedTraceVisible) stoppedNotice else null,
                 streamingKey = streamingKey,
                 bot = bot,
                 accountName = accountName,
@@ -675,6 +689,11 @@ internal fun ChatScreen(
             showPluginsAttachment = onOpenPlugins != null,
             onStartVoice = onStartVoice,
             onSend = onSend,
+            stopAvailable = stopAvailable,
+            stopping = stopping,
+            stopIsGroup = stopIsGroup,
+            onStop = onStop,
+            stopWarning = stopWarning,
             composerFocusedState = composerFocusedState,
             composerFocusRequester = composerFocusRequester,
             operation = operation,
@@ -756,6 +775,7 @@ private fun ChatMessageList(
     highlightedMessageId: String?,
     operation: FeatureOperationState,
     activity: ChannelActivity?,
+    stoppedNotice: StoppedNotice? = null,
     streamingKey: String?,
     bot: Conversation?,
     accountName: String,
@@ -869,6 +889,38 @@ private fun ChatMessageList(
                         onOpenOriginal = onOpenOriginal,
                         streaming = streamingKey != null && chatMessageListKey(message) == streamingKey,
                         onPreviewAttachment = onPreviewAttachment,
+                    )
+                }
+            }
+        }
+        if (stoppedNotice != null) {
+            item(key = "stopped-by-you") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp)
+                        .testTag("stopped-by-you"),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.Default.Stop,
+                        contentDescription = null,
+                        tint = SpatialTheme.colors.textSecondary,
+                        modifier = Modifier.size(11.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(
+                            if (stoppedNotice.backgroundWorkPending) {
+                                R.string.chat_stopped_background
+                            } else {
+                                R.string.chat_stopped_by_you
+                            },
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SpatialTheme.colors.textSecondary,
+                        textAlign = TextAlign.Center,
                     )
                 }
             }
