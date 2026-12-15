@@ -84,7 +84,7 @@ jobs:
           scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -i builder_key -P 2222 -r deploy/baremetal root@127.0.0.1:/root/baremetal
           set -o pipefail
-          $SSH "OUTCOMEGO_VERSION=$VERSION /root/baremetal/install.sh --defer-provision" 2>&1 | tee provision.log
+          $SSH "OUTCOMEGO_VERSION=$VERSION OUTCOMEGO_REPO_REF=${{ github.sha }} /root/baremetal/install.sh --defer-provision" 2>&1 | tee provision.log
           $SSH 'test -e /opt/outcomego/current/server/main.js && systemctl is-enabled outcomego-firstboot outcomego-server outcomego-worker outcomego-computer' 
           $SSH 'apt-get install -y --no-install-recommends qemu-guest-agent cloud-init'
 
