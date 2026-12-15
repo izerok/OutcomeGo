@@ -7,16 +7,19 @@ import type { OutcomeNotificationPayload } from "@outcomego/contracts/notificati
 import type { RecoveryState } from "../components/outcomego/outcomes/inbox/recovery-diagnostics";
 import { createOutcomeGoClient } from "@outcomego/client-core";
 import { authHeaders, getDesktopMachineId } from "./auth";
-import { API_BASE, desktopTransportOptions } from "./http";
-import { createCalendarSyncApi } from "./calendar-sync-api";
-import { request } from "./http";
+import { API_BASE, ClientError, desktopTransportOptions, request } from "./http";
 import type {
+  VoiceCheckInput,
+  VoiceCheckResultView,
+  VoiceLocalModelActionInput,
+  VoiceLocalModelsView,
   VoiceSessionCreateInput,
   VoiceSessionTicketView,
   VoiceSessionView,
   VoiceSettingsInput,
   VoiceSettingsView,
 } from "@outcomego/contracts/voice";
+import { createCalendarSyncApi } from "./calendar-sync-api";
 import type {
   AutomationWebhookPublicUrlCheck,
   AutomationWebhookPublicUrlView,
@@ -102,6 +105,48 @@ export const api = {
     updateSettings: (input: VoiceSettingsInput) =>
       request<VoiceSettingsView>("/api/server-settings/voice", {
         method: "PUT",
+        body: JSON.stringify(input),
+      }),
+    saveSettings: (input: VoiceSettingsInput) =>
+      request<VoiceSettingsView>("/api/server-settings/voice", {
+        method: "PUT",
+        body: JSON.stringify(input),
+      }),
+    check: (input: Pick<VoiceCheckInput, "stage">) =>
+      request<VoiceCheckResultView>("/api/server-settings/voice/check", {
+        method: "POST",
+        body: JSON.stringify({ stage: input.stage }),
+      }),
+    previewTts: async (): Promise<Blob> => {
+      const response = await fetch(`${API_BASE}/api/server-settings/voice/check`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...authHeaders() },
+        body: JSON.stringify({ stage: "tts", preview: true }),
+      });
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+      if (!response.ok || contentType.includes("application/json")) {
+        const body = (await response.json().catch(() => null)) as
+          | { message?: string; error?: string; code?: string }
+          | null;
+        const message =
+          body?.message || body?.error || body?.code || `Voice preview failed (HTTP ${response.status})`;
+        throw new ClientError(
+          message,
+          body?.code || "voice_preview_failed",
+          response.ok ? 400 : response.status,
+          body
+        );
+      }
+      const blob = await response.blob();
+      if (blob.size === 0) {
+        throw new ClientError("Voice preview returned empty audio", "voice_tts_empty", 502);
+      }
+      return blob;
+    },
+    listModels: () => request<VoiceLocalModelsView>("/api/server-settings/voice/models"),
+    modelAction: (input: VoiceLocalModelActionInput) =>
+      request<Record<string, unknown>>("/api/server-settings/voice/models/actions", {
+        method: "POST",
         body: JSON.stringify(input),
       }),
   },

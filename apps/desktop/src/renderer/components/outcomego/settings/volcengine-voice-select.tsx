@@ -1,10 +1,204 @@
+import type {
+  VoiceLocalModelVoice,
+  VoiceRouteKind,
+  VoiceSettingsView,
+} from "@outcomego/contracts/voice";
 import { Check, ChevronDown, Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { VOLCENGINE_VOICE_GROUPS, VOLCENGINE_VOICES } from "../../../lib/volcengine-voices";
 import { cn } from "../../../lib/cn";
 import { Popover, PopoverContent, PopoverTrigger } from "../../ui/popover";
+import { Select, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
+import { SettingsSelectContent } from "./select-content";
 import { settingsInput, settingsSelect } from "./ui";
 import { useI18n } from "../../../lib/i18n";
+
+export interface SimpleVoiceOption {
+  id: string;
+  name: string;
+  language: string;
+}
+
+export const DEEPGRAM_VOICES: readonly SimpleVoiceOption[] = [
+  { id: "aura-2-thalia-en", name: "Thalia", language: "en-US" },
+  { id: "aura-2-andromeda-en", name: "Andromeda", language: "en-US" },
+  { id: "aura-2-apollo-en", name: "Apollo", language: "en-US" },
+  { id: "aura-2-arcas-en", name: "Arcas", language: "en-US" },
+  { id: "aura-2-asteria-en", name: "Asteria", language: "en-US" },
+  { id: "aura-2-athena-en", name: "Athena", language: "en-US" },
+  { id: "aura-2-hera-en", name: "Hera", language: "en-US" },
+  { id: "aura-2-luna-en", name: "Luna", language: "en-US" },
+  { id: "aura-2-orion-en", name: "Orion", language: "en-US" },
+  { id: "aura-2-orpheus-en", name: "Orpheus", language: "en-US" },
+  { id: "aura-2-perseus-en", name: "Perseus", language: "en-US" },
+  { id: "aura-2-zeus-en", name: "Zeus", language: "en-US" },
+];
+
+export const MANAGED_KOKORO_VOICES: readonly SimpleVoiceOption[] = [
+  { id: "zf_001", name: "Chinese Female 001", language: "zh-CN" },
+  { id: "zf_002", name: "Chinese Female 002", language: "zh-CN" },
+  { id: "zf_003", name: "Chinese Female 003", language: "zh-CN" },
+  { id: "zf_004", name: "Chinese Female 004", language: "zh-CN" },
+  { id: "zm_001", name: "Chinese Male 001", language: "zh-CN" },
+  { id: "zm_002", name: "Chinese Male 002", language: "zh-CN" },
+  { id: "zm_003", name: "Chinese Male 003", language: "zh-CN" },
+  { id: "zm_004", name: "Chinese Male 004", language: "zh-CN" },
+  { id: "af_maple", name: "English Female (Maple)", language: "en-US" },
+  { id: "af_sol", name: "English Female (Sol)", language: "en-US" },
+  { id: "bf_vale", name: "British Female (Vale)", language: "en-GB" },
+  { id: "af_heart", name: "English Female (Heart)", language: "en-US" },
+  { id: "af_bella", name: "English Female (Bella)", language: "en-US" },
+  { id: "am_adam", name: "English Male (Adam)", language: "en-US" },
+];
+
+export interface BotVoicePickerState {
+  hidden: boolean;
+  ttsKind: VoiceRouteKind;
+  defaultVoiceId: string;
+}
+
+const DEFAULT_VOICE_BY_TTS_KIND: Record<VoiceRouteKind, string> = {
+  volcengine: "zh_female_vv_uranus_bigtts",
+  deepgram: "aura-2-thalia-en",
+  managed: "zf_001",
+  compatible: "default",
+};
+
+/**
+ * Resolves which voice selector a bot profile form should render from server voice settings.
+ * Enterprise workspaces hide the control completely; personal workspaces follow the active TTS route.
+ */
+export function resolveBotVoicePickerState(settings: VoiceSettingsView): BotVoicePickerState {
+  if (settings.workspaceScope === "enterprise") {
+    return {
+      hidden: true,
+      ttsKind: settings.defaultProvider,
+      defaultVoiceId: "",
+    };
+  }
+  const ttsKind: VoiceRouteKind =
+    settings.effectiveRoute?.tts.kind ??
+    settings.routing?.tts.kind ??
+    settings.defaultProvider;
+  const defaultVoiceId =
+    settings.effectiveRoute?.tts.voice ||
+    settings.routing?.tts.voice ||
+    settings.voice ||
+    DEFAULT_VOICE_BY_TTS_KIND[ttsKind];
+  return {
+    hidden: false,
+    ttsKind,
+    defaultVoiceId,
+  };
+}
+
+const AUTOMATIC_VALUE = "__automatic__";
+
+/**
+ * Simple select dropdown for Deepgram and Managed Kokoro voice presets.
+ * Keeps any previously saved custom voice selectable instead of silently resetting.
+ */
+export function ProviderVoiceSelect({
+  value,
+  defaultVoiceId,
+  voices,
+  allowAutomatic = true,
+  automaticLabel = "Automatic",
+  triggerClassName,
+  onChange,
+}: {
+  value: string;
+  defaultVoiceId: string;
+  voices: readonly (SimpleVoiceOption | VoiceLocalModelVoice)[];
+  allowAutomatic?: boolean;
+  automaticLabel?: string;
+  triggerClassName?: string;
+  onChange: (value: string) => void;
+}) {
+  const { t } = useI18n();
+  const options = useMemo(() => {
+    const list = voices.map((voice) => ({
+      id: voice.id,
+      label: `${voice.name} (${voice.id})`,
+    }));
+    if (value && !list.some((item) => item.id === value)) {
+      list.unshift({ id: value, label: value });
+    }
+    return list;
+  }, [value, voices]);
+
+  const effectiveValue = value || (allowAutomatic ? AUTOMATIC_VALUE : defaultVoiceId);
+  const defaultName = voices.find((item) => item.id === defaultVoiceId)?.name;
+
+  return (
+    <Select
+      value={effectiveValue}
+      onValueChange={(next) => onChange(next === AUTOMATIC_VALUE ? "" : next)}
+    >
+      <SelectTrigger
+        aria-label={t("TTS voice")}
+        className={triggerClassName ?? `${settingsSelect} w-[330px] max-w-full`}
+      >
+        <SelectValue />
+      </SelectTrigger>
+      <SettingsSelectContent>
+        {allowAutomatic ? (
+          <SelectItem value={AUTOMATIC_VALUE}>
+            {defaultName
+              ? `${t(automaticLabel)} (${defaultName})`
+              : t(automaticLabel)}
+          </SelectItem>
+        ) : null}
+        {options.map((option) => (
+          <SelectItem key={option.id} value={option.id}>
+            {option.label}
+          </SelectItem>
+        ))}
+      </SettingsSelectContent>
+    </Select>
+  );
+}
+
+/**
+ * Unified lazy-loadable bot voice picker for Volcengine, Deepgram, and Managed Kokoro TTS routes.
+ */
+export function BotProviderVoiceSelect({
+  ttsKind,
+  value,
+  defaultVoiceId,
+  automaticLabel = "Server default",
+  triggerClassName,
+  onChange,
+}: {
+  ttsKind: "volcengine" | "deepgram" | "managed";
+  value: string;
+  defaultVoiceId: string;
+  automaticLabel?: string;
+  triggerClassName?: string;
+  onChange: (value: string) => void;
+}) {
+  if (ttsKind === "volcengine") {
+    return (
+      <VolcengineVoiceSelect
+        automaticLabel={automaticLabel}
+        defaultVoiceId={defaultVoiceId}
+        onChange={onChange}
+        triggerClassName={triggerClassName}
+        value={value}
+      />
+    );
+  }
+  return (
+    <ProviderVoiceSelect
+      automaticLabel={automaticLabel}
+      defaultVoiceId={defaultVoiceId}
+      onChange={onChange}
+      triggerClassName={triggerClassName}
+      value={value}
+      voices={ttsKind === "managed" ? MANAGED_KOKORO_VOICES : DEEPGRAM_VOICES}
+    />
+  );
+}
 
 const AUTOMATIC = "";
 

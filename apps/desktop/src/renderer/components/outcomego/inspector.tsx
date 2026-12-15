@@ -1,4 +1,5 @@
 import type { BotView, ChannelView, UpdateBotInput } from "@outcomego/contracts";
+import type { VoiceRouteKind, VoiceSettingsView } from "@outcomego/contracts/voice";
 import { CircleHelp, History, Plus, Share, Trash2, X } from "lucide-react";
 import {
   lazy,
@@ -62,11 +63,40 @@ const RoutinesSummary = lazy(() =>
 const GroupAvatarEditor = lazy(() =>
   import("./group-avatar-editor").then((module) => ({ default: module.GroupAvatarEditor }))
 );
-const VolcengineVoiceSelect = lazy(() =>
+const BotProviderVoiceSelect = lazy(() =>
   import("./settings/volcengine-voice-select").then((module) => ({
-    default: module.VolcengineVoiceSelect,
+    default: module.BotProviderVoiceSelect,
   }))
 );
+
+interface BotVoicePickerState {
+  hidden: boolean;
+  ttsKind: VoiceRouteKind;
+  defaultVoiceId: string;
+}
+
+const DEFAULT_BOT_VOICE_BY_TTS_KIND: Record<VoiceRouteKind, string> = {
+  volcengine: "zh_female_vv_uranus_bigtts",
+  deepgram: "aura-2-thalia-en",
+  managed: "zf_001",
+  compatible: "default",
+};
+
+function botVoicePickerStateFromSettings(settings: VoiceSettingsView): BotVoicePickerState {
+  if (settings.workspaceScope === "enterprise") {
+    return { hidden: true, ttsKind: settings.defaultProvider, defaultVoiceId: "" };
+  }
+  const ttsKind: VoiceRouteKind =
+    settings.effectiveRoute?.tts.kind ??
+    settings.routing?.tts.kind ??
+    settings.defaultProvider;
+  const defaultVoiceId =
+    settings.effectiveRoute?.tts.voice ||
+    settings.routing?.tts.voice ||
+    settings.voice ||
+    DEFAULT_BOT_VOICE_BY_TTS_KIND[ttsKind];
+  return { hidden: false, ttsKind, defaultVoiceId };
+}
 
 type InspectorMode = "summary" | "settings" | "routine";
 
@@ -147,17 +177,16 @@ function BotSettings({
   const [exporting, setExporting] = useState(false);
   const [exportFailed, setExportFailed] = useState(false);
   const [savingNotifications, setSavingNotifications] = useState(false);
-  // Voice IDs are provider-specific, so the picker follows the server's selected provider.
-  const [voiceProvider, setVoiceProvider] = useState<string | null>(null);
-  const [serverVoice, setServerVoice] = useState("");
+  // Voice IDs are TTS-provider-specific, so the picker follows the server's active TTS route
+  // and is hidden completely in enterprise workspaces.
+  const [voicePicker, setVoicePicker] = useState<BotVoicePickerState | null>(null);
   useEffect(() => {
     let cancelled = false;
     api.voice
       .settings()
       .then((settings) => {
         if (cancelled) return;
-        setVoiceProvider(settings.defaultProvider);
-        setServerVoice(settings.voice);
+        setVoicePicker(botVoicePickerStateFromSettings(settings));
       })
       .catch(() => undefined);
     return () => {
@@ -425,40 +454,46 @@ function BotSettings({
             </p>
           )}
         </div>
-        <div className="grid gap-[2px]">
-          <FieldLabel
-            htmlFor={`settings-voice-${bot.id}`}
-            tip="Overrides the server voice for this bot’s realtime replies. Applies from the next call."
-          >
-            {t("Conversation voice")}
-          </FieldLabel>
-          {voiceProvider === "volcengine" ? (
-            <Suspense
-              fallback={
-                <div aria-label={t("Loading voice options")} className="h-9" role="status" />
-              }
+        {voicePicker?.hidden ? null : (
+          <div className="grid gap-[2px]">
+            <FieldLabel
+              htmlFor={`settings-voice-${bot.id}`}
+              tip="Overrides the server voice for this bot’s realtime replies. Applies from the next call."
             >
-              <VolcengineVoiceSelect
-                automaticLabel={t("Server default")}
-                defaultVoiceId={serverVoice || "zh_female_vv_uranus_bigtts"}
-                onChange={(voice) => queue({ ...draft, voice }, true)}
-                triggerClassName="h-9 w-full rounded-[7px] border border-[#d9d9d9] px-2.5 text-[14px] shadow-none focus-visible:border-ring dark:border-[#292929]"
+              {t("Conversation voice")}
+            </FieldLabel>
+            {voicePicker &&
+            (voicePicker.ttsKind === "volcengine" ||
+              voicePicker.ttsKind === "deepgram" ||
+              voicePicker.ttsKind === "managed") ? (
+              <Suspense
+                fallback={
+                  <div aria-label={t("Loading voice options")} className="h-9" role="status" />
+                }
+              >
+                <BotProviderVoiceSelect
+                  automaticLabel="Server default"
+                  defaultVoiceId={voicePicker.defaultVoiceId}
+                  onChange={(voice) => queue({ ...draft, voice }, true)}
+                  triggerClassName="h-9 w-full rounded-[7px] border border-[#d9d9d9] px-2.5 text-[14px] shadow-none focus-visible:border-ring dark:border-[#292929]"
+                  ttsKind={voicePicker.ttsKind}
+                  value={draft.voice}
+                />
+              </Suspense>
+            ) : (
+              <Input
+                aria-label={t("Conversation voice")}
+                className="h-9 rounded-[7px] border-[#d9d9d9] px-2.5 text-[14px] shadow-none focus-visible:border-ring dark:focus-visible:border-ring focus-visible:ring-0 dark:border-[#292929] dark:bg-transparent"
+                id={`settings-voice-${bot.id}`}
+                maxLength={200}
+                onBlur={flush}
+                onChange={(event) => queue({ ...draft, voice: event.target.value })}
+                placeholder={t("Leave blank to use the server default")}
                 value={draft.voice}
               />
-            </Suspense>
-          ) : (
-            <Input
-              aria-label={t("Conversation voice")}
-              className="h-9 rounded-[7px] border-[#d9d9d9] px-2.5 text-[14px] shadow-none focus-visible:border-ring dark:focus-visible:border-ring focus-visible:ring-0 dark:border-[#292929] dark:bg-transparent"
-              id={`settings-voice-${bot.id}`}
-              maxLength={200}
-              onBlur={flush}
-              onChange={(event) => queue({ ...draft, voice: event.target.value })}
-              placeholder={t("Leave blank to use the server default")}
-              value={draft.voice}
-            />
-          )}
-        </div>
+            )}
+          </div>
+        )}
         <div className="flex items-center justify-between gap-3 py-2 pr-2">
           <Label
             className="pl-2 text-[12px] font-normal leading-[18px] text-muted-foreground"
