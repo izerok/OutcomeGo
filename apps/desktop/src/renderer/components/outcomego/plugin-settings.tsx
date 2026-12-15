@@ -594,8 +594,13 @@ export function PluginDialog({
               <CustomMcpView
                 onBack={goBack}
                 busy={busy === "custom-mcp"}
-                onSubmit={(input) =>
-                  void mutate("custom-mcp", () => api.addCustomMcp(input)).then((created) => {
+                existingNames={data?.installs.map((install) => install.name) ?? []}
+                onSubmit={(inputs) =>
+                  void mutate("custom-mcp", async () => {
+                    let created: Awaited<ReturnType<typeof api.addCustomMcp>> | undefined;
+                    for (const input of inputs) created = await api.addCustomMcp(input);
+                    return created;
+                  }).then((created) => {
                     if (created) {
                       setDirection("pop");
                       setCurrentPage("installed");
