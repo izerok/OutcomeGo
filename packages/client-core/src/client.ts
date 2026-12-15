@@ -120,6 +120,10 @@ import {
 import { createJsonTransport } from "./http";
 import { createLibraryClient } from "./library";
 import { createUserLocationClient, type UserLocationClientOptions } from "./user-location";
+import { createEnterpriseCollabClient } from "./enterprise-collab-client";
+import { createEnterpriseTemplateClient } from "./enterprise-template-client";
+import { createWorkspaceModelClient } from "./workspace-model-client";
+import { createExecutionEnvironmentClient } from "./execution-environment-client";
 
 /** A Mac's send settings: skip every approval card, or only for allowed recipients. */
 export interface MachineMessagesSettings { machineId: string; sendWithoutAsking: boolean; allowedRecipients: Array<{ recipient: string; recipientName: string | null }> }
@@ -154,6 +158,10 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
   const transport = createJsonTransport(options);
   const location = createUserLocationClient(options);
   const library = createLibraryClient(transport);
+  const workspaceModel = createWorkspaceModelClient(transport);
+  const executionEnvironment = createExecutionEnvironmentClient(transport);
+  const enterpriseCollab = createEnterpriseCollabClient(transport);
+  const enterpriseTemplates = createEnterpriseTemplateClient(transport);
   const createId = options.createId ?? fallbackId;
   const timeZone = options.timeZone ?? fallbackTimeZone;
 
@@ -867,6 +875,19 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
       ),
     cancelRun: (runId: string) =>
       transport.request(`/api/v0/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+    getWorkspaceModelPolicy: workspaceModel.getWorkspaceModelPolicy,
+    getPersonalTokenUsage: workspaceModel.getPersonalTokenUsage,
+    resolvePausedRunVerification: workspaceModel.resolvePausedRunVerification,
+    listExecutionEnvironments: executionEnvironment.listExecutionEnvironments,
+    createPersonalComputer: executionEnvironment.createPersonalComputer,
+    updatePersonalComputer: executionEnvironment.updatePersonalComputer,
+    testPersonalComputer: executionEnvironment.testPersonalComputer,
+    deletePersonalComputer: executionEnvironment.deletePersonalComputer,
+    listEnterpriseComputerImageUpdates: executionEnvironment.listEnterpriseComputerImageUpdates,
+    triggerEnterpriseComputerImageUpgrade:
+      executionEnvironment.triggerEnterpriseComputerImageUpgrade,
+    enterpriseCollab,
+    enterpriseTemplates,
     stopBot: (botId: string) =>
       transport.request<BotStopView>(`/api/v0/bots/${encodeURIComponent(botId)}/stop`, { method: "POST" }),
     busyBots: () => transport.request<BusyBotsView>("/api/v0/system/busy-bots"),

@@ -26,3 +26,7 @@ export * from "./plugin-marketplace";
 export * from "./screen";
 export * from "./sync";
 export * from "./computer-control";
+export * from "./workspace-model-client";
+export * from "./execution-environment-client";
+export * from "./enterprise-collab-client";
+export * from "./enterprise-template-client";
