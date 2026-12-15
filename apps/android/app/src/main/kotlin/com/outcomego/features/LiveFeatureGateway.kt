@@ -846,6 +846,7 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
             put("kinds", JsonArray(input.kinds.map(::JsonPrimitive)))
             put("includeTasks", input.includeTasks)
             put("writable", input.writable)
+            put("includeLinks", input.includeLinks)
         }
         client.request(HttpMethod.POST, CALENDAR_SYNC_ACCOUNTS_PATH, body).createdCalendarSyncAccount()
     }.onFailure { if (it is CancellationException) throw it }

@@ -546,7 +546,7 @@ data class CreatedCalendarSyncAccount(
 
 data class NewCalendarSubscription(val name: String, val kinds: List<String>, val includeLinks: Boolean)
 
-data class NewCalendarSyncAccount(val name: String, val kinds: List<String>, val includeTasks: Boolean, val writable: Boolean)
+data class NewCalendarSyncAccount(val name: String, val kinds: List<String>, val includeTasks: Boolean, val writable: Boolean, val includeLinks: Boolean)
 
 data class VoiceProviderSettings(
     val configured: Boolean = false,

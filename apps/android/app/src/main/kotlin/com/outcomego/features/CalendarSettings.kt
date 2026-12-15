@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.PaddingValues
@@ -29,6 +30,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -44,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.outcomego.android.ui.designsystem.SpatialAmbientCanvas
@@ -57,11 +60,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.net.URI
 
-/** Items an ICS subscription can carry (specs/004.13 requirement 10). Mirrors the desktop list. */
-internal val CALENDAR_SUBSCRIPTION_KINDS = listOf("goal_due", "human_task", "work_item", "todo", "follow_up", "routine_run", "scheduled_once")
-
-/** Items a CalDAV client may change. A sync account cannot carry follow-ups or routine runs. */
-internal val CALENDAR_SYNC_KINDS = listOf("goal_due", "human_task", "work_item", "todo", "scheduled_once")
+/**
+ * Items a subscription link or a sync account can carry (specs/004.13 requirement 10). Both read the same items; which of
+ * them a CalDAV client may change is decided by the server. Mirrors the desktop list.
+ */
+internal val CALENDAR_ITEM_KINDS = listOf("goal_due", "human_task", "work_item", "todo", "follow_up", "routine_run", "scheduled_once")
 
 internal fun calendarKindLabel(kind: String, chinese: Boolean): String = when (kind) {
     "goal_due" -> if (chinese) "目标截止日" else "Goal deadlines"
@@ -90,6 +93,30 @@ internal fun calendarAddressNotices(address: String, insecureTransport: Boolean)
 /** What is placed in the system share sheet. A password is never shared: it can only be copied. */
 internal fun calendarShareText(name: String, address: String, username: String? = null): String =
     listOfNotNull(name, address, username?.let { "User: $it" }).joinToString("\n")
+
+/** How a calendar app connects: a read-only ICS link, or a CalDAV account that can write changes back. */
+internal enum class CalendarConnectionMode { Subscription, Account }
+
+/** One line of the connection list, whichever way the connection was made. */
+internal sealed interface CalendarConnection {
+    val id: String
+    val name: String
+    val kinds: List<String>
+    data class Subscription(val value: CalendarSubscription) : CalendarConnection {
+        override val id get() = value.id
+        override val name get() = value.name
+        override val kinds get() = value.kinds
+    }
+    data class Account(val value: CalendarSyncAccount) : CalendarConnection {
+        override val id get() = value.id
+        override val name get() = value.name
+        override val kinds get() = value.kinds
+    }
+}
+
+/** Subscription links first, then sync accounts; each group keeps the order the server returned. */
+internal fun CalendarSettingsState.connections(): List<CalendarConnection> =
+    subscriptions.map { CalendarConnection.Subscription(it) } + syncAccounts.orEmpty().map { CalendarConnection.Account(it) }
 
 /** A created or rotated secret, held in memory only and cleared as soon as the sheet closes. */
 internal sealed interface CalendarSecret {
@@ -131,7 +158,7 @@ private fun Context.shareText(title: String, text: String) {
 }
 
 /**
- * Subscriptions and CalDAV sync accounts (specs/004.13 design §3.5). The page is only reachable when
+ * Subscription links and CalDAV sync accounts in one list (specs/004.13 design §3.5). The page is only reachable when
  * [load] finds a server that supports calendars; what [load] returns and the one-time secrets stay in memory.
  */
 @Composable
@@ -153,7 +180,7 @@ fun CalendarSettingsScreen(
     var loadFailed by remember { mutableStateOf(false) }
     var attempt by remember { mutableStateOf(0) }
     var secret by remember { mutableStateOf<CalendarSecret?>(null) }
-    var creating by remember { mutableStateOf<String?>(null) }
+    var creating by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -192,55 +219,45 @@ fun CalendarSettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
             ) {
-                item { SettingsSectionTitle(text("Read-only subscriptions", "只读订阅")) }
+                item { SettingsSectionTitle(text("Calendar connections", "日历连接")) }
                 item {
                     Text(
-                        text("Subscribe from Apple Calendar, Google Calendar or Outlook. Changes made there do not come back.", "可在 Apple 日历、Google 日历或 Outlook 中订阅。在那里所做的修改不会回到 OutcomeGo。"),
+                        if (current.syncAccounts != null) text("Add a read-only link or a CalDAV account to a calendar app. Google Calendar cannot add CalDAV accounts.", "把只读链接或 CalDAV 账号添加到日历应用。Google 日历无法添加 CalDAV 账号。")
+                        else text("Subscribe from Apple Calendar, Google Calendar or Outlook. Changes made there do not come back.", "可在 Apple 日历、Google 日历或 Outlook 中订阅。在那里所做的修改不会回到 OutcomeGo。"),
                         style = MaterialTheme.typography.bodySmall, color = SpatialTheme.colors.textSecondary, modifier = Modifier.padding(horizontal = 8.dp),
                     )
                 }
                 item {
+                    val connections = current.connections()
                     SettingsGroup {
-                        current.subscriptions.forEachIndexed { index, subscription ->
+                        connections.forEachIndexed { index, connection ->
                             if (index > 0) SettingsDivider()
-                            CalendarEntryRow(
-                                subscription.name, subscription.kinds.joinToString(", ") { calendarKindLabel(it, chinese) }, busy,
-                                onRotate = { confirm = text("Rotate this subscription? The old address will stop working.", "要轮换此订阅吗？旧地址将停止工作。") to { run({ rotateSubscription(subscription.id) }) { secret = it.secret(); refresh() } } },
-                                onRevoke = { confirm = text("Revoke this subscription?", "要撤销此订阅吗？") to { run({ revokeSubscription(subscription.id) }) } },
-                                text = text,
-                            )
-                        }
-                        if (current.subscriptions.isNotEmpty()) SettingsDivider()
-                        SettingsActionRow(text("New subscription", "新建订阅"), text("The address is shown once", "地址只显示一次")) { error = null; creating = "subscription" }
-                    }
-                }
-                current.syncAccounts?.let { accounts ->
-                    item { SettingsSectionTitle(text("Sync accounts (CalDAV)", "同步账号（CalDAV）")) }
-                    item {
-                        Text(
-                            text("Add OutcomeGo to a calendar app as a CalDAV account. With write-back on, changes made there come back.", "把 OutcomeGo 作为 CalDAV 账号添加到日历应用。开启回写后，在那里所做的修改会回到 OutcomeGo。"),
-                            style = MaterialTheme.typography.bodySmall, color = SpatialTheme.colors.textSecondary, modifier = Modifier.padding(horizontal = 8.dp),
-                        )
-                    }
-                    item {
-                        SettingsGroup {
-                            accounts.forEachIndexed { index, account ->
-                                if (index > 0) SettingsDivider()
-                                Column {
-                                    CalendarEntryRow(
-                                        account.name, account.kinds.joinToString(", ") { calendarKindLabel(it, chinese) }, busy,
-                                        onRotate = { confirm = text("Rotate this account? The old password will stop working.", "要轮换此账号吗？旧密码将停止工作。") to { run({ rotateAccount(account.id) }) { secret = it.secret(); refresh() } } },
-                                        onRevoke = { confirm = text("Revoke this account? Calendar apps using it will stop syncing.", "要撤销此账号吗？使用它的日历应用将停止同步。") to { run({ revokeAccount(account.id) }) } },
-                                        text = text,
-                                    )
-                                    SettingsToggleRow(text("Allow changes from the calendar app", "允许日历应用修改"), "", account.writable) { writable ->
-                                        run({ setAccountWritable(account.id, writable) })
+                            Column {
+                                CalendarConnectionRow(
+                                    connection, connection.kinds.joinToString(", ") { calendarKindLabel(it, chinese) }, busy,
+                                    onRotate = {
+                                        when (connection) {
+                                            is CalendarConnection.Subscription -> confirm = text("Rotate this subscription? The old address will stop working.", "要轮换此订阅吗？旧地址将停止工作。") to { run({ rotateSubscription(connection.id) }) { secret = it.secret(); refresh() } }
+                                            is CalendarConnection.Account -> confirm = text("Rotate this account? The old password will stop working.", "要轮换此账号吗？旧密码将停止工作。") to { run({ rotateAccount(connection.id) }) { secret = it.secret(); refresh() } }
+                                        }
+                                    },
+                                    onRevoke = {
+                                        when (connection) {
+                                            is CalendarConnection.Subscription -> confirm = text("Revoke this subscription?", "要撤销此订阅吗？") to { run({ revokeSubscription(connection.id) }) }
+                                            is CalendarConnection.Account -> confirm = text("Revoke this account? Calendar apps using it will stop syncing.", "要撤销此账号吗？使用它的日历应用将停止同步。") to { run({ revokeAccount(connection.id) }) }
+                                        }
+                                    },
+                                    text = text,
+                                )
+                                if (connection is CalendarConnection.Account) {
+                                    SettingsToggleRow(text("Allow changes from the calendar app", "允许日历应用修改"), "", connection.value.writable) { writable ->
+                                        run({ setAccountWritable(connection.id, writable) })
                                     }
                                 }
                             }
-                            if (accounts.isNotEmpty()) SettingsDivider()
-                            SettingsActionRow(text("New sync account", "新建同步账号"), text("Google Calendar cannot add CalDAV accounts", "Google 日历无法添加 CalDAV 账号")) { error = null; creating = "account" }
                         }
+                        if (connections.isNotEmpty()) SettingsDivider()
+                        SettingsActionRow(text("New connection", "新建连接"), text("The address or password is shown once", "地址或密码只显示一次")) { error = null; creating = true }
                     }
                 }
                 error?.let { item { Text(it, color = SpatialTheme.colors.danger, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 8.dp)) } }
@@ -248,12 +265,12 @@ fun CalendarSettingsScreen(
         }
     }
 
-    creating?.let { kind ->
+    if (creating) {
         CalendarCreateSheet(
-            account = kind == "account", busy = busy, error = error, text = text, chinese = chinese,
-            onDismiss = { if (!busy) { creating = null; error = null } },
-            onCreateSubscription = { input -> run({ createSubscription(input) }) { secret = it.secret(); creating = null; refresh() } },
-            onCreateAccount = { input -> run({ createAccount(input) }) { secret = it.secret(); creating = null; refresh() } },
+            canSync = state?.syncAccounts != null, busy = busy, error = error, text = text, chinese = chinese,
+            onDismiss = { if (!busy) { creating = false; error = null } },
+            onCreateSubscription = { input -> run({ createSubscription(input) }) { secret = it.secret(); creating = false; refresh() } },
+            onCreateAccount = { input -> run({ createAccount(input) }) { secret = it.secret(); creating = false; refresh() } },
         )
     }
     secret?.let { shown -> CalendarSecretSheet(shown, text) { secret = null } }
@@ -269,8 +286,8 @@ fun CalendarSettingsScreen(
 }
 
 @Composable
-private fun CalendarEntryRow(
-    name: String,
+private fun CalendarConnectionRow(
+    connection: CalendarConnection,
     detail: String,
     busy: Boolean,
     onRotate: () -> Unit,
@@ -278,7 +295,10 @@ private fun CalendarEntryRow(
     text: (String, String) -> String,
 ) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(name, style = MaterialTheme.typography.bodyLarge, color = SpatialTheme.colors.textPrimary)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(connection.name, style = MaterialTheme.typography.bodyLarge, color = SpatialTheme.colors.textPrimary)
+            Text(if (connection is CalendarConnection.Account) "CalDAV" else "ICS", style = MaterialTheme.typography.labelSmall, color = SpatialTheme.colors.textTertiary)
+        }
         if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall, color = SpatialTheme.colors.textSecondary)
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             TextButton(onClick = onRotate, enabled = !busy) { Text(text("Rotate", "轮换")) }
@@ -289,7 +309,8 @@ private fun CalendarEntryRow(
 
 @Composable
 private fun CalendarCreateSheet(
-    account: Boolean,
+    /** Sync accounts exist only on a server that supports them; without them the sheet creates a subscription link. */
+    canSync: Boolean,
     busy: Boolean,
     error: String?,
     text: (String, String) -> String,
@@ -298,12 +319,13 @@ private fun CalendarCreateSheet(
     onCreateSubscription: (NewCalendarSubscription) -> Unit,
     onCreateAccount: (NewCalendarSyncAccount) -> Unit,
 ) {
-    val kindChoices = if (account) CALENDAR_SYNC_KINDS else CALENDAR_SUBSCRIPTION_KINDS
+    var mode by remember { mutableStateOf(CalendarConnectionMode.Subscription) }
     var name by remember { mutableStateOf("") }
-    var kinds by remember { mutableStateOf(kindChoices.toSet()) }
+    var kinds by remember { mutableStateOf(CALENDAR_ITEM_KINDS.toSet()) }
     var includeLinks by remember { mutableStateOf(false) }
     var includeTasks by remember { mutableStateOf(false) }
     var writable by remember { mutableStateOf(false) }
+    val account = canSync && mode == CalendarConnectionMode.Account
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -314,13 +336,30 @@ private fun CalendarCreateSheet(
             Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 20.dp).imePadding().navigationBarsPadding().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(if (account) text("New sync account", "新建同步账号") else text("New subscription", "新建订阅"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            SpatialGlassTextField(value = name, onValueChange = { name = it }, label = text("Name", "名称"), modifier = Modifier.fillMaxWidth())
-            kindChoices.forEach { kind ->
+            Text(text("New connection", "新建连接"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            SpatialGlassTextField(value = name, onValueChange = { name = it }, label = text("Name, for example iPhone", "名称，例如 iPhone"), modifier = Modifier.fillMaxWidth())
+            if (canSync) {
+                Text(text("Connection type", "连接方式"), style = MaterialTheme.typography.labelMedium, color = SpatialTheme.colors.textSecondary)
+                ConnectionModeOption(
+                    selected = mode == CalendarConnectionMode.Subscription, onSelect = { mode = CalendarConnectionMode.Subscription },
+                    title = text("Subscription link (ICS)", "订阅链接（ICS）"),
+                    hint = text("Read-only. Works with Apple Calendar, Google Calendar and Outlook.", "只读。适用于 Apple 日历、Google 日历和 Outlook。"),
+                )
+                ConnectionModeOption(
+                    selected = mode == CalendarConnectionMode.Account, onSelect = { mode = CalendarConnectionMode.Account },
+                    title = text("Sync account (CalDAV)", "同步账号（CalDAV）"),
+                    hint = text("Changes can be written back. Works with Apple Calendar, Thunderbird and DAVx5. Google Calendar cannot add it.", "可回写修改。适用于 Apple 日历、Thunderbird 和 DAVx5，Google 日历无法添加。"),
+                )
+            }
+            CALENDAR_ITEM_KINDS.forEach { kind ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = kind in kinds, onCheckedChange = { kinds = if (it) kinds + kind else kinds - kind })
                     Text(calendarKindLabel(kind, chinese))
                 }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(text("Include OutcomeGo links", "包含 OutcomeGo 链接"), Modifier.weight(1f))
+                Switch(checked = includeLinks, onCheckedChange = { includeLinks = it })
             }
             if (account) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
@@ -338,21 +377,31 @@ private fun CalendarCreateSheet(
                     ),
                     style = MaterialTheme.typography.bodySmall, color = SpatialTheme.colors.textSecondary,
                 )
-            } else {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(text("Include OutcomeGo links", "包含 OutcomeGo 链接"), Modifier.weight(1f))
-                    Switch(checked = includeLinks, onCheckedChange = { includeLinks = it })
-                }
             }
             error?.let { Text(it, color = SpatialTheme.colors.danger, style = MaterialTheme.typography.bodySmall) }
             SpatialPrimaryButton(
                 label = text("Create", "创建"), loading = busy, enabled = !busy && name.isNotBlank() && kinds.isNotEmpty(),
                 onClick = {
-                    val chosen = kindChoices.filter { it in kinds }
-                    if (account) onCreateAccount(NewCalendarSyncAccount(name.trim(), chosen, includeTasks, writable))
+                    val chosen = CALENDAR_ITEM_KINDS.filter { it in kinds }
+                    if (account) onCreateAccount(NewCalendarSyncAccount(name.trim(), chosen, includeTasks, writable, includeLinks))
                     else onCreateSubscription(NewCalendarSubscription(name.trim(), chosen, includeLinks))
                 },
             )
+        }
+    }
+}
+
+@Composable
+private fun ConnectionModeOption(selected: Boolean, onSelect: () -> Unit, title: String, hint: String) {
+    Row(
+        Modifier.fillMaxWidth().selectable(selected = selected, role = Role.RadioButton, onClick = onSelect),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        RadioButton(selected = selected, onClick = null, modifier = Modifier.padding(top = 2.dp, end = 4.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = SpatialTheme.colors.textPrimary)
+            Text(hint, style = MaterialTheme.typography.bodySmall, color = SpatialTheme.colors.textSecondary)
         }
     }
 }
