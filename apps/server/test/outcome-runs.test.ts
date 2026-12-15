@@ -35,7 +35,7 @@ test("role-run cancellation selects only the target goal and keeps each Bot's sh
     shells.push({ path, runIds: JSON.parse(String(options?.body)).runIds });
     return new Response("{}");
   });
-  service.cancel = (id) => Effect.sync(() => { stopped.push(id); return { ok: true, status: "cancelled" }; });
+  service.cancel = (id) => Effect.sync(() => { stopped.push(id); return { ok: true as const, status: "cancelled", backgroundWorkPending: false }; });
   await expect(Effect.runPromise(service.cancelOutcomeRoleRuns(goalId))).resolves.toEqual({ ok: true });
   expect(stopped).toEqual(["plan-run", "review-run"]);
   expect(shells).toEqual(roleRuns.map(run => ({ path: COMPUTER_API_PATHS.backgroundShellRunsStop(run.botId), runIds: [run.id] })));
@@ -59,7 +59,7 @@ test("role-run cancellation excludes the calling run when requested", async () =
     botRunLease: { deleteMany: async () => ({ count: 0 }) },
   };
   const service = new RunService(prisma as never, async () => new Response("{}"));
-  service.cancel = (id) => Effect.sync(() => { stopped.push(id); return { ok: true, status: "cancelled" }; });
+  service.cancel = (id) => Effect.sync(() => { stopped.push(id); return { ok: true as const, status: "cancelled", backgroundWorkPending: false }; });
   await expect(Effect.runPromise(service.cancelOutcomeRoleRuns(goalId, ["plan-run"]))).resolves.toEqual({ ok: true });
   expect(stopped).toEqual(["review-run"]);
 });
@@ -72,7 +72,7 @@ test("role-run cancellation excludes the calling run when requested", async () =
       return where.id === "item" && where.outcomeId === "goal" ? { id: "item" } : null;
     },
   } } as never, undefined, {
-    cancel: () => Effect.succeed({ ok: true, status: "cancelled" }),
+    cancel: () => Effect.succeed({ ok: true as const, status: "cancelled", backgroundWorkPending: false }),
     cancelOutcomeWorkItems: (ids) => Effect.sync(() => { stopped.push([...ids]); return { ok: true }; }),
   });
   expect(await errorCode(service.stopWorkThread("other-goal", "item"))).toBe("work_item_not_found");
