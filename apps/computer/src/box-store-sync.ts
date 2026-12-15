@@ -40,6 +40,14 @@ export const CHROME_PROFILE_SNAPSHOT_INTERVAL_MS = 30 * 60_000;
 
 type SnapshotContent = Buffer | Awaited<ReturnType<typeof stageFile>>;
 
+interface SnapshotCollection {
+  files: Map<string, ManifestFile>;
+  previousFiles: Map<string, ManifestFile>;
+  previousSignatures: Record<string, string>;
+  nextSignatures: Map<string, string>;
+  skippedMounts: string[];
+}
+
 export class BoxStoreSync {
   private readonly storeRoot: string;
   private readonly manifestPath: string;
@@ -349,25 +357,31 @@ export class BoxStoreSync {
           CHROME_PROFILE_SOURCE.test(logical) &&
           dirtyPrefixes.some((prefix) => logicalContains(prefix, logical))
       );
-    for (const target of targets) {
-      await this.collect(
-        target.path,
-        target.logical,
-        filesByPath,
-        previousFiles,
-        signatureCache?.signatures ?? {},
-        nextSignatures
-      );
+    const collection: SnapshotCollection = {
+      files: filesByPath,
+      previousFiles,
+      previousSignatures: signatureCache?.signatures ?? {},
+      nextSignatures,
+      skippedMounts: [],
+    };
+    for (const { source, segments } of targets) {
+      await this.collect(source.path, source.logical, collection, undefined, segments);
     }
     const files = [...filesByPath.values()];
     files.sort((left, right) => left.path.localeCompare(right.path));
     const livePaths = new Set(files.map(({ path }) => path));
     const priorTombstones = startingManifest?.tombstones ?? [];
     const priorTombstonePaths = new Set(priorTombstones.map(({ path }) => path));
+    // A mount can hide local files. Treating them as deleted would make
+    // copy-in remove them (or the mounted files) on a later restore.
+    const mounted = (path: string) =>
+      collection.skippedMounts.some((prefix) => logicalContains(prefix, path));
     const tombstones = [
-      ...priorTombstones.filter(({ path }) => !livePaths.has(path)),
+      ...priorTombstones.filter(({ path }) => !livePaths.has(path) && !mounted(path)),
       ...(startingManifest?.files ?? [])
-        .filter(({ path }) => !livePaths.has(path) && !priorTombstonePaths.has(path))
+        .filter(
+          ({ path }) => !livePaths.has(path) && !priorTombstonePaths.has(path) && !mounted(path)
+        )
         .map(({ path }) => ({ path, deletedAt: new Date().toISOString() })),
     ].sort((left, right) => left.path.localeCompare(right.path));
     const base = {
@@ -563,8 +577,8 @@ export class BoxStoreSync {
   private collectionTargets(
     dirtyPrefixes: readonly string[],
     sources: Array<{ path: string; logical: string }>
-  ): Array<{ path: string; logical: string }> {
-    const targets: Array<{ path: string; logical: string }> = [];
+  ) {
+    const targets = [];
     for (const prefix of dirtyPrefixes) {
       const source = sources.find(({ logical }) => logicalContains(logical, prefix));
       if (!source) continue;
@@ -584,46 +598,48 @@ export class BoxStoreSync {
       const path = segments.length ? resolve(source.path, ...segments) : source.path;
       const difference = relative(source.path, path);
       if (difference === ".." || difference.startsWith(`..${sep}`)) continue;
-      targets.push({ path, logical: prefix });
+      targets.push({ source, segments });
     }
-    return targets.filter(
-      (target, index) =>
-        !targets.some(
-          (candidate, candidateIndex) =>
-            candidateIndex !== index &&
-            logicalContains(candidate.logical, target.logical) &&
-            candidate.logical.length < target.logical.length
-        )
-    );
+    return targets;
   }
 
   private async collect(
     path: string,
     logical: string,
-    files: Map<string, ManifestFile>,
-    previousFiles: Map<string, ManifestFile>,
-    previousSignatures: Record<string, string>,
-    nextSignatures: Map<string, string>
+    collection: SnapshotCollection,
+    rootDev?: bigint,
+    segments: readonly string[] = []
   ): Promise<void> {
     const info = await lstat(path, { bigint: true }).catch(() => null);
     if (!info || info.isSymbolicLink()) return;
+    if (rootDev !== undefined && info.dev !== rootDev) {
+      collection.skippedMounts.push(logical);
+      return;
+    }
+    // Partial snapshots must check every ancestor from the configured source,
+    // without listing siblings or using the dirty path as a new device root.
+    const next = segments[0];
+    if (next) {
+      if (!info.isDirectory()) return;
+      return this.collect(
+        join(path, next),
+        `${logical}/${next}`,
+        collection,
+        info.dev,
+        segments.slice(1)
+      );
+    }
     if (info.isDirectory()) {
       if (excludedDirectory(logical)) return;
       this.metrics.directoriesVisited += 1;
       for (const entry of await readdir(path)) {
         if (temporaryName(entry) || sqliteSidecar(entry) || sqliteRecoveryArtifact(entry)) continue;
-        await this.collect(
-          join(path, entry),
-          `${logical}/${entry}`,
-          files,
-          previousFiles,
-          previousSignatures,
-          nextSignatures
-        );
+        await this.collect(join(path, entry), `${logical}/${entry}`, collection, info.dev);
       }
       return;
     }
     if (!info.isFile()) return;
+    const { files, previousFiles, previousSignatures, nextSignatures } = collection;
     this.metrics.sourceFilesInspected += 1;
     const signature = await this.sourceSignature(path, info, sqliteName(basename(path)));
     const previous = previousFiles.get(logical);
