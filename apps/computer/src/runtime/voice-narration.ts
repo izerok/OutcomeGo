@@ -1,5 +1,6 @@
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import type { PiReasoningLevel } from "@outcomego/contracts";
+import type { PiReasoningLevel, RetryBudget } from "@outcomego/contracts";
+import type { ComputerEnterprisePolicyEnvelope } from "@outcomego/contracts/service-protocol";
 import type { ActiveTurn } from "./types";
 
 /** Silence the user may sit through before the narrator speaks. */
@@ -124,6 +125,8 @@ export interface NarratorDeps {
     maxTokens: number;
     cwd: string;
     signal?: AbortSignal;
+    enterprisePolicy?: ComputerEnterprisePolicyEnvelope | null;
+    retryBudget?: RetryBudget | null;
   }) => Promise<string>;
   /** Persists the line as a chat message; the voice session then speaks it. */
   deliver: (text: string) => Promise<void>;
@@ -151,7 +154,7 @@ export class VoiceNarrator {
   private readonly clearTimer: (handle: unknown) => void;
 
   constructor(
-    private readonly active: Pick<ActiveTurn, "cwd">,
+    private readonly active: Pick<ActiveTurn, "cwd"> & Partial<Pick<ActiveTurn, "enterprisePolicy" | "retryBudget">>,
     private readonly options: { model: string; reasoning: PiReasoningLevel; userRequest: string },
     private readonly deps: NarratorDeps
   ) {
@@ -231,6 +234,8 @@ export class VoiceNarrator {
         maxTokens: NARRATION_MAX_TOKENS,
         cwd: this.active.cwd,
         signal: this.controller.signal,
+        ...(this.active.enterprisePolicy ? { enterprisePolicy: this.active.enterprisePolicy } : {}),
+        ...(this.active.retryBudget ? { retryBudget: this.active.retryBudget } : {}),
       });
       const text = cleanNarration(raw);
       // Recheck after the model returns: the agent may have spoken in the meantime.

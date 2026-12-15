@@ -91,6 +91,19 @@ export class BrowserProfileAuthority {
     return join(this.home, ".pki", "nssdb");
   }
 
+  /**
+   * Clears the persisted portable browser profile authority snapshot (and optionally the shared
+   * NSS client certificate store) during transferred-bot cleanup or user-state wipe.
+   */
+  clear(options: { clearClientCertificates?: boolean } = {}): Promise<void> {
+    return this.enqueue(async () => {
+      await rm(this.root, { recursive: true, force: true });
+      if (options.clearClientCertificates) {
+        await rm(this.clientCertificateStore(), { recursive: true, force: true });
+      }
+    });
+  }
+
   private enqueue(operation: () => Promise<void>): Promise<void> {
     const run = this.tail.then(operation, operation);
     this.tail = run.catch(() => undefined);

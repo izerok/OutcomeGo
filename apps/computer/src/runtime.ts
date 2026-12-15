@@ -4,9 +4,12 @@ import { isOpenCodeUrl, type OpenCodeRequestOptions, runOpenCodeStream } from ".
 import { runPiToolWireStream } from "./runtime/pi-tool-wire";
 import { providerIdleFetch } from "./runtime/provider-idle-fetch";
 import { prepareCompactionHistory, recoverStagedPiCompaction } from "./runtime/compaction-history";
-import type { ComputerInferenceRequest } from "@outcomego/contracts/service-protocol";
+import type {
+  ComputerEnterprisePolicyEnvelope,
+  ComputerInferenceRequest,
+} from "@outcomego/contracts/service-protocol";
 import { prepareUserImages } from "./runtime/image-input";
-import { clampThinkingLevel } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { taskProgressBaseInstructions } from "@outcomego/contracts/task-progress";
 import {
   type AgentSession,
@@ -19,21 +22,28 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import {
+  ACP_RUNTIME_ENGINE,
   type ComputerEvent,
   type ComputerTurnRequest,
+  DEFAULT_RUNTIME_ENGINE,
   defaultServerInferenceSettings,
   formatPiModelRef,
+  type ModelCapabilitySlot,
   parsePiModelRef,
   type PiModelRef,
+  type RetryBudget,
+  type RuntimeEngine,
   serverInferenceSettings,
   type PiReasoningLevel,
   SEND_TO_USER_REPLY_NUDGE_PROMPT,
   SEND_TO_USER_UNSENT_TEXT_NUDGE_PROMPT,
   type ServerInferenceSettings,
 } from "@outcomego/contracts";
+import type { BrowserProfileMode } from "@outcomego/contracts/execution-environment";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { resolveDirectoryScopeRoot, resolveScopedWorkspacePath } from "./paths";
 import type { BotAgentStore } from "./bot-agent-store";
 import {
   BotCompactionArchiveStore,
@@ -84,6 +94,23 @@ import { assertSessionPath, existingContextSessionPath, resolvedDisposableSessio
 import { RuntimeTools } from "./runtime/tools";
 import { pluginComponentsExtension } from "./runtime/plugin-components";
 import type { ActiveTurn, RuntimeImage, TurnStatus } from "./runtime/types";
+import { RuntimeRegistry, type RuntimePolicyContext } from "./runtime/adapter";
+import {
+  ACP_ENTERPRISE_ADMISSION_CAPABILITIES,
+  AcpRuntimeAdapter,
+} from "./runtime/acp-adapter";
+import { PiRuntimeAdapter, resolvePiRetrySettings } from "./runtime/pi-adapter";
+import {
+  resolveAccountSlotCredential,
+  type AccountSlot,
+  type ResolvedAccountSlotCredential,
+} from "./account-pool";
+import {
+  ModelExecutionGateway,
+  parseEnterprisePolicyEnvelope,
+  parseRetryBudget,
+  type GatewayTextUsage,
+} from "./model-execution-gateway";
 import { ScreenBroker } from "./screen-broker";
 
 export const REPLY_NUDGE_PROMPT = SEND_TO_USER_REPLY_NUDGE_PROMPT;
@@ -100,6 +127,7 @@ export class ComputerRuntime {
   private readonly tools: RuntimeTools;
   get userForms() { return this.tools.userForms; }
   stopBackgroundShells(botId: string, runIds?: readonly string[]) { return this.tools.stopBackgroundShells(botId, runIds); }
+  stopAllBackgroundShells(botIds?: readonly string[]) { return this.tools.stopAllBackgroundShells(botIds); }
 
   private readonly activeByRun = new Map<string, ActiveTurn>();
   private readonly activeByContext = new Map<string, ActiveTurn>();
@@ -123,13 +151,38 @@ export class ComputerRuntime {
   private readonly processNotice = new ProcessNotice(join(this.agentDir, "terminals"), join(this.agentDir, "stopped-processes.json"));
 
   private modelRuntime: ModelRuntime | null = null;
+  readonly modelGateway = new ModelExecutionGateway();
+  readonly runtimeRegistry = new RuntimeRegistry();
+  readonly acpAdapter: AcpRuntimeAdapter;
+  private readonly authPath = join(this.agentDir, "auth.json");
+  private readonly accountPoolPath = join(this.agentDir, "account-pool.json");
+  private getModelGateway(): ModelExecutionGateway {
+    return this.modelGateway ?? new ModelExecutionGateway();
+  }
+  private getRuntimeRegistry(): RuntimeRegistry {
+    if (this.runtimeRegistry) return this.runtimeRegistry;
+    return new RuntimeRegistry([
+      new PiRuntimeAdapter({
+        startPiTurn: (request, policyContext) => this.runPiTurn(request, policyContext),
+        cancelPiTurn: (runId, options) =>
+          this.cancelPiTurn(runId, options?.reason, {
+            recovery: options?.recovery,
+            source: options?.source,
+          }),
+        disposePiBotSessions: (botId) => this.disposePiBotSessions(botId),
+      }),
+      ...(this.acpAdapter ? [this.acpAdapter] : []),
+    ]);
+  }
   private readonly inferenceProviders = new InferenceProviderService(
     () => this.requireModelRuntime(),
     join(this.agentDir, "models.json")
   );
   private readonly imageGeneration = new ImageGenerationService(
     () => this.requireModelRuntime(),
-    join(this.agentDir, "models.json")
+    join(this.agentDir, "models.json"),
+    undefined,
+    this.modelGateway
   );
   private readonly compactionArchive = new BotCompactionArchiveStore(this.contextSessionsDir);
   private readonly compaction = new BotCompactionCoordinator(this.compactionArchive);
@@ -162,23 +215,172 @@ export class ComputerRuntime {
       ),
       this.imageGeneration,
     );
+    this.acpAdapter = new AcpRuntimeAdapter({
+      modelGateway: this.modelGateway,
+      workspaceRoot: this.workspaceRoot,
+    });
+    this.runtimeRegistry.register(
+      new PiRuntimeAdapter({
+        startPiTurn: (request, policyContext) => this.runPiTurn(request, policyContext),
+        cancelPiTurn: (runId, options) =>
+          this.cancelPiTurn(runId, options?.reason, {
+            recovery: options?.recovery,
+            source: options?.source,
+          }),
+        disposePiBotSessions: (botId, _reason) => this.disposePiBotSessions(botId),
+      })
+    );
+    this.runtimeRegistry.register(this.acpAdapter);
   }
 
   async start(): Promise<void> {
     if (!this.started) {
       await mkdir(this.sessionsDir, { recursive: true });
       await mkdir(this.contextSessionsDir, { recursive: true });
+      if (this.getModelGateway().isEnterpriseMode()) {
+        // Enterprise spaces strictly forbid reading local auth.json / models.json / models-store.json.
+        this.modelRuntime = await ModelRuntime.create({
+          credentials: new InMemoryCredentialStore(),
+          modelsPath: null,
+          refreshOnCreate: false,
+        });
+        this.started = true;
+        this.authenticated = true;
+        this.authentication = undefined;
+        return;
+      }
       this.modelRuntime = await createModelRuntime({
-        authPath: join(this.agentDir, "auth.json"),
+        authPath: this.authPath,
         modelsPath: join(this.agentDir, "models.json"),
         modelsStorePath: join(this.agentDir, "models-store.json"),
         allowModelNetwork: false,
       });
+      await this.getModelGateway().accountPool.mergeFromFile(this.accountPoolPath, this.authPath);
       this.started = true;
       // Saved windows predating the provider's published input cap pick it up in the background.
       void this.inferenceProviders.refreshPromptCaps().catch(() => {});
     }
-    await this.refreshAuthentication();
+    if (!this.getModelGateway().isEnterpriseMode()) {
+      await this.refreshAuthentication();
+    }
+  }
+
+  acpHealth() {
+    const registry = this.getRuntimeRegistry();
+    return {
+      status: "ready" as const,
+      defaultEngine: registry.defaultEngine,
+      registeredEngines: registry.registeredEngines(),
+      capabilities: [...ACP_ENTERPRISE_ADMISSION_CAPABILITIES],
+      enterpriseMode: this.getModelGateway().isEnterpriseMode(),
+      acp: this.acpAdapter.healthSnapshot(),
+    };
+  }
+
+  async disposeAllAcpSessions(reason = "shutdown"): Promise<void> {
+    await this.acpAdapter?.disposeAll(reason);
+  }
+
+  activeRuns(botIds?: readonly string[]): Array<{
+    runId: string;
+    botId: string;
+    engine: RuntimeEngine;
+    hasPendingExternalSideEffects?: boolean;
+  }> {
+    const filter = botIds && botIds.length > 0 ? new Set(botIds) : null;
+    const runs: Array<{
+      runId: string;
+      botId: string;
+      engine: RuntimeEngine;
+      hasPendingExternalSideEffects?: boolean;
+    }> = [];
+    for (const active of this.activeByRun.values()) {
+      if (filter && !filter.has(active.botId)) continue;
+      runs.push({
+        runId: active.runId,
+        botId: active.botId,
+        engine: active.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE,
+      });
+    }
+    for (const active of this.acpAdapter?.activeRuns(botIds) ?? []) {
+      runs.push({
+        runId: active.runId,
+        botId: active.botId,
+        engine: ACP_RUNTIME_ENGINE,
+        hasPendingExternalSideEffects: active.hasPendingExternalSideEffects,
+      });
+    }
+    return runs;
+  }
+
+  /**
+   * Cancels active Pi/ACP turns (all or filtered by `botIds`), stops background shells,
+   * and closes cached browser sessions. Idempotent when no turns are running.
+   */
+  async drainRuns(
+    options: { botIds?: readonly string[]; reason?: string } = {}
+  ): Promise<{
+    cancelledRunIds: string[];
+    pendingVerificationRunIds: string[];
+    stoppedBackgroundShells: number;
+  }> {
+    const runs = this.activeRuns(options.botIds);
+    const cancelledRunIds: string[] = [];
+    const pendingVerificationRunIds: string[] = [];
+
+    for (const run of runs) {
+      if (run.hasPendingExternalSideEffects) {
+        pendingVerificationRunIds.push(run.runId);
+      }
+      try {
+        const cancelled = await this.cancel(run.runId, "stop", { recovery: true });
+        if (cancelled) cancelledRunIds.push(run.runId);
+      } catch {
+        // Run may have already finished between snapshot and cancel.
+      }
+    }
+
+    if (options.botIds && options.botIds.length > 0) {
+      for (const botId of options.botIds) {
+        await this.disposeBotSessions(botId, options.reason ?? "drain").catch(() => undefined);
+      }
+    } else {
+      await this.disposeAllAcpSessions(options.reason ?? "drain").catch(() => undefined);
+    }
+
+    const stoppedBackgroundShells = this.stopAllBackgroundShells(options.botIds);
+    await this.tools.closeBrowserSessions(options.botIds).catch(() => undefined);
+
+    return {
+      cancelledRunIds,
+      pendingVerificationRunIds,
+      stoppedBackgroundShells,
+    };
+  }
+
+  /**
+   * Cleans Pi/ACP runtime state files and in-memory provider/browser connections.
+   * Throws on filesystem errors so wipe callers never silently report success.
+   */
+  async wipeRuntimeState(options: { botIds?: readonly string[] } = {}): Promise<void> {
+    if (options.botIds && options.botIds.length > 0) {
+      for (const botId of options.botIds) {
+        await this.disposeBotSessions(botId, "wipe").catch(() => undefined);
+      }
+      await this.tools.closeBrowserSessions(options.botIds);
+      return;
+    }
+    this.closeIdleProviderConnections();
+    await this.disposeAllAcpSessions("wipe");
+    await this.tools.closeBrowserSessions();
+    await Promise.all([
+      rm(this.sessionsDir, { recursive: true, force: true }),
+      rm(this.contextSessionsDir, { recursive: true, force: true }),
+      rm(join(this.agentDir, "terminals"), { recursive: true, force: true }),
+      rm(join(this.agentDir, "disk-pressure-reminders.json"), { force: true }),
+      rm(join(this.agentDir, "install-reminders.json"), { force: true }),
+      rm(join(this.agentDir, "stopped-processes.json"), { force: true }),
+    ]);
   }
 
   get diagnostics() {
@@ -201,6 +403,22 @@ export class ComputerRuntime {
 
   async inferenceDiagnostics(model?: string) {
     await this.start();
+    if (this.getModelGateway().isEnterpriseMode()) {
+      return {
+        ready: true,
+        runtimeEngine: DEFAULT_RUNTIME_ENGINE,
+        inferenceProvider: "hub-managed",
+        model: "hub-managed",
+        qualifiedModel: "hub-managed/chat",
+        authenticated: true,
+        authType: null,
+        authSource: "hub",
+        subscription: false,
+        reasoning: this.inferenceSettings.reasoning,
+        sessionScope: "transcript",
+        activeTurns: this.activeByRun.size,
+      };
+    }
     const modelRef = model
       ? parsePiModelRef(model)
       : this.inferenceSettings;
@@ -327,14 +545,79 @@ export class ComputerRuntime {
     this.inferenceProviders.cancel(sessionId);
   }
 
-  async run(request: ComputerTurnRequest, signal?: AbortSignal): Promise<AsyncIterable<ComputerEvent>> {
+  async run(
+    request: ComputerTurnRequest,
+    signal?: AbortSignal,
+    options?: {
+      desktopRequired?: boolean;
+      browserProfileMode?: BrowserProfileMode;
+      directoryScope?: string;
+    }
+  ): Promise<AsyncIterable<ComputerEvent>> {
+    signal?.throwIfAborted();
+    const enterprisePolicy = parseEnterprisePolicyEnvelope(request.enterprisePolicy);
+    const retryBudget = parseRetryBudget(request.retryBudget);
+    const baseContext =
+      request.targetComputerContext &&
+      typeof request.targetComputerContext === "object" &&
+      !Array.isArray(request.targetComputerContext)
+        ? (request.targetComputerContext as NonNullable<RuntimePolicyContext["targetComputerContext"]>)
+        : null;
+    const effectiveDirectoryScope = options?.directoryScope ?? baseContext?.directoryScope;
+    const effectiveBrowserProfileMode = options?.browserProfileMode ?? baseContext?.browserProfileMode;
+    const targetComputerContext =
+      baseContext || effectiveDirectoryScope || effectiveBrowserProfileMode
+        ? {
+            computerId: baseContext?.computerId ?? "local",
+            role: baseContext?.role ?? "default",
+            isolationTier: baseContext?.isolationTier ?? "standard",
+            isolationRank: baseContext?.isolationRank ?? 0,
+            browserProfileMode: effectiveBrowserProfileMode ?? "shared",
+            controlTokenEpoch: baseContext?.controlTokenEpoch ?? 1,
+            ...(effectiveDirectoryScope ? { directoryScope: effectiveDirectoryScope } : {}),
+          }
+        : null;
+    if (effectiveDirectoryScope) {
+      resolveScopedWorkspacePath(request.cwd, this.workspaceRoot, effectiveDirectoryScope);
+    }
+    const rawDesktopRequired =
+      options?.desktopRequired ??
+      (baseContext &&
+      typeof (baseContext as unknown as Record<string, unknown>).desktopRequired === "boolean"
+        ? ((baseContext as unknown as Record<string, unknown>).desktopRequired as boolean)
+        : undefined);
+    const adapter = this.getRuntimeRegistry().resolve(request.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE);
+    const handle = await adapter.startTurn(request, {
+      enterprisePolicy,
+      retryBudget,
+      targetComputerContext,
+      desktopRequired: rawDesktopRequired,
+      signal,
+    });
+    return handle.events;
+  }
+
+  private async runPiTurn(
+    request: ComputerTurnRequest,
+    policyContext: RuntimePolicyContext
+  ): Promise<AsyncIterable<ComputerEvent>> {
+    const signal = policyContext.signal;
+    const enterprisePolicy = policyContext.enterprisePolicy ?? null;
+    const retryBudget = policyContext.retryBudget ?? null;
+    const gateway = this.getModelGateway();
+    const enterpriseMode = gateway.isEnterpriseMode(enterprisePolicy);
     const startedAt = performance.now();
     signal?.throwIfAborted();
     await this.start();
     // Startup can outlive the caller's dispatch deadline. Never admit an expired request after
     // deletion has already observed that no runtime turn exists and completed its cleanup.
     signal?.throwIfAborted();
-    const modelRef = parsePiModelRef(request.model);
+    const modelRef = enterpriseMode
+      ? {
+          providerId: "hub-managed",
+          modelId: request.subagentType === "computerUse" ? "computer_use" : "chat",
+        }
+      : parsePiModelRef(request.model);
     if (this.activeByRun.has(request.runId)) {
       throw new Error(`Run ${request.runId} is already active`);
     }
@@ -345,6 +628,13 @@ export class ComputerRuntime {
     const queue = new ComputerEventQueue();
     let resolveContextReleased!: () => void;
     const contextReleased = new Promise<void>(resolve => { resolveContextReleased = resolve; });
+    const targetComputerContext = policyContext.targetComputerContext ?? null;
+    const directoryScope = targetComputerContext?.directoryScope
+      ? resolveDirectoryScopeRoot(targetComputerContext.directoryScope, this.workspaceRoot)
+      : undefined;
+    if (directoryScope) {
+      resolveScopedWorkspacePath(request.cwd, this.workspaceRoot, directoryScope);
+    }
     const active: ActiveTurn = {
       contextReleased,
       resolveContextReleased,
@@ -360,6 +650,13 @@ export class ComputerRuntime {
       runtimeProfile: request.runtimeProfile ?? "agent",
       subagentType: request.subagentType ?? null,
       turnStartedAt: Date.now(),
+      runtimeEngine: request.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE,
+      enterprisePolicy,
+      retryBudget,
+      targetComputerContext,
+      browserProfileMode: targetComputerContext?.browserProfileMode ?? "shared",
+      ...(directoryScope ? { directoryScope } : {}),
+      ...(policyContext.desktopRequired !== undefined ? { desktopRequired: policyContext.desktopRequired } : {}),
       modelRef,
       reasoning: request.reasoning,
       cwd: request.cwd,
@@ -452,11 +749,31 @@ export class ComputerRuntime {
 
     try {
       signal?.throwIfAborted();
-      this.resolveModel(modelRef);
-      const authentication = await this.modelRuntime?.checkAuth(modelRef.providerId);
-      signal?.throwIfAborted();
-      if (!authentication) {
-        throw new Error(`Pi inference provider ${modelRef.providerId} is not configured`);
+      if (enterpriseMode) {
+        // Fail-Closed validation: enterprise mode must have a Hub 003 route handle and never touches local auth.json.
+        gateway.resolveEnterpriseHubRoute(enterprisePolicy);
+      } else {
+        this.resolveModel(modelRef);
+        const personalSlot = gateway.accountPool.selectSlot(modelRef.providerId, {
+          capability: active.subagentType === "computerUse" ? "computer_use" : "chat",
+          requiresImageInput: active.subagentType === "computerUse",
+        });
+        const resolvedSlotCred = await resolveAccountSlotCredential(personalSlot, {
+          agentDir: this.agentDir,
+          authPath: this.authPath,
+        });
+        const hasSlotCredential = Boolean(
+          resolvedSlotCred &&
+            resolvedSlotCred.source !== "legacy_default" &&
+            (resolvedSlotCred.apiKey || resolvedSlotCred.headers)
+        );
+        if (!hasSlotCredential) {
+          const authentication = await this.modelRuntime?.checkAuth(modelRef.providerId);
+          signal?.throwIfAborted();
+          if (!authentication) {
+            throw new Error(`Pi inference provider ${modelRef.providerId} is not configured`);
+          }
+        }
       }
       // Routine runs can't message the user, so they neither own forms nor use up the low-disk reminder.
       if (!active.subagentType && active.requestSource !== "automation") {
@@ -650,6 +967,24 @@ export class ComputerRuntime {
     options: { recovery?: boolean; source?: "client_disconnected" | "setup_aborted" } = {}
   ): Promise<boolean> {
     const active = this.activeByRun.get(runId);
+    const engine =
+      active?.runtimeEngine ??
+      (this.acpAdapter?.hasActiveRun(runId) ? ACP_RUNTIME_ENGINE : undefined);
+    const adapter = this.getRuntimeRegistry().resolve(engine);
+    const result = await adapter.cancelTurn(runId, {
+      reason,
+      recovery: options.recovery,
+      source: options.source,
+    });
+    return result.cancelled;
+  }
+
+  private async cancelPiTurn(
+    runId: string,
+    reason?: "user_message" | "parent_message" | "stop",
+    options: { recovery?: boolean; source?: "client_disconnected" | "setup_aborted" } = {}
+  ): Promise<boolean> {
+    const active = this.activeByRun.get(runId);
     if (!active) throw new Error("Run is not actively executing");
     if (reason === "user_message" && !active.initialUserStarted && !options.recovery) return false;
     // The reference words every call a stop or a newer message cuts off as interrupted by the user.
@@ -662,6 +997,21 @@ export class ComputerRuntime {
     await active.session?.abort();
     if (options.recovery) await active.contextReleased;
     return true;
+  }
+
+  async disposeBotSessions(botId: string, reason?: string): Promise<void> {
+    const registry = this.getRuntimeRegistry();
+    for (const engine of registry.registeredEngines()) {
+      await registry.resolve(engine).disposeBotSessions(botId, reason);
+    }
+  }
+
+  private async disposePiBotSessions(botId: string): Promise<void> {
+    const matching = [...this.activeByRun.values()].filter((turn) => turn.botId === botId);
+    await Promise.allSettled(
+      matching.map((turn) => this.cancelPiTurn(turn.runId, "stop", { recovery: true }))
+    );
+    this.stopBackgroundShells(botId);
   }
 
   async deleteContextSession(contextSessionId: string, sessionPath?: string): Promise<void> {
@@ -699,6 +1049,7 @@ export class ComputerRuntime {
 
   async infer(request: {
     kind?: ComputerInferenceRequest["kind"];
+    capability?: ModelCapabilitySlot;
     images?: RuntimeImage[];
     instructions: string;
     prompt: string;
@@ -707,16 +1058,90 @@ export class ComputerRuntime {
     model: string;
     reasoning: PiReasoningLevel;
     maxTokens?: number;
+    enterprisePolicy?: ComputerEnterprisePolicyEnvelope | null;
+    retryBudget?: RetryBudget | null;
     signal?: AbortSignal;
   }): Promise<string> {
     if (request.signal?.aborted) throw new Error("Memory inference canceled");
+    const capability: ModelCapabilitySlot =
+      request.capability ??
+      (request.kind === "planning"
+        ? "planning"
+        : request.kind === "verification" || request.kind === "prereview"
+          ? "utility"
+          : "utility");
+    const gateway = this.getModelGateway();
+    if (gateway.isEnterpriseMode(request.enterprisePolicy)) {
+      const result = await gateway.executeText({
+        kind: request.kind,
+        capability,
+        instructions: request.instructions,
+        prompt: request.prompt,
+        images: request.images,
+        maxTokens: request.maxTokens,
+        timeoutMs: request.timeoutMs,
+        enterprisePolicy: request.enterprisePolicy,
+        retryBudget: request.retryBudget,
+        signal: request.signal,
+        personalExecute: async () => {
+          throw new Error("Enterprise inference cannot use personal execution");
+        },
+      });
+      return result.text;
+    }
     await this.start();
     const modelRef = parsePiModelRef(request.model);
+    const gatewayResult = await gateway.executeText({
+      kind: request.kind,
+      capability,
+      providerId: modelRef.providerId,
+      modelId: modelRef.modelId,
+      instructions: request.instructions,
+      prompt: request.prompt,
+      images: request.images,
+      maxTokens: request.maxTokens,
+      timeoutMs: request.timeoutMs,
+      requiresImageInput: Boolean(request.images?.length),
+      retryBudget: request.retryBudget,
+      signal: request.signal,
+      personalExecute: async (slot) => this.inferPersonal(request, modelRef, slot),
+    });
+    return gatewayResult.text;
+  }
+
+  private async inferPersonal(
+    request: {
+      kind?: ComputerInferenceRequest["kind"];
+      images?: RuntimeImage[];
+      instructions: string;
+      prompt: string;
+      cwd: string;
+      timeoutMs: number;
+      model: string;
+      reasoning: PiReasoningLevel;
+      maxTokens?: number;
+      signal?: AbortSignal;
+    },
+    modelRef: PiModelRef,
+    slot?: AccountSlot | null
+  ): Promise<{ text: string; usage?: Partial<GatewayTextUsage> }> {
     const modelRuntime = this.requireModelRuntime();
-    if (!(await modelRuntime.checkAuth(modelRef.providerId))) {
+    const slotCredential: ResolvedAccountSlotCredential | null =
+      await resolveAccountSlotCredential(slot, {
+        agentDir: this.agentDir,
+        authPath: this.authPath,
+      });
+    const hasSlotCredential = Boolean(
+      slotCredential &&
+        slotCredential.source !== "legacy_default" &&
+        (slotCredential.apiKey || slotCredential.headers)
+    );
+    if (!hasSlotCredential && !(await modelRuntime.checkAuth(modelRef.providerId))) {
       throw new Error(`Pi inference provider ${modelRef.providerId} is not configured`);
     }
-    const model = this.resolveModel(modelRef);
+    const baseModel = this.resolveModel(modelRef);
+    const model =
+      slotCredential?.baseUrl ? { ...baseModel, baseUrl: slotCredential.baseUrl } : baseModel;
     if (request.images?.length && !model.input?.includes("image")) {
       throw new Error("Selected inference model cannot review visual evidence");
     }
@@ -733,7 +1158,9 @@ export class ComputerRuntime {
     // Pi partitions cached sockets by account ID. Our leases additionally
     // separate models/endpoints and prevent concurrent use of one session key.
     const connection = model.api === "openai-codex-responses"
-      ? this.inferenceConnections.acquire(JSON.stringify([modelRef.providerId, model.id, model.baseUrl]))
+      ? this.inferenceConnections.acquire(
+          JSON.stringify([modelRef.providerId, slot?.profileId ?? "default", model.id, model.baseUrl])
+        )
       : undefined;
     let reusable = false;
     const inferenceStartedAt = performance.now();
@@ -746,6 +1173,8 @@ export class ComputerRuntime {
       const streamOpts = {
         signal,
         ...inferenceReasoningOptions(model, request.reasoning),
+        ...(hasSlotCredential && slotCredential?.apiKey ? { apiKey: slotCredential.apiKey } : {}),
+        ...(hasSlotCredential && slotCredential?.headers ? { headers: slotCredential.headers } : {}),
         ...(request.maxTokens ? { maxTokens: request.maxTokens } : {}),
         ...(model.provider === "opencode" || isOpenCodeUrl(model.baseUrl)
           ? ({ opencodeCwd: request.cwd } satisfies OpenCodeRequestOptions)
@@ -803,7 +1232,7 @@ export class ComputerRuntime {
       if (!assistantText.trim()) throw new Error("Memory inference returned no assistant text");
       reusable = true;
       outcome = "success";
-      return assistantText;
+      return { text: assistantText, usage };
     } catch (error) {
       if (timedOut) throw new Error("Memory inference timed out", { cause: error });
       if (request.signal?.aborted) throw new Error("Memory inference canceled", { cause: error });
@@ -892,8 +1321,38 @@ export class ComputerRuntime {
     active.compactionReadPiMessages = compactionHistory.read;
     active.compactionReadPiBoundary = compactionHistory.boundary;
     active.compactionUsageInvalidated = compactionHistory.hasUnmeasuredRecovery;
-    let model = this.resolveModel(modelRef);
-    if (active.subagentType === "computerUse" && !model.input.includes("image")) {
+    const gateway = this.getModelGateway();
+    const enterpriseMode = gateway.isEnterpriseMode(active.enterprisePolicy);
+    const personalSlot =
+      !enterpriseMode && modelRef?.providerId
+        ? gateway.accountPool.selectSlot(modelRef.providerId, {
+            capability: active.subagentType === "computerUse" ? "computer_use" : "chat",
+            requiresImageInput: active.subagentType === "computerUse",
+          })
+        : null;
+    const personalSlotCredential = !enterpriseMode
+      ? await resolveAccountSlotCredential(personalSlot, {
+          agentDir: this.agentDir,
+          authPath: this.authPath,
+        })
+      : null;
+    const hasPersonalSlotCredential = Boolean(
+      personalSlotCredential &&
+        personalSlotCredential.source !== "legacy_default" &&
+        (personalSlotCredential.apiKey || personalSlotCredential.headers)
+    );
+    let model = enterpriseMode
+      ? withAgentOutputBudget(
+          gateway.buildEnterprisePiModel(
+            active.enterprisePolicy,
+            active.subagentType === "computerUse" ? "computer_use" : "chat"
+          ).model
+        )
+      : this.resolveModel(modelRef);
+    if (!enterpriseMode && personalSlotCredential?.baseUrl) {
+      model = { ...model, baseUrl: personalSlotCredential.baseUrl };
+    }
+    if (!enterpriseMode && active.subagentType === "computerUse" && !model.input.includes("image")) {
       // Refresh stale saved capabilities before rejecting a graphical task.
       await this.inferenceProviders.verify({ ...modelRef, reasoning: active.reasoning });
       model = this.resolveModel(modelRef);
@@ -901,16 +1360,17 @@ export class ComputerRuntime {
     assertGraphicalModel(model, active.subagentType);
     const thinkingLevel = clampThinkingLevel(model, active.reasoning);
     const persistReserve = botPiPersistReserve(model.contextWindow ?? 0);
+    const retry = resolvePiRetrySettings(active.enterprisePolicy, active.retryBudget);
     const settingsManager = SettingsManager.inMemory({
-      defaultProvider: modelRef.providerId,
-      defaultModel: modelRef.modelId,
+      defaultProvider: model.provider,
+      defaultModel: model.id,
       defaultThinkingLevel: thinkingLevel,
       compaction: {
         enabled: true,
         reserveTokens: persistReserve,
         keepRecentTokens: 1,
       },
-      retry: { enabled: true, maxRetries: 3 },
+      retry,
       cacheWarming: "off",
       steeringMode: "all",
       followUpMode: "one-at-a-time",
@@ -926,7 +1386,12 @@ export class ComputerRuntime {
       extensionFactories: [
         this.compactionExtension(sessionManager, active, compactionHistory),
         reasoningExtension(model, active.reasoning),
-        inferenceMetricsExtension(active.runId),
+        inferenceMetricsExtension(active.runId, {
+          turnId: active.turnId,
+          runtimeEngine: active.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE,
+          adapterId: active.enterprisePolicy?.acpAdapterId ?? null,
+          onUsageReported: (usageEvent) => active.queue.push(usageEvent),
+        }),
         pluginComponentsExtension(active),
         untrustedResultsExtension(),
         endTurnHoldExtension(active),
@@ -956,10 +1421,25 @@ export class ComputerRuntime {
     // Pi's request timeout covers headers. Its CLI also installs a body-idle
     // dispatcher, but embedded sessions need their own response-body guard.
     const stream = session.agent.streamFunction;
-    const deadlines = streamDeadlines(this.streamTimers);
+    const deadlineOptions = {
+      retryBudget: active.retryBudget,
+      enterpriseMode,
+    };
+    const deadlines = streamDeadlines(this.streamTimers, deadlineOptions);
     session.agent.streamFunction = deadlines.wrap((model, context, options) => {
       const nextOptions = {
         ...options,
+        ...(hasPersonalSlotCredential && personalSlotCredential?.apiKey
+          ? { apiKey: personalSlotCredential.apiKey }
+          : {}),
+        ...(hasPersonalSlotCredential && personalSlotCredential?.headers
+          ? {
+              headers: {
+                ...(options?.headers ?? {}),
+                ...personalSlotCredential.headers,
+              },
+            }
+          : {}),
         ...(model.api === "openai-completions"
           ? { fetch: providerIdleFetch(options?.fetch ?? fetch, settingsManager.getHttpIdleTimeoutMs()) }
           : {}),
@@ -979,7 +1459,10 @@ export class ComputerRuntime {
       return runPiToolWireStream(stream, model, context, nextOptions);
     });
     session.subscribe((event) => deadlines.observe(event));
-    retryFirstOutputStalls(session);
+    retryFirstOutputStalls(session, {
+      ...deadlineOptions,
+      canRetryStall: () => deadlines.canRetryStall(),
+    });
     return session;
   }
 
@@ -1009,7 +1492,8 @@ export class ComputerRuntime {
       (turn) => this.customTools(turn),
       active,
       request,
-      signal
+      signal,
+      this.getModelGateway()
     );
   }
 

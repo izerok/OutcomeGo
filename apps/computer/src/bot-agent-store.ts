@@ -695,6 +695,7 @@ export class BotAgentStore {
       await rm(join(this.orphanRoot, entry), { recursive: true, force: true });
       removed = true;
     }
+    this.directories.markPending(agentId);
     return removed;
   }
 
@@ -709,6 +710,51 @@ export class BotAgentStore {
     const state = this.open.get(agentId);
     if (!state) return;
     await this.requestStateClose(agentId, state);
+  }
+
+  async listStoredAgentIds(): Promise<string[]> {
+    const agentsDir = join(this.root, "agents");
+    const entries = await readdir(agentsDir, { withFileTypes: true }).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      }
+    );
+    return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  }
+
+  /**
+   * Closes all open agent handles and removes all persisted agent directories,
+   * orphaned directories, search indexes, and prompt/settings projections under this store root.
+   * Never swallows filesystem errors so failed wipes cannot be reported as clean.
+   */
+  async wipeAllAgents(): Promise<string[]> {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const storedIds = await this.listStoredAgentIds();
+    const allIds = new Set<string>([
+      ...storedIds,
+      ...this.open.keys(),
+      ...this.opening.keys(),
+      ...this.initializing.keys(),
+    ]);
+    await Promise.allSettled([...this.initializing.values()]);
+    for (const agentId of allIds) {
+      await this.closeAgent(agentId);
+    }
+    await rm(join(this.root, "agents"), { recursive: true, force: true });
+    await rm(this.orphanRoot, { recursive: true, force: true });
+    await Promise.all([
+      rm(join(this.root, "search-index.db"), { force: true }),
+      rm(join(this.root, "search-index.db-wal"), { force: true }),
+      rm(join(this.root, "search-index.db-shm"), { force: true }),
+      rm(join(this.root, "settings.json"), { force: true }),
+      rm(join(this.root, "transcript-publish"), { recursive: true, force: true }),
+    ]);
+    this.directories.clear();
+    return [...allIds];
   }
 
   async closeAll(): Promise<void> {

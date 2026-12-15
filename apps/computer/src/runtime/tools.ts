@@ -122,6 +122,8 @@ import type { ImageGenerationService } from "../image-generation/service";
 import { generateImageTool, imageGenerationAvailable } from "../image-generation/tool";
 import { renderShellAwaitResult } from "@outcomego/shell-jobs";
 import { objectToolSchema } from "../tool-schema";
+import { resolveDirectoryScopeRoot } from "../paths";
+import type { ScreenSessionOptions } from "../screen/types";
 import {
   BitwardenSecretStore,
   isBitwardenSecretReference,
@@ -373,6 +375,49 @@ export class RuntimeTools {
     return runIds === undefined
       ? this.nativeToolExecutor.stopBackgroundShells(botId)
       : this.nativeToolExecutor.stopAutomationShells(runIds);
+  }
+
+  /** Stops all active box shells (optionally scoped to `botIds`) during environment drain/wipe. */
+  stopAllBackgroundShells(botIds?: readonly string[]): number {
+    return this.nativeToolExecutor.stopAllBackgroundShells(botIds);
+  }
+
+  /** Disconnects cached browser-use CDP sessions (all or matching `botIds`) on drain/wipe. */
+  async closeBrowserSessions(botIds?: readonly string[]): Promise<void> {
+    const filter = botIds && botIds.length > 0 ? new Set(botIds) : null;
+    for (const [id, session] of [...this.browserUseSessions.entries()]) {
+      const screenBotId = this.browserSessionScreens.get(id);
+      if (filter && !filter.has(id) && (!screenBotId || !filter.has(screenBotId))) continue;
+      this.browserUseSessions.delete(id);
+      this.browserSessionScreens.delete(id);
+      this.privateBrowserValues.delete(id);
+      if (screenBotId) this.privateBrowserValues.delete(screenBotId);
+      await session.close().catch(() => undefined);
+    }
+  }
+
+  private screenOptions(active: Pick<ActiveTurn, "browserProfileMode" | "targetComputerContext">): ScreenSessionOptions {
+    const mode = active.browserProfileMode ?? active.targetComputerContext?.browserProfileMode;
+    return mode ? { browserProfileMode: mode } : {};
+  }
+
+  private assertDesktopAllowed(active: Pick<ActiveTurn, "desktopRequired">): void {
+    if (active.desktopRequired === false) {
+      throw new Error("Desktop and browser tools are disabled for headless turns (desktopRequired=false)");
+    }
+  }
+
+  private effectiveScopeRoot(active: Pick<ActiveTurn, "directoryScope" | "targetComputerContext">): string | undefined {
+    const scope = active.directoryScope ?? active.targetComputerContext?.directoryScope;
+    if (!scope) return undefined;
+    return resolveDirectoryScopeRoot(scope, this.workspaceRoot);
+  }
+
+  private screenshotDirectory(active: Pick<ActiveTurn, "directoryScope" | "targetComputerContext">): string {
+    const scopeRoot = this.effectiveScopeRoot(active);
+    return scopeRoot
+      ? join(scopeRoot, ".outcomego", "screenshots")
+      : join(this.workspaceRoot, "shared", "screenshots");
   }
 
   private async awaitShellForTurn(
@@ -1086,21 +1131,31 @@ export class RuntimeTools {
         })();
       }
       return (async () => {
+        const scopeRoot = this.effectiveScopeRoot(active);
         const environment =
           active.subagentType === "computerUse"
-            ? await this.screens.commandEnvironment(active.screenBotId, active.cwd)
+            ? (() => {
+                this.assertDesktopAllowed(active);
+                return this.screens.commandEnvironment(
+                  active.screenBotId,
+                  active.cwd,
+                  this.screenOptions(active)
+                );
+              })()
             : undefined;
+        const resolvedEnvironment = environment ? await environment : undefined;
         const secretEnvironment = active.accessMode === "research_readonly" ? {} : await this.processSecrets(active, signal);
         const result = await this.nativeToolExecutor.shell(
           shellInput,
           active.cwd,
           signal,
-          environment,
+          resolvedEnvironment,
           active.botId,
           {
             channelId: active.channelId,
             secretEnvironment,
             secrets: Object.values(secretEnvironment),
+            ...(scopeRoot ? { allowedRoot: scopeRoot } : {}),
             ...(active.requestSource === "automation" ? { automationRunId: active.runId } : {}),
           }
         );
@@ -1117,9 +1172,10 @@ export class RuntimeTools {
         return (() =>
           this.nativeToolExecutor.externalRead(readInput, signal))();
       }
+      const scopeRoot = this.effectiveScopeRoot(active);
       const earlierWriters = [...(this.stepFileWriters.get(active.runId) ?? [])];
       const secrets = active.accessMode === "research_readonly" ? [] : Object.values(await this.processSecrets(active, signal));
-      const read = () => this.nativeToolExecutor.read(readInput, active.cwd);
+      const read = () => this.nativeToolExecutor.read(readInput, active.cwd, scopeRoot);
       const result = await read().catch(async (error) => {
         // A Read issued beside the Shell call that creates its file waits for that call, then retries once.
         if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !earlierWriters.length) throw error;
@@ -1139,12 +1195,13 @@ export class RuntimeTools {
       };
     }
     if (tool === SCREENSHOT_TOOL.name) {
+      this.assertDesktopAllowed(active);
       const frame = await tracePhases("tool.screenshot", { runId: active.runId, gapMs: graphicalGapMs(active.runId) }, () =>
-        this.screens.screenshot(active.botId, active.cwd, signal)
+        this.screens.screenshot(active.botId, active.cwd, signal, this.screenOptions(active))
       ).catch((error) => {
         throw signal?.aborted ? error : new Error(`Screenshot failed: ${error instanceof Error ? error.message : String(error)}`);
       }).finally(() => markGraphicalCallEnd(active.runId));
-      const directory = join(this.workspaceRoot, "shared", "screenshots");
+      const directory = this.screenshotDirectory(active);
       await mkdir(directory, { recursive: true });
       const path = join(directory, `${active.botId}-${Date.now()}.png`);
       await writeFile(path, frame, { mode: 0o644 });
@@ -1189,6 +1246,7 @@ export class RuntimeTools {
 
   private async executeGraphicalAction<T>(active: ActiveTurn, signal: AbortSignal | undefined, execute: () => Promise<T>): Promise<T> {
     signal?.throwIfAborted();
+    this.assertDesktopAllowed(active);
     if (active.endTurnRequested) throw new Error("The turn has ended");
     return execute();
   }
@@ -1223,10 +1281,10 @@ export class RuntimeTools {
       };
     }
     const timing = { gapMs: graphicalGapMs(active.runId) };
-    const directory = join(this.workspaceRoot, "shared", "screenshots");
+    const directory = this.screenshotDirectory(active);
     const path = join(directory, `${active.botId}-computer-${Date.now()}.png`);
     const frame = await tracePhases("tool.computer", { runId: active.runId, ...timing, observationOnly: needsDesktopObservation }, async (timer) => {
-      const captured = await timer.measure("broker", () => this.screens.actComputerUse(active.screenBotId, active.cwd, actions, signal)).catch((error) => {
+      const captured = await timer.measure("broker", () => this.screens.actComputerUse(active.screenBotId, active.cwd, actions, signal, this.screenOptions(active))).catch((error) => {
         throw signal?.aborted ? error : new Error(`Computer action failed: ${error instanceof Error ? error.message : String(error)}`);
       });
       signal?.throwIfAborted();
@@ -1273,10 +1331,15 @@ export class RuntimeTools {
 
   /** Connects the bot's browser on first use, launching Chromium if needed; concurrent callers share one connect. */
   private browserSession(active: ActiveTurn): Promise<BrowserUseSession> {
+    this.assertDesktopAllowed(active);
     const pending = this.browserConnects.get(active.botId);
     if (pending) return pending;
     const connect = (async () => {
-      const endpoint = await this.screens.browserEndpointForAgent(active.screenBotId, active.cwd);
+      const endpoint = await this.screens.browserEndpointForAgent(
+        active.screenBotId,
+        active.cwd,
+        this.screenOptions(active)
+      );
       let browser = this.browserUseSessions.get(active.botId);
       if (!browser?.connected) {
         // Reuse only the trusted parent desktop, never a process-wide endpoint.
@@ -1287,7 +1350,7 @@ export class RuntimeTools {
       if (!browser?.connected) {
         browser = browser ? await browser.reconnect(endpoint) : await BrowserUseSession.connect(
           endpoint,
-          join(this.workspaceRoot, "shared", "screenshots")
+          this.screenshotDirectory(active)
         );
         this.browserUseSessions.set(active.botId, browser);
         this.browserSessionScreens.set(active.botId, active.screenBotId);
@@ -1301,6 +1364,7 @@ export class RuntimeTools {
   /** A computerUse worker almost always starts in the browser, so connect while its first model call runs:
    * the cold launch and attach otherwise sit between that call and the first action's review. */
   prewarmBrowser(active: ActiveTurn): void {
+    if (active.desktopRequired === false) return;
     if (active.subagentType !== "computerUse" || this.browserConnects.has(active.botId)) return;
     const live = [...this.browserUseSessions.entries()].some(([id, session]) =>
       session.connected && (id === active.botId || this.browserSessionScreens.get(id) === active.screenBotId));
@@ -1314,6 +1378,7 @@ export class RuntimeTools {
     signal?: AbortSignal,
     callId = toolName
   ): Promise<AgentToolResult<Record<string, unknown>>> {
+    this.assertDesktopAllowed(active);
     resetNoProgress(active);
     try {
       return await tracePhases("tool.browser", { runId: active.runId, tool: toolName, gapMs: graphicalGapMs(active.runId) }, async (timer) => {
@@ -1326,7 +1391,8 @@ export class RuntimeTools {
           combined?.throwIfAborted();
           this.browserUseSessions.set(active.botId, browser);
           this.browserSessionScreens.set(active.botId, active.screenBotId);
-          browser.configureUploads(this.workspaceRoot, [this.agentDir]);
+          const scopeRoot = this.effectiveScopeRoot(active);
+          browser.configureUploads(scopeRoot ?? this.workspaceRoot, scopeRoot ? [] : [this.agentDir]);
           browser.registerPrivateValues([...(this.privateBrowserValues.get(active.screenBotId) ?? [])]);
           const resolvedArgs = this.resolveBitwardenBrowserArguments(active, toolName, args);
           const result = await timer.measure("execute", () => browser.execute(toolName, resolvedArgs, combined));
@@ -1335,7 +1401,7 @@ export class RuntimeTools {
           combined?.throwIfAborted();
           active.lastGraphicalSurface = "browser";
           return result;
-        });
+        }, this.screenOptions(active));
       }).finally(() => markGraphicalCallEnd(active.runId));
     } catch (error) {
       active.lastGraphicalSurface = undefined;
@@ -1471,7 +1537,12 @@ export class RuntimeTools {
   }
 
   private async privateBrowser(active: ActiveTurn): Promise<BrowserUseSession> {
-    const endpoint = await this.screens.browserEndpointForAgent(active.screenBotId, active.cwd);
+    this.assertDesktopAllowed(active);
+    const endpoint = await this.screens.browserEndpointForAgent(
+      active.screenBotId,
+      active.cwd,
+      this.screenOptions(active)
+    );
     await this.formBrowser(active.screenBotId, endpoint);
     const browser = [...this.browserUseSessions.entries()].find(
       ([id, session]) =>
@@ -1515,7 +1586,8 @@ export class RuntimeTools {
             signal?.throwIfAborted();
             leaseSignal?.throwIfAborted();
             return browser.importPrivateCookies(output.cookies);
-          }
+          },
+          this.screenOptions(active)
         );
         injected = result.injected;
         failed = result.failed;
@@ -2469,7 +2541,8 @@ export class RuntimeTools {
                       name === "CopyToBox" ? "toBox" : "fromBox",
                       args as Parameters<NativeToolExecutor["copyFile"]>[1],
                       turn.cwd,
-                      signal
+                      signal,
+                      this.effectiveScopeRoot(turn)
                     ))(),
               };
             })),

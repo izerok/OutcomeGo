@@ -67,6 +67,7 @@ export class BoxStoreSync {
   private readonly pendingDirtyPrefixes = new Set<string>();
   private pendingChromeSnapshot = false;
   private readonly pendingChromeProfiles = new Set<string>();
+  private snapshotsSuspended = false;
   private readonly chromeProfileIntervalMs: number;
   private readonly chromeProfileCapturedAt = new Map<string, number>();
   private readonly metrics: BoxStoreSyncMetrics = {
@@ -122,6 +123,7 @@ export class BoxStoreSync {
   }
 
   scheduleSnapshot(delayMs = 5_000, hint: BoxStoreDirtyHint = { all: true }): void {
+    if (this.snapshotsSuspended) return;
     this.metrics.scheduledRequests += 1;
     this.mergeDirtyHint(hint);
     if (this.scheduledRun) {
@@ -141,6 +143,10 @@ export class BoxStoreSync {
   }
 
   async flushScheduledSnapshots(): Promise<void> {
+    if (this.snapshotsSuspended) {
+      while (this.scheduledRun) await this.scheduledRun;
+      return;
+    }
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -149,11 +155,59 @@ export class BoxStoreSync {
     while (this.scheduledRun) await this.scheduledRun;
   }
 
+  /**
+   * Stops periodic and scheduled snapshots, waits for any active snapshot write to finish,
+   * and wipes all persisted manifest, signature cache, and blob artifacts so wiped user state
+   * can never be written back asynchronously or restored via `copyIn`.
+   */
+  async purgeAllSnapshots(
+    options: { suspendFutureSnapshots?: boolean } = {}
+  ): Promise<void> {
+    if (options.suspendFutureSnapshots !== false) {
+      this.snapshotsSuspended = true;
+    }
+    if (this.periodic) {
+      clearInterval(this.periodic);
+      this.periodic = null;
+    }
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.scheduledRerun = false;
+    this.pendingFullSnapshot = false;
+    this.pendingDirtyPrefixes.clear();
+    this.pendingChromeSnapshot = false;
+    this.pendingChromeProfiles.clear();
+    this.chromeProfileCapturedAt.clear();
+
+    while (this.scheduledRun) {
+      await this.scheduledRun;
+    }
+
+    await withBoxStoreOperation(this.storeRoot, async () => {
+      await rm(this.manifestPath, { force: true });
+      await rm(this.signatureCachePath, { force: true });
+      await rm(this.blobsRoot, { recursive: true, force: true });
+      const entries = await readdir(this.storeRoot).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      });
+      for (const entry of entries) {
+        if (entry.startsWith("conflict.manifest-")) {
+          await rm(join(this.storeRoot, entry), { force: true });
+        }
+      }
+      await mkdir(this.blobsRoot, { recursive: true, mode: 0o700 });
+    });
+  }
+
   diagnostics(): BoxStoreSyncMetrics {
     return { ...this.metrics };
   }
 
   private startScheduledRun(): void {
+    if (this.snapshotsSuspended) return;
     if (this.scheduledRun) {
       this.scheduledRerun = true;
       return;
@@ -165,10 +219,11 @@ export class BoxStoreSync {
       .finally(() => {
         if (this.scheduledRun === run) this.scheduledRun = null;
         if (
-          this.pendingFullSnapshot ||
-          this.pendingDirtyPrefixes.size > 0 ||
-          this.pendingChromeSnapshot ||
-          this.pendingChromeProfiles.size > 0
+          !this.snapshotsSuspended &&
+          (this.pendingFullSnapshot ||
+            this.pendingDirtyPrefixes.size > 0 ||
+            this.pendingChromeSnapshot ||
+            this.pendingChromeProfiles.size > 0)
         ) {
           this.startScheduledRun();
         }
@@ -177,6 +232,7 @@ export class BoxStoreSync {
 
   private async runScheduledSnapshots(): Promise<void> {
     do {
+      if (this.snapshotsSuspended) break;
       this.scheduledRerun = false;
       const hint = this.consumeDirtyHint();
       try {
@@ -185,11 +241,12 @@ export class BoxStoreSync {
         console.warn("box-store snapshot", error);
       }
     } while (
-      this.scheduledRerun ||
-      this.pendingFullSnapshot ||
-      this.pendingDirtyPrefixes.size > 0 ||
-      this.pendingChromeSnapshot ||
-      this.pendingChromeProfiles.size > 0
+      !this.snapshotsSuspended &&
+      (this.scheduledRerun ||
+        this.pendingFullSnapshot ||
+        this.pendingDirtyPrefixes.size > 0 ||
+        this.pendingChromeSnapshot ||
+        this.pendingChromeProfiles.size > 0)
     );
   }
 
@@ -422,6 +479,91 @@ export class BoxStoreSync {
 
   async copyIn(): Promise<{ copied: number; skipped: number }> {
     return withBoxStoreOperation(this.storeRoot, () => this.copyInLocked());
+  }
+
+  /**
+   * Purges all persisted snapshot manifest entries and cached signatures belonging to a retired
+   * or transferred agent so a subsequent copy-in cannot resurrect its store or transcript files.
+   */
+  async purgeAgentPrefix(
+    agentId: string,
+    extraPrefixes: readonly string[] = []
+  ): Promise<{ removedFiles: number; revision: number }> {
+    if (!agentId || agentId === "." || agentId === ".." || /[\\/\0]/.test(agentId)) {
+      throw new Error("Invalid agent id for box-store purge");
+    }
+    const prefixes = [
+      `home/box/sand-data/agents/${agentId}`,
+      `home/box/sand-data/transcript-publish/${agentId}.json`,
+      `home/box/agent-data/agent-transcripts/${agentId}`,
+      `home/box/.outcomego/isolated-browser-profiles/${agentId}`,
+      ...extraPrefixes,
+    ];
+    for (const prefix of [...this.pendingDirtyPrefixes]) {
+      if (prefixes.some((target) => logicalContains(target, prefix))) {
+        this.pendingDirtyPrefixes.delete(prefix);
+      }
+    }
+    while (this.scheduledRun) {
+      await this.scheduledRun;
+    }
+    return withBoxStoreOperation(this.storeRoot, async () => {
+      const manifest = await this.readManifest();
+      if (!manifest) return { removedFiles: 0, revision: 0 };
+      const matchesAgent = (path: string) =>
+        prefixes.some((prefix) => logicalContains(prefix, path));
+
+      const removed: ManifestFile[] = [];
+      const retainedFiles: ManifestFile[] = [];
+      for (const file of manifest.files) {
+        if (matchesAgent(file.path)) removed.push(file);
+        else retainedFiles.push(file);
+      }
+      if (removed.length === 0) {
+        return { removedFiles: 0, revision: manifest.revision };
+      }
+
+      const nowIso = new Date().toISOString();
+      const priorTombstones = manifest.tombstones ?? [];
+      const priorTombstonePaths = new Set(priorTombstones.map(({ path }) => path));
+      const tombstones = [
+        ...priorTombstones,
+        ...removed
+          .filter(({ path }) => !priorTombstonePaths.has(path))
+          .map(({ path }) => ({ path, deletedAt: nowIso })),
+      ].sort((left, right) => left.path.localeCompare(right.path));
+
+      const base = {
+        version: 1 as const,
+        revision: manifest.revision + 1,
+        generatedAt: nowIso,
+        files: retainedFiles,
+        tombstones,
+      };
+      const nextManifest: BoxStoreManifest = { ...base, etag: manifestEtag(base) };
+      await atomicWrite(
+        this.manifestPath,
+        Buffer.from(`${JSON.stringify(nextManifest, null, 2)}\n`, "utf8")
+      );
+
+      const signatureCache = await this.readSignatureCache(manifest.etag);
+      if (signatureCache) {
+        const nextSignatures = Object.fromEntries(
+          Object.entries(signatureCache.signatures).filter(([path]) => !matchesAgent(path))
+        );
+        const nextCache: SnapshotSignatureCache = {
+          version: 1,
+          manifestEtag: nextManifest.etag,
+          signatures: nextSignatures,
+        };
+        await atomicWrite(
+          this.signatureCachePath,
+          Buffer.from(`${JSON.stringify(nextCache)}\n`, "utf8")
+        ).catch((error) => console.warn("box-store signature cache", error));
+      }
+
+      return { removedFiles: removed.length, revision: nextManifest.revision };
+    });
   }
 
   private async copyInLocked(): Promise<{ copied: number; skipped: number }> {
