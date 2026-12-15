@@ -56,6 +56,7 @@ import {
 import type { Outcome, Prisma, PrismaClient } from "@outcomego/db";
 import { Effect } from "effect";
 import type { RunService } from "./run-service";
+import { getServerSpaceConfig } from "../space-mode";
 import { hashRequest, metadataRecord, serviceEffect, toJson } from "./service-utils";
 import { lockAssetReferences } from "./asset-retention";
 import { assertEditableOutcome, assertOutcomeAccess, assertOutcomeConversion, assertOutcomeKind, assertOutcomeOwner, assertOutcomeRevision,
@@ -238,8 +239,15 @@ export class OutcomeService {
     const data = editableOutcomeData({ ...input, attachments });
     const id = crypto.randomUUID();
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`outcome:${id}`}))`;
+    const space = getServerSpaceConfig();
     const row = await tx.outcome.create({ data: {
       ...data, id, title, botId, ownerId: principal.ownerId, createdBy: principal.actor, kind: input.kind,
+      ...(space.spaceKind === "enterprise"
+        ? {
+            enterpriseId: space.enterpriseId,
+            ownerUserId: principal.ownerId !== "local" ? principal.ownerId : space.enterpriseOwnerUserId,
+          }
+        : {}),
       parentOutcomeId: input.parentOutcomeId ?? null, status: fromOwnerIntake && input.kind === "todo" ? "open" : todo?.status ?? initialOutcomeStatus[input.kind],
       followUpAt: todo?.status === "suggested" ? null : data.followUpAt,
       executor: input.kind === "todo" ? "owner" : "bot", dedupeKey: todo?.dedupeKey,
@@ -1209,7 +1217,52 @@ export class OutcomeService {
       throw outcomeApiError("invalid_outcome_transition", `This Outcome is ${status}`, { currentStatus: status });
   }
 
-  private event<T extends OutcomeEventTopic>(
+  /**
+   * Independently reassigns an Outcome's responsible task owner / acceptance authority
+   * (e.g., via Hub 005 handover manifest) without binding it to Bot ownership handover.
+   */
+  reassignTaskOwner = (
+    outcomeId: string,
+    input: { newOwnerUserId: string; handoverAuditRef: string },
+    actor: ActorRef
+  ) =>
+    serviceEffect(() =>
+      this.prisma.$transaction(async (tx) => {
+        const outcome = await this.lockOutcome(tx, outcomeId);
+        const newOwnerUserId = input.newOwnerUserId.trim();
+        if (!newOwnerUserId) {
+          throw new ApiError(400, "invalid_request", "newOwnerUserId is required");
+        }
+        const updated = await tx.outcome.update({
+          where: { id: outcomeId },
+          data: {
+            ownerId: newOwnerUserId,
+            ownerUserId: newOwnerUserId,
+            handoverAuditRef: input.handoverAuditRef,
+          },
+        });
+        const bot = outcome.botId
+          ? await tx.bot.findUnique({ where: { id: outcome.botId }, select: { ownershipEpoch: true } })
+          : null;
+        await tx.event.create({
+          data: {
+            topic: "outcome.owner.reassigned",
+            entityId: outcomeId,
+            payload: toJson({
+              outcomeId,
+              previousOwnerUserId: outcome.ownerUserId ?? outcome.ownerId,
+              newOwnerUserId,
+              handoverAuditRef: input.handoverAuditRef,
+              actorUserId: actor.startsWith("user:") ? actor.slice(5) : actor,
+              ownershipEpoch: bot?.ownershipEpoch ?? null,
+            }),
+          },
+        });
+        return updated;
+      })
+    );
+
+  private async event<T extends OutcomeEventTopic>(
     tx: Tx,
     topic: T,
     outcomeId: string,
@@ -1219,7 +1272,18 @@ export class OutcomeService {
     contractRevision?: number,
     workItemId?: string
   ) {
-    return appendOutcomeEvent(tx, topic, outcomeId, { actor, idempotencyKey, payload, contractRevision, workItemId });
+    const outcome = await tx.outcome.findUnique({
+      where: { id: outcomeId },
+      select: { botId: true, bot: { select: { ownershipEpoch: true } } },
+    });
+    return appendOutcomeEvent(tx, topic, outcomeId, {
+      actor,
+      idempotencyKey,
+      payload,
+      contractRevision,
+      workItemId,
+      ownershipEpoch: outcome?.bot?.ownershipEpoch ?? null,
+    });
   }
 
   /**

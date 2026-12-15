@@ -7,6 +7,8 @@ import { AdminBroadcastInput, DynamicToolCallRequest, ShellCompletionInput } fro
 import { Effect } from "effect";
 import { timingSafeEqual } from "node:crypto";
 import { AppService } from "./app-service";
+import { assertEnterpriseClientCapabilities } from "./api-auth";
+import { verifyHubProxyRequest } from "./hub-proxy-auth";
 import { assetResponse } from "./asset-http";
 import { auth, authPrisma } from "./auth";
 import { parseAuthMode } from "./auth-mode";
@@ -34,7 +36,23 @@ import { routineRoutes } from "./routes/routine";
 import { humanWorkRoutes } from "./routes/human-work";
 import { settingsRoutes } from "./routes/settings";
 import { transcriptionRoutes } from "./routes/transcription";
-import { systemVersion } from "./system-version";
+import { internalWorkspaceModelRoutes, workspaceModelRoutes } from "./routes/workspace-model";
+import { internalHandoverRoutes } from "./routes/internal-handover";
+import {
+  enterpriseCollaborationRoutes,
+  internalEnterpriseCollaborationRoutes,
+} from "./routes/enterprise-collaboration";
+import {
+  enterpriseTemplateRoutes,
+  internalEnterpriseTemplateRoutes,
+} from "./routes/template";
+import {
+  executionEnvironmentRoutes,
+  internalExecutionEnvironmentRoutes,
+} from "./routes/execution-environment";
+import { CONTROL_EPOCH_HEADER } from "./services/execution-environment";
+import { buildAuthConfigResponse, getServerSpaceConfig, resolveEffectiveAuthMode } from "./space-mode";
+import { systemVersion, systemVersionEndpointPayload } from "./system-version";
 import { ScreenVncProxy, type VncConnection } from "./screen-vnc";
 import { BrowserNetworkService, networkStore, type NetworkConnection } from "./services/browser-network-service";
 import { isVoiceStreamPath, voiceRoutes } from "./routes/voice";
@@ -50,7 +68,7 @@ const proxySecret = process.env.OUTCOMEGO_PROXY_SECRET ?? "";
 
 const trustPrivateForwarder = ["proxy", "tailscale"].includes(process.env.OUTCOMEGO_ACCESS_MODE ?? "");
 
-const authMode = parseAuthMode(process.env.OUTCOMEGO_AUTH_MODE);
+const authMode = resolveEffectiveAuthMode(parseAuthMode(process.env.OUTCOMEGO_AUTH_MODE));
 
 const webStatic = createWebStaticHandler(process.env.OUTCOMEGO_WEB_ROOT);
 
@@ -89,16 +107,43 @@ prunePluginWebhookReceipts();
 const pluginWebhookPruneTimer = setInterval(prunePluginWebhookReceipts, 60 * 60_000);
 pluginWebhookPruneTimer.unref?.();
 
+let enterpriseUsageFlushTimer: ReturnType<typeof setInterval> | null = null;
+if (app.modelGovernance.isEnterprise()) {
+  const flushEnterpriseUsageReports = () => {
+    void app.modelGovernance.usageMeter
+      .flushPendingReportsToHub(100)
+      .catch(() => console.warn("Enterprise usage report flush failed"));
+  };
+  flushEnterpriseUsageReports();
+  enterpriseUsageFlushTimer = setInterval(flushEnterpriseUsageReports, 30_000);
+  enterpriseUsageFlushTimer.unref?.();
+}
+
 const vnc = new ScreenVncProxy({
   endpoint: (botId) => app.screens.vncEndpoint(botId),
   authorized: async ({ botId, sessionId }) => {
     const [bot, session] = await Promise.all([
-      app.prisma.bot.findUnique({ where: { id: botId }, select: { status: true } }),
-      authMode === "disabled" ? Promise.resolve(true) : sessionId
-        ? authPrisma.session.findFirst({ where: { id: sessionId, expiresAt: { gt: new Date() } }, select: { id: true } })
-        : Promise.resolve(null),
+      app.prisma.bot.findUnique({
+        where: { id: botId },
+        select: { status: true, spaceType: true, ownerUserId: true, enterpriseLifecycleStatus: true },
+      }),
+      authMode === "disabled"
+        ? Promise.resolve({ id: "local", userId: null as string | null })
+        : sessionId
+          ? authPrisma.session.findFirst({
+              where: { id: sessionId, expiresAt: { gt: new Date() } },
+              select: { id: true, userId: true },
+            })
+          : Promise.resolve(null),
     ]);
-    return bot?.status === "active" && Boolean(session);
+    if (!bot || bot.status !== "active" || !session) return false;
+    if (bot.spaceType === "enterprise") {
+      if (bot.enterpriseLifecycleStatus !== "active") return false;
+      if (authMode === "required" && (!session.userId || session.userId !== bot.ownerUserId)) {
+        return false;
+      }
+    }
+    return true;
   },
   // Best effort: a missed report only lets the idle timer run slightly longer.
   onActivity: (botId) => { void run(app.screenActivity(botId)).catch(() => undefined); },
@@ -113,7 +158,16 @@ const authorizedInternal = (request: Request): boolean => {
   );
 };
 
-const browserNetwork = new BrowserNetworkService(networkStore(app.prisma), app.machines, authorizedInternal);
+const browserNetwork = new BrowserNetworkService(
+  networkStore(app.prisma),
+  app.machines,
+  authorizedInternal,
+  {
+    canUseMachineAsEgress: (machineId, computerId) =>
+      app.hostMachineGrants.canUseAsBrowserEgress(machineId, computerId),
+  }
+);
+app.setVncBotRevoker((botId) => vnc.revokeBot(botId));
 const voiceWebsocket = app.voice.websocket();
 const isNetwork = (data: VncConnection | NetworkConnection | VoiceConnectionData): data is NetworkConnection => "kind" in data && data.kind === "browser-network";
 const isVoice = (data: VncConnection | NetworkConnection | VoiceConnectionData): data is VoiceConnectionData => "connection" in data && "sessionId" in data;
@@ -161,13 +215,23 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       const machineRelay = path.match(/^\/api\/internal\/machines\/([\da-f-]{36})\/bridge(\/.*)$/i);
       if (machineRelay) {
         if (!authorizedInternal(request)) return json({ error: "Unauthorized" }, 401);
-        await app.machines.assertRoutable(machineRelay[1]!);
+        const scopeTypeHeader = request.headers.get("x-outcomego-grant-scope-type");
+        const scopeType =
+          scopeTypeHeader === "task" || scopeTypeHeader === "bot" ? scopeTypeHeader : undefined;
+        await app.machines.assertRoutable(machineRelay[1]!, {
+          ownerUserId: request.headers.get("x-outcomego-owner-user-id"),
+          scopeType,
+          scopeId: request.headers.get("x-outcomego-grant-scope-id"),
+          capability:
+            request.headers.get("x-outcomego-machine-capability") ??
+            machineRelay[2]!.replace(/^\/v1\//, ""),
+        });
         requestServer.timeout(networkRequest, 0);
         return await app.machines.relay.forward(machineRelay[1]!, machineRelay[2]!, request);
       }
       if (request.method === "GET" && path === "/api/internal/computer-network-policy") {
         if (!authorizedInternal(request)) return json({ error: "Unauthorized" }, 401);
-        return json(await app.computerNetworkPolicySnapshot());
+        return json(await app.computerNetworkPolicySnapshot(url.searchParams.get("computerId")));
       }
       const pluginHook = path.match(/^\/api\/plugin-webhooks\/([^/]+)$/);
       if (pluginHook && request.method === "POST") return await pluginWebhook.receive(pluginHook[1]!, request);
@@ -196,10 +260,10 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       const publicTemplate = path.match(/^\/api\/templates\/([a-f0-9-]{36})$/i);
       if (request.method === "GET" && publicTemplate?.[1]) return json(await app.sharedTemplateRecipe(publicTemplate[1], true));
       if (request.method === "GET" && path === "/api/auth/config") {
-        return json({ mode: authMode });
+        return json(buildAuthConfigResponse(authMode));
       }
       if (request.method === "GET" && path === "/api/system/version") {
-        return json({ ...release, updateChannel: serverUpdates.updateChannel });
+        return json(systemVersionEndpointPayload(process.env, serverUpdates.updateChannel));
       }
       if (request.method === "POST" && url.pathname === "/api/auth/login") {
         const effectiveOrigin = resolveRequestOrigin(request, requestIpServer, proxySecret, {
@@ -260,7 +324,7 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       }
       if(request.method === "GET" && path === "/api/internal/computer-display") {
         if(!authorizedInternal(request))return json({error:"Unauthorized"},401);
-        return json(await app.machines.display());
+        return json(await app.machines.display(url.searchParams.get("computerId")));
       }
       if (request.method === "POST" && path === "/api/internal/tools/call") {
         if (!authorizedInternal(request)) {
@@ -279,7 +343,49 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       }
       if (request.method === "POST" && path === "/api/internal/shell-completions") {
         if (!authorizedInternal(request)) return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
+        const computerIdHeader = request.headers.get("x-outcomego-computer-id");
+        const epochHeader = request.headers.get(CONTROL_EPOCH_HEADER);
+        if (computerIdHeader && epochHeader !== null) {
+          await app.computerClientPool.validateCallbackEpoch(computerIdHeader, epochHeader);
+        }
         return json(await app.messaging.completeShell(await parseBody(request, ShellCompletionInput)));
+      }
+      if (path.startsWith("/api/internal/execution-environments")) {
+        const envResponse = await internalExecutionEnvironmentRoutes(request, path, {
+          registry: app.computerRegistry,
+          clientPool: app.computerClientPool,
+          lifecycle: app.environmentLifecycle,
+          hostMachineGrants: app.hostMachineGrants,
+          authorizedInternal,
+        });
+        if (envResponse) return envResponse;
+      }
+      if (path.startsWith("/api/internal/handover/")) {
+        const handoverResponse = await internalHandoverRoutes(request, path, {
+          prisma: app.prisma,
+          revocation: app.botRevocation,
+          exporter: app.handoverExporter,
+          importer: app.handoverImporter,
+          authorizedInternal,
+        });
+        if (handoverResponse) return handoverResponse;
+      }
+      if (path.startsWith("/api/internal/enterprise/collab/")) {
+        const collabResponse = await internalEnterpriseCollaborationRoutes(request, path, {
+          enterprise: app.enterprise,
+          authorizedInternal,
+        });
+        if (collabResponse) return collabResponse;
+      }
+      if (path === "/api/internal/templates/directives") {
+        const templateDirectiveResponse = await internalEnterpriseTemplateRoutes(
+          { request, path },
+          {
+            enterpriseTemplates: app.enterpriseTemplates,
+            authorizedInternal,
+          }
+        );
+        if (templateDirectiveResponse) return templateDirectiveResponse;
       }
       if (request.method === "POST" && path === "/api/internal/broadcast") {
         if (!authorizedInternal(request)) {
@@ -322,6 +428,13 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         }
         return json(await run(app.serverSettings(url.searchParams.get("provider") ?? undefined)));
       }
+      if (path === "/api/internal/workspace/token-usage") {
+        const usageResponse = await internalWorkspaceModelRoutes(request, url, path, {
+          modelGovernance: app.modelGovernance,
+          authorizedInternal,
+        });
+        if (usageResponse) return usageResponse;
+      }
       if (
         path === "/api/internal/server-settings/transcription" ||
         path === "/api/internal/server-settings/transcription/check" ||
@@ -353,15 +466,42 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         return await vnc.upgrade(networkRequest, requestServer, vncMatch[1]!);
       const voiceStreamPath = isVoiceStreamPath(request.method, path);
       let authenticatedSessionId: string | null = null;
+      let authenticatedUserId: string | null = null;
+      let authenticatedUserName: string | null = null;
       if (authMode === "required" && !publicCallback && !voiceStreamPath) {
-        const session = await auth.api.getSession({ headers: request.headers });
-        if (!session) {
+        const hubProxyAuth = await verifyHubProxyRequest(request, getServerSpaceConfig());
+        if (hubProxyAuth.kind === "invalid") {
           return json(
-            { error: { code: "unauthorized", message: "Sign in to OutcomeGo to continue" } },
+            {
+              error: {
+                code: "unauthorized",
+                message: "Enterprise Hub proxy authentication failed",
+                reason: hubProxyAuth.reason,
+              },
+            },
             401
           );
         }
-        authenticatedSessionId = session.session.id;
+        if (hubProxyAuth.kind === "verified") {
+          authenticatedSessionId = hubProxyAuth.identity.sessionId;
+          authenticatedUserId = hubProxyAuth.identity.memberId;
+          authenticatedUserName = hubProxyAuth.identity.memberId;
+        } else {
+          const session = await auth.api.getSession({ headers: request.headers });
+          if (!session) {
+            return json(
+              { error: { code: "unauthorized", message: "Sign in to OutcomeGo to continue" } },
+              401
+            );
+          }
+          authenticatedSessionId = session.session.id;
+          authenticatedUserId = session.user.id;
+          authenticatedUserName =
+            session.user.name ?? (session.user as { username?: string | null }).username ?? session.user.email ?? null;
+        }
+      }
+      if (!publicCallback && !voiceStreamPath && path.startsWith("/api/")) {
+        assertEnterpriseClientCapabilities(request);
       }
       if (path === "/api/system/update")
         return await serverUpdateRoute(request, serverUpdates, authenticatedSessionId);
@@ -378,7 +518,17 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       if (["GET", "HEAD"].includes(request.method) && assetMatch?.[1]) {
         return await assetResponse(app.assets, app.agentData, request, url, assetMatch[1]);
       }
-      const context: RouteContext = { app, request, url, path, authMode, authenticatedSessionId, server };
+      const context: RouteContext = {
+        app,
+        request,
+        url,
+        path,
+        authMode,
+        authenticatedSessionId,
+        authenticatedUserId,
+        authenticatedUserName,
+        server,
+      };
       if (path === "/api/server-settings/browser-network") {
         if (request.method === "GET") return json(await browserNetwork.view());
         if (request.method === "PATCH") return json(await browserNetwork.update(await request.json().catch(() => null)), 202);
@@ -393,6 +543,10 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
           humanReceipts: app.humanReceipts, knowledge: app.knowledge,
         }),
         clientRoutes,
+        workspaceModelRoutes,
+        executionEnvironmentRoutes,
+        enterpriseCollaborationRoutes,
+        enterpriseTemplateRoutes,
         pluginQueryRoutes,
         settingsRoutes,
         voiceRoutes,
@@ -424,6 +578,7 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
 
 const shutdown = async () => {
   clearInterval(pluginWebhookPruneTimer);
+  if (enterpriseUsageFlushTimer) clearInterval(enterpriseUsageFlushTimer);
   vnc.stop();
   browserNetwork.close();
   app.machines.relay.close();

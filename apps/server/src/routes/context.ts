@@ -15,5 +15,7 @@ export interface RouteContext {
   path: string;
   authMode: ReturnType<typeof parseAuthMode>;
   authenticatedSessionId: string | null;
+  authenticatedUserId?: string | null;
+  authenticatedUserName?: string | null;
   server?: any;
 }

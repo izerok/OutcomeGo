@@ -48,6 +48,11 @@ import { WarmTtsPool } from "./voice-tts-warm";
 import type { StreamingTts } from "./voice-provider";
 import { createVoiceVadEngine } from "./voice-silero-vad";
 import { VoiceTurnController, type VoiceTurnTiming } from "./voice-turn-controller";
+import {
+  createHubModelClientIfEnterprise,
+  enterpriseModelManagedError,
+  sanitizeVoiceSessionRouteSummary,
+} from "./model-governance";
 
 const SUPPORTED_VOICE_FEATURES: readonly VoiceFeature[] = [
   "splitSpeech",
@@ -70,10 +75,27 @@ interface SessionSnapshot {
   voice: string;
 }
 
+export interface EnterpriseVoiceGatewayRoute {
+  sttGatewayUrl: string;
+  sttToken: string;
+  ttsGatewayUrl: string;
+  ttsToken: string;
+  language?: string;
+  voice?: string;
+}
+
 export interface VoiceServiceOptions {
   settingsOptions?: VoiceSettingsServiceOptions;
   localClientOptions?: VoiceLocalClientOptions;
   fetchImpl?: FetchLike;
+  confirmEnterpriseVoicePolicy?: () => Promise<boolean>;
+  authorizeEnterpriseVoice?: (input: {
+    botId: string;
+    channelId: string;
+    ownerSessionId: string | null;
+    ownerUserId?: string | null;
+    ownershipEpoch?: number;
+  }) => Promise<EnterpriseVoiceGatewayRoute>;
 }
 
 const nativeOrigin = (value: string | null) => value === "null" || value === "file://" || value === "http://outcomego-vnc.invalid" ? null : value;
@@ -90,6 +112,8 @@ export class VoiceService {
   readonly localModels: VoiceLocalClient;
   readonly providers: VoiceProviderRegistry;
   readonly replies: VoiceReplySource;
+  private readonly confirmEnterpriseVoicePolicy?: VoiceServiceOptions["confirmEnterpriseVoicePolicy"];
+  private readonly authorizeEnterpriseVoice?: VoiceServiceOptions["authorizeEnterpriseVoice"];
   private readonly tickets = new Map<string, Ticket>();
   private readonly connections = new Map<string, VoiceSessionConnection>();
   private readonly sessionSnapshots = new Map<string, SessionSnapshot>();
@@ -115,6 +139,8 @@ export class VoiceService {
     private readonly runs: RunService,
     options: VoiceServiceOptions = {},
   ) {
+    this.confirmEnterpriseVoicePolicy = options.confirmEnterpriseVoicePolicy;
+    this.authorizeEnterpriseVoice = options.authorizeEnterpriseVoice;
     this.localModels = new VoiceLocalClient({
       ...options.localClientOptions,
       ...(options.fetchImpl && !options.localClientOptions?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
@@ -188,6 +214,14 @@ export class VoiceService {
   }
 
   private view(session: { id: string; botId: string; conversationId: string; channelId: string; participantBotIds: string[]; clientPlatform: string; provider: string; status: string; expiresAt: Date; createdAt: Date; routeSummary?: unknown }): VoiceSessionView {
+    const enterprise = this.settings.isEnterpriseWorkspace();
+    const rawRouteSummary =
+      session.routeSummary && typeof session.routeSummary === "object"
+        ? (session.routeSummary as Record<string, unknown>)
+        : null;
+    const sanitizedRouteSummary = rawRouteSummary
+      ? (sanitizeVoiceSessionRouteSummary(rawRouteSummary, process.env, enterprise) as unknown as VoiceSessionRouteSummary)
+      : undefined;
     return {
       id: session.id,
       botId: session.botId,
@@ -195,16 +229,14 @@ export class VoiceService {
       channelId: session.channelId,
       ...(session.participantBotIds.length > 0 ? { participantBotIds: session.participantBotIds } : {}),
       clientPlatform: session.clientPlatform as VoiceClientPlatform,
-      provider: providerId(session.provider),
+      provider: enterprise ? ("hub-managed" as unknown as VoiceProviderId) : providerId(session.provider),
       status: session.status as VoiceSessionView["status"],
       expiresAt: session.expiresAt.toISOString(),
       createdAt: session.createdAt.toISOString(),
       input: voiceInputConfig(),
       output: voiceOutputConfig(),
       limits: { maxSessionMs: VOICE_MAX_SESSION_MS, maxTurnMs: VOICE_MAX_TURN_MS },
-      ...(session.routeSummary && typeof session.routeSummary === "object"
-        ? { routeSummary: session.routeSummary as VoiceSessionRouteSummary }
-        : {}),
+      ...(sanitizedRouteSummary ? { routeSummary: sanitizedRouteSummary } : {}),
     };
   }
 
@@ -334,7 +366,10 @@ export class VoiceService {
    */
   async check(input: VoiceCheckInput): Promise<VoiceCheckResultView | Response> {
     if (this.settings.isEnterpriseWorkspace()) {
-      throw new ApiError(403, "enterprise_voice_managed", "Voice endpoint testing is managed by your enterprise workspace.");
+      throw enterpriseModelManagedError(
+        "Voice endpoint testing is managed by your enterprise workspace.",
+        { surface: "voice_check" },
+      );
     }
     if (this.switchingSettings) {
       throw new ApiError(409, "voice_settings_switching", "Voice settings are updating; retry shortly.");
@@ -457,7 +492,10 @@ export class VoiceService {
 
   async listLocalModels(): Promise<VoiceLocalModelsView> {
     if (this.settings.isEnterpriseWorkspace()) {
-      throw new ApiError(403, "enterprise_voice_managed", "Local voice model management is unavailable in enterprise workspaces.");
+      throw enterpriseModelManagedError(
+        "Local voice model management is unavailable in enterprise workspaces.",
+        { surface: "voice_local_models" },
+      );
     }
     const retention = this.settings.resolveEffectiveRoute().retention;
     return this.localModels.listModels(retention);
@@ -465,7 +503,10 @@ export class VoiceService {
 
   async localModelAction(input: VoiceLocalModelActionInput): Promise<{ status: number; body: Record<string, unknown> }> {
     if (this.settings.isEnterpriseWorkspace()) {
-      throw new ApiError(403, "enterprise_voice_managed", "Local voice model management is unavailable in enterprise workspaces.");
+      throw enterpriseModelManagedError(
+        "Local voice model management is unavailable in enterprise workspaces.",
+        { surface: "voice_local_model_action" },
+      );
     }
     const retention = this.settings.resolveEffectiveRoute().retention;
     return this.localModels.modelAction({ ...input, retention });
@@ -475,19 +516,28 @@ export class VoiceService {
     if (this.switchingSettings) {
       throw new ApiError(409, "voice_settings_switching", "Voice settings are updating; retry shortly.");
     }
-    if (this.settings.isEnterpriseWorkspace()) {
-      if (!this.settings.isEnterpriseVoiceAuthorized()) {
+    const enterprise = this.settings.isEnterpriseWorkspace();
+    let route: ResolvedVoiceRoute | null = null;
+    if (enterprise) {
+      if (input.provider !== undefined) {
+        throw enterpriseModelManagedError(
+          "Custom voice provider overrides are not allowed in enterprise workspaces.",
+          { surface: "voice_session_provider" },
+        );
+      }
+      const authorized = this.confirmEnterpriseVoicePolicy
+        ? await this.confirmEnterpriseVoicePolicy()
+        : this.settings.isEnterpriseVoiceAuthorized();
+      if (!authorized) {
         throw new ApiError(403, "enterprise_voice_unauthorized", "Enterprise voice authorization could not be confirmed.");
       }
-      if (input.provider !== undefined) {
-        throw new ApiError(403, "enterprise_voice_managed", "Custom voice provider overrides are not allowed in enterprise workspaces.");
+    } else {
+      const settings = this.settings.runtime();
+      if (!settings.enabled) throw new ApiError(404, "voice_unavailable", "Realtime voice is not enabled");
+      route = this.settings.resolveEffectiveRoute(settings, input.provider);
+      if (!route.effectiveRoute.stt.available || !route.effectiveRoute.tts.available) {
+        throw new ApiError(409, "voice_provider_unconfigured", "The selected voice STT or TTS route is not configured");
       }
-    }
-    const settings = this.settings.runtime();
-    if (!settings.enabled) throw new ApiError(404, "voice_unavailable", "Realtime voice is not enabled");
-    const route = this.settings.resolveEffectiveRoute(settings, input.provider);
-    if (!route.effectiveRoute.stt.available || !route.effectiveRoute.tts.available) {
-      throw new ApiError(409, "voice_provider_unconfigured", "The selected voice STT or TTS route is not configured");
     }
     const channel = await this.prisma.channel.findFirst({
       where: { id: input.channelId, archivedAt: null },
@@ -527,16 +577,75 @@ export class VoiceService {
       if (active >= 3) throw new ApiError(429, "voice_concurrency_limit", "Too many active voice sessions");
     }
 
-    const effectiveVoice = resolveVoiceForTtsRoute(bot.voice, route.tts);
-    const routeSummary: VoiceSessionRouteSummary = {
-      localOnly: route.localOnly,
-      sttKind: route.stt.kind,
-      sttModel: route.stt.model,
-      ttsKind: route.tts.kind,
-      ttsModel: route.tts.model,
-      ttsVoice: effectiveVoice,
-      interaction: { ...route.interaction },
-    };
+    if (enterprise) {
+      // Enterprise voice routes exclusively through Hub 003 using real bot.ownerUserId and bot.ownershipEpoch;
+      // never consult local VoiceSettings credentials or unauthorized voice-local.
+      const hubRoute = await this.resolveEnterpriseVoiceRoute(input, ownerSessionId, {
+        ownerUserId: bot.ownerUserId ?? null,
+        ownershipEpoch: typeof bot.ownershipEpoch === "number" ? bot.ownershipEpoch : 1,
+      });
+      const interaction = this.settings.runtime().interaction;
+      const language = hubRoute.language || "zh-CN";
+      const voice = hubRoute.voice || "default";
+      route = {
+        localOnly: false,
+        retention: "balanced",
+        legacyProvider: "volcengine",
+        stt: {
+          kind: "compatible",
+          baseUrl: hubRoute.sttGatewayUrl,
+          apiKey: hubRoute.sttToken,
+          model: "hub-managed",
+          language,
+        },
+        tts: {
+          kind: "compatible",
+          baseUrl: hubRoute.ttsGatewayUrl,
+          apiKey: hubRoute.ttsToken,
+          model: "hub-managed",
+          voice,
+          language,
+          format: "pcm",
+        },
+        effectiveRoute: {
+          localOnly: false,
+          stt: {
+            kind: "compatible",
+            model: "",
+            language,
+            available: true,
+            dataLocation: "cloud",
+          },
+          tts: {
+            kind: "compatible",
+            model: "",
+            voice,
+            language,
+            available: true,
+            dataLocation: "cloud",
+          },
+        },
+        interaction: { ...interaction },
+      };
+    }
+    const resolvedRoute = route!;
+
+    const effectiveVoice = resolveVoiceForTtsRoute(bot.voice, resolvedRoute.tts);
+    const routeSummary: Record<string, unknown> = enterprise
+      ? {
+          localOnly: false,
+          ttsVoice: effectiveVoice,
+          interaction: { ...resolvedRoute.interaction },
+        }
+      : {
+          localOnly: resolvedRoute.localOnly,
+          sttKind: resolvedRoute.stt.kind,
+          sttModel: resolvedRoute.stt.model,
+          ttsKind: resolvedRoute.tts.kind,
+          ttsModel: resolvedRoute.tts.model,
+          ttsVoice: effectiveVoice,
+          interaction: { ...resolvedRoute.interaction },
+        };
     const session = await this.prisma.voiceSession.create({
       data: {
         botId: input.botId,
@@ -545,7 +654,7 @@ export class VoiceService {
         ownerSessionId,
         clientPlatform: input.clientPlatform,
         clientInstanceId: input.clientInstanceId,
-        provider: route.legacyProvider,
+        provider: enterprise ? "hub-managed" : resolvedRoute.legacyProvider,
         // Blank means "use the provider default"; it is resolved safely per active TTS route when speaking.
         voice: bot.voice.trim(),
         participantBotIds,
@@ -555,8 +664,88 @@ export class VoiceService {
       },
     });
     const epoch = this.settingsEpoch;
-    this.sessionSnapshots.set(session.id, { route, settingsEpoch: epoch, voice: effectiveVoice });
+    this.sessionSnapshots.set(session.id, { route: resolvedRoute, settingsEpoch: epoch, voice: effectiveVoice });
     return this.ticketView(session, origin, epoch);
+  }
+
+  private async resolveEnterpriseVoiceRoute(
+    input: VoiceSessionCreateInput,
+    ownerSessionId: string | null,
+    botOwnership: { ownerUserId: string | null; ownershipEpoch: number },
+  ): Promise<EnterpriseVoiceGatewayRoute> {
+    if (this.authorizeEnterpriseVoice) {
+      return this.authorizeEnterpriseVoice({
+        botId: input.botId,
+        channelId: input.channelId,
+        ownerSessionId,
+        ownerUserId: botOwnership.ownerUserId,
+        ownershipEpoch: botOwnership.ownershipEpoch,
+      });
+    }
+    const hubClient = createHubModelClientIfEnterprise();
+    if (!hubClient) {
+      throw new ApiError(
+        503,
+        "policy_unconfirmed",
+        "Enterprise Hub voice gateway is not configured; refusing to fall back to local voice credentials.",
+      );
+    }
+    const enterpriseId = process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() ?? "";
+    const ownerUserId =
+      botOwnership.ownerUserId?.trim() ||
+      process.env.OUTCOMEGO_ENTERPRISE_OWNER_USER_ID?.trim() ||
+      "enterprise_owner";
+    const ownershipEpoch = botOwnership.ownershipEpoch;
+    const [sttAuth, ttsAuth] = await Promise.all([
+      hubClient.authorizeInvocation({
+        invocationId: crypto.randomUUID(),
+        spaceMode: "enterprise",
+        spaceId: enterpriseId,
+        ownerUserId,
+        botId: input.botId,
+        ownershipEpoch,
+        runId: null,
+        capability: "stt",
+        runtimeEngine: "pi",
+        costBearer: { enterpriseId },
+        sideEffectPending: false,
+        retryBudget: {
+          retryOwner: "hub",
+          attemptNo: 1,
+          maxAttempts: 1,
+          allowPiInternalRetries: false,
+          allowQueueReplay: false,
+        },
+        modelSourceMode: "hub_managed",
+      }),
+      hubClient.authorizeInvocation({
+        invocationId: crypto.randomUUID(),
+        spaceMode: "enterprise",
+        spaceId: enterpriseId,
+        ownerUserId,
+        botId: input.botId,
+        ownershipEpoch,
+        runId: null,
+        capability: "tts",
+        runtimeEngine: "pi",
+        costBearer: { enterpriseId },
+        sideEffectPending: false,
+        retryBudget: {
+          retryOwner: "hub",
+          attemptNo: 1,
+          maxAttempts: 1,
+          allowPiInternalRetries: false,
+          allowQueueReplay: false,
+        },
+        modelSourceMode: "hub_managed",
+      }),
+    ]);
+    return {
+      sttGatewayUrl: sttAuth.gatewayUrl,
+      sttToken: sttAuth.invocationToken,
+      ttsGatewayUrl: ttsAuth.gatewayUrl,
+      ttsToken: ttsAuth.invocationToken,
+    };
   }
 
   private async ticketView(session: Parameters<VoiceService["view"]>[0], origin: string | null, epoch = this.settingsEpoch): Promise<VoiceSessionTicketView> {
@@ -1016,15 +1205,21 @@ export class VoiceService {
       }
     }
     let turn;
+    const enterprise = this.settings.isEnterpriseWorkspace();
     const sessionSnapshot = this.sessionSnapshots.get(session.id);
-    const providerMetadata = sessionSnapshot
+    const providerMetadata = enterprise
       ? {
-          provider: session.provider,
-          sttKind: sessionSnapshot.route.stt.kind,
-          ttsKind: sessionSnapshot.route.tts.kind,
-          localOnly: sessionSnapshot.route.localOnly,
+          provider: "hub-managed",
+          localOnly: false,
         }
-      : { provider: session.provider };
+      : sessionSnapshot
+        ? {
+            provider: session.provider,
+            sttKind: sessionSnapshot.route.stt.kind,
+            ttsKind: sessionSnapshot.route.tts.kind,
+            localOnly: sessionSnapshot.route.localOnly,
+          }
+        : { provider: session.provider };
     try {
       turn = await this.prisma.voiceTurn.create({ data: { ...(input.turnId ? { id: input.turnId } : {}), sessionId: session.id, status: "processing", transcript: text, durationMs: input.durationMs, language: input.language, providerMetadata } });
     } catch (error) {
@@ -1047,7 +1242,13 @@ export class VoiceService {
     }
     const clientId = `voice:${session.id}:${turn.id}`;
     try {
-      const voice = voiceMessageMetadata({ sessionId: session.id, turnId: turn.id, durationMs: input.durationMs, provider: providerId(session.provider), language: input.language });
+      const voice = voiceMessageMetadata({
+        sessionId: session.id,
+        turnId: turn.id,
+        durationMs: input.durationMs,
+        provider: enterprise ? ("hub-managed" as unknown as VoiceProviderId) : providerId(session.provider),
+        language: input.language,
+      });
       const response = session.channel.kind === "group"
         ? await this.sendGroupTranscript(session, text, clientId, voice)
         : await Effect.runPromise(this.channels.sendDirectMessage(session.conversationId, { content: text, clientId, voice }));

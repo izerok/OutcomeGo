@@ -21,6 +21,57 @@ type Enqueue = typeof enqueueOutcomeTurn;
 const idsOf = (value: Prisma.JsonValue): string[] => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 const closed = (status: string) => status === "accepted" || status === "cancelled";
 
+/**
+ * Enforces independent Outcome acceptance authority: acquiring a Bot via handover
+ * NEVER grants Outcome acceptance rights. Only the Outcome's owner / explicitly assigned
+ * Hub 005 task successor may review or accept it.
+ */
+const assertOutcomeAcceptanceAuthority = (
+  outcome: { ownerId: string; ownerUserId: string | null; enterpriseId: string | null },
+  actor: ActorRef
+): void => {
+  if (actor.startsWith("bot:")) {
+    throw new ApiError(
+      403,
+      "outcome_acceptance_forbidden",
+      "Bots cannot sign off Outcome acceptance"
+    );
+  }
+  const actorUserId =
+    actor === "owner:local" ? "local" : actor.startsWith("user:") ? actor.slice(5) : null;
+  if (!actorUserId) {
+    throw new ApiError(
+      403,
+      "outcome_acceptance_forbidden",
+      "Only the Outcome owner or an authorized task successor may accept this Outcome"
+    );
+  }
+  const expectedOwner = outcome.ownerUserId ?? outcome.ownerId;
+  if (outcome.ownerUserId || outcome.enterpriseId) {
+    if (actorUserId !== expectedOwner && actorUserId !== outcome.ownerId) {
+      throw new ApiError(
+        403,
+        "outcome_acceptance_forbidden",
+        "Acquiring a Bot does not grant Outcome acceptance authority; only the Outcome owner or authorized task successor can review or accept"
+      );
+    }
+    return;
+  }
+  if (outcome.ownerId !== "local" && actorUserId !== outcome.ownerId) {
+    throw new ApiError(
+      403,
+      "outcome_acceptance_forbidden",
+      "Only the Outcome owner may review or accept this Outcome"
+    );
+  }
+};
+
+const resolveOutcomeBotEpoch = async (tx: Tx, botId: string | null): Promise<number | null> => {
+  if (!botId) return null;
+  const bot = await tx.bot.findUnique({ where: { id: botId }, select: { ownershipEpoch: true } });
+  return bot?.ownershipEpoch ?? null;
+};
+
 export class OutcomeReviewService {
   private readonly outcomes: OutcomeService;
   constructor(private readonly prisma: PrismaClient, private readonly messaging: AgentMessaging,
@@ -40,6 +91,7 @@ export class OutcomeReviewService {
     }
     return outcomeWrite(this.prisma, `outcome-adopt-prereview:${outcomeId}`, input.clientRequestId, { input, actor }, async tx => {
       const outcome = await lockOutcome(tx, outcomeId);
+      assertOutcomeAcceptanceAuthority(outcome, actor);
       if (closed(outcome.status)) {
         throw outcomeApiError("invalid_outcome_transition", `This Outcome is ${outcome.status}`, { currentStatus: outcome.status });
       }
@@ -104,6 +156,8 @@ export class OutcomeReviewService {
 
   private async submitInTransaction(tx: Tx, outcomeId: string, input: SubmitOutcomeReviewInput, actor: ActorRef) {
       const outcome = await lockOutcome(tx, outcomeId);
+      assertOutcomeAcceptanceAuthority(outcome, actor);
+      const ownershipEpoch = await resolveOutcomeBotEpoch(tx, outcome.botId);
       if (closed(outcome.status)) throw outcomeApiError("invalid_outcome_transition", `This Outcome is ${outcome.status}`, { currentStatus: outcome.status });
       let revision = await tx.outcomeContractRevision.findUnique({ where: { id: outcome.currentRevisionId ?? "00000000-0000-0000-0000-000000000000" }, include: { criteria: true } });
       if (revision?.revision !== input.expectedRevision && this.humanReviews) {
@@ -157,8 +211,13 @@ export class OutcomeReviewService {
           outcomeId, contractRevisionId: revision.id, criterionId: criterion.id, sequence: (previous?.sequence ?? 0) + 1,
           result: entry.result, evidenceIds, comment: entry.comment, userConfirmed, reviewedBy: actor,
         } });
-        await appendOutcomeEvent(tx, "outcome.review.recorded", outcomeId, { actor, contractRevision: revision.revision, idempotencyKey: input.clientRequestId,
-          payload: { reviewId: review.id, criterionId: criterion.id, result: review.result, evidenceIds } });
+        await appendOutcomeEvent(tx, "outcome.review.recorded", outcomeId, {
+          actor,
+          contractRevision: revision.revision,
+          idempotencyKey: input.clientRequestId,
+          ownershipEpoch,
+          payload: { reviewId: review.id, criterionId: criterion.id, result: review.result, evidenceIds },
+        });
       }
       const reviews = await tx.outcomeReview.findMany({ where: { contractRevisionId: revision.id }, orderBy: { sequence: "asc" } });
       const latest = new Map(reviews.map(r => [r.criterionId, r]));
@@ -182,11 +241,21 @@ export class OutcomeReviewService {
       if (revision.id === outcome.currentRevisionId && requiredCriteriaSatisfied(states) &&
           await this.canAccept(tx, outcomeId, revision.id, remaining)) {
         await tx.outcome.update({ where: { id: outcomeId }, data: { acceptedAt: new Date() } });
-        await appendOutcomeEvent(tx, "outcome.accepted", outcomeId, { actor, contractRevision: revision.revision, idempotencyKey: input.clientRequestId,
-          payload: { revisionId: revision.id, reviewIds: [...latest.values()].map(r => r.id) } });
+        await appendOutcomeEvent(tx, "outcome.accepted", outcomeId, {
+          actor,
+          contractRevision: revision.revision,
+          idempotencyKey: input.clientRequestId,
+          ownershipEpoch,
+          payload: { revisionId: revision.id, reviewIds: [...latest.values()].map(r => r.id) },
+        });
       } else {
-        await appendOutcomeEvent(tx, "outcome.review.required", outcomeId, { actor, contractRevision: revision.revision, idempotencyKey: input.clientRequestId,
-          payload: { criterionIds: states.filter(s => s.required && !(s.result === "PASS" && passIsSupported(s))).map(s => s.criterionId), workItemIds: remaining.map(i => i.id) } });
+        await appendOutcomeEvent(tx, "outcome.review.required", outcomeId, {
+          actor,
+          contractRevision: revision.revision,
+          idempotencyKey: input.clientRequestId,
+          ownershipEpoch,
+          payload: { criterionIds: states.filter(s => s.required && !(s.result === "PASS" && passIsSupported(s))).map(s => s.criterionId), workItemIds: remaining.map(i => i.id) },
+        });
       }
       await recomputeOutcomeStatus(tx, outcomeId, actor);
       return this.outcomes.getInTransaction(tx, outcomeId);
@@ -195,6 +264,7 @@ export class OutcomeReviewService {
   rework = (outcomeId: string, input: OutcomeReworkInput, actor: ActorRef) => serviceEffect(() =>
     outcomeWrite(this.prisma, `outcome-rework:${outcomeId}`, input.clientRequestId, { input, actor }, async tx => {
       const outcome = await lockOutcome(tx, outcomeId);
+      assertOutcomeAcceptanceAuthority(outcome, actor);
       if (closed(outcome.status)) throw outcomeApiError("invalid_outcome_transition", `This Outcome is ${outcome.status}`, { currentStatus: outcome.status });
       const revision = await tx.outcomeContractRevision.findUnique({ where: { id: outcome.currentRevisionId ?? "00000000-0000-0000-0000-000000000000" }, include: { criteria: true } });
       if (!revision || revision.revision !== input.expectedRevision) throw outcomeApiError("review_revision_conflict", "The contract changed; reload before rework");
@@ -217,6 +287,8 @@ export class OutcomeReviewService {
   decide = (outcomeId: string, input: DecideOutcomeAcceptanceInput, actor: ActorRef) => serviceEffect(() =>
     outcomeWrite(this.prisma, `outcome-acceptance:${outcomeId}`, input.clientRequestId, { input, actor }, async tx => {
       const outcome = await lockOutcome(tx, outcomeId);
+      assertOutcomeAcceptanceAuthority(outcome, actor);
+      const ownershipEpoch = await resolveOutcomeBotEpoch(tx, outcome.botId);
       const revision = outcome.currentRevisionId && await tx.outcomeContractRevision.findUnique({
         where: { id: outcome.currentRevisionId },
       });
@@ -238,7 +310,7 @@ export class OutcomeReviewService {
       if (input.decision === "approve") {
         await tx.outcome.update({ where: { id: outcomeId }, data: { acceptedAt: new Date() } });
         await appendOutcomeEvent(tx, "outcome.accepted", outcomeId, {
-          actor, contractRevision: revision.revision, idempotencyKey: input.clientRequestId,
+          actor, contractRevision: revision.revision, idempotencyKey: input.clientRequestId, ownershipEpoch,
           payload: { revisionId: revision.id, reviewIds: [] },
         });
         await recomputeOutcomeStatus(tx, outcomeId, actor);
@@ -273,11 +345,13 @@ export class OutcomeReviewService {
     items: readonly { executorType: string; status: string }[],
   ) {
     const finished = items.some(item => item.status === "completed" || item.status === "accepted") &&
-      items.every(item => item.executorType === "human"
-        ? ["accepted", "cancelled"].includes(item.status)
-        : ["completed", "failed", "cancelled"].includes(item.status));
+      items.every(item =>
+        item.executorType === "human" || item.executorType === "remote_delegation"
+          ? ["accepted", "cancelled"].includes(item.status)
+          : ["completed", "failed", "cancelled"].includes(item.status)
+      );
     if (!finished) return false;
-    const [openDecisions, openHumanActions] = await Promise.all([
+    const [openDecisions, openHumanActions, blockingDelegations] = await Promise.all([
       tx.outcomeDecision.count({ where: {
         outcomeId, contractRevisionId: revisionId, status: { in: ["open", "presented"] },
         OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
@@ -285,8 +359,16 @@ export class OutcomeReviewService {
       tx.outcomeHumanActionCard.count({ where: { workItem: {
         outcomeId, contractRevisionId: revisionId, executorType: "human", status: { notIn: ["accepted", "cancelled"] },
       } } }),
+      tx.enterpriseDelegation.count({ where: {
+        outcomeId,
+        direction: "outbound",
+        OR: [
+          { status: { in: ["pending_acceptance", "accepted", "in_progress", "paused_policy", "delivered", "rework_requested"] } },
+          { needsVerification: true },
+        ],
+      } }),
     ]);
-    return !openDecisions && !openHumanActions;
+    return !openDecisions && !openHumanActions && !blockingDelegations;
   }
 
   private async enqueueRework(tx: Tx, {

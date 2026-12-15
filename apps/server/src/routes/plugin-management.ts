@@ -1,19 +1,51 @@
 import { ApiError, PluginConfigurationInput, PluginDraftInput, PluginPackageInput, PluginSkillInput, PluginTestInput, PluginUpdateInput, PluginUrlInput } from "@outcomego/contracts";
 import { json } from "../http";
+import {
+  assertEnterprisePluginAllowed,
+  assertEnterprisePluginSourceAllowed,
+  isEnterpriseModelManaged,
+} from "../services/model-governance";
 import { type RouteContext, run } from "./context";
 import { bodyRoute, dispatchRoutes, effectRoute } from "./dispatch";
 import { parseDingTalkAction } from "../services/dingtalk";
+
+export async function assertEnterpriseConnectionAllowed(
+  app: RouteContext["app"],
+  connectionId: string
+): Promise<void> {
+  if (!isEnterpriseModelManaged()) return;
+  const connection = await app.prisma?.pluginConnection?.findUnique({
+    where: { id: connectionId },
+    select: { installation: { select: { pluginKey: true } } },
+  });
+  if (connection?.installation?.pluginKey) {
+    assertEnterprisePluginAllowed(connection.installation.pluginKey);
+  }
+}
 
 export async function pluginManagementRoutes(context: RouteContext): Promise<Response | undefined> {
   const { request, path, app } = context;
   const pair = /^\/api\/plugin-connections\/([\da-f-]{36})\/dsh-pair$/.exec(path);
   if (request.method === "POST" && pair) {
+    assertEnterprisePluginAllowed("dsh-web");
     if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")
       throw new ApiError(415, "json_required", "Send the LAN login as JSON.");
     const input = await request.json().catch(() => null);
     if (!input || ![input.hostUrl, input.username, input.password].every(v => typeof v === "string" && v.length > 0 && v.length <= 4096))
       throw new ApiError(400, "invalid_dsh_login", "Enter the LAN address, username, and password.");
     return json(await run(app.plugins.pairDsh(pair[1]!, input)));
+  }
+  const connectionTestMatch = path.match(/^\/api\/plugin-connections\/([^/]+)\/test$/);
+  if (request.method === "POST" && connectionTestMatch?.[1]) {
+    await assertEnterpriseConnectionAllowed(app, connectionTestMatch[1]);
+  }
+  const connectionConfigurationMatch = path.match(/^\/api\/plugin-connections\/([^/]+)\/configuration$/);
+  if (request.method === "PUT" && connectionConfigurationMatch?.[1]) {
+    await assertEnterpriseConnectionAllowed(app, connectionConfigurationMatch[1]);
+  }
+  const pluginUpdateOrRollbackMatch = path.match(/^\/api\/plugins\/([^/]+)\/(update|rollback)$/);
+  if (request.method === "POST" && pluginUpdateOrRollbackMatch?.[1]) {
+    assertEnterprisePluginAllowed(decodeURIComponent(pluginUpdateOrRollbackMatch[1]));
   }
   if (path === "/api/plugins/dingtalk-workspace/runtime") {
     if (request.method === "GET") return json(await app.dingtalk.call());
@@ -25,6 +57,7 @@ export async function pluginManagementRoutes(context: RouteContext): Promise<Res
     return json(await run(app.plugins.composer(botId)));
   }
   if (request.method === "POST" && path === "/api/plugin-drafts/archive") {
+    assertEnterprisePluginSourceAllowed(null);
     if (Number(request.headers.get("content-length")) > 20 * 1024 * 1024) throw new ApiError(413, "plugin_package_too_large", "Package exceeds 20 MB");
     const reader = request.body?.getReader();
     if (!reader) throw new ApiError(400, "plugin_package_empty", "Choose a package archive");
@@ -47,13 +80,31 @@ export async function pluginManagementRoutes(context: RouteContext): Promise<Res
 const routes = [
   effectRoute("GET", "/api/plugin-management", ({ app }) => app.plugins.management.overview()),
   bodyRoute("POST", /^\/api\/plugin-connections\/([^/]+)\/test$/, PluginTestInput, ({ app }, id, input) => app.plugins.testTool(id, input)),
-  bodyRoute("POST", "/api/plugin-drafts/import", PluginPackageInput, ({ app }, _, input) => app.plugins.management.importFiles(input.files, input.sourceUrl), 201),
-  bodyRoute("POST", "/api/plugin-drafts/url", PluginUrlInput, ({ app }, _, input) => app.plugins.management.importUrl(input.url), 201),
-  bodyRoute("PUT", /^\/api\/plugin-drafts\/([^/]+)$/, PluginDraftInput, ({ app }, id, input) => app.plugins.management.saveDraft(id, input.definition)),
+  bodyRoute("POST", "/api/plugin-drafts/import", PluginPackageInput, ({ app }, _, input) => {
+    assertEnterprisePluginSourceAllowed(input.sourceUrl);
+    return app.plugins.management.importFiles(input.files, input.sourceUrl);
+  }, 201),
+  bodyRoute("POST", "/api/plugin-drafts/url", PluginUrlInput, ({ app }, _, input) => {
+    assertEnterprisePluginSourceAllowed(input.url);
+    return app.plugins.management.importUrl(input.url);
+  }, 201),
+  bodyRoute("PUT", /^\/api\/plugin-drafts\/([^/]+)$/, PluginDraftInput, ({ app }, id, input) => {
+    assertEnterprisePluginSourceAllowed(null);
+    return app.plugins.management.saveDraft(id, input.definition);
+  }),
   effectRoute("DELETE", /^\/api\/plugin-drafts\/([^/]+)$/, ({ app }, id) => app.plugins.management.deleteDraft(id)),
-  effectRoute("POST", /^\/api\/plugin-drafts\/([^/]+)\/install$/, ({ app }, id) => app.plugins.management.installDraft(id)),
-  bodyRoute("POST", "/api/plugin-sources", PluginUrlInput, ({ app }, _, input) => app.plugins.management.addSource(input.url, input.name), 201),
-  bodyRoute("PUT", /^\/api\/plugin-sources\/([^/]+)$/, PluginUrlInput, ({ app }, id, input) => app.plugins.management.updateSource(id, input.url, input.name)),
+  effectRoute("POST", /^\/api\/plugin-drafts\/([^/]+)\/install$/, ({ app }, id) => {
+    assertEnterprisePluginSourceAllowed(null);
+    return app.plugins.management.installDraft(id);
+  }),
+  bodyRoute("POST", "/api/plugin-sources", PluginUrlInput, ({ app }, _, input) => {
+    assertEnterprisePluginSourceAllowed(input.url);
+    return app.plugins.management.addSource(input.url, input.name);
+  }, 201),
+  bodyRoute("PUT", /^\/api\/plugin-sources\/([^/]+)$/, PluginUrlInput, ({ app }, id, input) => {
+    assertEnterprisePluginSourceAllowed(input.url);
+    return app.plugins.management.updateSource(id, input.url, input.name);
+  }),
   effectRoute("POST", /^\/api\/plugin-sources\/([^/]+)\/refresh$/, ({ app }, id) => app.plugins.management.refreshSource(id)),
   effectRoute("DELETE", /^\/api\/plugin-sources\/([^/]+)$/, ({ app }, id) => app.plugins.management.deleteSource(id)),
   effectRoute("GET", /^\/api\/plugins\/([^/]+)\/package$/, ({ app }, id) => app.plugins.management.package(decodeURIComponent(id))),

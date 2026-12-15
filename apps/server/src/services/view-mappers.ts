@@ -8,6 +8,7 @@ import {
   type ServerInferenceSettings,
 } from "@outcomego/contracts";
 import type { Prisma } from "@outcomego/db";
+import { sanitizeBotView } from "./model-governance";
 
 export const serialize = <T>(value: T): T =>
   JSON.parse(
@@ -103,7 +104,7 @@ export const toBotView = (
   const model = botConfiguredModel(bot);
   const effectiveModel = botEffectiveModel(model, globalInference);
 
-  return {
+  return sanitizeBotView({
     id: bot.id,
     name: bot.name,
     title: bot.title,
@@ -131,7 +132,8 @@ export const toBotView = (
       .channelId,
     model,
     ...(effectiveModel !== null ? { effectiveModel } : {}),
-  };
+    assignedComputerId: bot.assignedComputerId ?? null,
+  });
 };
 
 export const toChannelMessageView = (message: {

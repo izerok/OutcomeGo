@@ -518,10 +518,10 @@ describe("Task 2.3 local-only privacy, credential hygiene, settings invalidation
     expect(view.routing).toBeNull();
     expect(view.narrationModel).toBe("");
 
-    await expect(service.saveSettings({ enabled: true, defaultProvider: "volcengine" })).rejects.toMatchObject({ status: 403, code: "enterprise_voice_managed" });
-    await expect(service.check({ stage: "stt" })).rejects.toMatchObject({ status: 403, code: "enterprise_voice_managed" });
-    await expect(service.listLocalModels()).rejects.toMatchObject({ status: 403, code: "enterprise_voice_managed" });
-    await expect(service.localModelAction({ modelId: "sensevoice-small-int8", action: "download" })).rejects.toMatchObject({ status: 403, code: "enterprise_voice_managed" });
+    await expect(service.saveSettings({ enabled: true, defaultProvider: "volcengine" })).rejects.toMatchObject({ status: 403, code: "enterprise_model_managed_by_hub" });
+    await expect(service.check({ stage: "stt" })).rejects.toMatchObject({ status: 403, code: "enterprise_model_managed_by_hub" });
+    await expect(service.listLocalModels()).rejects.toMatchObject({ status: 403, code: "enterprise_model_managed_by_hub" });
+    await expect(service.localModelAction({ modelId: "sensevoice-small-int8", action: "download" })).rejects.toMatchObject({ status: 403, code: "enterprise_model_managed_by_hub" });
 
     authorized = false;
     await expect(

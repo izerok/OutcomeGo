@@ -19,6 +19,11 @@ import {
 } from "@outcomego/contracts";
 import type { PrismaClient } from "@outcomego/db";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import {
+  enterpriseModelManagedError,
+  isEnterpriseModelManaged,
+  sanitizeEnterpriseVoiceSettingsView,
+} from "./model-governance";
 import type { ResolvedSttStage, ResolvedTtsStage } from "./voice-provider-registry";
 
 const ID = "global";
@@ -484,7 +489,10 @@ export class VoiceSettingsService {
     this.secret = opts.secret ?? (() => process.env.OUTCOMEGO_AUTH_SECRET);
     this.workspaceMode =
       opts.workspaceMode ??
-      (() => (process.env.OUTCOMEGO_WORKSPACE_MODE === "enterprise" ? "enterprise" : "personal"));
+      (() =>
+        isEnterpriseModelManaged() || process.env.OUTCOMEGO_WORKSPACE_MODE === "enterprise"
+          ? "enterprise"
+          : "personal");
     this.enterpriseVoiceAuthorized =
       opts.enterpriseVoiceAuthorized ?? (() => process.env.OUTCOMEGO_ENTERPRISE_VOICE_AUTHORIZED !== "false");
     this.managedV1BaseUrl =
@@ -887,8 +895,8 @@ export class VoiceSettingsService {
     const settings = this.cached ?? (await this.load());
     if (this.isEnterpriseWorkspace()) {
       const authorized = this.isEnterpriseVoiceAuthorized();
-      return {
-        enabled: authorized && settings.enabled,
+      return sanitizeEnterpriseVoiceSettingsView({
+        enabled: authorized,
         defaultProvider: settings.defaultProvider,
         providers: {
           volcengine: { configured: false, stt: false, tts: false, baseUrl: null },
@@ -903,7 +911,7 @@ export class VoiceSettingsService {
         interaction: { ...settings.interaction },
         routing: null,
         workspaceScope: "enterprise",
-      };
+      });
     }
     const resolved = this.resolveEffectiveRoute(settings);
     return {
@@ -932,7 +940,10 @@ export class VoiceSettingsService {
    */
   async prepareSave(input: VoiceSettingsInput): Promise<{ previous: VoiceRuntimeSettings; next: VoiceRuntimeSettings }> {
     if (this.isEnterpriseWorkspace()) {
-      throw new ApiError(403, "enterprise_voice_managed", "Voice models and providers are managed by your enterprise workspace.");
+      throw enterpriseModelManagedError(
+        "Voice models and providers are managed by your enterprise workspace.",
+        { surface: "voice_settings" },
+      );
     }
     const parsed = parseInput(input);
     const previous = this.cached ?? (await this.load());

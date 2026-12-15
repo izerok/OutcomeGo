@@ -25,6 +25,8 @@ import { channelViews, messageViews, roundViews, runViews, workspaceView } from 
 import { subagentActivityView } from "./subagent/view";
 import { hasBotChat, toBotView } from "./view-mappers";
 import { pendingOutcomeEvidenceEventSql } from "./outcome-event-retention";
+import { buildSpaceContextView } from "../space-mode";
+import type { ComputerRegistry } from "./execution-environment";
 
 const DEFAULT_HISTORY_LIMIT = 100;
 
@@ -87,7 +89,8 @@ export class SnapshotService {
     private readonly runtimeProbeTimeoutMs = 10_000,
     private readonly inferenceSettings?: () => Promise<ServerInferenceSettings>,
     transcriptionStatus?: () => Promise<"configured" | "missing" | "invalid">,
-    private readonly authMode: "required" | "disabled" = "required"
+    private readonly authMode: "required" | "disabled" = "required",
+    computerRegistry?: ComputerRegistry
   ) {
     this.runtimeHealth = new RuntimeHealth(
       prisma,
@@ -95,7 +98,8 @@ export class SnapshotService {
       isQueueReady,
       runtimeProbeTimeoutMs,
       inferenceSettings,
-      transcriptionStatus
+      transcriptionStatus,
+      computerRegistry
     );
   }
 
@@ -372,6 +376,7 @@ export class SnapshotService {
       ),
       runtime,
       capabilities: CLIENT_CAPABILITIES,
+      spaceContext: buildSpaceContextView(),
     };
   }
 

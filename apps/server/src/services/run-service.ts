@@ -6,6 +6,7 @@ import { Prisma, type PrismaClient } from "@outcomego/db";
 import { lockAgentLifecycle, stopRequestProgress, transitionWorkItem } from "@outcomego/messaging";
 import { Effect } from "effect";
 import { appendEvent, type ComputerFetch, serviceEffect } from "./service-utils";
+import type { ComputerClientPool } from "./execution-environment";
 
 const runCancellation = async <A>(effect: Effect.Effect<A, Error>): Promise<A> => {
   const result = await Effect.runPromise(Effect.either(effect));
@@ -17,7 +18,23 @@ export class RunService {
   constructor(
     private readonly prisma: PrismaClient,
     private readonly computerFetch: ComputerFetch,
+    private readonly clientPool?: ComputerClientPool,
   ) {}
+
+  private fetchForRunTarget(
+    botId: string,
+    targetComputerId: string | null | undefined,
+    path: string,
+    init: RequestInit
+  ): Promise<Response> {
+    if (this.clientPool) {
+      if (targetComputerId) {
+        return this.clientPool.fetchForComputer(targetComputerId, path, init, { allowRevoked: true });
+      }
+      return this.clientPool.fetchForBot(botId, path, init, { allowRevoked: true });
+    }
+    return this.computerFetch(path, init);
+  }
 
   /** Stop exact Outcome run groups, including delegated workers and their commands. */
   cancelOutcomeWorkItems = (workItemIds: readonly string[]) => serviceEffect(async () => {
@@ -151,9 +168,16 @@ export class RunService {
       const runIds = [...ids];
       if (!runIds.length) continue;
       await attempt(async () => {
-        const response = await this.computerFetch(COMPUTER_API_PATHS.backgroundShellRunsStop(botId), {
-          method: "POST", body: JSON.stringify({ runIds }), signal: AbortSignal.timeout(10_000),
-        });
+        const response = await this.fetchForRunTarget(
+          botId,
+          null,
+          COMPUTER_API_PATHS.backgroundShellRunsStop(botId),
+          {
+            method: "POST",
+            body: JSON.stringify({ runIds }),
+            signal: AbortSignal.timeout(10_000),
+          }
+        );
         if (!response.ok) throw new Error("Outcome shell stop was not acknowledged");
       });
     }
@@ -205,10 +229,15 @@ export class RunService {
         return { ok: true, status: run.status };
       }
       try {
-        const response = await this.computerFetch(COMPUTER_API_PATHS.turnCancel(runId), {
-          method: "POST",
-          body: JSON.stringify({ reason: "stop" }),
-        });
+        const response = await this.fetchForRunTarget(
+          run.botId,
+          run.targetComputerId,
+          COMPUTER_API_PATHS.turnCancel(runId),
+          {
+            method: "POST",
+            body: JSON.stringify({ reason: "stop" }),
+          }
+        );
         if (!response.ok) throw new ApiError(409, "run_not_active", await response.text());
       } catch (error) {
         const current = await this.prisma.run.findUnique({ where: { id: runId } });

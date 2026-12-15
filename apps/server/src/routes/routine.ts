@@ -1,4 +1,12 @@
 import { json } from "../http";
+import { assertEnterpriseClientCapabilities } from "../api-auth";
+import {
+  assertBotOwnership,
+  assertChannelBotOwnership,
+  assertRoutineBotOwnership,
+  ownershipActorFromRouteContext,
+} from "../services/bot-ownership-guard";
+import { assertModelConfigWritable, sanitizeRoutineView } from "../services/model-governance";
 import { type RouteContext, run } from "./context";
 import { dispatchRoutes, effectRoute } from "./dispatch";
 import { routineBody } from "./input";
@@ -7,17 +15,50 @@ export async function routineRoutes(context: RouteContext): Promise<Response | u
   const { app, request, path } = context;
 
   const botRoutinesMatch = path.match(/^\/api\/bots\/([^/]+)\/routines$/);
+  if (botRoutinesMatch?.[1]) {
+    assertEnterpriseClientCapabilities(request);
+    if (app?.prisma) {
+      await assertBotOwnership(
+        app.prisma,
+        decodeURIComponent(botRoutinesMatch[1]),
+        ownershipActorFromRouteContext(context),
+        { operation: `routine.${request.method.toLowerCase()}` }
+      );
+    }
+  }
+  const groupRoutinesPrefix = path.match(/^\/api\/channels\/([^/]+)\/routines$/);
+  if (groupRoutinesPrefix?.[1] && app?.prisma) {
+    assertEnterpriseClientCapabilities(request);
+    await assertChannelBotOwnership(
+      app.prisma,
+      decodeURIComponent(groupRoutinesPrefix[1]),
+      ownershipActorFromRouteContext(context),
+      `channel_routine.${request.method.toLowerCase()}`
+    );
+  }
+  const routineIdPrefix = path.match(/^\/api\/routines\/([^/]+)(?:\/|$)/);
+  if (routineIdPrefix?.[1] && app?.prisma) {
+    assertEnterpriseClientCapabilities(request);
+    await assertRoutineBotOwnership(
+      app.prisma,
+      decodeURIComponent(routineIdPrefix[1]),
+      ownershipActorFromRouteContext(context),
+      `routine.${request.method.toLowerCase()}`
+    );
+  }
 
   if (request.method === "POST" && botRoutinesMatch?.[1]) {
     const input = await routineBody(request);
-    return json(await run(app.createRoutine(botRoutinesMatch[1], input.clientId, input)), 201);
+    if (input.model !== undefined) assertModelConfigWritable("routine_model_override");
+    return json(sanitizeRoutineView(await run(app.createRoutine(botRoutinesMatch[1], input.clientId, input))), 201);
   }
   const groupRoutinesMatch = path.match(/^\/api\/channels\/([^/]+)\/routines$/);
 
   if (request.method === "POST" && groupRoutinesMatch?.[1]) {
     const input = await routineBody(request);
+    if (input.model !== undefined) assertModelConfigWritable("routine_model_override");
     return json(
-      await run(app.createGroupRoutine(groupRoutinesMatch[1], input.clientId, input)),
+      sanitizeRoutineView(await run(app.createGroupRoutine(groupRoutinesMatch[1], input.clientId, input))),
       201
     );
   }
@@ -44,7 +85,8 @@ export async function routineRoutes(context: RouteContext): Promise<Response | u
 
   if (request.method === "PATCH" && routineMatch?.[1]) {
     const input = await routineBody(request);
-    return json(await run(app.updateRoutine(routineMatch[1], input.clientId, input)));
+    if (input.model !== undefined) assertModelConfigWritable("routine_model_override");
+    return json(sanitizeRoutineView(await run(app.updateRoutine(routineMatch[1], input.clientId, input))));
   }
   if (request.method === "DELETE" && routineMatch?.[1]) {
     const input = await routineBody(request);

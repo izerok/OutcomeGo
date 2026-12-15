@@ -1,4 +1,4 @@
-import { ApiError } from "@outcomego/contracts";
+import { ApiError, type WorkspaceModelPolicyView } from "@outcomego/contracts";
 import {
   IMAGE_TEST_SERVER_TIMEOUT_MS,
   parseImageGenerationSettingsInput,
@@ -11,6 +11,11 @@ import {
 } from "@outcomego/contracts/image-generation";
 import { COMPUTER_API_PATHS } from "@outcomego/contracts/service-protocol";
 import type { ImageGenerationSettings, PrismaClient } from "@outcomego/db";
+import {
+  assertModelConfigWritable,
+  isEnterpriseModelManaged,
+  type WorkspaceModelGovernanceService,
+} from "./model-governance";
 import type { ComputerFetch } from "./service-utils";
 
 const GLOBAL = { id: "global" } as const;
@@ -40,9 +45,34 @@ function modelsMatch(previous: ImageModelRef | null, next: ImageModelRef) {
 }
 
 export class ImageGenerationSettingsService {
-  constructor(private readonly prisma: PrismaClient, private readonly computerFetch: ComputerFetch) {}
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly computerFetch: ComputerFetch,
+    private readonly governance?: Pick<
+      WorkspaceModelGovernanceService,
+      "getWorkspaceModelPolicy" | "authorizeEnterpriseCapability"
+    >
+  ) {}
 
   async view({ catalog }: { catalog: boolean }): Promise<ImageGenerationSettingsView> {
+    if (isEnterpriseModelManaged()) {
+      const policy: WorkspaceModelPolicyView | null = this.governance
+        ? await this.governance.getWorkspaceModelPolicy().catch(() => null)
+        : null;
+      const enabledCapabilities = policy?.policyConfirmed ? policy.enabledCapabilities : [];
+      return {
+        model: null,
+        editModel: null,
+        effectiveEditModel: null,
+        maxCallsPerTurn: null,
+        providers: [],
+        catalogError: null,
+        enterpriseManaged: true,
+        policyConfirmed: policy?.policyConfirmed ?? false,
+        imageGenerateEnabled: enabledCapabilities.includes("image_generate"),
+        imageEditEnabled: enabledCapabilities.includes("image_edit"),
+      } as ImageGenerationSettingsView;
+    }
     const row = await this.prisma.imageGenerationSettings.findUnique({ where: GLOBAL });
     if (!catalog) return settingsView(row);
     try {
@@ -60,6 +90,7 @@ export class ImageGenerationSettingsService {
   }
 
   async save(value: unknown): Promise<ImageGenerationSettingsView> {
+    assertModelConfigWritable("image_generation_settings");
     let input: ImageGenerationSettingsInput;
     try {
       input = parseImageGenerationSettingsInput(value);
@@ -86,6 +117,7 @@ export class ImageGenerationSettingsService {
   }
 
   async test(value: unknown): Promise<ImageGenerationTestResult> {
+    assertModelConfigWritable("image_generation_test");
     let input: ReturnType<typeof parseImageGenerationTestInput>;
     try {
       input = parseImageGenerationTestInput(value);

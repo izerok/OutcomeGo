@@ -231,8 +231,20 @@ export class ExternalDraftService {
     if (draft.platform === "slack") draft.target = verification.destination;
     const bot = await this.prisma.bot.findUnique({
       where: { id: context.botId },
-      select: { draftingDisabled: true, draftAllowedRecipients: true },
+      select: {
+        draftingDisabled: true,
+        draftAllowedRecipients: true,
+        spaceType: true,
+        enterpriseLifecycleStatus: true,
+      },
     });
+    if (bot?.spaceType === "enterprise" && bot.enterpriseLifecycleStatus !== "active") {
+      throw new ApiError(
+        403,
+        bot.enterpriseLifecycleStatus === "transferred" ? "bot_transferred" : "bot_frozen",
+        "External drafts cannot be created for an inactive enterprise bot"
+      );
+    }
     const mode = externalDraftApprovalMode(
       bot ?? { draftingDisabled: false, draftAllowedRecipients: [] },
       draft
@@ -290,11 +302,15 @@ export class ExternalDraftService {
         });
         const metadata = metadataRecord(message?.metadata);
         const owner = message?.senderBotId
-          ? await tx.bot.findUnique({ where: { id: message.senderBotId }, select: { status: true } })
+          ? await tx.bot.findUnique({
+              where: { id: message.senderBotId },
+              select: { status: true, spaceType: true, enterpriseLifecycleStatus: true },
+            })
           : null;
         if (
           !message?.senderBotId ||
           owner?.status !== "active" ||
+          (owner.spaceType === "enterprise" && owner.enterpriseLifecycleStatus !== "active") ||
           message.channel.archivedAt ||
           metadata.type !== "external-draft"
         )
@@ -476,8 +492,20 @@ export class ExternalDraftService {
         return fail("Only email recipients can be allowed");
       const bot = await tx.bot.findUniqueOrThrow({
         where: { id: message.senderBotId },
-        select: { draftingDisabled: true, draftAllowedRecipients: true },
+        select: {
+          draftingDisabled: true,
+          draftAllowedRecipients: true,
+          spaceType: true,
+          enterpriseLifecycleStatus: true,
+        },
       });
+      if (bot.spaceType === "enterprise" && bot.enterpriseLifecycleStatus !== "active") {
+        throw new ApiError(
+          403,
+          bot.enterpriseLifecycleStatus === "transferred" ? "bot_transferred" : "bot_frozen",
+          "Draft approvals cannot be modified for an inactive enterprise bot"
+        );
+      }
       await tx.bot.update({
         where: { id: message.senderBotId },
         data:
@@ -510,9 +538,15 @@ export class ExternalDraftService {
       const outcomeId = createHash("sha256").update(`${messageId}:${state}`).digest("hex");
       const stored = metadataRecord(metadata.draft);
       const owner = message.senderBotId
-        ? await tx.bot.findUnique({ where: { id: message.senderBotId }, select: { status: true } })
+        ? await tx.bot.findUnique({
+            where: { id: message.senderBotId },
+            select: { status: true, spaceType: true, enterpriseLifecycleStatus: true },
+          })
         : null;
-      const canContinue = owner?.status === "active" && !message.channel.archivedAt &&
+      const canContinue =
+        owner?.status === "active" &&
+        (owner.spaceType !== "enterprise" || owner.enterpriseLifecycleStatus === "active") &&
+        !message.channel.archivedAt &&
         !!await tx.channelMember.count({ where: { channelId: message.channelId, botId: message.senderBotId! } });
       const updated = await tx.channelMessage.update({
         where: { id: messageId },
