@@ -2,9 +2,20 @@ import {
   createOutcomeGoAuthClient,
   normalizeBaseUrl,
   OutcomeGoClientError,
+  validateServerForIntent,
   type OutcomeGoAuthMode,
+  type OutcomeGoClientMetadata,
   type OutcomeGoFetch,
 } from "@outcomego/client-core";
+import {
+  MANDATORY_ENTERPRISE_EXIT_CLIENT_CAPABILITIES,
+  type EnterpriseCompatibilityRequirement,
+  type EnterpriseErrorCode,
+  type ServerKind,
+  type SpaceDescriptor,
+  type SpaceKind,
+} from "@outcomego/contracts/space-access";
+import { OUTCOMEGO_API_PROTOCOL_VERSION } from "@outcomego/contracts/version-compatibility";
 import {
   isLocalNetworkBlockedError,
   isLocalNetworkUrl,
@@ -15,18 +26,33 @@ export const LOCAL_NETWORK_DENIED_MESSAGE =
   "macOS may be blocking local network access. Turn on OutcomeGo in System Settings → Privacy & Security → Local Network, then try again.";
 
 export type DesktopServerConnectionResult =
-  | { ok: true; baseUrl: string; mode: OutcomeGoAuthMode }
+  | {
+      ok: true;
+      baseUrl: string;
+      mode: OutcomeGoAuthMode;
+      serverKind: "personal" | "enterprise_hub";
+      spaceKind: SpaceKind;
+      space: SpaceDescriptor | null;
+      compatibility: EnterpriseCompatibilityRequirement | null;
+      legacyServer: boolean;
+    }
   | {
       ok: false;
       baseUrl: string;
-      code: "local-network-denied" | "offline" | "timeout" | "error";
+      code: "local-network-denied" | "offline" | "timeout" | "error" | EnterpriseErrorCode;
       message: string;
+      actionHint?: string;
+      serverKind?: ServerKind | null;
+      missingCapabilities?: string[];
     };
 
 export interface DesktopTestServerConnectionOptions {
   platform?: NodeJS.Platform;
   fetch?: OutcomeGoFetch;
   probeLocalNetwork?: () => Promise<boolean>;
+  expectedSpace?: SpaceKind;
+  clientVersion?: string;
+  clientMetadata?: OutcomeGoClientMetadata;
 }
 
 const normalizeDesktopServerUrl = (serverUrl: unknown): string => {
@@ -36,13 +62,32 @@ const normalizeDesktopServerUrl = (serverUrl: unknown): string => {
   return normalizeBaseUrl(serverUrl);
 };
 
+const defaultDesktopClientMetadata = (
+  clientVersion?: string,
+  expectedSpace?: SpaceKind,
+  override?: OutcomeGoClientMetadata
+): OutcomeGoClientMetadata => ({
+  clientType: override?.clientType ?? "desktop",
+  ...(override?.clientVersion || clientVersion
+    ? { clientVersion: override?.clientVersion ?? clientVersion }
+    : {}),
+  clientProtocol: override?.clientProtocol ?? OUTCOMEGO_API_PROTOCOL_VERSION,
+  clientCapabilities:
+    override?.clientCapabilities ?? MANDATORY_ENTERPRISE_EXIT_CLIENT_CAPABILITIES,
+  ...(override?.spaceIntent ?? expectedSpace
+    ? { spaceIntent: override?.spaceIntent ?? expectedSpace }
+    : {}),
+});
+
 const authClient = (
   serverUrl: unknown,
   fetchImpl: OutcomeGoFetch = fetch,
-  onFetchError?: (error: unknown) => void
+  onFetchError?: (error: unknown) => void,
+  clientMetadata?: OutcomeGoClientMetadata
 ) =>
   createOutcomeGoAuthClient({
     baseUrl: normalizeDesktopServerUrl(serverUrl),
+    clientMetadata,
     // Node fetch has no renderer Origin or cookie jar. Never forward login
     // credentials or a bearer token through an HTTP redirect.
     fetch: async (input, init) => {
@@ -66,6 +111,7 @@ export const desktopTestServerConnection = async (
 ): Promise<DesktopServerConnectionResult> => {
   const baseUrl = normalizeDesktopServerUrl(serverUrl);
   const platform = options.platform ?? process.platform;
+  const expectedSpace: SpaceKind = options.expectedSpace === "enterprise" ? "enterprise" : "personal";
   const isMacLocal = platform === "darwin" && isLocalNetworkUrl(baseUrl);
   if (isMacLocal) {
     await (options.probeLocalNetwork
@@ -73,14 +119,57 @@ export const desktopTestServerConnection = async (
       : requestLocalNetworkAccess({ platform }));
   }
 
+  const clientMetadata = defaultDesktopClientMetadata(
+    options.clientVersion,
+    expectedSpace,
+    options.clientMetadata
+  );
+
   let lastFetchError: unknown = null;
-  const client = authClient(baseUrl, options.fetch ?? fetch, (error) => {
-    lastFetchError = error;
-  });
+  const client = authClient(
+    baseUrl,
+    options.fetch ?? fetch,
+    (error) => {
+      lastFetchError = error;
+    },
+    clientMetadata
+  );
 
   try {
-    const mode = await client.validateServer();
-    return { ok: true, baseUrl, mode };
+    const config = await client.discoverConfig({ intent: expectedSpace });
+    const clientInfo =
+      expectedSpace === "enterprise"
+        ? {
+            version: clientMetadata.clientVersion ?? "0.2.0",
+            apiProtocolVersion: OUTCOMEGO_API_PROTOCOL_VERSION,
+            capabilities:
+              clientMetadata.clientCapabilities ?? MANDATORY_ENTERPRISE_EXIT_CLIENT_CAPABILITIES,
+          }
+        : undefined;
+    const validation = validateServerForIntent(config, expectedSpace, clientInfo);
+    if (!validation.ok) {
+      return {
+        ok: false,
+        baseUrl,
+        code: validation.code,
+        message: validation.message,
+        ...(validation.actionHint ? { actionHint: validation.actionHint } : {}),
+        ...(validation.serverKind !== undefined ? { serverKind: validation.serverKind } : {}),
+        ...(validation.missingCapabilities?.length
+          ? { missingCapabilities: validation.missingCapabilities }
+          : {}),
+      };
+    }
+    return {
+      ok: true,
+      baseUrl,
+      mode: validation.mode,
+      serverKind: validation.serverKind,
+      spaceKind: validation.spaceKind,
+      space: validation.space,
+      compatibility: validation.compatibility,
+      legacyServer: validation.legacyServer,
+    };
   } catch (cause) {
     if (
       isMacLocal &&
@@ -111,19 +200,38 @@ export const desktopTestServerConnection = async (
   }
 };
 
-export const desktopSignIn = (serverUrl: unknown, username: unknown, password: unknown) => {
+export const desktopSignIn = (
+  serverUrl: unknown,
+  username: unknown,
+  password: unknown,
+  clientMetadata?: OutcomeGoClientMetadata
+) => {
   if (typeof username !== "string" || !username.trim() || username.length > 256) {
     throw new Error("Username is invalid");
   }
   if (typeof password !== "string" || !password || password.length > 128) {
     throw new Error("Password is invalid");
   }
-  return authClient(serverUrl).signIn(username, password);
+  return authClient(
+    serverUrl,
+    fetch,
+    undefined,
+    defaultDesktopClientMetadata(undefined, undefined, clientMetadata)
+  ).signIn(username, password);
 };
 
-export const desktopSignOut = (serverUrl: unknown, token: unknown) => {
+export const desktopSignOut = (
+  serverUrl: unknown,
+  token: unknown,
+  clientMetadata?: OutcomeGoClientMetadata
+) => {
   if (typeof token !== "string" || !token.trim() || token.length > 16 * 1024) {
     throw new Error("Authentication token is invalid");
   }
-  return authClient(serverUrl).signOut(token);
+  return authClient(
+    serverUrl,
+    fetch,
+    undefined,
+    defaultDesktopClientMetadata(undefined, undefined, clientMetadata)
+  ).signOut(token);
 };

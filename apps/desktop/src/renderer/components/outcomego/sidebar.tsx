@@ -17,9 +17,11 @@ import type {
 } from "@outcomego/contracts";
 import {
   ArrowDown,
+  ArrowRightLeft,
   ArrowUp,
   BellDot,
   BellOff,
+  Building2,
   Check,
   ChevronDown,
   ChevronRight,
@@ -27,6 +29,7 @@ import {
   Copy,
   Folder,
   FolderPlus,
+  Layers,
   LogOut,
   Pencil,
   Pin,
@@ -45,7 +48,16 @@ import { flushSync } from "react-dom";
 import calendarLogo from "../../assets/apps/google-calendar.svg?url";
 import notionLogo from "../../assets/apps/notion.svg?url";
 import slackLogo from "../../assets/apps/slack.svg?url";
-import { signOut } from "../../client/auth";
+import {
+  changeServer,
+  getActiveSpace,
+  getSavedSpaces,
+  isEnterpriseSpace,
+  signOut,
+  switchToSpace,
+} from "../../client/auth";
+import { outcomeGoClient } from "../../client/outcomego-api";
+import { isHostedWebMode } from "../../client/runtime-url";
 import { useAuthSession } from "../../hooks/use-auth-session";
 import type {
   SidebarPreferencesController,
@@ -131,6 +143,18 @@ const EMPTY_PINNED_IDS: ReadonlySet<string> = new Set();
 const ThreadTrigger = lazy(() => import("./work-thread-navigation").then((module) => ({
   default: module.WorkThreadAvatarTrigger,
 })));
+
+const LazyEnterpriseCollabHub = lazy(() =>
+  import("./enterprise/EnterpriseCollabHub").then((module) => ({
+    default: module.EnterpriseCollabHub,
+  }))
+);
+
+const LazyEnterpriseTemplateCenter = lazy(() =>
+  import("./enterprise/EnterpriseTemplateCenter").then((module) => ({
+    default: module.EnterpriseTemplateCenter,
+  }))
+);
 
 function WorkThreadAvatarTrigger(props: React.ComponentProps<typeof ThreadTrigger>) {
   const shown = useRef(false);
@@ -325,6 +349,14 @@ export function AccountMenu({
   };
   const menuItem = "h-[34px] gap-2.5 rounded-[8px] px-2.5 text-[13px] font-normal leading-[19.5px]";
   const openExternal = (url: string) => window.open(url, "_blank", "noopener,noreferrer");
+  const activeSpace = getActiveSpace();
+  const savedSpaces = getSavedSpaces();
+  const isEnterprise =
+    auth.spaceKind === "enterprise" ||
+    auth.spaceContext?.spaceKind === "enterprise" ||
+    activeSpace.spaceKind === "enterprise";
+  const enterpriseName = auth.spaceContext?.enterpriseName ?? activeSpace.enterpriseName ?? null;
+  const hostedWeb = isHostedWebMode();
 
   return (
     <>
@@ -390,6 +422,24 @@ export function AccountMenu({
           side={compact ? "right" : "top"}
           sideOffset={8}
         >
+          <div
+            className="mb-1.5 flex items-center gap-2 rounded-[10px] bg-muted/60 px-2.5 py-2"
+            data-space-identity-badge={isEnterprise ? "enterprise" : "personal"}
+          >
+            {isEnterprise ? (
+              <Building2 className="size-4 shrink-0 text-primary" />
+            ) : (
+              <UserRound className="size-4 shrink-0 text-foreground-secondary" />
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[12px] font-semibold text-foreground">
+                {isEnterprise ? (enterpriseName ?? t("Enterprise space")) : t("Personal space")}
+              </div>
+              <div className="truncate text-[11px] text-foreground-secondary">
+                {activeSpace.serverUrl}
+              </div>
+            </div>
+          </div>
           {hasUpdate && update ? (
             <DesktopUpdateCard
               onUpdate={() => void downloadUpdate()}
@@ -417,6 +467,44 @@ export function AccountMenu({
             <Settings className="size-4" strokeWidth={1.85} />
             {t("Settings")}
           </DropdownMenuItem>
+          {!hostedWeb && savedSpaces.length > 1 ? (
+            <>
+              <DropdownMenuSeparator className="mx-1 my-1.5" />
+              <div className="px-2.5 py-1 text-[11px] font-medium text-foreground-secondary">
+                {t("Saved spaces")}
+              </div>
+              {savedSpaces.map((space) => {
+                const isCurrent = space.partitionHash === activeSpace.partitionHash;
+                return (
+                  <DropdownMenuItem
+                    key={space.partitionHash}
+                    className={menuItem}
+                    onSelect={() => {
+                      if (!isCurrent) switchToSpace(space);
+                    }}
+                  >
+                    {space.spaceKind === "enterprise" ? (
+                      <Building2 className="size-3.5 shrink-0 text-primary" />
+                    ) : (
+                      <UserRound className="size-3.5 shrink-0 text-foreground-secondary" />
+                    )}
+                    <span className="min-w-0 flex-1 truncate">
+                      {space.spaceKind === "enterprise"
+                        ? (space.enterpriseName ?? t("Enterprise space"))
+                        : t("Personal space")}
+                    </span>
+                    {isCurrent ? <Check className="size-3.5 shrink-0 text-primary" /> : null}
+                  </DropdownMenuItem>
+                );
+              })}
+            </>
+          ) : null}
+          {!hostedWeb ? (
+            <DropdownMenuItem className={menuItem} onSelect={() => changeServer()}>
+              <ArrowRightLeft className="size-4" strokeWidth={1.85} />
+              {t("Switch space")}
+            </DropdownMenuItem>
+          ) : null}
           <DropdownMenuSeparator className="mx-1 my-1.5" />
           <DropdownMenuItem className={menuItem} onSelect={() => setSignOutOpen(true)}>
             <LogOut className="size-4" strokeWidth={1.85} />
@@ -944,6 +1032,14 @@ const ChannelRow = memo(function ChannelRow({
                 data-external-platform={channel.externalPlatform ?? ""}
               >
                 {externalPlatformLabel(channel.externalPlatform, t)}
+              </span>
+            ) : null}
+            {isEnterpriseSpace() && (channel.kind as string) === "enterprise_channel" ? (
+              <span
+                className="max-w-24 shrink-0 truncate rounded-[4px] bg-primary/15 px-1.5 py-px text-[11px] font-medium leading-[15px] text-primary"
+                data-enterprise-channel-badge="true"
+              >
+                {t("Enterprise channel")}
               </span>
             ) : null}
             {pinned && (
@@ -2468,6 +2564,16 @@ export const Sidebar = memo(function Sidebar({
 }) {
   const { t } = useI18n();
   const auth = useAuthSession();
+  const isEnterprise =
+    auth.spaceKind === "enterprise" ||
+    auth.spaceContext?.spaceKind === "enterprise" ||
+    getActiveSpace().spaceKind === "enterprise";
+  const enterpriseName = auth.spaceContext?.enterpriseName ?? getActiveSpace().enterpriseName ?? null;
+  const [enterprisePanel, setEnterprisePanel] = useState<"collab" | "templates" | null>(null);
+  const ownedBotsList = useMemo(
+    () => Array.from(botById.values()).map((bot) => ({ id: bot.id, name: bot.name })),
+    [botById]
+  );
   const account = accountPresentation(auth.user, auth.mode);
   const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
   const [sectionDraft, setSectionDraft] = useState("");
@@ -3071,6 +3177,31 @@ export const Sidebar = memo(function Sidebar({
                   />
                 </div>
               )}
+              {isEnterprise && (
+                <div
+                  className="grid grid-cols-2 gap-1.5 px-3 pb-2"
+                  data-enterprise-sidebar-entries="true"
+                >
+                  <button
+                    className="flex h-[30px] items-center justify-center gap-1.5 rounded-[8px] border border-border bg-background/70 px-2 text-[12px] font-medium text-foreground transition-colors hover:bg-accent"
+                    data-enterprise-entry="collab"
+                    onClick={() => setEnterprisePanel("collab")}
+                    type="button"
+                  >
+                    <ArrowRightLeft className="size-3.5 text-primary" />
+                    <span className="truncate">{t("Enterprise collaboration")}</span>
+                  </button>
+                  <button
+                    className="flex h-[30px] items-center justify-center gap-1.5 rounded-[8px] border border-border bg-background/70 px-2 text-[12px] font-medium text-foreground transition-colors hover:bg-accent"
+                    data-enterprise-entry="templates"
+                    onClick={() => setEnterprisePanel("templates")}
+                    type="button"
+                  >
+                    <Layers className="size-3.5 text-primary" />
+                    <span className="truncate">{t("Enterprise templates")}</span>
+                  </button>
+                </div>
+              )}
               <div className="relative px-[12px] pb-[9px]">
                 <Search className="pointer-events-none absolute left-5 top-[10px] z-10 size-[14px] text-foreground-secondary" />
                 <button
@@ -3435,7 +3566,14 @@ export const Sidebar = memo(function Sidebar({
               >
                 {account.initials}
               </span>
-              <span className="sidebar-account-name">{account.name}</span>
+              <span className="sidebar-account-name flex min-w-0 flex-col items-start">
+                <span className="w-full truncate">{account.name}</span>
+                <span className="w-full truncate text-[10px] font-normal text-foreground-secondary">
+                  {getActiveSpace().spaceKind === "enterprise"
+                    ? `${t("Enterprise")} · ${getActiveSpace().enterpriseName ?? getActiveSpace().serverUrl}`
+                    : t("Personal")}
+                </span>
+              </span>
             </button>
           </AccountMenu>
           <button
@@ -3568,6 +3706,51 @@ export const Sidebar = memo(function Sidebar({
             )}
           />
         </div>
+
+        {isEnterprise && enterprisePanel && (
+          <Dialog
+            onOpenChange={(open) => {
+              if (!open) setEnterprisePanel(null);
+            }}
+            open
+          >
+            <DialogContent className="max-h-[86vh] max-w-3xl overflow-y-auto">
+              <DialogTitle className="sr-only">
+                {enterprisePanel === "collab"
+                  ? t("Enterprise collaboration")
+                  : t("Enterprise templates")}
+              </DialogTitle>
+              <DialogDescription className="sr-only">
+                {enterprisePanel === "collab"
+                  ? t("Colleague directory, authorized delegations, and enterprise channels")
+                  : t("Role templates and Outcome workflow reuse managed by enterprise Hub")}
+              </DialogDescription>
+              <Suspense
+                fallback={
+                  <div className="py-8 text-center text-xs text-foreground-secondary">
+                    {t("Loading…")}
+                  </div>
+                }
+              >
+                {enterprisePanel === "collab" ? (
+                  <LazyEnterpriseCollabHub
+                    client={outcomeGoClient.enterpriseCollab}
+                    enterpriseName={enterpriseName}
+                    ownedBotIds={ownedBotsList}
+                    spaceKind="enterprise"
+                  />
+                ) : (
+                  <LazyEnterpriseTemplateCenter
+                    client={outcomeGoClient.enterpriseTemplates}
+                    currentUserId={auth.user?.id ?? ""}
+                    enterpriseName={enterpriseName}
+                    spaceKind="enterprise"
+                  />
+                )}
+              </Suspense>
+            </DialogContent>
+          </Dialog>
+        )}
 
         <AlertDialog
           onOpenChange={(open) => !open && setDeleteTarget(null)}

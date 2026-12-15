@@ -16,10 +16,12 @@ import {
 } from "@outcomego/product-core/durable-delivery";
 import {
   AUTH_CREDENTIALS_CHANGED_EVENT,
+  getActivePartitionHash,
   getAuthCredentialGeneration,
   getAuthSnapshot,
   subscribeAuthSnapshot,
 } from "../client/auth";
+import { spaceStorageKey } from "./space-partition";
 import { API_BASE } from "../client/http";
 import { api } from "../client/outcomego-api";
 import { translateCurrent } from "./i18n-catalog";
@@ -58,10 +60,12 @@ export const subscribeDesktopSendTransport = (listener: () => void): (() => void
 
 const accountScope = (): string => {
   const auth = getAuthSnapshot();
-  return `desktop:${API_BASE}:${auth.user?.id ?? (auth.mode === "disabled" ? "local" : "signed-out")}`;
+  const partitionHash = getActivePartitionHash();
+  return `desktop:${partitionHash}:${API_BASE}:${auth.user?.id ?? (auth.mode === "disabled" ? "local" : "signed-out")}`;
 };
 
-const storageKey = (scope: string): string => `outcomego:send-journal:v1:${scope}`;
+const storageKey = (scope: string): string =>
+  spaceStorageKey(getActivePartitionHash(), `send-journal:v1:${scope}`);
 
 const storageFor = (scope: string) => ({
   read: async (): Promise<unknown> => {
@@ -352,7 +356,9 @@ export const desktopDurableSendController = (): DurableSendController => {
   if (existing) return existing;
   const generation = getAuthCredentialGeneration();
   const scopeIsActive = () =>
-    accountScope() === scope && generation === getAuthCredentialGeneration();
+    accountScope() === scope &&
+    generation === getAuthCredentialGeneration() &&
+    getAuthSnapshot().status !== "enterprise_paused_offline";
   const controller = createDurableSendController(scope, storageFor(scope), {
     dispatch: (record) => {
       if (!scopeIsActive()) throw new InactiveDeliveryScopeError("Delivery account changed");

@@ -1,7 +1,7 @@
 import { startNotificationPresence } from "./lib/notification-presence";
 import { startTimeZoneReporting } from "./lib/time-zone";
 import { useI18n } from "./lib/i18n";
-import { authHeaders, changeServer } from "./client/auth";
+import { authHeaders, changeServer, isEnterpriseSpace } from "./client/auth";
 import { isHostedWebMode } from "./client/runtime-url";
 import { API_BASE } from "./client/http";
 import type { PromptDraft } from "./components/ai-elements/prompt-input";
@@ -29,7 +29,7 @@ import type { SearchAction } from "./components/outcomego/search-dialog";
 import { Sidebar } from "./components/outcomego/sidebar";
 import { ChatBranchNavigation, WorkThreadNavigation } from "./lib/work-thread-navigation";
 import type { OutcomeWorkThreadView } from "@outcomego/contracts/outcomes";
-import { FirstRunShell } from "./components/outcomego/first-run-shell";
+import { FirstRunShell, isFirstRun, markOnboardingFinished } from "./components/outcomego/first-run-shell";
 import {
   clearLandingRow,
   LANDING_HOLD_MS,
@@ -53,6 +53,7 @@ import {
   startA2AExchange,
 } from "./lib/a2a-exchange";
 import {
+  isEnterpriseBlockedSettingsAnchor,
   OUTCOMEGO_DEEP_LINK_EVENT,
   parseOutcomeGoDeepLink,
   type SettingsAnchor,
@@ -91,7 +92,11 @@ import {
   shouldForceCompactSidebar,
 } from "./lib/panel-resize";
 import { measureUntilNextPaint, recordPerformance } from "./lib/performance";
-import { requestErrorMessage, withDeadline } from "./lib/request-errors";
+import {
+  isEmployeeInstanceUnassignedError,
+  requestErrorMessage,
+  withDeadline,
+} from "./lib/request-errors";
 import { enableScreenForSession } from "./lib/screen-session";
 import { useSnapshotIndex } from "./lib/snapshot-index";
 import { SidebarBotOrderContext } from "./lib/sidebar-bot-order";
@@ -243,19 +248,18 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const onboardingKey = `outcomego:onboarding-finished:${API_BASE}`;
   const [onboardingFinished, setOnboardingFinished] = useState(
-    () => localStorage.getItem(onboardingKey) === "1"
+    () => !isFirstRun(API_BASE)
   );
   const finishOnboarding = useCallback(() => {
-    localStorage.setItem(onboardingKey, "1");
+    markOnboardingFinished();
     setOnboardingFinished(true);
-  }, [onboardingKey]);
-  // Setup is decided on arrival: a new server, or one with no model yet, gets a short guided
-  // setup that stays open until it's finished. Losing the model later is flagged by the model
-  // status toast instead of sending someone back to setup.
+  }, []);
+  // Setup is decided on arrival: a new server, or one with no model yet (personal space only),
+  // gets a short guided setup that stays open until it's finished.
+  const enterpriseSpace = isEnterpriseSpace();
   const needsSetup = snapshot
-    ? snapshot.bots.length === 0 || snapshot.runtime.inference === "missing"
+    ? snapshot.bots.length === 0 || (!enterpriseSpace && snapshot.runtime.inference === "missing")
     : null;
   const [setupOpen, setSetupOpen] = useState(false);
   const showSetup = !onboardingFinished && (setupOpen || needsSetup === true);
@@ -616,6 +620,7 @@ export default function App() {
       const target = parseOutcomeGoDeepLink(url);
       if (target?.kind === "outcome") setOutcomeTarget(target.target);
       if (target?.kind === "settings") {
+        if (isEnterpriseSpace() && isEnterpriseBlockedSettingsAnchor(target.anchor)) return;
         setSettingsTarget({ anchor: target.anchor, nonce: Date.now() });
         setSettingsOpen(true);
       }
@@ -1531,11 +1536,19 @@ export default function App() {
   if (!snapshot) {
     // A first run keeps setup's frame on screen between signing in and the server check, and
     // says so in it, with a retry, when the server can't be loaded.
+    const awaitingEnterpriseInstance = Boolean(error && isEmployeeInstanceUnassignedError(error));
     const problem = error
       ? requestErrorMessage(error, t("Couldn't load your server. Try again."))
       : null;
     if (!onboardingFinished) {
-      return <FirstRunShell onRetry={() => void refresh()} problem={problem} serverCheck />;
+      return (
+        <FirstRunShell
+          awaitingEnterpriseInstance={awaitingEnterpriseInstance}
+          onRetry={() => void refresh()}
+          problem={problem}
+          serverCheck
+        />
+      );
     }
     return (
       <main className="grid h-screen place-items-center bg-background text-foreground">

@@ -1,17 +1,21 @@
 import { withDefaultScheme } from "@outcomego/client-core/http";
 import type { SystemVersionView } from "@outcomego/contracts";
+import type { SpaceKind } from "@outcomego/contracts/space-access";
 import { Bot, Check, Copy, Server, Sparkles } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   canOpenLocalNetworkSettings,
-  clearAuthCredentialsForServerChange,
+  getActiveSpace,
+  getSavedSpaces,
   getServerSignOut,
   isLocalNetworkDeniedError,
   openLocalNetworkSettings,
   refreshAuthSession,
+  selectPendingSpace,
   serverSignOutNote,
   signIn,
   signInToServer,
+  switchToSpace,
   testServerConnection,
 } from "../../client/auth";
 import { API_BASE } from "../../client/http";
@@ -64,25 +68,67 @@ const serverVersion = async (baseUrl: string): Promise<string | null> => {
   }
 };
 
+export interface VerifiedEnterpriseInviteTarget {
+  hubUrl: string;
+  enterpriseId?: string | null;
+  enterpriseName?: string | null;
+}
+
 /** Welcome, server address, and sign-in: the first stage of setup, before an account exists here. */
-export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSession> }) {
+export default function SignInFlow({
+  auth,
+  initialEnterpriseInvite,
+}: {
+  auth: ReturnType<typeof useAuthSession>;
+  initialEnterpriseInvite?: VerifiedEnterpriseInviteTarget | null;
+}) {
   const { t } = useI18n();
   const hostedWeb = isHostedWebMode();
+  const activeSpace = getActiveSpace();
+  const savedSpaces = hostedWeb ? [] : getSavedSpaces();
+  const [connectToEnterprise, setConnectToEnterprise] = useState(
+    Boolean(initialEnterpriseInvite || activeSpace.spaceKind === "enterprise")
+  );
+  const [targetSpace, setTargetSpace] = useState<{
+    spaceKind: SpaceKind;
+    enterpriseId?: string | null;
+    enterpriseName?: string | null;
+  }>(() =>
+    initialEnterpriseInvite
+      ? {
+          spaceKind: "enterprise",
+          enterpriseId: initialEnterpriseInvite.enterpriseId ?? null,
+          enterpriseName: initialEnterpriseInvite.enterpriseName ?? null,
+        }
+      : {
+          spaceKind: auth.spaceKind ?? activeSpace.spaceKind,
+          enterpriseId: auth.spaceContext?.enterpriseId ?? activeSpace.enterpriseId,
+          enterpriseName: auth.spaceContext?.enterpriseName ?? activeSpace.enterpriseName,
+        }
+  );
   const canDeploy = Boolean(
     !hostedWeb &&
+      !connectToEnterprise &&
       window.outcomego?.localDeploy &&
       ["darwin", "win32"].includes(window.outcomego.platform)
   );
   // When the server signed this device out (for example, the sign-in expired partway through
   // setup), the account step opens for the same server and account and says why.
   const [signedOut] = useState(getServerSignOut);
-  const [stage, setStage] = useState<Stage>(hostedWeb || signedOut ? "credentials" : "welcome");
+  const [stage, setStage] = useState<Stage>(
+    initialEnterpriseInvite || hostedWeb || signedOut || auth.status === "revoked"
+      ? "credentials"
+      : "welcome"
+  );
   const [direction, setDirection] = useState<"forward" | "back">("forward");
   // A server chosen before is offered again; otherwise the field starts empty with its example.
   const [serverUrl, setServerUrl] = useState(() =>
-    localStorage.getItem(CONFIGURED_API_BASE_KEY) ? API_BASE : ""
+    initialEnterpriseInvite?.hubUrl ??
+    (localStorage.getItem(CONFIGURED_API_BASE_KEY) ? API_BASE : "")
   );
-  const [connectedApiBase, setConnectedApiBase] = useState(API_BASE);
+  const [connectedApiBase, setConnectedApiBase] = useState(
+    initialEnterpriseInvite?.hubUrl ?? API_BASE
+  );
   const [username, setUsername] = useState(signedOut?.username ?? "");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -164,10 +210,10 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
     setSubmitting(true);
     setError(null);
     try {
-      if (connectedApiBase === API_BASE) {
+      if (connectedApiBase === API_BASE && targetSpace.spaceKind === activeSpace.spaceKind) {
         await signIn(username, password);
       } else {
-        await signInToServer(connectedApiBase, username, password);
+        await signInToServer(connectedApiBase, username, password, targetSpace);
         setLeaving(true);
         await new Promise((resolve) => window.setTimeout(resolve, 260));
         reloadInto(connectedApiBase);
@@ -180,7 +226,11 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
     }
   };
 
-  const connectTo = async (address: string, knownUsername?: string) => {
+  const connectTo = async (
+    address: string,
+    knownUsername?: string,
+    expectedSpaceOverride?: SpaceKind
+  ) => {
     if (!address.trim() || connecting) return;
     const problem = serverAddressProblem(address);
     if (problem) {
@@ -188,6 +238,8 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
       setError(problem);
       return;
     }
+    const expectedSpace: SpaceKind =
+      expectedSpaceOverride ?? (connectToEnterprise ? "enterprise" : "personal");
     const candidate = withDefaultScheme(address);
     const id = ++attempt.current;
     const current = () => attempt.current === id;
@@ -199,15 +251,28 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
     // A slow answer usually means the wrong network; say so instead of a silent spinner.
     const slow = window.setTimeout(() => current() && setStillTrying(true), 4_000);
     try {
-      const connection = await testServerConnection(candidate);
+      const connection = await testServerConnection(candidate, { expectedSpace });
       // Back or Esc during the attempt cancelled it.
       if (!current()) return;
-      const serverChanged = connection.baseUrl !== API_BASE;
-      if (serverChanged) await clearAuthCredentialsForServerChange();
+      const nextSpaceKind: SpaceKind = connection.spaceKind ?? expectedSpace;
+      const nextTarget = {
+        spaceKind: nextSpaceKind,
+        enterpriseId: connection.space?.enterpriseId ?? null,
+        enterpriseName: connection.space?.enterpriseName ?? null,
+      };
+      setTargetSpace(nextTarget);
+      const serverChanged =
+        connection.baseUrl !== API_BASE || nextSpaceKind !== activeSpace.spaceKind;
+      await selectPendingSpace({
+        spaceKind: nextSpaceKind,
+        serverUrl: connection.baseUrl,
+        enterpriseId: nextTarget.enterpriseId,
+        enterpriseName: nextTarget.enterpriseName,
+      });
       saveConfiguredApiBase(localStorage, connection.baseUrl);
       setServerUrl(connection.baseUrl);
       setConnectedApiBase(connection.baseUrl);
-      if (connection.mode === "disabled") {
+      if (connection.mode === "disabled" && nextSpaceKind === "personal") {
         if (serverChanged) reloadInto(connection.baseUrl);
         else await refreshAuthSession();
         return;
@@ -216,7 +281,13 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
       if (stage === "endpoint") {
         const version = await serverVersion(connection.baseUrl);
         if (!current()) return;
-        setFound(version ? t("Found OutcomeGo {version}", { version }) : t("Found OutcomeGo"));
+        setFound(
+          nextSpaceKind === "enterprise" && nextTarget.enterpriseName
+            ? t("Found enterprise space: {name}", { name: nextTarget.enterpriseName })
+            : version
+              ? t("Found OutcomeGo {version}", { version })
+              : t("Found OutcomeGo")
+        );
         await new Promise((resolve) => window.setTimeout(resolve, 800));
         if (!current()) return;
       }
@@ -238,9 +309,8 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
   if (stage === "deploy") {
     return <Suspense fallback={null}>
       <LocalDeployFlow onBack={() => goTo("welcome", true)} onConnect={async (result, secret) => {
-        const connection = await testServerConnection(result.url);
-        if (connection.baseUrl !== API_BASE) await clearAuthCredentialsForServerChange();
-        await signInToServer(connection.baseUrl, result.username, secret);
+        const connection = await testServerConnection(result.url, { expectedSpace: "personal" });
+        await signInToServer(connection.baseUrl, result.username, secret, { spaceKind: "personal" });
         saveConfiguredApiBase(localStorage, connection.baseUrl);
         reloadInto(connection.baseUrl);
       }} />
@@ -349,7 +419,11 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
   if (stage === "endpoint") {
     return (
       <SetupLayout
-        body={t("Paste the address your terminal printed at the end of setup.")}
+        body={
+          connectToEnterprise
+            ? t("Enter your enterprise Hub address provided by your administrator.")
+            : t("Paste the address your terminal printed at the end of setup.")
+        }
         direction={direction}
         footer={
           <SetupPrimary busy={connecting} disabled={!serverUrl.trim()}>
@@ -360,11 +434,26 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
         onSubmit={() => void connectTo(serverUrl)}
         screenKey="endpoint"
         stage={0}
-        title={t("Where's your server?")}
+        title={connectToEnterprise ? t("Connect to Enterprise") : t("Where's your server?")}
         visual={<TerminalVisual highlight="server" />}
       >
+        <label className="mb-3 flex cursor-pointer items-center gap-2 text-[13px]">
+          <input
+            checked={connectToEnterprise}
+            data-enterprise-toggle=""
+            disabled={connecting}
+            onChange={(e) => {
+              setConnectToEnterprise(e.target.checked);
+              setError(null);
+              setFound(null);
+              setLocalNetworkBlocked(false);
+            }}
+            type="checkbox"
+          />
+          <span>{t("Connect to Enterprise")}</span>
+        </label>
         <label className="setup-label" htmlFor="server-url">
-          {t("Server address")}
+          {connectToEnterprise ? t("Enterprise Hub address") : t("Server address")}
         </label>
         <input
           aria-describedby="server-hint"
@@ -384,7 +473,7 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
             setError(null);
             setLocalNetworkBlocked(false);
           }}
-          placeholder="192.168.1.20:8787"
+          placeholder={connectToEnterprise ? "https://hub.company.example" : "192.168.1.20:8787"}
           // Read-only, not disabled, while connecting, so focus stays put for keyboard users.
           readOnly={connecting}
           spellCheck={false}
@@ -424,13 +513,15 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
               "Still trying {address}… Make sure the server is on and you're on the same network or VPN.",
               { address: hostOf(withDefaultScheme(serverUrl)) }
             )
+          ) : connectToEnterprise ? (
+            t("Only enter your enterprise Hub URL. Employee instances are routed automatically.")
           ) : localServer ? (
             <>
               {t("Lost it? Run")} <code>outcomego status</code>{" "}
               {t("on your server, or")}{" "}
               <button
                 className="setup-link-inline"
-                onClick={() => void connectTo(localServer.url, localServer.username)}
+                onClick={() => void connectTo(localServer.url, localServer.username, "personal")}
                 type="button"
               >
                 {t("use this computer")}
@@ -443,13 +534,35 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
             </>
           )}
         </p>
+        {savedSpaces.length > 0 ? (
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {savedSpaces.slice(0, 4).map((s) => (
+              <button
+                className="setup-link-inline text-[12px]"
+                key={s.partitionHash}
+                onClick={() => void switchToSpace(s)}
+                type="button"
+              >
+                {s.spaceKind === "enterprise"
+                  ? s.enterpriseName ?? t("Enterprise space")
+                  : t("Personal space")}{" "}
+                ({hostOf(s.serverUrl)})
+              </button>
+            ))}
+          </div>
+        ) : null}
       </SetupLayout>
     );
   }
 
+  const isEnterpriseTarget = targetSpace.spaceKind === "enterprise";
   return (
     <SetupLayout
-      body={t("Use the account you created in the terminal.")}
+      body={
+        isEnterpriseTarget
+          ? t("Sign in with your enterprise account.")
+          : t("Use the account you created in the terminal.")
+      }
       direction={direction}
       leaving={leaving}
       footer={
@@ -461,12 +574,22 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
       onSubmit={() => void submit()}
       screenKey="credentials"
       stage={0}
-      title={t("Sign in to your server")}
+      title={
+        isEnterpriseTarget
+          ? targetSpace.enterpriseName
+            ? t("Sign in to {enterprise}", { enterprise: targetSpace.enterpriseName })
+            : t("Sign in to Enterprise")
+          : t("Sign in to your server")
+      }
       visual={<TerminalVisual highlight="username" />}
     >
       <p className="setup-host" title={connectedApiBase}>
         <Server aria-hidden="true" className="size-3.5" />
-        <span>{hostOf(connectedApiBase)}</span>
+        <span>
+          {isEnterpriseTarget
+            ? `${targetSpace.enterpriseName ?? t("Enterprise space")} · ${hostOf(connectedApiBase)}`
+            : hostOf(connectedApiBase)}
+        </span>
       </p>
       <label className="setup-label" htmlFor="username">
         {t("Username")}
@@ -517,6 +640,8 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
         {error ??
           (signedOut && !password ? (
             serverSignOutNote()
+          ) : isEnterpriseTarget ? (
+            t("Contact your enterprise administrator if you need help signing in.")
           ) : (
             <>
               {t("Forgot it? Run")} <code>outcomego account update --password</code>{" "}

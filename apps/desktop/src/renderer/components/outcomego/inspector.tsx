@@ -34,11 +34,13 @@ import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
+import { isEnterpriseSpace } from "../../client/auth";
 import { api } from "../../client/outcomego-api";
 import { botTemplateRecipe, downloadBotTemplate } from "../../lib/bot-template";
 import { useI18n } from "../../lib/i18n";
 import { BotAvatar } from "./avatar";
 import { ModelOverrideSelect } from "./settings/model-override-select";
+import { BotComputerSetting } from "./settings/bot-computer-select";
 import { BotImageGenerationSetting } from "./settings/bot-image-generation-setting";
 import { identityDraftConflict } from "../../lib/identity-conflict";
 
@@ -517,27 +519,37 @@ function BotSettings({
             }}
           />
         </div>
-        <h3 className="mt-1 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold first:mt-0 first:border-t-0 first:pt-0">{t("Model")}</h3>
-        <div className="grid min-w-0 gap-1.5">
-          <FieldLabel tip="Choose a dedicated model suited to this bot's role, or clear to follow global settings.">
-            {t("Model")}
-          </FieldLabel>
-          <ModelOverrideSelect
-            ariaLabel={t("Bot model")}
-            className="w-full"
-            defaultLabel={t("Use global model")}
-            value={bot.model ?? null}
-            effectiveModel={bot.effectiveModel ?? null}
-            fallbackWarning={
-              bot.inferenceFallback
-                ? t("Configured model is unavailable; falling back cleanly.")
-                : null
-            }
-            onChange={async (model) => {
-              await onUpdate({ model });
-            }}
-          />
-        </div>
+        {!isEnterpriseSpace() && (
+          <>
+            <h3 className="mt-1 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold first:mt-0 first:border-t-0 first:pt-0">{t("Model")}</h3>
+            <div className="grid min-w-0 gap-1.5">
+              <FieldLabel tip="Choose a dedicated model suited to this bot's role, or clear to follow global settings.">
+                {t("Model")}
+              </FieldLabel>
+              <ModelOverrideSelect
+                ariaLabel={t("Bot model")}
+                className="w-full"
+                defaultLabel={t("Use global model")}
+                value={bot.model ?? null}
+                effectiveModel={bot.effectiveModel ?? null}
+                fallbackWarning={
+                  bot.inferenceFallback
+                    ? t("Configured model is unavailable; falling back cleanly.")
+                    : null
+                }
+                onChange={async (model) => {
+                  await onUpdate({ model });
+                }}
+              />
+            </div>
+          </>
+        )}
+        <BotComputerSetting
+          assignedComputerId={bot.assignedComputerId ?? null}
+          onChange={async (assignedComputerId) => {
+            await onUpdate({ assignedComputerId });
+          }}
+        />
         <BotImageGenerationSetting active={active} enabled={bot.imageGenerationEnabled} onUpdate={onUpdate} />
         {saveState === "error" && (
           <p className="text-xs text-destructive">

@@ -2,16 +2,47 @@ import {
   assessOutcomeGoAuthSession,
   createAuthSnapshotStore,
   createOutcomeGoAuthClient,
-  normalizeBaseUrl,
+  type OutcomeGoAuthMode,
   type OutcomeGoAuthSnapshot,
   type OutcomeGoAuthUser,
-  OutcomeGoClientError,
   parseAuthUser,
-} from "@outcomego/client-core";
+  validateServerForIntent,
+} from "@outcomego/client-core/auth";
+import { normalizeBaseUrl, OutcomeGoClientError } from "@outcomego/client-core/http";
+import {
+  normalizeEnterpriseErrorCode,
+  type EnterpriseCompatibilityRequirement,
+  type EnterpriseErrorCode,
+  type ServerKind,
+  type SpaceDescriptor,
+  type SpaceKind,
+} from "@outcomego/contracts/space-access";
 import { authErrorMessage } from "@outcomego/product-core/auth-feedback";
 import { translateCurrent } from "../lib/i18n-catalog";
-import { CONFIGURED_API_BASE_KEY, resolveRendererApiBase } from "./runtime-url";
+import {
+  buildActiveSpaceDescriptor,
+  clearActiveSpace,
+  getDesktopClientCompatibilitySubject,
+  getDesktopClientMetadata,
+  migrateLegacyPersonalStorage,
+  readActiveSpace,
+  readPartitionedStorageItem,
+  readSavedSpaces,
+  removePartitionedStorageItem,
+  removeSavedSpaceRecord,
+  upsertSavedSpace,
+  writeActiveSpace,
+  writePartitionedStorageItem,
+  type ActiveSpaceDescriptor,
+  type SavedSpaceRecord,
+} from "../lib/space-partition";
 import { readNativeAuthWithDeadline } from "./native-auth-deadline";
+import {
+  CONFIGURED_API_BASE_KEY,
+  isHostedWebMode,
+  resolveRendererApiBase,
+  saveConfiguredApiBase,
+} from "./runtime-url";
 
 export type {
   OutcomeGoAuthConnection,
@@ -19,46 +50,108 @@ export type {
   OutcomeGoAuthSnapshot,
   OutcomeGoAuthStatus,
   OutcomeGoAuthUser,
-} from "@outcomego/client-core";
-export { parseAuthUser } from "@outcomego/client-core";
+} from "@outcomego/client-core/auth";
+export { parseAuthUser } from "@outcomego/client-core/auth";
+export type { ActiveSpaceDescriptor, SavedSpaceRecord } from "../lib/space-partition";
 
 const API_BASE = resolveRendererApiBase();
-const USER_KEY = "outcomego:auth-user";
+const LEGACY_USER_KEY = "outcomego:auth-user";
 export const WEB_AUTH_TOKEN_KEY = "outcomego:web-auth-token";
 export const AUTH_REQUIRED_EVENT = "outcomego:auth-required";
 
-const readCachedUser = (): OutcomeGoAuthUser | null => {
+const safeLocalStorage = (): Storage | undefined => {
   try {
-    return parseAuthUser(JSON.parse(localStorage.getItem(USER_KEY) ?? "null"));
+    return globalThis.localStorage;
+  } catch {
+    return undefined;
+  }
+};
+
+let activeSpace: ActiveSpaceDescriptor = (() => {
+  const storage = safeLocalStorage();
+  const resolved = readActiveSpace(storage, API_BASE);
+  if (resolved.spaceKind === "personal") {
+    migrateLegacyPersonalStorage(storage, API_BASE, resolved.partitionHash);
+  }
+  return resolved;
+})();
+
+const setActiveSpaceInMemory = (next: ActiveSpaceDescriptor, persist = true): void => {
+  activeSpace = next;
+  const storage = safeLocalStorage();
+  if (next.spaceKind === "personal") {
+    migrateLegacyPersonalStorage(storage, next.serverUrl, next.partitionHash);
+  }
+  if (persist) writeActiveSpace(storage, next);
+};
+
+export const getActiveSpace = (): ActiveSpaceDescriptor => activeSpace;
+export const getActiveSpaceKind = (): SpaceKind =>
+  authStore.getSnapshot().spaceKind ??
+  authStore.getSnapshot().spaceContext?.spaceKind ??
+  activeSpace.spaceKind;
+export const getActivePartitionHash = (): string => activeSpace.partitionHash;
+export const isEnterpriseSpace = (): boolean => getActiveSpaceKind() === "enterprise";
+export const getSavedSpaces = (): SavedSpaceRecord[] => readSavedSpaces(safeLocalStorage());
+
+const readCachedUser = (space: ActiveSpaceDescriptor = activeSpace): OutcomeGoAuthUser | null => {
+  try {
+    const raw = readPartitionedStorageItem(
+      safeLocalStorage(),
+      space.partitionHash,
+      "auth-user",
+      LEGACY_USER_KEY,
+      space.spaceKind === "personal"
+    );
+    return parseAuthUser(JSON.parse(raw ?? "null"));
   } catch {
     return null;
   }
 };
 
-const cacheUser = (user: OutcomeGoAuthUser | null): void => {
-  try {
-    if (user) localStorage.setItem(USER_KEY, JSON.stringify(user));
-    else localStorage.removeItem(USER_KEY);
-  } catch {
-    // Restricted browser storage must not break in-memory sign-in state.
+const cacheUser = (
+  user: OutcomeGoAuthUser | null,
+  space: ActiveSpaceDescriptor = activeSpace
+): void => {
+  const storage = safeLocalStorage();
+  if (user) {
+    writePartitionedStorageItem(storage, space.partitionHash, "auth-user", JSON.stringify(user));
+  } else {
+    removePartitionedStorageItem(
+      storage,
+      space.partitionHash,
+      "auth-user",
+      space.spaceKind === "personal" ? LEGACY_USER_KEY : undefined
+    );
   }
 };
 
-const readWebAuthToken = (): string | null => {
-  try {
-    const value = localStorage.getItem(WEB_AUTH_TOKEN_KEY)?.trim();
-    return value || null;
-  } catch {
-    return null;
-  }
+const readWebAuthToken = (space: ActiveSpaceDescriptor = activeSpace): string | null => {
+  const raw = readPartitionedStorageItem(
+    safeLocalStorage(),
+    space.partitionHash,
+    "web-auth-token",
+    WEB_AUTH_TOKEN_KEY,
+    space.spaceKind === "personal"
+  );
+  const value = raw?.trim();
+  return value || null;
 };
 
-const writeWebAuthToken = (next: string | null): void => {
-  try {
-    if (next) localStorage.setItem(WEB_AUTH_TOKEN_KEY, next);
-    else localStorage.removeItem(WEB_AUTH_TOKEN_KEY);
-  } catch {
-    // Fall back to in-memory token when browser storage is restricted.
+const writeWebAuthToken = (
+  next: string | null,
+  space: ActiveSpaceDescriptor = activeSpace
+): void => {
+  const storage = safeLocalStorage();
+  if (next) {
+    writePartitionedStorageItem(storage, space.partitionHash, "web-auth-token", next);
+  } else {
+    removePartitionedStorageItem(
+      storage,
+      space.partitionHash,
+      "web-auth-token",
+      space.spaceKind === "personal" ? WEB_AUTH_TOKEN_KEY : undefined
+    );
   }
 };
 
@@ -68,6 +161,7 @@ const authStore = createAuthSnapshotStore({
   connection: "unknown",
   error: null,
   user: readCachedUser(),
+  ...(activeSpace.spaceKind === "enterprise" ? { spaceKind: "enterprise" } : {}),
 });
 
 export const getAuthSnapshot = authStore.getSnapshot;
@@ -97,7 +191,12 @@ authStore.subscribe(() => {
     invalidateScreenBotAccount();
     return;
   }
-  const identity = JSON.stringify([credentialGeneration, auth.mode, auth.user?.id]);
+  const identity = JSON.stringify([
+    credentialGeneration,
+    activeSpace.partitionHash,
+    auth.mode,
+    auth.user?.id,
+  ]);
   if (identity === screenBotIdentity) return;
   invalidateScreenBotAccount();
   screenBotIdentity = identity;
@@ -107,25 +206,53 @@ authStore.subscribe(() => {
 let tokenReadRequest: Promise<string | null> | null = null;
 let refreshRequest: Promise<OutcomeGoAuthSnapshot> | null = null;
 
-const authClient = (baseUrl = API_BASE) => createOutcomeGoAuthClient({ baseUrl });
+const authClient = (baseUrl = API_BASE, spaceIntent?: "personal" | "enterprise" | "auto") =>
+  createOutcomeGoAuthClient({
+    baseUrl,
+    clientMetadata: () => getDesktopClientMetadata(spaceIntent),
+  });
 const authBridge = () => window.outcomego?.auth;
 
-const requestSignIn = (baseUrl: string, username: string, password: string) => {
+const requestSignIn = (
+  baseUrl: string,
+  username: string,
+  password: string,
+  spaceKind?: SpaceKind
+) => {
   const bridge = authBridge();
+  const metadata = getDesktopClientMetadata(spaceKind);
   return bridge
-    ? bridge.signIn(baseUrl, username, password)
-    : authClient(baseUrl).signIn(username, password);
+    ? bridge.signIn(baseUrl, username, password, metadata)
+    : authClient(baseUrl, spaceKind).signIn(username, password);
 };
 
-const loadAuthToken = (): Promise<string | null> => {
+const loadAuthToken = (space: ActiveSpaceDescriptor = activeSpace): Promise<string | null> => {
   if (token) return Promise.resolve(token);
   if (tokenReadRequest) return tokenReadRequest;
   const generation = credentialGeneration;
   tokenReadRequest = (async () => {
     let stored: string | null = null;
     const bridge = authBridge();
-    if (bridge) stored = (await readNativeAuthWithDeadline(bridge.readToken())).token;
-    else stored = readWebAuthToken();
+    if (bridge) {
+      stored = (await readNativeAuthWithDeadline(bridge.readToken(space.partitionHash))).token;
+      // One-time fallback for personal spaces upgraded from single-slot v1 token store.
+      if (!stored && space.spaceKind === "personal") {
+        const legacy = (await readNativeAuthWithDeadline(bridge.readToken("personal"))).token;
+        if (legacy) {
+          stored = legacy;
+          await bridge
+            .writeToken(legacy, space.partitionHash, {
+              spaceKind: "personal",
+              serverUrl: space.serverUrl,
+              userId: space.userId,
+            })
+            .catch(() => undefined);
+          await bridge.clearToken("personal").catch(() => undefined);
+        }
+      }
+    } else {
+      stored = readWebAuthToken(space);
+    }
     if (generation !== credentialGeneration) return token;
     token = stored;
     return token;
@@ -144,7 +271,10 @@ export const serverSignOutNote = (): string =>
 /** Whether the server signed this device out, and the account it was signed in as. */
 export const getServerSignOut = () => serverSignOut;
 
-const persistAuthToken = async (next: string | null): Promise<void> => {
+const persistAuthToken = async (
+  next: string | null,
+  space: ActiveSpaceDescriptor = activeSpace
+): Promise<void> => {
   if (next) serverSignOut = null;
   if (!next) desktopMachineId = undefined;
   const generation = ++credentialGeneration;
@@ -152,34 +282,47 @@ const persistAuthToken = async (next: string | null): Promise<void> => {
   const bridge = authBridge();
   if (!next) token = null;
   if (bridge) {
-    if (next) await bridge.writeToken(next);
-    else await bridge.clearToken().catch(() => undefined);
+    if (next) {
+      await bridge.writeToken(next, space.partitionHash, {
+        spaceKind: space.spaceKind,
+        serverUrl: space.serverUrl,
+        enterpriseId: space.enterpriseId,
+        userId: space.userId,
+      });
+    } else {
+      await bridge.clearToken(space.partitionHash).catch(() => undefined);
+    }
   } else {
-    writeWebAuthToken(next);
+    writeWebAuthToken(next, space);
   }
-  if (generation !== credentialGeneration)
+  if (generation !== credentialGeneration) {
     throw new Error(translateCurrent("Sign-in was cancelled. Please try again."));
-  token = next;
+  }
+  if (space.partitionHash === activeSpace.partitionHash) {
+    token = next;
+  }
 };
 
-const removeAuthCredentials = async (): Promise<void> => {
-  await persistAuthToken(null);
-  cacheUser(null);
+const removeAuthCredentials = async (space: ActiveSpaceDescriptor = activeSpace): Promise<void> => {
+  await persistAuthToken(null, space);
+  cacheUser(null, space);
 };
 
 export const getAuthToken = (): string | null => token;
 
 export const clearAuthToken = (expectedToken?: string | null): void => {
   if (expectedToken !== undefined && expectedToken !== token) return;
+  const targetSpace = activeSpace;
   credentialGeneration += 1;
   invalidateScreenBotAccount();
   token = null;
-  cacheUser(null);
+  desktopMachineId = undefined;
+  cacheUser(null, targetSpace);
   const bridge = authBridge();
   if (bridge) {
-    void bridge.clearToken().catch(() => undefined);
+    void bridge.clearToken(targetSpace.partitionHash).catch(() => undefined);
   } else {
-    writeWebAuthToken(null);
+    writeWebAuthToken(null, targetSpace);
   }
   authStore.publish({
     status: "signed-out",
@@ -187,6 +330,7 @@ export const clearAuthToken = (expectedToken?: string | null): void => {
     connection: "online",
     error: null,
     user: null,
+    ...(targetSpace.spaceKind === "enterprise" ? { spaceKind: "enterprise" } : {}),
   });
   window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
 };
@@ -203,9 +347,141 @@ export const expireAuthToken = (expectedToken: string | null): void => {
   clearAuthToken(expectedToken);
 };
 
+/**
+ * Transitions the active enterprise session into `capability_blocked` or `revoked`
+ * when a runtime API call returns an authoritative enterprise rejection.
+ */
+export const handleEnterpriseRuntimeRejection = (
+  rawCode: string | null | undefined,
+  message?: string | null,
+  details?: unknown
+): void => {
+  const code = normalizeEnterpriseErrorCode(rawCode);
+  if (!code) return;
+  const current = authStore.getSnapshot();
+  if (
+    code === "enterprise_capability_missing" ||
+    code === "enterprise_client_upgrade_required" ||
+    code === "enterprise_instance_capability_missing" ||
+    code === "enterprise_instance_upgrade_required"
+  ) {
+    void authBridge()?.disconnectMachine?.().catch(() => undefined);
+    const missing =
+      details &&
+      typeof details === "object" &&
+      !Array.isArray(details) &&
+      Array.isArray((details as { missingCapabilities?: unknown }).missingCapabilities)
+        ? ((details as { missingCapabilities: unknown[] }).missingCapabilities.filter(
+            (item): item is string => typeof item === "string"
+          ))
+        : [];
+    authStore.publish({
+      ...current,
+      status: "capability_blocked",
+      spaceKind: "enterprise",
+      errorCode: code,
+      error: message ?? translateCurrent("This OutcomeGo client must be upgraded to continue."),
+      missingCapabilities: missing,
+    });
+    return;
+  }
+  if (code === "enterprise_session_revoked" || code === "enterprise_member_blocked") {
+    void authBridge()?.disconnectMachine?.().catch(() => undefined);
+    const targetSpace = activeSpace;
+    credentialGeneration += 1;
+    invalidateScreenBotAccount();
+    token = null;
+    desktopMachineId = undefined;
+    cacheUser(null, targetSpace);
+    const bridge = authBridge();
+    if (bridge) void bridge.clearToken(targetSpace.partitionHash).catch(() => undefined);
+    else writeWebAuthToken(null, targetSpace);
+    authStore.publish({
+      status: "revoked",
+      mode: "required",
+      connection: "online",
+      user: null,
+      spaceKind: "enterprise",
+      policyState: "revoked",
+      errorCode: code,
+      error:
+        message ??
+        translateCurrent("Your enterprise access was revoked. Sign in again or contact your administrator."),
+    });
+  }
+};
+
 export const authHeaders = (): HeadersInit => {
   const currentToken = getAuthToken();
   return currentToken ? { authorization: `Bearer ${currentToken}` } : {};
+};
+
+const localizeEnterpriseValidationError = (
+  code: EnterpriseErrorCode | string,
+  fallbackMessage: string,
+  actionHint?: string
+): string => {
+  if (code === "space_kind_mismatch") {
+    if (actionHint === "enable_enterprise_mode") {
+      return translateCurrent(
+        'This address is an enterprise Hub. Check "Connect to Enterprise" before continuing.'
+      );
+    }
+    if (actionHint === "disable_enterprise_mode_or_check_url") {
+      return translateCurrent(
+        'This address is a personal server. Verify the enterprise Hub address or uncheck "Connect to Enterprise".'
+      );
+    }
+    if (actionHint === "use_enterprise_hub") {
+      return translateCurrent(
+        "This address is an internal enterprise employee instance. Connect through your enterprise Hub address instead."
+      );
+    }
+  }
+  if (code === "hosted_space_unknown") {
+    return translateCurrent(
+      "Unable to confirm whether this hosted web endpoint is a personal or enterprise space. Check the address and service status."
+    );
+  }
+  if (code === "enterprise_capability_missing" || code === "enterprise_client_upgrade_required") {
+    return translateCurrent(
+      "This OutcomeGo client does not meet the enterprise space version or capability requirements. Upgrade to continue."
+    );
+  }
+  if (
+    code === "enterprise_instance_capability_missing" ||
+    code === "enterprise_instance_upgrade_required"
+  ) {
+    return translateCurrent(
+      "Your enterprise employee instance must be upgraded before continuing. Contact your enterprise administrator."
+    );
+  }
+  if (code === "employee_instance_unassigned" || code === "instance_unassigned") {
+    return translateCurrent(
+      "No enterprise employee instance is currently assigned to your account. Stay in the enterprise space and contact your administrator."
+    );
+  }
+  if (code === "enterprise_member_blocked") {
+    return translateCurrent(
+      "Enterprise access has been blocked due to suspension, offboarding, expiration, or stale authorization version."
+    );
+  }
+  if (code === "enterprise_session_revoked") {
+    return translateCurrent(
+      "Your enterprise access was revoked. Sign in again or contact your administrator."
+    );
+  }
+  if (code === "enterprise_restricted_expired") {
+    return translateCurrent(
+      "This enterprise space is in a restricted state. Only approved operations are available. Contact your administrator to renew."
+    );
+  }
+  if (code === "enterprise_exiting") {
+    return translateCurrent(
+      "This enterprise space is in an exit window. Contact your administrator about data export or bot handover."
+    );
+  }
+  return fallbackMessage;
 };
 
 export const refreshAuthSession = (): Promise<OutcomeGoAuthSnapshot> => {
@@ -213,48 +489,189 @@ export const refreshAuthSession = (): Promise<OutcomeGoAuthSnapshot> => {
   const generation = credentialGeneration;
   authStore.publish({ ...authStore.getSnapshot(), status: "checking", error: null });
   refreshRequest = (async () => {
+    const hostedWeb = isHostedWebMode();
+    let effectiveSpace = activeSpace;
+    const clientInfo = getDesktopClientCompatibilitySubject();
+
+    // Hosted Web MUST probe same-origin /api/auth/config before guessing space kind.
+    if (hostedWeb) {
+      const hostedClient = authClient(API_BASE, "auto");
+      try {
+        const config = await hostedClient.discoverConfig({ intent: "auto" });
+        if (generation !== credentialGeneration) return authStore.getSnapshot();
+        const validated = validateServerForIntent(config, "auto", clientInfo);
+        if (!validated.ok) {
+          const isHostedUnknown = validated.code === "hosted_space_unknown";
+          return authStore.publish({
+            status: "capability_blocked",
+            mode: "required",
+            connection: isHostedUnknown ? "offline" : "online",
+            error: localizeEnterpriseValidationError(
+              validated.code,
+              validated.message,
+              validated.actionHint
+            ),
+            user: null,
+            ...(validated.serverKind === "enterprise_hub" ? { spaceKind: "enterprise" } : {}),
+            errorCode: validated.code,
+            ...(validated.missingCapabilities?.length
+              ? { missingCapabilities: validated.missingCapabilities }
+              : {}),
+          });
+        }
+        const nextSpace = buildActiveSpaceDescriptor({
+          spaceKind: validated.spaceKind,
+          serverUrl: API_BASE,
+          enterpriseId: validated.space?.enterpriseId ?? null,
+          enterpriseName: validated.space?.enterpriseName ?? null,
+          userId:
+            activeSpace.spaceKind === validated.spaceKind &&
+            activeSpace.enterpriseId === (validated.space?.enterpriseId ?? null)
+              ? activeSpace.userId
+              : null,
+        });
+        if (nextSpace.partitionHash !== activeSpace.partitionHash) {
+          token = null;
+        }
+        setActiveSpaceInMemory(nextSpace, true);
+        effectiveSpace = nextSpace;
+      } catch (cause) {
+        if (generation !== credentialGeneration) return authStore.getSnapshot();
+        const errorCode: EnterpriseErrorCode =
+          cause instanceof OutcomeGoClientError && cause.code === "hosted_space_unknown"
+            ? "hosted_space_unknown"
+            : "hosted_space_unknown";
+        return authStore.publish({
+          status: "capability_blocked",
+          mode: "required",
+          connection: "offline",
+          error: localizeEnterpriseValidationError(
+            errorCode,
+            cause instanceof Error ? cause.message : ""
+          ),
+          user: null,
+          errorCode,
+        });
+      }
+    }
+
     const assessment = await assessOutcomeGoAuthSession({
-      client: authClient(),
-      loadToken: loadAuthToken,
+      client: authClient(API_BASE, effectiveSpace.spaceKind),
+      loadToken: () => loadAuthToken(effectiveSpace),
+      spaceKind: effectiveSpace.spaceKind,
+      clientInfo: effectiveSpace.spaceKind === "enterprise" ? clientInfo : undefined,
+      isCurrent: () => generation === credentialGeneration,
     });
     // Verification begun under old credentials cannot reauthorize transient account work.
     if (generation !== credentialGeneration) return authStore.getSnapshot();
     if (assessment.clearCredentials) {
       // A saved sign-in the server no longer accepts, as opposed to auth being turned off.
-      if (assessment.status === "signed-out") rememberServerSignOut();
-      await removeAuthCredentials();
+      if (assessment.status === "signed-out" || assessment.status === "revoked") {
+        rememberServerSignOut();
+      }
+      await removeAuthCredentials(effectiveSpace);
     }
-    if (assessment.user) cacheUser(assessment.user);
-    if (assessment.status === "authenticated")
+
+    if (
+      assessment.status === "enterprise_paused_offline" ||
+      assessment.status === "revoked" ||
+      assessment.status === "capability_blocked"
+    ) {
+      desktopMachineId = undefined;
+      void authBridge()?.disconnectMachine?.().catch(() => undefined);
+    }
+
+    if (assessment.status === "authenticated") {
+      const reconciledSpace = buildActiveSpaceDescriptor({
+        spaceKind: assessment.spaceKind ?? effectiveSpace.spaceKind,
+        serverUrl: API_BASE,
+        enterpriseId:
+          assessment.spaceContext?.enterpriseId ?? effectiveSpace.enterpriseId ?? null,
+        enterpriseName:
+          assessment.spaceContext?.enterpriseName ?? effectiveSpace.enterpriseName ?? null,
+        userId: assessment.user?.id ?? effectiveSpace.userId ?? null,
+      });
+      if (reconciledSpace.partitionHash !== effectiveSpace.partitionHash && token) {
+        // Promote pre-auth/pending token into the canonical user-bound partition.
+        const currentToken = token;
+        const bridge = authBridge();
+        if (bridge) {
+          if (typeof bridge.writeToken === "function") {
+            const promoted = await bridge
+              .writeToken(currentToken, reconciledSpace.partitionHash, {
+                spaceKind: reconciledSpace.spaceKind,
+                serverUrl: reconciledSpace.serverUrl,
+                enterpriseId: reconciledSpace.enterpriseId,
+                userId: reconciledSpace.userId,
+              })
+              .then(() => true)
+              .catch(() => false);
+            if (promoted && typeof bridge.clearToken === "function") {
+              await bridge.clearToken(effectiveSpace.partitionHash).catch(() => undefined);
+            }
+          }
+        } else {
+          writeWebAuthToken(currentToken, reconciledSpace);
+          writeWebAuthToken(null, effectiveSpace);
+        }
+      }
+      setActiveSpaceInMemory(reconciledSpace, true);
+      effectiveSpace = reconciledSpace;
+      if (assessment.user) cacheUser(assessment.user, reconciledSpace);
+      upsertSavedSpace(safeLocalStorage(), {
+        ...reconciledSpace,
+        userDisplayName:
+          assessment.spaceContext?.userDisplayName ??
+          assessment.user?.name ??
+          assessment.user?.username ??
+          null,
+      });
       void authBridge()
-        ?.connectMachine?.(API_BASE)
+        ?.setActivePartition?.(reconciledSpace.partitionHash)
+        .catch(() => undefined);
+      void authBridge()
+        ?.connectMachine?.(API_BASE, reconciledSpace.partitionHash)
         .then((result) => {
           desktopMachineId = result.machineId;
         })
         .catch(() => undefined);
+    } else if (assessment.user) {
+      cacheUser(assessment.user, effectiveSpace);
+    }
+
     return authStore.publish({
       status: assessment.status,
       mode: assessment.mode,
       connection: assessment.connection,
-      error: null,
+      error: assessment.error ?? null,
       user:
         assessment.user ??
         (assessment.status === "authenticated" && assessment.mode === "required"
-          ? readCachedUser()
+          ? readCachedUser(effectiveSpace)
           : null),
+      ...(assessment.spaceKind ? { spaceKind: assessment.spaceKind } : {}),
+      ...(assessment.spaceContext !== undefined ? { spaceContext: assessment.spaceContext } : {}),
+      ...(assessment.policyState !== undefined ? { policyState: assessment.policyState } : {}),
+      ...(assessment.errorCode !== undefined ? { errorCode: assessment.errorCode } : {}),
+      ...(assessment.missingCapabilities !== undefined
+        ? { missingCapabilities: assessment.missingCapabilities }
+        : {}),
     });
   })()
     .catch((cause) =>
-      generation !== credentialGeneration ? authStore.getSnapshot() : authStore.publish({
-        status: "signed-out",
-        mode: "required",
-        connection: "unknown",
-        error: authErrorMessage(
-          cause,
-          translateCurrent("Could not restore your sign-in. Please sign in again.")
-        ),
-        user: null,
-      })
+      generation !== credentialGeneration
+        ? authStore.getSnapshot()
+        : authStore.publish({
+            status: "signed-out",
+            mode: "required",
+            connection: "unknown",
+            error: authErrorMessage(
+              cause,
+              translateCurrent("Could not restore your sign-in. Please sign in again.")
+            ),
+            user: null,
+            ...(activeSpace.spaceKind === "enterprise" ? { spaceKind: "enterprise" } : {}),
+          })
     )
     .finally(() => {
       refreshRequest = null;
@@ -263,9 +680,18 @@ export const refreshAuthSession = (): Promise<OutcomeGoAuthSnapshot> => {
 };
 
 export const signIn = async (username: string, password: string): Promise<OutcomeGoAuthSnapshot> => {
-  const result = await requestSignIn(API_BASE, username, password);
-  await persistAuthToken(result.token);
-  cacheUser(result.user);
+  const result = await requestSignIn(API_BASE, username, password, activeSpace.spaceKind);
+  const nextSpace = buildActiveSpaceDescriptor({
+    spaceKind: result.spaceContext?.spaceKind ?? activeSpace.spaceKind,
+    serverUrl: API_BASE,
+    enterpriseId: result.spaceContext?.enterpriseId ?? activeSpace.enterpriseId,
+    enterpriseName: result.spaceContext?.enterpriseName ?? activeSpace.enterpriseName,
+    userId: result.user?.id ?? activeSpace.userId,
+  });
+  await persistAuthToken(result.token, nextSpace);
+  setActiveSpaceInMemory(nextSpace, true);
+  token = result.token;
+  cacheUser(result.user, nextSpace);
   const session = await refreshAuthSession();
   if (session.status !== "authenticated") {
     throw new Error(
@@ -278,7 +704,16 @@ export const signIn = async (username: string, password: string): Promise<Outcom
 
 export interface OutcomeGoServerConnection {
   baseUrl: string;
-  mode: "required" | "disabled";
+  mode: OutcomeGoAuthMode;
+  serverKind?: "personal" | "enterprise_hub";
+  spaceKind?: SpaceKind;
+  space?: SpaceDescriptor | null;
+  compatibility?: EnterpriseCompatibilityRequirement | null;
+  legacyServer?: boolean;
+}
+
+export interface TestServerConnectionOptions {
+  expectedSpace?: SpaceKind;
 }
 
 export const LOCAL_NETWORK_DENIED_CODE = "local_network_denied" as const;
@@ -302,14 +737,27 @@ export const openLocalNetworkSettings = async (): Promise<boolean> => {
 };
 
 export const testServerConnection = async (
-  serverUrl: string
+  serverUrl: string,
+  options?: TestServerConnectionOptions
 ): Promise<OutcomeGoServerConnection> => {
   const baseUrl = normalizeBaseUrl(serverUrl);
+  const expectedSpace: SpaceKind = options?.expectedSpace === "enterprise" ? "enterprise" : "personal";
   const nativeTest = authBridge()?.testConnection;
   if (nativeTest) {
-    const result = await nativeTest(baseUrl);
+    const result = await nativeTest(baseUrl, {
+      expectedSpace,
+      clientMetadata: getDesktopClientMetadata(expectedSpace),
+    });
     if (result.ok) {
-      return { baseUrl: result.baseUrl, mode: result.mode };
+      return {
+        baseUrl: result.baseUrl,
+        mode: result.mode,
+        ...(result.serverKind ? { serverKind: result.serverKind } : {}),
+        ...(result.spaceKind ? { spaceKind: result.spaceKind } : {}),
+        ...(result.space !== undefined ? { space: result.space } : {}),
+        ...(result.compatibility !== undefined ? { compatibility: result.compatibility } : {}),
+        ...(result.legacyServer !== undefined ? { legacyServer: result.legacyServer } : {}),
+      };
     }
     if (result.code === "local-network-denied") {
       throw new OutcomeGoClientError(
@@ -334,10 +782,62 @@ export const testServerConnection = async (
         0
       );
     }
+    const normalizedCode = normalizeEnterpriseErrorCode(result.code);
+    if (normalizedCode) {
+      throw new OutcomeGoClientError(
+        localizeEnterpriseValidationError(normalizedCode, result.message, result.actionHint),
+        normalizedCode,
+        0,
+        {
+          ...(result.actionHint ? { actionHint: result.actionHint } : {}),
+          ...(result.serverKind !== undefined ? { serverKind: result.serverKind } : {}),
+          ...(result.missingCapabilities?.length
+            ? { missingCapabilities: result.missingCapabilities }
+            : {}),
+        }
+      );
+    }
     throw new Error(result.message);
   }
+
   try {
-    return { baseUrl, mode: await authClient(baseUrl).validateServer() };
+    const client = authClient(baseUrl, expectedSpace);
+    const config = await client.discoverConfig({ intent: expectedSpace });
+    const validation = validateServerForIntent(
+      config,
+      expectedSpace,
+      expectedSpace === "enterprise" ? getDesktopClientCompatibilitySubject() : undefined
+    );
+    if (!validation.ok) {
+      throw new OutcomeGoClientError(
+        localizeEnterpriseValidationError(
+          validation.code,
+          validation.message,
+          validation.actionHint
+        ),
+        validation.code,
+        0,
+        {
+          ...(validation.actionHint ? { actionHint: validation.actionHint } : {}),
+          ...(validation.serverKind !== undefined ? { serverKind: validation.serverKind } : {}),
+          ...(validation.missingCapabilities?.length
+            ? { missingCapabilities: validation.missingCapabilities }
+            : {}),
+        }
+      );
+    }
+    if (!options?.expectedSpace && validation.legacyServer && validation.spaceKind === "personal") {
+      return { baseUrl, mode: validation.mode };
+    }
+    return {
+      baseUrl,
+      mode: validation.mode,
+      serverKind: validation.serverKind,
+      spaceKind: validation.spaceKind,
+      space: validation.space,
+      compatibility: validation.compatibility,
+      legacyServer: validation.legacyServer,
+    };
   } catch (cause) {
     if (cause instanceof OutcomeGoClientError && cause.code === "offline" && cause.status === 0) {
       throw new Error(
@@ -351,7 +851,7 @@ export const testServerConnection = async (
 };
 
 export const clearAuthCredentialsForServerChange = async (): Promise<void> => {
-  await removeAuthCredentials();
+  await removeAuthCredentials(activeSpace);
   authStore.publish({
     status: "signed-out",
     mode: "required",
@@ -362,11 +862,73 @@ export const clearAuthCredentialsForServerChange = async (): Promise<void> => {
 };
 
 /**
- * Forgets the saved server and its sign-in, then reloads into the sign-in screens, so a
- * server that can't be reached doesn't trap the app. Works offline: nothing is sent.
+ * Switches the active space pointer without deleting any saved partition credentials.
+ * Stops machine enrollment, retires in-memory state / ScreenBot / durable-send controllers,
+ * updates the active partition pointer, and reloads into the target space.
+ */
+export const switchToSpace = async (target: ActiveSpaceDescriptor): Promise<void> => {
+  credentialGeneration += 1;
+  invalidateScreenBotAccount();
+  token = null;
+  desktopMachineId = undefined;
+  const bridge = authBridge();
+  await bridge?.disconnectMachine?.().catch(() => undefined);
+  await bridge?.setActivePartition?.(target.partitionHash).catch(() => undefined);
+  setActiveSpaceInMemory(target, true);
+  const storage = safeLocalStorage();
+  if (storage && !isHostedWebMode()) {
+    try {
+      saveConfiguredApiBase(storage, target.serverUrl);
+    } catch {
+      // Ignore storage write errors.
+    }
+  }
+  window.location.reload();
+};
+
+/**
+ * Prepares the renderer to sign in to a newly chosen personal or enterprise server
+ * without erasing previously saved credentials belonging to other spaces.
+ */
+export const selectPendingSpace = async (input: {
+  spaceKind: SpaceKind;
+  serverUrl: string;
+  enterpriseId?: string | null;
+  enterpriseName?: string | null;
+}): Promise<ActiveSpaceDescriptor> => {
+  const next = buildActiveSpaceDescriptor(input);
+  credentialGeneration += 1;
+  invalidateScreenBotAccount();
+  token = null;
+  desktopMachineId = undefined;
+  const bridge = authBridge();
+  await bridge?.disconnectMachine?.().catch(() => undefined);
+  await bridge?.setActivePartition?.(next.partitionHash).catch(() => undefined);
+  setActiveSpaceInMemory(next, true);
+  const storage = safeLocalStorage();
+  if (storage && !isHostedWebMode()) {
+    try {
+      saveConfiguredApiBase(storage, next.serverUrl);
+    } catch {
+      // Ignore storage write errors.
+    }
+  }
+  return next;
+};
+
+/**
+ * Leaves the current active space selection to open the sign-in / space-selector screens
+ * without wiping other saved spaces' credentials. Works offline.
  */
 export const changeServer = async (): Promise<void> => {
-  await clearAuthCredentialsForServerChange();
+  credentialGeneration += 1;
+  invalidateScreenBotAccount();
+  token = null;
+  desktopMachineId = undefined;
+  const bridge = authBridge();
+  await bridge?.disconnectMachine?.().catch(() => undefined);
+  await bridge?.setActivePartition?.(null).catch(() => undefined);
+  clearActiveSpace(safeLocalStorage());
   try {
     localStorage.removeItem(CONFIGURED_API_BASE_KEY);
   } catch {
@@ -378,22 +940,56 @@ export const changeServer = async (): Promise<void> => {
 export const signInToServer = async (
   serverUrl: string,
   username: string,
-  password: string
-): Promise<void> => {
-  const result = await requestSignIn(normalizeBaseUrl(serverUrl), username, password);
-  await persistAuthToken(result.token);
-  cacheUser(result.user);
+  password: string,
+  targetSpace?: {
+    spaceKind: SpaceKind;
+    enterpriseId?: string | null;
+    enterpriseName?: string | null;
+  }
+): Promise<ActiveSpaceDescriptor> => {
+  const normalizedUrl = normalizeBaseUrl(serverUrl);
+  const spaceKind = targetSpace?.spaceKind ?? "personal";
+  const result = await requestSignIn(normalizedUrl, username, password, spaceKind);
+  const nextSpace = buildActiveSpaceDescriptor({
+    spaceKind: result.spaceContext?.spaceKind ?? spaceKind,
+    serverUrl: normalizedUrl,
+    enterpriseId: result.spaceContext?.enterpriseId ?? targetSpace?.enterpriseId ?? null,
+    enterpriseName: result.spaceContext?.enterpriseName ?? targetSpace?.enterpriseName ?? null,
+    userId: result.user?.id ?? null,
+  });
+  await persistAuthToken(result.token, nextSpace);
+  setActiveSpaceInMemory(nextSpace, true);
+  cacheUser(result.user, nextSpace);
+  const storage = safeLocalStorage();
+  if (storage && !isHostedWebMode()) {
+    try {
+      saveConfiguredApiBase(storage, normalizedUrl);
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+  upsertSavedSpace(storage, {
+    ...nextSpace,
+    userDisplayName:
+      result.spaceContext?.userDisplayName ??
+      result.user?.name ??
+      result.user?.username ??
+      null,
+  });
+  return nextSpace;
 };
 
 export const signOut = async (): Promise<void> => {
-  const currentToken = token ?? (await loadAuthToken());
+  const targetSpace = activeSpace;
+  const currentToken = token ?? (await loadAuthToken(targetSpace));
   // Local ownership ends before waiting for remote revocation (which may be offline).
   clearAuthToken(currentToken);
+  removeSavedSpaceRecord(safeLocalStorage(), targetSpace.partitionHash);
   try {
     if (currentToken) {
       const bridge = authBridge();
       if (bridge) await bridge.signOut(API_BASE, currentToken);
-      else await authClient().signOut(currentToken);
+      else await authClient(API_BASE, targetSpace.spaceKind).signOut(currentToken);
     }
   } catch {
     // Local sign-out must still succeed if the server is unavailable.

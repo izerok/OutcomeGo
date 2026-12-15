@@ -8,7 +8,7 @@ import {
 describe("settings navigation", () => {
   test("goal management is between model and voice notes, and nothing else moved", () => {
     expect(SETTINGS_NAVIGATION.map((item) => item.id)).toEqual([
-      "general", "keyboard", "computer", "model", "goals", "voice", "realtime-voice", "server", "providers", "updates",
+      "general", "keyboard", "computer", "model", "goals", "voice", "realtime-voice", "server", "cloud-computers", "providers", "updates",
     ]);
   });
 
@@ -30,7 +30,7 @@ describe("settings navigation", () => {
       SETTINGS_NAVIGATION.map((item) => item.id)
     );
     expect(visibleSettingsNavigation(true).map((item) => item.id)).toEqual([
-      "general", "model", "goals", "voice", "realtime-voice", "server", "providers", "updates",
+      "general", "model", "goals", "voice", "realtime-voice", "server", "cloud-computers", "providers", "updates",
     ]);
   });
 });

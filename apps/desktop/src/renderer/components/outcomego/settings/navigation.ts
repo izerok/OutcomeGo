@@ -2,6 +2,7 @@ import {
   AudioLines,
   BrainCircuit,
   CloudDownload,
+  Cpu,
   Globe,
   Keyboard,
   Mic,
@@ -11,6 +12,7 @@ import {
   Target,
 } from "lucide-react";
 import type { SettingsView } from "../../../lib/app-deep-links";
+import { isEnterpriseSpace } from "../../../client/auth";
 import { isHostedWebMode } from "../../../client/runtime-url";
 
 /**
@@ -27,13 +29,22 @@ export const SETTINGS_NAVIGATION: ReadonlyArray<{ id: SettingsView; label: strin
   { id: "voice", label: "Voice notes", icon: Mic },
   { id: "realtime-voice", label: "Realtime voice", icon: AudioLines },
   { id: "server", label: "Server", icon: Server },
+  { id: "cloud-computers", label: "Cloud computers", icon: Cpu },
   { id: "providers", label: "Providers", icon: Globe },
   { id: "updates", label: "Updates", icon: CloudDownload },
 ];
 
 const ELECTRON_ONLY_SETTINGS_VIEWS = new Set<SettingsView>(["keyboard", "computer"]);
 
-export function visibleSettingsNavigation(hostedWeb: boolean = isHostedWebMode()) {
-  if (!hostedWeb) return SETTINGS_NAVIGATION;
-  return SETTINGS_NAVIGATION.filter((item) => !ELECTRON_ONLY_SETTINGS_VIEWS.has(item.id));
+export function visibleSettingsNavigation(
+  hostedWeb: boolean = isHostedWebMode(),
+  enterprise: boolean = isEnterpriseSpace()
+) {
+  const base = hostedWeb
+    ? SETTINGS_NAVIGATION.filter((item) => !ELECTRON_ONLY_SETTINGS_VIEWS.has(item.id))
+    : SETTINGS_NAVIGATION;
+  if (!enterprise) return base;
+  return base.map((item) =>
+    item.id === "model" ? { ...item, label: "Token usage" } : item
+  );
 }

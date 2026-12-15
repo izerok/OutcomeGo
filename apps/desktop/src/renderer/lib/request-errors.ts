@@ -1,4 +1,5 @@
 import { OutcomeGoClientError } from "@outcomego/client-core";
+import { normalizeEnterpriseErrorCode } from "@outcomego/contracts/space-access";
 import { clientErrorMessage, redactSensitiveText } from "@outcomego/product-core/redaction";
 import { translateCurrent } from "./i18n-catalog";
 
@@ -42,7 +43,189 @@ const failure = (cause: unknown) =>
     code?: unknown;
     status?: unknown;
     name?: unknown;
+    details?: { hubErrorCode?: unknown; actionHint?: unknown } | unknown;
   };
+
+const readDetailString = (details: unknown, key: "hubErrorCode" | "actionHint"): string | null => {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return null;
+  const value = (details as Record<string, unknown>)[key];
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+};
+
+const INSTANCE_UNASSIGNED_TEXT =
+  /No enterprise employee instance is currently assigned to your account|当前账号尚未分配企业员工实例/i;
+
+/** Whether a request failed because the enterprise employee has not been assigned an instance yet. */
+export function isEmployeeInstanceUnassignedError(cause: unknown): boolean {
+  if (!cause) return false;
+  const error = failure(cause);
+  const rawCode =
+    (typeof error.code === "string" && error.code.trim() ? error.code.trim() : null) ??
+    readDetailString(error.details, "hubErrorCode");
+  const hubCode = readDetailString(error.details, "hubErrorCode");
+  const normalized =
+    normalizeEnterpriseErrorCode(rawCode) ?? normalizeEnterpriseErrorCode(hubCode);
+  const lowerCode = (rawCode ?? hubCode ?? "").toLowerCase();
+  if (normalized === "employee_instance_unassigned" || lowerCode === "instance_unassigned") {
+    return true;
+  }
+  const text = plainMessage(cause);
+  return INSTANCE_UNASSIGNED_TEXT.test(text);
+}
+
+/**
+ * Translates known enterprise/Hub error codes and English server error messages
+ * into localized user-facing text so enterprise guidance never leaks raw English.
+ */
+export function localizeEnterpriseErrorMessage(cause: unknown, rawMessage?: string): string | null {
+  const error = failure(cause);
+  const rawCode =
+    (typeof error.code === "string" && error.code.trim() ? error.code.trim() : null) ??
+    readDetailString(error.details, "hubErrorCode");
+  const hubCode = readDetailString(error.details, "hubErrorCode");
+  const normalized =
+    normalizeEnterpriseErrorCode(rawCode) ?? normalizeEnterpriseErrorCode(hubCode);
+  const lowerCode = (rawCode ?? hubCode ?? "").toLowerCase();
+  const text = (rawMessage ?? plainMessage(cause)).trim();
+
+  if (
+    normalized === "employee_instance_unassigned" ||
+    lowerCode === "instance_unassigned" ||
+    /No enterprise employee instance is currently assigned to your account/i.test(text)
+  ) {
+    return translateCurrent(
+      "No enterprise employee instance is currently assigned to your account. Stay in the enterprise space and contact your administrator."
+    );
+  }
+  if (
+    lowerCode === "instance_unavailable" ||
+    /assigned enterprise employee instance is temporarily unavailable or restricted/i.test(text)
+  ) {
+    return translateCurrent(
+      "Your assigned enterprise employee instance is temporarily unavailable or restricted. Enterprise operations remain paused."
+    );
+  }
+  if (
+    lowerCode === "enterprise_target_unknown" ||
+    /Unable to identify a unique target enterprise for this host or link/i.test(text)
+  ) {
+    return translateCurrent(
+      "Unable to identify a unique target enterprise for this host or link. Please verify the entry URL or invitation link."
+    );
+  }
+  if (
+    lowerCode === "auth_failed" ||
+    /Enterprise authentication failed\. Verify your enterprise credentials/i.test(text)
+  ) {
+    return translateCurrent(
+      "Enterprise authentication failed. Verify your enterprise credentials or contact your enterprise administrator."
+    );
+  }
+  if (
+    lowerCode === "invitation_invalid" ||
+    /Invitation is invalid, expired, revoked, or has reached its usage limit/i.test(text)
+  ) {
+    return translateCurrent(
+      "Invitation is invalid, expired, revoked, or has reached its usage limit."
+    );
+  }
+  if (
+    normalized === "enterprise_member_blocked" ||
+    /Enterprise access has been blocked due to suspension, offboarding/i.test(text)
+  ) {
+    return translateCurrent(
+      "Enterprise access has been blocked due to suspension, offboarding, expiration, or stale authorization version."
+    );
+  }
+  if (normalized === "enterprise_session_revoked") {
+    return translateCurrent(
+      "Your enterprise access was revoked. Sign in again or contact your administrator."
+    );
+  }
+  if (
+    normalized === "enterprise_capability_missing" ||
+    normalized === "enterprise_client_upgrade_required" ||
+    /Client is missing mandatory enterprise capabilities/i.test(text)
+  ) {
+    return translateCurrent(
+      "This OutcomeGo client does not meet the enterprise space version or capability requirements. Upgrade to continue."
+    );
+  }
+  if (
+    normalized === "enterprise_instance_capability_missing" ||
+    normalized === "enterprise_instance_upgrade_required" ||
+    /Employee instance is missing mandatory enterprise capabilities/i.test(text)
+  ) {
+    return translateCurrent(
+      "Your enterprise employee instance must be upgraded before continuing. Contact your enterprise administrator."
+    );
+  }
+  if (normalized === "enterprise_restricted_expired") {
+    return translateCurrent(
+      "This enterprise space is in a restricted state. Only approved operations are available. Contact your administrator to renew."
+    );
+  }
+  if (normalized === "enterprise_exiting") {
+    return translateCurrent(
+      "This enterprise space is in an exit window. Contact your administrator about data export or bot handover."
+    );
+  }
+  if (
+    normalized === "enterprise_policy_unverified" ||
+    /Enterprise space is paused while disconnected from Hub/i.test(text)
+  ) {
+    return translateCurrent(
+      "Enterprise space is paused while disconnected from Hub. Write operations are blocked."
+    );
+  }
+  if (
+    lowerCode === "permission_denied" ||
+    lowerCode === "permission_denied_boundary" ||
+    /Operation denied by enterprise role or ownership boundary policy/i.test(text)
+  ) {
+    return translateCurrent("Operation denied by enterprise role or ownership boundary policy.");
+  }
+  if (
+    lowerCode === "commercial_policy_blocked" ||
+    /Operation is blocked by current enterprise commercial policy state/i.test(text)
+  ) {
+    return translateCurrent(
+      "Operation is blocked by current enterprise commercial policy state."
+    );
+  }
+  if (
+    normalized === "space_kind_mismatch" ||
+    /This address belongs to OutcomeGo Hub \(enterprise server\)/i.test(text)
+  ) {
+    const actionHint = readDetailString(error.details, "actionHint");
+    if (actionHint === "disable_enterprise_mode_or_check_url") {
+      return translateCurrent(
+        'This address is a personal server. Verify the enterprise Hub address or uncheck "Connect to Enterprise".'
+      );
+    }
+    if (actionHint === "use_enterprise_hub") {
+      return translateCurrent(
+        "This address is an internal enterprise employee instance. Connect through your enterprise Hub address instead."
+      );
+    }
+    if (
+      actionHint === "enable_enterprise_mode" ||
+      actionHint === "ENABLE_CONNECT_TO_ENTERPRISE" ||
+      /This address belongs to OutcomeGo Hub \(enterprise server\)/i.test(text)
+    ) {
+      return translateCurrent(
+        'This address is an enterprise Hub. Check "Connect to Enterprise" before continuing.'
+      );
+    }
+    return null;
+  }
+  if (normalized === "hosted_space_unknown") {
+    return translateCurrent(
+      "Unable to confirm whether this hosted web endpoint is a personal or enterprise space. Check the address and service status."
+    );
+  }
+  return null;
+}
 
 // What fetch reports, in each engine, when the connection fails or drops.
 const NETWORK_FAILURE =
@@ -83,6 +266,8 @@ export function requestErrorMessage(cause: unknown, fallback: string): string {
   if (NETWORK_FAILURE.test(message) || (error.code === "offline" && !status)) {
     return offlineMessage();
   }
+  const enterpriseLocalized = localizeEnterpriseErrorMessage(cause, message);
+  if (enterpriseLocalized) return enterpriseLocalized;
   if (readable(message)) return message;
   if (status === 429) return translateCurrent("Your server is busy. Wait a moment and try again.");
   if (status >= 500)

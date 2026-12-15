@@ -11,7 +11,9 @@ import {
   AlertDialogTitle,
 } from "../../ui/alert-dialog";
 import { SettingsSelectContent } from "./select-content";
+import { isEnterpriseSpace } from "../../../client/auth";
 import { useModelSetup } from "../../../hooks/use-model-setup";
+import EnterpriseTokenUsageSettings from "./enterprise-token-usage";
 import { useFeatureSettings } from "../../../hooks/use-feature-settings";
 import { providerName } from "../../../lib/provider-names";
 import { LoadingOrb } from "../../ui/loading-orb";
@@ -63,6 +65,13 @@ const reasoningLabel = (value: string): string =>
       : `${value[0]?.toUpperCase()}${value.slice(1)}`;
 
 export default function ModelSettings() {
+  if (isEnterpriseSpace()) {
+    return <EnterpriseTokenUsageSettings />;
+  }
+  return <PersonalModelSettings />;
+}
+
+function PersonalModelSettings() {
   const { t } = useI18n();
   const setup = useModelSetup();
   const features = useFeatureSettings();

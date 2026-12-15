@@ -7,9 +7,11 @@
 .setup-topo {
   position: relative;
   --topo-flow: color-mix(in srgb, var(--setup-accent) 72%, var(--setup-glow));
+  --topo-warn: #d97706;
 }
 :root[data-theme="dark"] .setup-topo {
   --topo-flow: color-mix(in srgb, #4ea1ff 82%, var(--setup-glow));
+  --topo-warn: #f59e0b;
 }
 .setup-topo-canvas {
   position: absolute;
@@ -44,6 +46,11 @@
 }
 .setup-topo-edge[data-state="failed"] .setup-topo-track {
   stroke: var(--setup-danger);
+  stroke-dasharray: 6 6;
+  stroke-width: 2;
+}
+.setup-topo-edge[data-state="waiting"] .setup-topo-track {
+  stroke: var(--topo-warn);
   stroke-dasharray: 6 6;
   stroke-width: 2;
 }
@@ -151,6 +158,16 @@
 .setup-topo-node[data-state="failed"] .setup-topo-icon {
   color: var(--setup-danger);
 }
+.setup-topo-node[data-state="waiting"] .setup-topo-dot {
+  background: var(--topo-warn);
+}
+.setup-topo-node[data-state="waiting"] {
+  border-color: color-mix(in srgb, var(--topo-warn) 55%, transparent);
+  background: color-mix(in srgb, var(--topo-warn) 9%, var(--setup-card));
+}
+.setup-topo-node[data-state="waiting"] .setup-topo-icon {
+  color: var(--topo-warn);
+}
 /* A capability chip shows it's ready with its icon in the link colour. */
 .setup-topo-node[data-kind="chip"] .setup-topo-icon {
   transition: color 260ms ease-out;
@@ -186,6 +203,12 @@
     translate var(--spring-snappy-duration) var(--spring-snappy);
 }
 .setup-topo-node[data-state="failed"] .setup-topo-flag {
+  opacity: 1;
+  translate: -50% 0;
+}
+.setup-topo-node[data-state="waiting"] .setup-topo-flag {
+  background: var(--topo-warn);
+  color: #111827;
   opacity: 1;
   translate: -50% 0;
 }

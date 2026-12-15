@@ -4,7 +4,12 @@ import { parseAssetRef } from "@outcomego/product-core/messages";
 import { clientErrorMessage } from "@outcomego/product-core/redaction";
 import { ImageIcon, MoreHorizontal } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { getActivePartitionHash, isEnterpriseSpace } from "../../client/auth";
 import { api } from "../../client/outcomego-api";
+import {
+  readPartitionedStorageItem,
+  writePartitionedStorageItem,
+} from "../../lib/space-partition";
 import { useAuthenticatedResource } from "../../hooks/use-authenticated-resource";
 import { useI18n } from "../../lib/i18n";
 import { translateCurrent } from "../../lib/i18n-catalog";
@@ -21,10 +26,17 @@ import { FileGlyph, fileGlyphVariant } from "./attachment-visuals";
 const Preview = lazy(() =>
   import("./file-attachment").then((m) => ({ default: m.FileAttachmentPreview }))
 );
-const pinKey = (id: string) => `openteam:library-pins:${id}`;
+const legacyPinKey = (id: string) => `openteam:library-pins:${id}`;
 const readPins = (id: string): ChannelLibraryItem[] => {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(pinKey(id)) ?? "[]");
+    const raw = readPartitionedStorageItem(
+      globalThis.localStorage,
+      getActivePartitionHash(),
+      `library-pins:${id}`,
+      legacyPinKey(id),
+      !isEnterpriseSpace()
+    );
+    const value: unknown = JSON.parse(raw ?? "[]");
     if (!Array.isArray(value)) return [];
     return value.slice(0, 100).flatMap((item) => {
       if (
@@ -147,7 +159,12 @@ export function ChannelLibrary({
         ? previous.filter((pin) => pin.id !== item.id)
         : [item, ...previous].slice(0, 100);
       try {
-        localStorage.setItem(pinKey(channelId), JSON.stringify(next));
+        writePartitionedStorageItem(
+          globalThis.localStorage,
+          getActivePartitionHash(),
+          `library-pins:${channelId}`,
+          JSON.stringify(next)
+        );
       } catch {
         /* Pinning remains available for this session. */
       }

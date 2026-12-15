@@ -35,7 +35,6 @@ import type { AppUpdater } from "electron-updater";
 import { withBotDockToggle, applicationMenuTemplate, type ApplicationMenuLocale } from "./application-menu";
 import { DesktopScreenBot } from "./screenbot";
 import { ScreenBotShortcutController, requestInputMonitoring } from "./screenbot-shortcut";
-import { desktopSignIn, desktopSignOut, desktopTestServerConnection } from "./auth-client";
 import {
   LOCAL_NETWORK_SETTINGS_URL,
   requestLocalNetworkAccess,
@@ -43,7 +42,13 @@ import {
 import { createOutcomeGoClient } from "@outcomego/client-core";
 import { DesktopPluginOAuth } from "./plugin-oauth";
 import { ProviderSignInCallback } from "./provider-sign-in";
-import { DesktopAuthTokenStore } from "./auth-token-store";
+import { parseEnterpriseInviteUrl } from "@outcomego/contracts/app-deep-links";
+import {
+  DEFAULT_PERSONAL_PARTITION,
+  DesktopAuthTokenStore,
+  normalizePartitionHash,
+  type AuthTokenPartitionMeta,
+} from "./auth-token-store";
 import { resolveControlToken } from "./control-token";
 import {
   MAX_IMAGE_SAVE_BYTES,
@@ -124,6 +129,26 @@ let computerSettings: ComputerSettingsStore | null = null;
 let desktopNotifications: DesktopNotificationManager | null = null;
 let outcomeNotifications: DesktopOutcomeNotificationManager | null = null;
 let pendingOutcomeTarget: DesktopOutcomeTarget | null = null;
+let pendingDeepLinkUrl: string | null = null;
+const deliverDeepLink = (url: string) => {
+  if (mainWindow && !mainWindow.webContents.isDestroyed() && !mainWindow.webContents.isLoading()) {
+    mainWindow.webContents.send("outcomego:deep-link", url);
+    return;
+  }
+  pendingDeepLinkUrl = url;
+};
+const handleExternalProtocolUrl = (raw: string): boolean => {
+  const target = parseDesktopOutcomeLink(raw);
+  if (target) {
+    queueOutcomeTarget(target);
+    return true;
+  }
+  if (parseEnterpriseInviteUrl(raw)?.source === "deep_link") {
+    deliverDeepLink(raw);
+    return true;
+  }
+  return false;
+};
 const queueOutcomeTarget = (target: DesktopOutcomeTarget) => {
   pendingOutcomeTarget = target;
   mainWindow?.webContents.send("outcomego:outcomes:target-available");
@@ -131,6 +156,12 @@ const queueOutcomeTarget = (target: DesktopOutcomeTarget) => {
 ipcMain.handle("outcomego:outcomes:take-pending", event => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return null;
   const target = pendingOutcomeTarget; pendingOutcomeTarget = null; return target;
+});
+ipcMain.handle("outcomego:deep-link:take-pending", (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return null;
+  const url = pendingDeepLinkUrl;
+  pendingDeepLinkUrl = null;
+  return url;
 });
 ipcMain.on("outcomego:outcomes:notifications", (event, value: unknown) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return;
@@ -163,6 +194,7 @@ const messagesAccess =
       ])
     : null;
 let enrollmentServerUrl: string | null = null;
+let enrollmentPartitionKey: string | null = null;
 const windowBackground = () => (nativeTheme.shouldUseDarkColors ? "#080808" : "#fbfbfb");
 const releasePage = "https://github.com/jingyi0605/OutcomeGo/releases/latest";
 const releaseApiBase = "https://api.github.com/repos/jingyi0605/OutcomeGo/releases";
@@ -552,7 +584,13 @@ ipcMain.handle("outcomego:files:open-with", async (event, value: unknown, select
     (directory, request) => writeUniqueDownload(directory, request.fileName, request.url, token));
 });
 
-const deliveryStageDirectory = () => join(app.getPath("userData"), "durable-send-files");
+const deliveryStageDirectory = (partitionHash?: string) => {
+  const partition =
+    normalizePartitionHash(partitionHash) ??
+    authTokenStore?.getActivePartitionSync() ??
+    DEFAULT_PERSONAL_PARTITION;
+  return join(app.getPath("userData"), "durable-send-files", partition);
+};
 const requireDeliveryStageSender = (event: Electron.IpcMainInvokeEvent) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) {
     throw new Error("Delivery file staging is unavailable");
@@ -635,23 +673,56 @@ const requireAuthTokenStore = (event: Electron.IpcMainInvokeEvent) => {
   return authTokenStore;
 };
 
-ipcMain.handle("outcomego:auth-token:read", (event) => requireAuthTokenStore(event).read());
-ipcMain.handle("outcomego:auth-token:write", (event, value: unknown) => {
-  if (typeof value !== "string" || !value.trim() || value.length > 16 * 1024) {
-    throw new Error("Authentication token is invalid");
-  }
+ipcMain.handle("outcomego:auth-token:read", (event, partitionHash?: unknown) => {
   const store = requireAuthTokenStore(event);
-  pluginOAuth.closeAll();
-  return store.write(value);
+  return store.read(typeof partitionHash === "string" ? partitionHash : undefined);
 });
-ipcMain.handle("outcomego:auth-token:clear", async (event) => {
+ipcMain.handle(
+  "outcomego:auth-token:write",
+  (event, value: unknown, partitionHash?: unknown, meta?: unknown) => {
+    if (typeof value !== "string" || !value.trim() || value.length > 16 * 1024) {
+      throw new Error("Authentication token is invalid");
+    }
+    const store = requireAuthTokenStore(event);
+    pluginOAuth.closeAll();
+    return store.write(
+      value,
+      typeof partitionHash === "string" ? partitionHash : undefined,
+      meta && typeof meta === "object" && !Array.isArray(meta)
+        ? (meta as AuthTokenPartitionMeta)
+        : undefined
+    );
+  }
+);
+ipcMain.handle("outcomego:auth-token:set-active-partition", async (event, partitionHash: unknown) => {
   const store = requireAuthTokenStore(event);
-  pluginOAuth.closeAll();
-  providerSignIn.cancel();
-  enrollmentServerUrl = null;
-  backgroundTray?.refresh();
-  await machineEnrollment?.stop();
-  return store.clear();
+  const next = partitionHash === null ? null : typeof partitionHash === "string" ? partitionHash : undefined;
+  if (next === undefined) throw new Error("Authentication partition key is invalid");
+  const prev = store.getActivePartitionSync();
+  const active = await store.setActivePartition(next);
+  if (prev !== (active ?? DEFAULT_PERSONAL_PARTITION)) {
+    pluginOAuth.closeAll();
+    providerSignIn.cancel();
+    enrollmentServerUrl = null;
+    enrollmentPartitionKey = null;
+    backgroundTray?.refresh();
+    await machineEnrollment?.stop();
+  }
+  return active;
+});
+ipcMain.handle("outcomego:auth-token:clear", async (event, partitionHash?: unknown) => {
+  const store = requireAuthTokenStore(event);
+  const target = typeof partitionHash === "string" ? partitionHash : undefined;
+  const active = store.getActivePartitionSync();
+  if (!target || target === active || target === enrollmentPartitionKey) {
+    pluginOAuth.closeAll();
+    providerSignIn.cancel();
+    enrollmentServerUrl = null;
+    enrollmentPartitionKey = null;
+    backgroundTray?.refresh();
+    await machineEnrollment?.stop();
+  }
+  return store.clear(target);
 });
 
 const requireAuthSender = (event: Electron.IpcMainInvokeEvent) => {
@@ -816,7 +887,7 @@ ipcMain.handle("outcomego:provider-sign-in:cancel", (event) => {
   providerSignIn.cancel();
 });
 
-ipcMain.handle("outcomego:machine:connect", (event, serverUrl: unknown) => {
+ipcMain.handle("outcomego:machine:connect", (event, serverUrl: unknown, partitionKey?: unknown) => {
   requireAuthSender(event);
   if (typeof serverUrl !== "string" || serverUrl.length > 8192)
     throw new Error("Invalid server URL");
@@ -830,14 +901,29 @@ ipcMain.handle("outcomego:machine:connect", (event, serverUrl: unknown) => {
   )
     throw new Error("Invalid server URL");
   const nextServerUrl = url.href.replace(/\/$/, "");
-  if (enrollmentServerUrl !== nextServerUrl) {
+  const nextPartition =
+    typeof partitionKey === "string"
+      ? normalizePartitionHash(partitionKey) ?? authTokenStore?.getActivePartitionSync() ?? DEFAULT_PERSONAL_PARTITION
+      : authTokenStore?.getActivePartitionSync() ?? DEFAULT_PERSONAL_PARTITION;
+  if (enrollmentServerUrl !== nextServerUrl || enrollmentPartitionKey !== nextPartition) {
     pluginOAuth.closeAll();
     providerSignIn.cancel();
+    if (enrollmentPartitionKey !== nextPartition) void machineEnrollment?.stop();
   }
   enrollmentServerUrl = nextServerUrl;
+  enrollmentPartitionKey = nextPartition;
   void refreshLocalTray();
   machineEnrollment?.configure(enrollmentServerUrl);
   return { machineId: localMachine.machineId };
+});
+ipcMain.handle("outcomego:machine:disconnect", async (event) => {
+  requireAuthSender(event);
+  enrollmentServerUrl = null;
+  enrollmentPartitionKey = null;
+  pluginOAuth.closeAll();
+  providerSignIn.cancel();
+  await machineEnrollment?.stop();
+  return { ok: true };
 });
 
 ipcMain.handle("outcomego:machine:status", (event) => {
@@ -848,9 +934,23 @@ ipcMain.handle("outcomego:machine:status", (event) => {
   };
 });
 
-ipcMain.handle("outcomego:auth:test-connection", (event, serverUrl) => {
+ipcMain.handle("outcomego:auth:test-connection", async (event, serverUrl, options?: unknown) => {
   requireAuthSender(event);
-  return desktopTestServerConnection(serverUrl);
+  const { desktopTestServerConnection } = await import("./auth-client");
+  const opts = options && typeof options === "object" && !Array.isArray(options)
+    ? (options as { expectedSpace?: unknown; clientMetadata?: unknown })
+    : undefined;
+  return desktopTestServerConnection(serverUrl, {
+    expectedSpace: opts?.expectedSpace === "enterprise" ? "enterprise" : "personal",
+    clientVersion: app.getVersion(),
+    ...(opts?.clientMetadata && typeof opts.clientMetadata === "object"
+      ? {
+          clientMetadata: opts.clientMetadata as NonNullable<
+            Parameters<typeof desktopTestServerConnection>[1]
+          >["clientMetadata"],
+        }
+      : {}),
+  });
 });
 ipcMain.handle("outcomego:local-network:open-settings", async (event) => {
   requireAuthSender(event);
@@ -860,13 +960,22 @@ ipcMain.handle("outcomego:local-network:open-settings", async (event) => {
     throw new Error("Open your system's network settings to manage local network access.");
   }
 });
-ipcMain.handle("outcomego:auth:sign-in", (event, serverUrl, username, password) => {
+ipcMain.handle("outcomego:auth:sign-in", async (event, serverUrl, username, password, clientMetadata?: unknown) => {
   requireAuthSender(event);
-  return desktopSignIn(serverUrl, username, password);
+  const { desktopSignIn } = await import("./auth-client");
+  return desktopSignIn(
+    serverUrl,
+    username,
+    password,
+    clientMetadata && typeof clientMetadata === "object"
+      ? (clientMetadata as Parameters<typeof desktopSignIn>[3])
+      : { clientType: "desktop", clientVersion: app.getVersion() }
+  );
 });
-ipcMain.handle("outcomego:auth:sign-out", (event, serverUrl, token) => {
+ipcMain.handle("outcomego:auth:sign-out", async (event, serverUrl, token) => {
   requireAuthSender(event);
-  return desktopSignOut(serverUrl, token);
+  const { desktopSignOut } = await import("./auth-client");
+  return desktopSignOut(serverUrl, token, { clientType: "desktop", clientVersion: app.getVersion() });
 });
 
 ipcMain.handle("outcomego:updates:check", async (event) => {
@@ -1821,22 +1930,15 @@ const startBackgroundServices = async () => {
 const hasSingleInstanceLock = !app.isPackaged || app.requestSingleInstanceLock();
 
 app.on("second-instance", (_event, argv) => {
-  for (const argument of argv) {
-    const target = parseDesktopOutcomeLink(argument);
-    if (target) queueOutcomeTarget(target);
-  }
+  for (const argument of argv) handleExternalProtocolUrl(argument);
   focusMainWindow();
 });
 app.on("open-url", (event, url) => {
-  const target = parseDesktopOutcomeLink(url);
-  if (!target) return;
-  event.preventDefault(); queueOutcomeTarget(target);
+  if (!handleExternalProtocolUrl(url)) return;
+  event.preventDefault();
   if (app.isReady()) focusMainWindow();
 });
-for (const argument of process.argv) {
-  const target = parseDesktopOutcomeLink(argument);
-  if (target) pendingOutcomeTarget = target;
-}
+for (const argument of process.argv) handleExternalProtocolUrl(argument);
 app.on("child-process-gone", (_event, details) =>
   console.error("OutcomeGo child process exited", details)
 );
@@ -2123,7 +2225,7 @@ if (!hasSingleInstanceLock) {
         onConnection: (connection) => {
           void browserNetwork?.configure(connection);
         },
-        getToken: async () => (await authTokenStore!.read()).token,
+        getToken: async () => (await authTokenStore!.read(enrollmentPartitionKey ?? undefined)).token,
         getIdentity: async () => {
           const settings = await computerSettings!.read();
           return {

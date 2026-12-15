@@ -155,7 +155,14 @@ describe("macOS local network permission helpers", () => {
         }),
     });
     expect(probes).toBe(1);
-    expect(ok).toEqual({ ok: true, baseUrl: "http://192.168.1.20:8787", mode: "required" });
+    expect(ok).toMatchObject({
+      ok: true,
+      baseUrl: "http://192.168.1.20:8787",
+      mode: "required",
+      serverKind: "personal",
+      spaceKind: "personal",
+      legacyServer: true,
+    });
 
     const blocked = await desktopTestServerConnection("http://10.255.0.45:8787", {
       platform: "darwin",

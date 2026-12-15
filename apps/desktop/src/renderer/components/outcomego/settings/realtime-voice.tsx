@@ -36,6 +36,8 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { SpaceKind } from "@outcomego/contracts/space-access";
+import { isEnterpriseSpace } from "../../../client/auth";
 import { api } from "../../../client/outcomego-api";
 import { useI18n } from "../../../lib/i18n";
 import { assessMicrophoneCapability } from "../../../lib/live-voice-audio";
@@ -125,9 +127,10 @@ export interface VoiceSettingsUiCapabilities {
  * Legacy servers (without `capabilities`) hide all 002.2 sections and fall back to legacy PUT payloads.
  */
 export function getVoiceSettingsUiCapabilities(
-  view: VoiceSettingsView
+  view: VoiceSettingsView,
+  spaceKind?: SpaceKind
 ): VoiceSettingsUiCapabilities {
-  const isEnterprise = view.workspaceScope === "enterprise";
+  const isEnterprise = view.workspaceScope === "enterprise" || spaceKind === "enterprise";
   const hasCapabilities = Boolean(view.capabilities);
   if (isEnterprise) {
     return {
@@ -484,7 +487,7 @@ export default function RealtimeVoiceSettings() {
       setSttCheck(null);
       setTtsCheck(null);
       setPreviewError("");
-      if (value.workspaceScope !== "enterprise" && value.capabilities?.managedModels) {
+      if (!isEnterpriseSpace() && value.workspaceScope !== "enterprise" && value.capabilities?.managedModels) {
         void loadModels();
       }
     } catch (cause) {
@@ -544,7 +547,7 @@ export default function RealtimeVoiceSettings() {
     );
   }
 
-  const ui = getVoiceSettingsUiCapabilities(saved);
+  const ui = getVoiceSettingsUiCapabilities(saved, isEnterpriseSpace() ? "enterprise" : "personal");
   const initialDraft = draftFromVoiceSettingsView(saved);
 
   const set = <K extends keyof VoiceSettingsDraft>(key: K, value: VoiceSettingsDraft[K]) => {

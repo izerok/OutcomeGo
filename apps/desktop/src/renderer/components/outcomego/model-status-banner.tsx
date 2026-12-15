@@ -1,6 +1,7 @@
 import type { ClientSnapshot } from "@outcomego/contracts";
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
+import { isEnterpriseSpace } from "../../client/auth";
 import { useI18n } from "../../lib/i18n";
 
 export const MODEL_STATUS_TOAST_ID = "outcomego-model-status";
@@ -54,6 +55,16 @@ export function ModelStatusBanner({
   useEffect(() => {
     if (inference === "ready" || paused) {
       toast.dismiss(MODEL_STATUS_TOAST_ID);
+      return;
+    }
+    if (isEnterpriseSpace()) {
+      toast.warning(t("Enterprise model service unavailable"), {
+        id: MODEL_STATUS_TOAST_ID,
+        description: t(
+          "Models in this enterprise space are managed by your administrator. Contact your administrator if bots cannot reply."
+        ),
+        duration: Number.POSITIVE_INFINITY,
+      });
       return;
     }
     const notice = NOTICES[inference];

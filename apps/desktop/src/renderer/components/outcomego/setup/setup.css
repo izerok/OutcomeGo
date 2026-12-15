@@ -655,6 +655,10 @@
   background: color-mix(in srgb, var(--setup-danger) 14%, transparent);
   color: var(--setup-danger);
 }
+.setup-check-list li[data-state="waiting"] .setup-check-icon {
+  background: rgb(245 158 11 / 16%);
+  color: #f59e0b;
+}
 /* Behind a server that didn't answer: not known, so neither passed nor failed. */
 .setup-check-list li[data-state="blocked"] {
   opacity: 0.5;

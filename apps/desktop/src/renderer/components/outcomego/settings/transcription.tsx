@@ -6,6 +6,7 @@ import {
 } from "@outcomego/contracts/transcription";
 import { Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isEnterpriseSpace } from "../../../client/auth";
 import { api } from "../../../client/outcomego-api";
 import { requestRuntimeRefresh } from "../../../lib/runtime-refresh";
 import { useI18n } from "../../../lib/i18n";
@@ -37,6 +38,18 @@ import "./transcription.css";
 const inputClass = `${settingsInput} transcription-input`;
 
 export default function VoiceNotesSettings() {
+  const { t } = useI18n();
+  if (isEnterpriseSpace()) {
+    return (
+      <div className="transcription-settings" data-enterprise-transcription-managed="">
+        <SettingsIntro>
+          {t(
+            "Voice notes transcription is managed centrally by your enterprise administrator. Provider and API key settings are hidden in enterprise spaces."
+          )}
+        </SettingsIntro>
+      </div>
+    );
+  }
   return <TranscriptionSettingsPanel />;
 }
 

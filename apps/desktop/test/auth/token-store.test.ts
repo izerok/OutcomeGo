@@ -22,7 +22,14 @@ describe("desktop file session storage", () => {
   test("persists a session across restart with owner-only permissions", async () => {
     const { path, store } = fixture();
     await store.write("session-token");
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ version: 1, token: "session-token" });
+    const saved = JSON.parse(readFileSync(path, "utf8")) as {
+      version: number;
+      activePartitionKey: string;
+      partitions: Record<string, { token: string }>;
+    };
+    expect(saved.version).toBe(2);
+    expect(saved.activePartitionKey).toBe("personal");
+    expect(saved.partitions.personal?.token).toBe("session-token");
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect((await new DesktopAuthTokenStore(path).read()).token).toBe("session-token");
     expect(readdirSync(join(path, ".."))).toEqual(["auth-session.json"]);

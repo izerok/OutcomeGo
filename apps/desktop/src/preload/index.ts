@@ -213,22 +213,24 @@ contextBridge.exposeInMainWorld("outcomego", {
       subscribeFlag("window-visibility", callback),
   },
   auth: {
-    connectMachine: request<[serverUrl: string]>("machine:connect"),
+    connectMachine: request<[serverUrl: string, partitionKey?: string]>("machine:connect"),
+    disconnectMachine: request("machine:disconnect"),
     machineStatus: request("machine:status"),
-    testConnection: request<[serverUrl: string]>("auth:test-connection"),
+    testConnection: request<[serverUrl: string, options?: unknown]>("auth:test-connection"),
     openLocalNetworkSettings: request("local-network:open-settings"),
-    signIn: request<[serverUrl: string, username: string, password: string]>("auth:sign-in"),
+    signIn: request<[serverUrl: string, username: string, password: string, clientMetadata?: unknown]>("auth:sign-in"),
     signOut: request<[serverUrl: string, token: string]>("auth:sign-out"),
-    readToken: async () =>
-      authTokenStorageResult(await invoke("auth-token:read")),
-    writeToken: async (token: string) => {
+    readToken: async (partitionHash?: string) =>
+      authTokenStorageResult(await invoke("auth-token:read", partitionHash)),
+    writeToken: async (token: string, partitionHash?: string, meta?: unknown) => {
       if (typeof token !== "string" || !token.trim() || token.length > 16 * 1024) {
         throw new Error("Authentication token is invalid");
       }
-      return authTokenStorageResult(await invoke("auth-token:write", token));
+      return authTokenStorageResult(await invoke("auth-token:write", token, partitionHash, meta));
     },
-    clearToken: async () =>
-      authTokenStorageResult(await invoke("auth-token:clear")),
+    setActivePartition: request<[partitionHash: string | null], string | null>("auth-token:set-active-partition"),
+    clearToken: async (partitionHash?: string) =>
+      authTokenStorageResult(await invoke("auth-token:clear", partitionHash)),
   },
   pluginOAuth: {
     start: (connectionId: string, force = false) =>
@@ -279,6 +281,7 @@ contextBridge.exposeInMainWorld("outcomego", {
     subscribe("deep-link", (value) => {
       if (typeof value === "string") callback(value);
     }),
+  takePendingDeepLink: request<[], string | null>("deep-link:take-pending"),
   providerSignIn: {
     capture: request<[authorizationUrl: string, redirectUri: string]>("provider-sign-in:capture"),
     cancel: request("provider-sign-in:cancel"),
