@@ -49,6 +49,12 @@ import java.net.URLEncoder
 import java.time.Instant
 import java.util.TimeZone
 
+data class MobileBinaryResponse(
+    val status: Int,
+    val contentType: String?,
+    val bodyBytes: ByteArray,
+)
+
 /** Live auth and messaging adapter over the shared request/error contracts. */
 interface MobileFeatureApi {
     val serverAddress: String? get() = null
@@ -65,6 +71,13 @@ interface MobileFeatureApi {
         body: JsonObject? = null,
         headers: Map<String, String> = emptyMap(),
     ): JsonObject = request(method, path, body)
+
+    suspend fun requestBinary(
+        method: HttpMethod,
+        path: String,
+        body: JsonObject? = null,
+        headers: Map<String, String> = emptyMap(),
+    ): MobileBinaryResponse = throw UnsupportedOperationException("Binary requests are not available for this session.")
 
     suspend fun upload(path: String, uri: String): JsonObject
 
@@ -306,6 +319,30 @@ class HttpMobileGateway(context: Context) :
             ),
         ).requireSuccess()
         return parseFeatureResponse(response.body)
+    }
+
+    override suspend fun requestBinary(
+        method: HttpMethod,
+        path: String,
+        body: JsonObject?,
+        headers: Map<String, String>,
+    ): MobileBinaryResponse {
+        val activeServer = ensureConnected()
+        val response = transport.executeBinary(
+            activeServer,
+            token,
+            MobileRequest(
+                method = method,
+                path = path,
+                headers = headers,
+                body = body?.let { mobileJson.encodeToString(it) },
+            ),
+        )
+        return MobileBinaryResponse(
+            status = response.status,
+            contentType = response.headers["content-type"],
+            bodyBytes = response.bodyBytes,
+        )
     }
 
     override suspend fun upload(path: String, uri: String): JsonObject {

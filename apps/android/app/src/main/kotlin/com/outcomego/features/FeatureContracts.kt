@@ -570,7 +570,20 @@ data class VoiceSettings(
     val voice: String = "alloy",
     val language: String = "en-US",
     val narrationModel: String = "",
+    val capabilities: com.outcomego.mobile.core.VoiceCapabilitiesView? = null,
+    val interaction: com.outcomego.mobile.core.VoiceInteractionSettings? = null,
+    val routing: com.outcomego.mobile.core.VoiceRoutingView? = null,
+    val effectiveRoute: com.outcomego.mobile.core.VoiceEffectiveRouteView? = null,
+    val workspaceScope: String? = null,
 )
+
+sealed interface VoiceCheckOutcome {
+    data class Status(val result: com.outcomego.mobile.core.VoiceCheckResult) : VoiceCheckOutcome
+    data class PreviewAudio(
+        val wavBytes: ByteArray,
+        val result: com.outcomego.mobile.core.VoiceCheckResult,
+    ) : VoiceCheckOutcome
+}
 
 data class Plugin(
     val id: String,
@@ -775,7 +788,24 @@ interface FeatureGateway {
     suspend fun saveImageGeneration(settings: ImageGenerationSettings): Result<ImageGenerationSettings>
     suspend fun testImageGeneration(model: ImageModelRef, mode: ImageTestMode): Result<ImageTestResult>
     suspend fun loadVoiceSettings(): Result<VoiceSettings>
-    suspend fun saveVoiceSettings(settings: VoiceSettings, volcengineApiKey: String? = null, deepgramApiKey: String? = null, removeVolcengineKey: Boolean = false, removeDeepgramKey: Boolean = false): Result<VoiceSettings>
+    suspend fun saveVoiceSettings(
+        settings: VoiceSettings,
+        volcengineApiKey: String? = null,
+        deepgramApiKey: String? = null,
+        removeVolcengineKey: Boolean = false,
+        removeDeepgramKey: Boolean = false,
+        compatibleSttApiKey: String? = null,
+        compatibleTtsApiKey: String? = null,
+        removeCompatibleSttKey: Boolean = false,
+        removeCompatibleTtsKey: Boolean = false,
+        clearRouting: Boolean = false,
+    ): Result<VoiceSettings>
+    suspend fun checkVoice(stage: String, preview: Boolean = false): Result<VoiceCheckOutcome> =
+        Result.failure(UnsupportedOperationException("Voice endpoint check is not available for this session."))
+    suspend fun getVoiceLocalModels(): Result<com.outcomego.mobile.core.VoiceLocalModelsView?> =
+        Result.success(null)
+    suspend fun voiceLocalModelAction(modelId: String, action: String): Result<JsonObject> =
+        Result.failure(UnsupportedOperationException("Local voice model actions are not available for this session."))
     suspend fun listPlugins(): Result<List<Plugin>>
     suspend fun installPlugin(pluginId: String): Result<Plugin>
     suspend fun updatePlugin(pluginId: String): Result<Plugin>

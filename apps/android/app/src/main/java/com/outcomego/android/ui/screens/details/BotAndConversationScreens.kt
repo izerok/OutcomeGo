@@ -93,6 +93,7 @@ import com.outcomego.android.ui.screens.directory.toComposeColor
 import com.outcomego.features.AppSettings
 import com.outcomego.features.BotAvatarColorOption
 import com.outcomego.features.BotAvatarShapeOption
+import com.outcomego.features.DropdownSelectorField
 import com.outcomego.features.ChannelLibraryState
 import com.outcomego.features.DropdownSelectorField
 import com.outcomego.features.FeatureLoadState
@@ -1050,6 +1051,9 @@ internal fun ConversationProfileScreen(
     bots: List<Conversation>,
     accountName: String = "",
     voiceProvider: String = "volcengine",
+    defaultVoiceLabel: String? = null,
+    managedVoiceOptions: List<Pair<String, String>> = emptyList(),
+    hideBotVoice: Boolean = false,
     onSaveBot: (Conversation, String, String, String, String, String, String?, String?, Boolean) -> Unit,
     onSaveGroup: (Conversation, String, String, List<String>) -> Unit,
     onGroupNotificationMute: (Conversation, Boolean) -> Unit,
@@ -1196,24 +1200,66 @@ internal fun ConversationProfileScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary,
                         )
-                        if (voiceProvider == "volcengine") {
-                            VolcengineVoiceSelector(
-                                selectedVoiceId = voice,
-                                automaticLabel = localizedText("Server default", "服务器默认"),
-                                onSelectVoice = { voice = it },
-                                label = localizedText("Realtime voice", "实时语音"),
-                                supportingText = localizedText("Speaker voice for realtime calls. Leave as Server default to follow global voice settings.", "实时通话音色。保持“服务器默认”以跟随全局语音设置。"),
-                                style = SelectorFieldStyle.Outlined,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        } else {
-                            SpatialGlassTextField(
-                                voice,
-                                { voice = it },
-                                label = localizedText("Realtime voice", "实时语音"),
-                                placeholder = localizedText("Provider-specific voice or speaker ID.", "服务商专用的声音或说话人 ID。"),
-                                singleLine = true,
-                            )
+                        if (!hideBotVoice) {
+                            val serverDefaultLabel = defaultVoiceLabel?.takeIf { it.isNotBlank() }?.let { def ->
+                                localizedText("Server default ($def)", "服务器默认 ($def)")
+                            } ?: localizedText("Server default", "服务器默认")
+                            when (voiceProvider) {
+                                "volcengine" -> {
+                                    VolcengineVoiceSelector(
+                                        selectedVoiceId = voice,
+                                        automaticLabel = serverDefaultLabel,
+                                        onSelectVoice = { voice = it },
+                                        label = localizedText("Realtime voice", "实时语音"),
+                                        supportingText = localizedText(
+                                            "Speaker voice for realtime calls. Leave as Server default to follow global voice settings.",
+                                            "实时通话音色。保持“服务器默认”以跟随全局语音设置。",
+                                        ),
+                                        style = SelectorFieldStyle.Outlined,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                "managed" -> {
+                                    val optionLabels = buildMap {
+                                        put("", serverDefaultLabel)
+                                        managedVoiceOptions.forEach { (id, label) -> put(id, label) }
+                                        if (voice.isNotBlank() && !containsKey(voice)) put(voice, voice)
+                                    }
+                                    DropdownSelectorField(
+                                        selectedValue = voice,
+                                        options = optionLabels.keys.toList(),
+                                        optionLabel = { id -> optionLabels[id] ?: id },
+                                        onSelect = { voice = it },
+                                        label = localizedText("Realtime voice (local)", "实时语音（本地模型）"),
+                                        supportingText = localizedText(
+                                            "Local managed TTS voice. Leave as Server default to follow global voice settings.",
+                                            "本地托管语音合成音色。保持“服务器默认”以跟随全局语音设置。",
+                                        ),
+                                        style = SelectorFieldStyle.Outlined,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                "compatible" -> {
+                                    SpatialGlassTextField(
+                                        voice,
+                                        { voice = it },
+                                        label = localizedText("Realtime voice (compatible)", "实时语音（兼容接口）"),
+                                        placeholder = defaultVoiceLabel?.takeIf { it.isNotBlank() }
+                                            ?: localizedText("Compatible TTS voice ID (leave empty for default)", "兼容语音合成音色 ID（留空使用默认）"),
+                                        singleLine = true,
+                                    )
+                                }
+                                else -> {
+                                    SpatialGlassTextField(
+                                        voice,
+                                        { voice = it },
+                                        label = localizedText("Realtime voice", "实时语音"),
+                                        placeholder = defaultVoiceLabel?.takeIf { it.isNotBlank() }
+                                            ?: localizedText("Provider-specific voice or speaker ID.", "服务商专用的声音或说话人 ID。"),
+                                        singleLine = true,
+                                    )
+                                }
+                            }
                         }
                         BotAvatarFields(
                             icon = icon,

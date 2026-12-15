@@ -1,6 +1,7 @@
 package com.outcomego.android
 
 import android.app.Application
+import android.media.MediaPlayer
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -61,6 +62,7 @@ import com.outcomego.features.ProviderProtocol
 import com.outcomego.features.Routine
 import com.outcomego.features.RoutineSchedule
 import com.outcomego.features.UnsupportedFeatureGateway
+import com.outcomego.features.VoiceCheckOutcome
 import com.outcomego.features.VoiceSettings
 import com.outcomego.features.WebProvider
 import com.outcomego.features.WebProvidersState
@@ -89,6 +91,10 @@ import com.outcomego.platform.VoiceTranscriber
 import com.outcomego.mobile.core.HttpMethod
 import com.outcomego.mobile.core.MobileMessage
 import com.outcomego.mobile.core.ProductEvent
+import com.outcomego.mobile.core.VOICE_INPUT_MODE_HOLD
+import com.outcomego.mobile.core.VOICE_INPUT_MODE_OPEN
+import com.outcomego.mobile.core.VoiceCheckResult
+import com.outcomego.mobile.core.VoiceLocalModelsView
 import com.outcomego.mobile.core.mobileJson
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -176,6 +182,15 @@ data class FeatureState(
     val providers: FeatureLoadState<List<ProviderConnection>> = FeatureLoadState.Loading,
     val webProviders: FeatureLoadState<WebProvidersState> = FeatureLoadState.Loading,
     val voiceSettings: FeatureLoadState<VoiceSettings> = FeatureLoadState.Loading,
+    val voiceCheckBusy: String? = null,
+    val voiceSttCheck: VoiceCheckResult? = null,
+    val voiceTtsCheck: VoiceCheckResult? = null,
+    val voicePreviewPlaying: Boolean = false,
+    val voicePreviewError: String? = null,
+    val voiceLocalModels: FeatureLoadState<VoiceLocalModelsView?> = FeatureLoadState.Loading,
+    val voiceLocalModelBusyId: String? = null,
+    val voiceLocalModelError: String? = null,
+    val voiceInputModePreference: String = VOICE_INPUT_MODE_OPEN,
     val plugins: FeatureLoadState<List<Plugin>> = FeatureLoadState.Loading,
     val settings: AppSettings = AppSettings(),
     val operation: FeatureOperationState = FeatureOperationState.Idle,
@@ -219,6 +234,9 @@ class AppViewModel @JvmOverloads constructor(
     private var conversationRefreshJob: Job? = null
     private var conversationRefreshQueued: String? = null
     private var outboxJob: Job? = null
+    private var voicePreviewPlayer: MediaPlayer? = null
+    private var voicePreviewFile: File? = null
+    private var voiceLocalModelsPollJob: Job? = null
     private var indexedAccount: String? = null
     private var routineOwnerId: String? = null
     private val mutableState = MutableStateFlow(AppState())
@@ -290,6 +308,10 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     init {
+        val savedVoiceInputMode = settingsPreferences.getString("voice_input_mode", VOICE_INPUT_MODE_OPEN)
+            ?.takeIf { it == VOICE_INPUT_MODE_HOLD || it == VOICE_INPUT_MODE_OPEN }
+            ?: VOICE_INPUT_MODE_OPEN
+        mutableState.update { it.copy(features = it.features.copy(voiceInputModePreference = savedVoiceInputMode)) }
         viewModelScope.launch {
             AndroidLiveVoiceForeground.snapshot.collect { snapshot ->
                 mutableState.update { current ->
@@ -1706,7 +1728,17 @@ class AppViewModel @JvmOverloads constructor(
                 liveVoiceDefaultSpeakerId = botId.takeIf { participants.isNotEmpty() },
             )
         }
-        AndroidLiveVoiceForeground.start(getApplication(), botId, conversationId, participants)
+        val voiceSettingsValue = (mutableState.value.features.voiceSettings as? FeatureLoadState.Ready)?.value
+        val advertiseCapabilities = voiceSettingsValue?.capabilities != null
+        val preferredInputMode = mutableState.value.features.voiceInputModePreference
+        AndroidLiveVoiceForeground.start(
+            getApplication(),
+            botId,
+            conversationId,
+            participants,
+            initialInputMode = preferredInputMode,
+            advertiseCapabilities = advertiseCapabilities,
+        )
     }
 
     fun stopLiveVoice() {
@@ -1728,9 +1760,39 @@ class AppViewModel @JvmOverloads constructor(
         AndroidLiveVoiceForeground.setSpeakerMuted(getApplication(), muted)
     }
 
+    fun setLiveVoiceInputMode(mode: String) {
+        val normalized = if (mode == VOICE_INPUT_MODE_HOLD) VOICE_INPUT_MODE_HOLD else VOICE_INPUT_MODE_OPEN
+        setVoiceInputModePreference(normalized)
+        AndroidLiveVoiceForeground.setInputMode(getApplication(), normalized)
+    }
+
+    fun pttStartLiveVoice() {
+        AndroidLiveVoiceForeground.pttStart(getApplication())
+    }
+
+    fun pttEndLiveVoice() {
+        AndroidLiveVoiceForeground.pttEnd(getApplication())
+    }
+
+    fun pttCancelLiveVoice() {
+        AndroidLiveVoiceForeground.pttCancel(getApplication())
+    }
+
+    fun cancelLiveVoiceTurn() {
+        AndroidLiveVoiceForeground.cancelTurn(getApplication())
+    }
+
+    fun setVoiceInputModePreference(mode: String) {
+        val normalized = if (mode == VOICE_INPUT_MODE_HOLD) VOICE_INPUT_MODE_HOLD else VOICE_INPUT_MODE_OPEN
+        settingsPreferences.edit().putString("voice_input_mode", normalized).apply()
+        mutableState.update { it.copy(features = it.features.copy(voiceInputModePreference = normalized)) }
+    }
+
     override fun onCleared() {
         syncJob?.cancel()
         outboxJob?.cancel()
+        voiceLocalModelsPollJob?.cancel()
+        stopVoicePreview()
         voiceController.close()
         androidUpdateManager.close()
         super.onCleared()
@@ -1956,11 +2018,233 @@ class AppViewModel @JvmOverloads constructor(
         deepgramApiKey: String? = null,
         removeVolcengineKey: Boolean = false,
         removeDeepgramKey: Boolean = false,
+        compatibleSttApiKey: String? = null,
+        compatibleTtsApiKey: String? = null,
+        removeCompatibleSttKey: Boolean = false,
+        removeCompatibleTtsKey: Boolean = false,
+        clearRouting: Boolean = false,
     ) {
         runFeatureOperation {
-            activeFeatureGateway.saveVoiceSettings(settings, volcengineApiKey, deepgramApiKey, removeVolcengineKey, removeDeepgramKey)
-                .onSuccess { value -> mutableState.update { it.copy(features = it.features.copy(voiceSettings = FeatureLoadState.Ready(value))) } }
+            activeFeatureGateway.saveVoiceSettings(
+                settings = settings,
+                volcengineApiKey = volcengineApiKey,
+                deepgramApiKey = deepgramApiKey,
+                removeVolcengineKey = removeVolcengineKey,
+                removeDeepgramKey = removeDeepgramKey,
+                compatibleSttApiKey = compatibleSttApiKey,
+                compatibleTtsApiKey = compatibleTtsApiKey,
+                removeCompatibleSttKey = removeCompatibleSttKey,
+                removeCompatibleTtsKey = removeCompatibleTtsKey,
+                clearRouting = clearRouting,
+            )
+                .onSuccess { value ->
+                    mutableState.update {
+                        it.copy(
+                            features = it.features.copy(
+                                voiceSettings = FeatureLoadState.Ready(value),
+                                voiceSttCheck = null,
+                                voiceTtsCheck = null,
+                                voicePreviewError = null,
+                            ),
+                        )
+                    }
+                    if (value.capabilities?.managedModels == true && value.workspaceScope != "enterprise") {
+                        loadVoiceLocalModels()
+                    }
+                }
                 .onFailure(::reportFeatureFailure)
+        }
+    }
+
+    fun clearVoiceCheckResults() {
+        mutableState.update {
+            it.copy(
+                features = it.features.copy(
+                    voiceSttCheck = null,
+                    voiceTtsCheck = null,
+                    voicePreviewError = null,
+                ),
+            )
+        }
+    }
+
+    fun checkVoice(stage: String, preview: Boolean = false) {
+        val busyKey = if (preview) "preview" else stage
+        if (mutableState.value.features.voiceCheckBusy != null) return
+        stopVoicePreview()
+        mutableState.update {
+            it.copy(
+                features = it.features.copy(
+                    voiceCheckBusy = busyKey,
+                    voicePreviewError = null,
+                    voiceSttCheck = if (stage == "stt") null else it.features.voiceSttCheck,
+                    voiceTtsCheck = if (stage == "tts") null else it.features.voiceTtsCheck,
+                ),
+            )
+        }
+        viewModelScope.launch {
+            activeFeatureGateway.checkVoice(stage, preview)
+                .onSuccess { outcome ->
+                    when (outcome) {
+                        is VoiceCheckOutcome.Status -> {
+                            mutableState.update {
+                                it.copy(
+                                    features = it.features.copy(
+                                        voiceCheckBusy = null,
+                                        voiceSttCheck = if (stage == "stt") outcome.result else it.features.voiceSttCheck,
+                                        voiceTtsCheck = if (stage == "tts") outcome.result else it.features.voiceTtsCheck,
+                                        voicePreviewError = if (preview && !outcome.result.ok) {
+                                            outcome.result.message ?: outcome.result.code
+                                        } else null,
+                                    ),
+                                )
+                            }
+                        }
+                        is VoiceCheckOutcome.PreviewAudio -> {
+                            mutableState.update {
+                                it.copy(
+                                    features = it.features.copy(
+                                        voiceCheckBusy = null,
+                                        voiceTtsCheck = outcome.result,
+                                        voicePreviewError = null,
+                                    ),
+                                )
+                            }
+                            playVoicePreviewWav(outcome.wavBytes)
+                        }
+                    }
+                }
+                .onFailure { error ->
+                    val failed = VoiceCheckResult(
+                        stage = stage,
+                        ok = false,
+                        code = "request_failed",
+                        message = error.message ?: "Voice check failed",
+                    )
+                    mutableState.update {
+                        it.copy(
+                            features = it.features.copy(
+                                voiceCheckBusy = null,
+                                voiceSttCheck = if (stage == "stt") failed else it.features.voiceSttCheck,
+                                voiceTtsCheck = if (stage == "tts" && !preview) failed else it.features.voiceTtsCheck,
+                                voicePreviewError = if (preview) (error.message ?: "Voice preview failed") else null,
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    fun stopVoicePreview() {
+        runCatching { voicePreviewPlayer?.stop() }
+        runCatching { voicePreviewPlayer?.release() }
+        voicePreviewPlayer = null
+        runCatching { voicePreviewFile?.delete() }
+        voicePreviewFile = null
+        mutableState.update { it.copy(features = it.features.copy(voicePreviewPlaying = false)) }
+    }
+
+    private fun playVoicePreviewWav(bytes: ByteArray) {
+        stopVoicePreview()
+        viewModelScope.launch {
+            runCatching {
+                val file = withContext(Dispatchers.IO) {
+                    File.createTempFile("voice-preview-", ".wav", getApplication<Application>().cacheDir).also {
+                        it.writeBytes(bytes)
+                    }
+                }
+                voicePreviewFile = file
+                val player = MediaPlayer().apply {
+                    setDataSource(file.absolutePath)
+                    setOnCompletionListener { stopVoicePreview() }
+                    setOnErrorListener { _, _, _ ->
+                        stopVoicePreview()
+                        mutableState.update {
+                            it.copy(features = it.features.copy(voicePreviewError = "Could not play preview audio"))
+                        }
+                        true
+                    }
+                    prepare()
+                    start()
+                }
+                voicePreviewPlayer = player
+                mutableState.update { it.copy(features = it.features.copy(voicePreviewPlaying = true)) }
+            }.onFailure { error ->
+                stopVoicePreview()
+                mutableState.update {
+                    it.copy(features = it.features.copy(voicePreviewError = error.message ?: "Could not play preview audio"))
+                }
+            }
+        }
+    }
+
+    fun loadVoiceLocalModels(showLoading: Boolean = false) {
+        viewModelScope.launch {
+            if (showLoading) {
+                mutableState.update { it.copy(features = it.features.copy(voiceLocalModels = FeatureLoadState.Loading)) }
+            }
+            activeFeatureGateway.getVoiceLocalModels()
+                .onSuccess { view ->
+                    mutableState.update {
+                        it.copy(
+                            features = it.features.copy(
+                                voiceLocalModels = FeatureLoadState.Ready(view),
+                                voiceLocalModelError = null,
+                            ),
+                        )
+                    }
+                    scheduleLocalModelsPollIfActive(view)
+                }
+                .onFailure { error ->
+                    mutableState.update {
+                        it.copy(
+                            features = it.features.copy(
+                                voiceLocalModels = FeatureLoadState.Failure(error.message ?: "Could not load local voice models"),
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    fun runVoiceLocalModelAction(modelId: String, action: String) {
+        if (mutableState.value.features.voiceLocalModelBusyId != null) return
+        mutableState.update {
+            it.copy(
+                features = it.features.copy(
+                    voiceLocalModelBusyId = modelId,
+                    voiceLocalModelError = null,
+                ),
+            )
+        }
+        viewModelScope.launch {
+            activeFeatureGateway.voiceLocalModelAction(modelId, action)
+                .onSuccess {
+                    mutableState.update { it.copy(features = it.features.copy(voiceLocalModelBusyId = null)) }
+                    loadVoiceLocalModels()
+                }
+                .onFailure { error ->
+                    mutableState.update {
+                        it.copy(
+                            features = it.features.copy(
+                                voiceLocalModelBusyId = null,
+                                voiceLocalModelError = error.message ?: "Local model action failed",
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    private fun scheduleLocalModelsPollIfActive(view: VoiceLocalModelsView?) {
+        voiceLocalModelsPollJob?.cancel()
+        val hasTransient = view?.models?.any {
+            it.diskStatus == "downloading" || it.diskStatus == "verifying" || it.memoryStatus == "loading"
+        } == true
+        if (!hasTransient) return
+        voiceLocalModelsPollJob = viewModelScope.launch {
+            delay(2_000)
+            loadVoiceLocalModels()
         }
     }
 
@@ -2435,7 +2719,12 @@ class AppViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             mutableState.update { it.copy(features = it.features.copy(voiceSettings = FeatureLoadState.Loading)) }
             activeFeatureGateway.loadVoiceSettings()
-                .onSuccess { value -> mutableState.update { it.copy(features = it.features.copy(voiceSettings = FeatureLoadState.Ready(value))) } }
+                .onSuccess { value ->
+                    mutableState.update { it.copy(features = it.features.copy(voiceSettings = FeatureLoadState.Ready(value))) }
+                    if (value.capabilities?.managedModels == true && value.workspaceScope != "enterprise") {
+                        loadVoiceLocalModels()
+                    }
+                }
                 .onFailure { error -> mutableState.update { it.copy(features = it.features.copy(voiceSettings = FeatureLoadState.Failure(error.message ?: "Could not load realtime voice settings"))) } }
         }
     }

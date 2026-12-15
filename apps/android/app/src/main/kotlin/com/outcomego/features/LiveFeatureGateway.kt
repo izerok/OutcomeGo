@@ -915,7 +915,7 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
 
     override suspend fun loadVoiceSettings(): Result<VoiceSettings> = runCatching {
         client.request(HttpMethod.GET, "/api/v0/server-settings/voice").voiceSettings()
-    }
+    }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun saveVoiceSettings(
         settings: VoiceSettings,
@@ -923,6 +923,11 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
         deepgramApiKey: String?,
         removeVolcengineKey: Boolean,
         removeDeepgramKey: Boolean,
+        compatibleSttApiKey: String?,
+        compatibleTtsApiKey: String?,
+        removeCompatibleSttKey: Boolean,
+        removeCompatibleTtsKey: Boolean,
+        clearRouting: Boolean,
     ): Result<VoiceSettings> = runCatching {
         val body = buildJsonObject {
             put("enabled", settings.enabled)
@@ -942,9 +947,100 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
             else if (!volcengineApiKey.isNullOrBlank()) put("volcengineApiKey", volcengineApiKey)
             if (removeDeepgramKey) put("deepgramApiKey", JsonNull)
             else if (!deepgramApiKey.isNullOrBlank()) put("deepgramApiKey", deepgramApiKey)
+            if (settings.capabilities != null) {
+                settings.interaction?.let { interaction ->
+                    put("interaction", buildJsonObject {
+                        put("endSilenceMs", interaction.endSilenceMs)
+                        put("vad", interaction.vad)
+                        put("allowInterrupt", interaction.allowInterrupt)
+                        put("recoverNoise", interaction.recoverNoise)
+                    })
+                }
+                if (clearRouting) {
+                    put("routing", JsonNull)
+                } else {
+                    settings.routing?.let { routing ->
+                        put("routing", buildJsonObject {
+                            put("localOnly", routing.localOnly)
+                            put("retention", routing.retention)
+                            put("stt", buildStageRouteJson(
+                                stage = routing.stt,
+                                isTts = false,
+                                apiKey = compatibleSttApiKey,
+                                removeKey = removeCompatibleSttKey,
+                            ))
+                            put("tts", buildStageRouteJson(
+                                stage = routing.tts,
+                                isTts = true,
+                                apiKey = compatibleTtsApiKey,
+                                removeKey = removeCompatibleTtsKey,
+                            ))
+                        })
+                    }
+                }
+            }
         }
         client.request(HttpMethod.PUT, "/api/v0/server-settings/voice", body).voiceSettings()
-    }
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun checkVoice(stage: String, preview: Boolean): Result<VoiceCheckOutcome> = runCatching {
+        val body = buildJsonObject {
+            put("stage", stage)
+            if (preview) put("preview", true)
+        }
+        if (!preview) {
+            val response = client.request(HttpMethod.POST, "/api/v0/server-settings/voice/check", body)
+            VoiceCheckOutcome.Status(mobileJson.decodeFromJsonElement(com.outcomego.mobile.core.VoiceCheckResult.serializer(), response))
+        } else {
+            val response = client.requestBinary(HttpMethod.POST, "/api/v0/server-settings/voice/check", body)
+            val contentType = response.contentType.orEmpty()
+            if (response.status in 200..299 && contentType.contains("audio/", ignoreCase = true)) {
+                VoiceCheckOutcome.PreviewAudio(
+                    wavBytes = response.bodyBytes,
+                    result = com.outcomego.mobile.core.VoiceCheckResult(
+                        stage = stage,
+                        ok = true,
+                        latencyMs = 0,
+                        code = "ok",
+                    ),
+                )
+            } else {
+                val text = response.bodyBytes.toString(Charsets.UTF_8)
+                val parsed = runCatching { mobileJson.parseToJsonElement(text).jsonObject }.getOrNull()
+                if (response.status in 200..299 && parsed != null) {
+                    VoiceCheckOutcome.Status(
+                        mobileJson.decodeFromJsonElement(com.outcomego.mobile.core.VoiceCheckResult.serializer(), parsed),
+                    )
+                } else {
+                    val message = parsed?.string("message", "error")?.takeIf(String::isNotBlank)
+                        ?: "Voice check failed (${response.status})"
+                    error(message)
+                }
+            }
+        }
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun getVoiceLocalModels(): Result<com.outcomego.mobile.core.VoiceLocalModelsView?> = runCatching {
+        try {
+            mobileJson.decodeFromJsonElement(
+                com.outcomego.mobile.core.VoiceLocalModelsView.serializer(),
+                client.request(HttpMethod.GET, "/api/v0/server-settings/voice/models"),
+            )
+        } catch (error: OutcomeGoRequestException) {
+            if (error.error.status == 404) null else throw error
+        }
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun voiceLocalModelAction(modelId: String, action: String): Result<JsonObject> = runCatching {
+        client.request(
+            HttpMethod.POST,
+            "/api/v0/server-settings/voice/models/actions",
+            buildJsonObject {
+                put("modelId", modelId)
+                put("action", action)
+            },
+        )
+    }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun listPlugins(): Result<List<Plugin>> = runCatching {
         client.request(HttpMethod.GET, "/api/v0/plugins").pluginList()
@@ -1377,30 +1473,72 @@ private fun JsonObject.imageGenerationSettings(): ImageGenerationSettings {
     )
 }
 
+private fun buildStageRouteJson(
+    stage: com.outcomego.mobile.core.VoiceStageRouteView,
+    isTts: Boolean,
+    apiKey: String?,
+    removeKey: Boolean,
+): JsonObject = buildJsonObject {
+    put("kind", stage.kind)
+    if (stage.kind == "compatible") {
+        put("baseUrl", stage.baseUrl.orEmpty())
+        if (removeKey) put("apiKey", JsonNull)
+        else if (!apiKey.isNullOrBlank()) put("apiKey", apiKey)
+    }
+    put("model", stage.model)
+    if (isTts) {
+        stage.voice?.let { put("voice", it) }
+        if (stage.kind == "compatible") {
+            put("format", stage.format?.takeIf { it == "pcm" || it == "wav" } ?: "pcm")
+        }
+    }
+    put("language", stage.language)
+}
+
 private fun JsonObject.voiceSettings(): VoiceSettings {
-    fun provider(name: String) = objectAt(name).let {
-        VoiceProviderSettings(
-            configured = it.boolean("configured"),
-            stt = it.boolean("stt"),
-            tts = it.boolean("tts"),
-            baseUrl = it.string("baseUrl").ifBlank { null },
-            sttUrl = it.string("sttUrl").ifBlank { null },
-            ttsUrl = it.string("ttsUrl").ifBlank { null },
-            sttResourceId = it.string("sttResourceId").ifBlank { null },
-            ttsResourceId = it.string("ttsResourceId").ifBlank { null },
-            apiKeySuffix = it.string("apiKeySuffix").ifBlank { null },
+    val providersObj = this["providers"]?.jsonObjectOrNull()
+    fun provider(name: String): VoiceProviderSettings {
+        val raw = providersObj?.get(name)?.jsonObjectOrNull() ?: objectAt(name)
+        return VoiceProviderSettings(
+            configured = raw.boolean("configured"),
+            stt = raw.boolean("stt"),
+            tts = raw.boolean("tts"),
+            baseUrl = raw.string("baseUrl").ifBlank { null },
+            sttUrl = raw.string("sttUrl").ifBlank { null },
+            ttsUrl = raw.string("ttsUrl").ifBlank { null },
+            sttResourceId = raw.string("sttResourceId").ifBlank { null },
+            ttsResourceId = raw.string("ttsResourceId").ifBlank { null },
+            apiKeySuffix = raw.string("apiKeySuffix").ifBlank { null },
         )
     }
+    val capabilities = this["capabilities"]?.jsonObjectOrNull()?.let {
+        runCatching { mobileJson.decodeFromJsonElement(com.outcomego.mobile.core.VoiceCapabilitiesView.serializer(), it) }.getOrNull()
+    }
+    val interaction = this["interaction"]?.jsonObjectOrNull()?.let {
+        runCatching { mobileJson.decodeFromJsonElement(com.outcomego.mobile.core.VoiceInteractionSettings.serializer(), it) }.getOrNull()
+    }
+    val routing = this["routing"]?.jsonObjectOrNull()?.let {
+        runCatching { mobileJson.decodeFromJsonElement(com.outcomego.mobile.core.VoiceRoutingView.serializer(), it) }.getOrNull()
+    }
+    val effectiveRoute = this["effectiveRoute"]?.jsonObjectOrNull()?.let {
+        runCatching { mobileJson.decodeFromJsonElement(com.outcomego.mobile.core.VoiceEffectiveRouteView.serializer(), it) }.getOrNull()
+    }
+    val workspaceScope = nullableString("workspaceScope")
     return VoiceSettings(
         enabled = boolean("enabled"),
         defaultProvider = string("defaultProvider").ifBlank { "volcengine" },
         volcengine = provider("volcengine"),
         deepgram = provider("deepgram"),
-        sttModel = string("sttModel", "nova-3"),
-        ttsModel = string("ttsModel", "aura-2-thalia-en"),
-        voice = string("voice", "alloy"),
-        language = string("language", "en-US"),
+        sttModel = string("sttModel"),
+        ttsModel = string("ttsModel"),
+        voice = string("voice"),
+        language = string("language"),
         narrationModel = string("narrationModel"),
+        capabilities = capabilities,
+        interaction = interaction,
+        routing = routing,
+        effectiveRoute = effectiveRoute,
+        workspaceScope = workspaceScope,
     )
 }
 private fun JsonObject.serverRelease() = com.outcomego.platform.ServerRelease(

@@ -187,6 +187,12 @@ class AndroidOutcomeGoTransport : OutcomeGoTransport {
         server: String,
         token: String?,
         path: String,
+    ): DownloadResponse = executeBinary(server, token, MobileRequest(HttpMethod.GET, path))
+
+    suspend fun executeBinary(
+        server: String,
+        token: String?,
+        request: MobileRequest,
     ): DownloadResponse = withContext(Dispatchers.IO) {
         val normalizedServer = normalizeServer(server)
         val base = URI(normalizedServer)
@@ -194,14 +200,22 @@ class AndroidOutcomeGoTransport : OutcomeGoTransport {
             base.scheme in setOf("http", "https") && !base.host.isNullOrBlank() &&
                 base.rawUserInfo == null && base.rawQuery == null && base.rawFragment == null
         ) { "Use a server address with HTTP or HTTPS only; remove credentials, query, or fragment." }
-        val connection = URI(normalizedServer.trimEnd('/') + path).toURL().openConnection() as HttpURLConnection
+        val connection = URI(normalizedServer.trimEnd('/') + request.path).toURL().openConnection() as HttpURLConnection
         try {
             connection.instanceFollowRedirects = false
             connection.connectTimeout = 15_000
-            connection.readTimeout = 35_000
-            connection.requestMethod = HttpMethod.GET.name
+            connection.readTimeout = readTimeoutMillis(request.path)
+            connection.requestMethod = request.method.name
             connection.setRequestProperty("Accept", "*/*")
             token?.takeIf(String::isNotBlank)?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
+            request.headers.forEach(connection::setRequestProperty)
+            request.body?.let { body ->
+                connection.doOutput = true
+                if (request.headers.keys.none { it.equals("Content-Type", ignoreCase = true) }) {
+                    connection.setRequestProperty("Content-Type", "application/json")
+                }
+                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
             val status = connection.responseCode
             val input = if (status in 200..299) connection.inputStream else connection.errorStream
             val bytes = input?.use { it.readBytes() } ?: byteArrayOf()

@@ -548,12 +548,36 @@ fun OutcomeGoApp(
                     LaunchedEffect(id) { appViewModel.refreshDirectory() }
                     val conversation = state.conversations.firstOrNull { it.id == id }
                         ?: state.hiddenConversations.firstOrNull { it.id == id }
-                    val voiceProvider = (state.features.voiceSettings as? FeatureLoadState.Ready)?.value?.defaultProvider ?: "volcengine"
+                    val voiceSettings = (state.features.voiceSettings as? FeatureLoadState.Ready)?.value
+                    val effectiveTtsKind = voiceSettings?.effectiveRoute?.tts?.kind
+                        ?: voiceSettings?.routing?.tts?.kind
+                        ?: voiceSettings?.defaultProvider
+                        ?: "volcengine"
+                    val effectiveDefaultVoice = voiceSettings?.effectiveRoute?.tts?.voice?.takeIf { it.isNotBlank() }
+                        ?: voiceSettings?.routing?.tts?.voice?.takeIf { it.isNotBlank() }
+                        ?: voiceSettings?.voice?.takeIf { it.isNotBlank() }
+                    val localModels = (state.features.voiceLocalModels as? FeatureLoadState.Ready)?.value
+                    val effectiveTtsModel = voiceSettings?.effectiveRoute?.tts?.model
+                        ?: voiceSettings?.routing?.tts?.model
+                        ?: voiceSettings?.ttsModel
+                    val managedVoiceOptions = localModels?.models
+                        ?.firstOrNull { it.task == "tts" && (effectiveTtsModel.isNullOrBlank() || it.id == effectiveTtsModel) }
+                        ?.voices
+                        ?.map { it.id to "${it.name} (${it.id})" }
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: listOf(
+                            "zf_001" to "zf_001", "zf_002" to "zf_002", "zf_003" to "zf_003", "zf_004" to "zf_004",
+                            "zm_001" to "zm_001", "zm_002" to "zm_002", "zm_003" to "zm_003", "zm_004" to "zm_004",
+                            "af_heart" to "af_heart", "af_bella" to "af_bella", "am_adam" to "am_adam",
+                        )
                     ConversationProfileScreen(
                         conversation = conversation,
                         bots = state.conversations.filter { it.isBot },
                         accountName = state.session?.accountName.orEmpty(),
-                        voiceProvider = voiceProvider,
+                        voiceProvider = effectiveTtsKind,
+                        defaultVoiceLabel = effectiveDefaultVoice,
+                        managedVoiceOptions = managedVoiceOptions,
+                        hideBotVoice = voiceSettings?.workspaceScope == "enterprise",
                         onSaveBot = { current, name, botTitle, description, instructions, voice, icon, color, resetAvatar ->
                             appViewModel.updateBot(current, name, botTitle, description, instructions, voice, icon, color, resetAvatar)
                             navController.popBackStack()
@@ -973,6 +997,21 @@ fun OutcomeGoApp(
                         onRetry = appViewModel::loadFeatureData,
                         onSave = appViewModel::saveVoiceSettings,
                         onBack = { navController.popBackStack() },
+                        checkBusy = state.features.voiceCheckBusy,
+                        sttCheck = state.features.voiceSttCheck,
+                        ttsCheck = state.features.voiceTtsCheck,
+                        previewPlaying = state.features.voicePreviewPlaying,
+                        previewError = state.features.voicePreviewError,
+                        onCheckVoice = appViewModel::checkVoice,
+                        onStopPreview = appViewModel::stopVoicePreview,
+                        onClearCheckResults = appViewModel::clearVoiceCheckResults,
+                        localModelsState = state.features.voiceLocalModels,
+                        localModelBusyId = state.features.voiceLocalModelBusyId,
+                        localModelError = state.features.voiceLocalModelError,
+                        onRefreshLocalModels = { appViewModel.loadVoiceLocalModels(showLoading = true) },
+                        onLocalModelAction = appViewModel::runVoiceLocalModelAction,
+                        inputModePreference = state.features.voiceInputModePreference,
+                        onInputModePreferenceChange = appViewModel::setVoiceInputModePreference,
                     )
                 }
                 spatialComposable(SHARE) {
@@ -1024,6 +1063,11 @@ fun OutcomeGoApp(
                         onStop = appViewModel::stopLiveVoice,
                         onMuteMicrophone = appViewModel::setLiveVoiceMicrophoneMuted,
                         onMuteSpeaker = appViewModel::setLiveVoiceSpeakerMuted,
+                        onSetInputMode = appViewModel::setLiveVoiceInputMode,
+                        onPttStart = appViewModel::pttStartLiveVoice,
+                        onPttEnd = appViewModel::pttEndLiveVoice,
+                        onPttCancel = appViewModel::pttCancelLiveVoice,
+                        onCancelTurn = appViewModel::cancelLiveVoiceTurn,
                         modifier = Modifier
                             .fillMaxSize()
                             .zIndex(20f),
