@@ -903,6 +903,31 @@ final class AppStore {
     liveVoiceSession?.setSpeakerMuted(muted)
   }
 
+  /// Executes an authenticated voice settings request that may return binary audio (e.g. WAV preview)
+  /// or JSON status payloads while preserving session-generation and 401 handling.
+  func rawVoiceRequest(
+    _ path: String, method: String = "GET", body: JSON? = nil, timeout: TimeInterval? = nil
+  ) async throws -> (Data, HTTPURLResponse) {
+    guard let api else { throw APIError(L10n.text("Sign in to continue."), status: 401) }
+    let epoch = generation
+    do {
+      let encoded = try body.map { try JSONEncoder().encode($0) }
+      let result = try await api.raw(
+        path,
+        method: method,
+        data: encoded,
+        headers: ["Accept": "application/json, audio/wav"],
+        timeout: timeout
+      )
+      guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
+      return result
+    } catch {
+      guard epoch == generation else { throw CancellationError() }
+      if (error as? APIError)?.unauthorized == true { handle(error) }
+      throw error
+    }
+  }
+
   func finishLaunch() {
     launchComplete = true
     startEvents()
@@ -925,6 +950,7 @@ final class AppStore {
       #endif
       startEvents()
     } else {
+      liveVoiceSession?.handleLifecycleInterruption()
       lifecycle?.cancel()
       lifecycle = nil
       cancelConnectionCheck()

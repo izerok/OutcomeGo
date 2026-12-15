@@ -1,6 +1,7 @@
 import SwiftUI
 
 public struct LiveVoiceView: View {
+  @Environment(\.scenePhase) private var scenePhase
   @ObservedObject private var session: LiveVoiceSession
   private let bot: Bot?
   private let participants: [Bot]
@@ -44,9 +45,12 @@ public struct LiveVoiceView: View {
               participants: participants,
               defaultSpeakerID: defaultSpeakerID,
               elapsedSeconds: elapsedSeconds,
-              microphoneMuted: microphoneMuted,
-              speakerMuted: speakerMuted,
-              onMinimize: { expanded = false },
+              microphoneMuted: effectiveMicrophoneMuted,
+              speakerMuted: effectiveSpeakerMuted,
+              onMinimize: {
+                session.handleLifecycleInterruption()
+                expanded = false
+              },
               onStop: onStop,
               onMuteMicrophone: toggleMicrophone,
               onMuteSpeaker: toggleSpeaker
@@ -63,8 +67,24 @@ public struct LiveVoiceView: View {
         )
       }
     }
-    .onAppear { startClockIfNeeded() }
+    .onAppear {
+      microphoneMuted = session.microphoneMuted
+      speakerMuted = session.speakerMuted
+      startClockIfNeeded()
+    }
     .onChange(of: session.snapshot.state) { _, _ in startClockIfNeeded() }
+    .onChange(of: session.microphoneMuted) { _, muted in microphoneMuted = muted }
+    .onChange(of: session.speakerMuted) { _, muted in speakerMuted = muted }
+    .onChange(of: session.snapshot.inputMode) { _, mode in
+      if session.supportsPushToTalk {
+        VoiceInputPreference.save(mode)
+      }
+    }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .inactive || phase == .background {
+        session.handleLifecycleInterruption()
+      }
+    }
     .task {
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(1))
@@ -73,6 +93,14 @@ public struct LiveVoiceView: View {
         }
       }
     }
+  }
+
+  private var effectiveMicrophoneMuted: Bool {
+    microphoneMuted || session.microphoneMuted
+  }
+
+  private var effectiveSpeakerMuted: Bool {
+    speakerMuted || session.speakerMuted
   }
 
   private func startClockIfNeeded() {
@@ -86,17 +114,20 @@ public struct LiveVoiceView: View {
   }
 
   private func toggleMicrophone() {
-    microphoneMuted.toggle()
-    onMuteMicrophone(microphoneMuted)
+    let next = !effectiveMicrophoneMuted
+    microphoneMuted = next
+    onMuteMicrophone(next)
   }
 
   private func toggleSpeaker() {
-    speakerMuted.toggle()
-    onMuteSpeaker(speakerMuted)
+    let next = !effectiveSpeakerMuted
+    speakerMuted = next
+    onMuteSpeaker(next)
   }
 }
 
 private struct LiveVoiceCallSurface: View {
+  @Environment(\.scenePhase) private var scenePhase
   @ObservedObject var session: LiveVoiceSession
   let bot: Bot?
   let participants: [Bot]
@@ -109,6 +140,10 @@ private struct LiveVoiceCallSurface: View {
   let onMuteMicrophone: () -> Void
   let onMuteSpeaker: () -> Void
   @State private var animateAvatar = false
+  @State private var pttPressing = false
+  @State private var pttDragCancel = false
+
+  private let cancelDragThreshold: CGFloat = 72
 
   var body: some View {
     ZStack {
@@ -146,7 +181,16 @@ private struct LiveVoiceCallSurface: View {
           .monospacedDigit()
           .padding(.top, 4)
 
-        Spacer(minLength: 12)
+        if session.supportsPushToTalk {
+          inputModeSwitcher
+            .padding(.top, 12)
+        }
+
+        statusBanners
+          .padding(.horizontal, 24)
+          .padding(.top, 8)
+
+        Spacer(minLength: 10)
 
         if participants.isEmpty {
           VoiceAvatar(
@@ -176,29 +220,45 @@ private struct LiveVoiceCallSurface: View {
             .font(.system(size: 20, weight: .regular, design: .rounded))
             .foregroundStyle(NativePalette.muted)
         }
-        .padding(.top, 16)
+        .padding(.top, 14)
 
         CaptionView(snapshot: session.snapshot, bot: bot, participants: participants)
           .frame(maxWidth: 560)
-          .frame(maxHeight: 190)
+          .frame(maxHeight: 170)
           .padding(.horizontal, 26)
-          .padding(.top, 12)
+          .padding(.top, 10)
 
         if session.snapshot.transcript.isEmpty && session.snapshot.partialTranscript.isEmpty {
           VStack(spacing: 10) {
-            Image(systemName: "mic")
+            Image(systemName: session.snapshot.inputMode == .hold ? "hand.tap" : "mic")
               .font(.system(size: 30, weight: .regular))
               .foregroundStyle(NativePalette.muted)
-            Text("Start speaking when you are ready.")
-              .font(.system(size: 19, weight: .regular, design: .rounded))
-              .foregroundStyle(NativePalette.muted)
-              .multilineTextAlignment(.center)
+            Text(
+              session.snapshot.inputMode == .hold
+                ? "Hold the button below to speak."
+                : "Start speaking when you are ready."
+            )
+            .font(.system(size: 19, weight: .regular, design: .rounded))
+            .foregroundStyle(NativePalette.muted)
+            .multilineTextAlignment(.center)
           }
           .padding(.horizontal, 24)
-          .padding(.top, 12)
+          .padding(.top, 10)
         }
 
-        Spacer(minLength: 18)
+        Spacer(minLength: 12)
+
+        if session.snapshot.state == .speaking || session.snapshot.state == .outputPaused {
+          stopPlaybackButton
+            .padding(.horizontal, 28)
+            .padding(.bottom, 12)
+        }
+
+        if session.supportsPushToTalk, session.snapshot.inputMode == .hold {
+          pushToTalkButton
+            .padding(.horizontal, 28)
+            .padding(.bottom, 14)
+        }
 
         HStack(spacing: 44) {
           VoiceCallControl(
@@ -244,15 +304,214 @@ private struct LiveVoiceCallSurface: View {
       .padding(.vertical, 10)
     }
     .accessibilityElement(children: .contain)
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .inactive || phase == .background {
+        cancelActivePttGesture()
+      }
+    }
+    .onChange(of: microphoneMuted) { _, muted in
+      if muted {
+        cancelActivePttGesture()
+      }
+    }
+    .onDisappear {
+      cancelActivePttGesture()
+    }
+  }
+
+  private var inputModeSwitcher: some View {
+    HStack(spacing: 4) {
+      inputModeButton(title: "Open mic", mode: .open)
+      inputModeButton(title: "Push-to-talk", mode: .hold)
+    }
+    .padding(3)
+    .background(NativePalette.surface, in: Capsule())
+    .overlay(Capsule().stroke(NativePalette.separator, lineWidth: 1))
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Voice input mode")
+  }
+
+  private func inputModeButton(title: String, mode: VoiceInputMode) -> some View {
+    let selected = session.snapshot.inputMode == mode
+    return Button {
+      session.setInputMode(mode)
+    } label: {
+      Text(title)
+        .font(.system(size: 13, weight: .semibold, design: .rounded))
+        .foregroundStyle(selected ? NativePalette.onPrimary : NativePalette.muted)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(selected ? NativePalette.text : Color.clear, in: Capsule())
+    }
+    .disabled(!selected && !session.canSwitchInputMode)
+    .opacity(!selected && !session.canSwitchInputMode ? 0.55 : 1)
+    .accessibilityLabel(title)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .accessibilityHint(
+      selected
+        ? "Current voice input mode"
+        : (session.canSwitchInputMode ? "Switch voice input mode" : "Available once the current turn finishes")
+    )
+  }
+
+  @ViewBuilder
+  private var statusBanners: some View {
+    VStack(spacing: 6) {
+      if let modelStatus = session.snapshot.modelLoadingStatus,
+        modelStatus.status == "loading" || modelStatus.status == "failed"
+      {
+        let label = modelStatus.status == "loading"
+          ? "Warming \(modelStatus.stage.uppercased()) model…"
+          : (modelStatus.message ?? "\(modelStatus.stage.uppercased()) model failed to load.")
+        NoticeChip(
+          icon: modelStatus.status == "loading" ? "hourglass" : "exclamationmark.triangle.fill",
+          text: label,
+          tint: modelStatus.status == "loading" ? NativePalette.link : NativePalette.destructive
+        )
+      }
+
+      if let fallback = session.snapshot.vadFallbackReason, !fallback.isEmpty {
+        NoticeChip(
+          icon: "waveform.badge.exclamationmark",
+          text: "Using Energy VAD (Silero unavailable)",
+          tint: NativePalette.warning
+        )
+      }
+
+      if !session.snapshot.echoCancellationEnabled,
+        session.snapshot.state != .disconnected,
+        session.snapshot.state != .ended
+      {
+        NoticeChip(
+          icon: "speaker.slash",
+          text: "Echo cancellation unavailable · Tap Stop playback to interrupt",
+          tint: NativePalette.warning
+        )
+      }
+
+      if let notice = session.snapshot.statusNotice, !notice.isEmpty {
+        NoticeChip(
+          icon: "info.circle",
+          text: notice,
+          tint: NativePalette.muted
+        )
+      }
+    }
+  }
+
+  private var stopPlaybackButton: some View {
+    Button {
+      NativeHaptics.play(.selection, source: "live-voice-stop-playback")
+      session.cancelTurn()
+    } label: {
+      HStack(spacing: 8) {
+        Image(systemName: "stop.fill")
+          .font(.system(size: 15, weight: .semibold))
+        Text("Stop playback")
+          .font(.system(size: 15, weight: .semibold, design: .rounded))
+      }
+      .foregroundStyle(NativePalette.text)
+      .padding(.horizontal, 20)
+      .frame(height: 44)
+      .background(NativePalette.surface, in: Capsule())
+      .overlay(Capsule().stroke(NativePalette.separator, lineWidth: 1))
+    }
+    .accessibilityLabel("Stop playback")
+    .accessibilityHint("Stops the assistant from speaking so you can talk.")
+    .accessibilityIdentifier("live-voice-stop-playback")
+  }
+
+  private var pushToTalkButton: some View {
+    let active = pttPressing || session.snapshot.activePttPressId != nil
+    let disabled = microphoneMuted || session.snapshot.state == .connecting || session.snapshot.state == .ended
+    let fillColor: Color = {
+      if disabled { return NativePalette.surface }
+      if pttDragCancel { return NativePalette.destructive }
+      if active { return NativePalette.link }
+      return NativePalette.text
+    }()
+    let labelColor: Color = disabled ? NativePalette.muted : (active || pttDragCancel ? .white : NativePalette.onPrimary)
+    let titleText: String = {
+      if microphoneMuted { return "Microphone muted" }
+      if pttDragCancel { return "Release to cancel" }
+      if active { return "Release to send · Slide away to cancel" }
+      return "Hold to speak"
+    }()
+
+    return HStack(spacing: 10) {
+      Image(systemName: pttDragCancel ? "xmark.circle.fill" : (active ? "waveform" : "mic.fill"))
+        .font(.system(size: 18, weight: .semibold))
+      Text(titleText)
+        .font(.system(size: 16, weight: .semibold, design: .rounded))
+        .lineLimit(1)
+        .minimumScaleFactor(0.85)
+    }
+    .foregroundStyle(labelColor)
+    .frame(maxWidth: 360)
+    .frame(height: 54)
+    .padding(.horizontal, 20)
+    .background(fillColor, in: Capsule())
+    .overlay(Capsule().stroke(NativePalette.separator, lineWidth: disabled ? 1 : 0))
+    .scaleEffect(active && !pttDragCancel ? 0.98 : 1.0)
+    .animation(.easeOut(duration: 0.12), value: active)
+    .animation(.easeOut(duration: 0.12), value: pttDragCancel)
+    .contentShape(Capsule())
+    .gesture(
+      DragGesture(minimumDistance: 0)
+        .onChanged { value in
+          guard !disabled else { return }
+          if !pttPressing {
+            if session.startPushToTalk() != nil {
+              pttPressing = true
+              pttDragCancel = false
+              NativeHaptics.play(.selection, source: "live-voice-ptt-start")
+            }
+          }
+          if pttPressing {
+            let distance = hypot(value.translation.width, value.translation.height)
+            let shouldCancel = distance > cancelDragThreshold
+            if shouldCancel != pttDragCancel {
+              pttDragCancel = shouldCancel
+              if shouldCancel { NativeHaptics.play(.selection, source: "live-voice-ptt-cancel") }
+            }
+          }
+        }
+        .onEnded { _ in
+          guard pttPressing else { return }
+          let cancelled = pttDragCancel
+          pttPressing = false
+          pttDragCancel = false
+          if cancelled {
+            session.cancelPushToTalk()
+          } else {
+            session.endPushToTalk()
+          }
+        }
+    )
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(titleText)
+    .accessibilityHint("Press and hold to speak. Release to send, or slide away to cancel.")
+    .accessibilityAddTraits(.isButton)
+    .accessibilityIdentifier("live-voice-ptt-button")
+  }
+
+  private func cancelActivePttGesture() {
+    pttPressing = false
+    pttDragCancel = false
+    session.handleLifecycleInterruption()
   }
 
   private var statusText: String {
     switch session.snapshot.state {
     case .disconnected: "Ready"
     case .connecting: "Connecting"
-    case .listening, .interrupted: "Listening"
+    case .listening, .interrupted:
+      session.snapshot.inputMode == .hold
+        ? (session.snapshot.activePttPressId != nil ? "Listening" : "Hold to speak")
+        : "Listening"
     case .processing: "Thinking"
     case .speaking: "Speaking"
+    case .outputPaused: "Paused"
     case .reconnecting: "Reconnecting"
     case .failed(let message): message
     case .ended: "Ended"
@@ -262,10 +521,33 @@ private struct LiveVoiceCallSurface: View {
   private var statusColor: Color {
     switch session.snapshot.state {
     case .speaking: .green
-    case .processing, .connecting, .reconnecting: .orange
+    case .outputPaused, .processing, .connecting, .reconnecting: .orange
     case .failed: .red
     default: NativePalette.link
     }
+  }
+}
+
+private struct NoticeChip: View {
+  let icon: String
+  let text: String
+  let tint: Color
+
+  var body: some View {
+    HStack(spacing: 6) {
+      Image(systemName: icon)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(tint)
+      Text(text)
+        .font(.caption)
+        .foregroundStyle(NativePalette.text)
+        .lineLimit(2)
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 6)
+    .background(NativePalette.surface.opacity(0.95), in: Capsule())
+    .overlay(Capsule().stroke(NativePalette.separator, lineWidth: 1))
+    .accessibilityElement(children: .combine)
   }
 }
 
@@ -544,6 +826,7 @@ private struct LiveVoiceMiniPill: View {
     case .connecting: "Connecting"
     case .processing: "Thinking"
     case .speaking: "Speaking"
+    case .outputPaused: "Paused"
     case .failed: "Connection problem"
     default: "Listening"
     }
