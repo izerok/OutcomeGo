@@ -294,6 +294,7 @@ export function Onboarding({
   // The server's web providers, read up front so a server that already searches skips that step.
   const [webProviders, setWebProviders] = useState<WebProvidersView | null>(null);
   useEffect(() => {
+    if (enterprise) return;
     let active = true;
     api
       .webProviders()
@@ -302,7 +303,7 @@ export function Onboarding({
     return () => {
       active = false;
     };
-  }, []);
+  }, [enterprise]);
   const searchConfigured = Boolean(webProviders?.search.selected);
 
   // Every screen change runs as a view transition (see setup/screen-transition.ts). The
@@ -360,11 +361,11 @@ export function Onboarding({
     return (
       <HealthScreen
         frame={frame}
-        onContinue={() => (enterprise ? afterModel() : go("model"))}
+        onContinue={() => (enterprise ? go("bot") : go("model"))}
       />
     );
   }
-  if (enterprise && (screen === "model" || screen === "method" || screen === "connect" || screen === "key" || screen === "select-model" || screen === "test" || screen === "voice")) {
+  if (enterprise && (screen === "model" || screen === "method" || screen === "connect" || screen === "key" || screen === "select-model" || screen === "test" || screen === "search" || screen === "voice")) {
     return (
       <BotScreen
         arrivals={arrivals}
@@ -508,6 +509,13 @@ const HEALTH_DEADLINE_MS = 10_000;
 const UNREACHABLE =
   "Check that your server is on and that this computer is online. We'll keep trying.";
 
+const ENTERPRISE_SERVER_CHECKS = [
+  { key: "server", label: "Employee instance", detail: "Routed and governed by Enterprise Hub" },
+  { key: "database", label: "Dedicated database", detail: "Isolated storage for chats and bots" },
+  { key: "queue", label: "Task queue", detail: "Runs work in the background" },
+  { key: "computer", label: "Dedicated cloud computer", detail: "Isolated browser, files, and terminal" },
+] as const;
+
 const ENTERPRISE_PROVISIONING_CHECKS = [
   {
     key: "hub",
@@ -552,6 +560,7 @@ function HealthScreen({
   retrying?: boolean;
 }) {
   const { t } = useI18n();
+  const enterprise = isEnterpriseSpace();
   const [revealed, setRevealed] = useState(0);
   const [stuck, setStuck] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -605,7 +614,11 @@ function HealthScreen({
 
   const failing = Boolean(problem) || (stuck && !allReady);
   const lost = !awaitingEnterpriseInstance && failing && unreachable;
-  const checkItems = awaitingEnterpriseInstance ? ENTERPRISE_PROVISIONING_CHECKS : SERVER_CHECKS;
+  const checkItems = awaitingEnterpriseInstance
+    ? ENTERPRISE_PROVISIONING_CHECKS
+    : enterprise
+      ? ENTERPRISE_SERVER_CHECKS
+      : SERVER_CHECKS;
   const states: CheckState[] = awaitingEnterpriseInstance
     ? ["ready", "waiting", "blocked", "blocked"]
     : SERVER_CHECKS.map((_, index): CheckState => {
@@ -625,11 +638,17 @@ function HealthScreen({
         ) : lost ? (
           lostBody
         ) : failing ? (
-          <>
-            {t("Run")} <code>outcomego doctor</code> {t("on your server to see why.")}
-          </>
+          enterprise ? (
+            t("Contact your enterprise administrator if this persists.")
+          ) : (
+            <>
+              {t("Run")} <code>outcomego doctor</code> {t("on your server to see why.")}
+            </>
+          )
         ) : done ? (
-          t("Your server is ready for bots.")
+          enterprise
+            ? t("Your enterprise workspace is ready. Models and web access are managed by Enterprise Hub.")
+            : t("Your server is ready for bots.")
         ) : (
           t("This takes a few seconds.")
         )
@@ -677,6 +696,7 @@ function HealthScreen({
       tone={failing && !awaitingEnterpriseInstance ? "error" : undefined}
       visual={
         <TopologyVisual
+          enterprise={enterprise}
           enterpriseUnassigned={awaitingEnterpriseInstance}
           states={states}
           unreachable={lost}

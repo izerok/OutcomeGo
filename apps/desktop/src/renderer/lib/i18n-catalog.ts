@@ -4705,13 +4705,24 @@ export const sourceTranslations: Record<string, string> = {
     "语音笔记转写由企业管理员统一管理，企业空间内不展示供应商与密钥设置。",
   "Available once your employee instance is assigned": "员工实例开通后自动就绪",
   "Connected and signed in": "已连接并完成企业身份认证",
-  "Employee instance": "员工实例",
+  "Contact your enterprise administrator if this persists.": "如持续异常，请联系企业管理员处理。",
+  "Dedicated cloud computer": "专属云电脑",
+  "Dedicated database": "专属数据库",
+  "Employee instance": "员工专属实例",
   "Enterprise Hub": "企业 Hub",
   "Enterprise models": "企业统一模型",
+  "Enterprise web gateway": "统一联网搜索",
+  "Isolated browser, files, and terminal": "提供独立浏览器、文件与终端",
+  "Isolated storage for chats and bots": "独立隔离保存聊天与机器人",
   "Managed centrally by your administrator": "由企业管理员统一配置并提供",
   "Not assigned yet": "待管理员开通",
+  "Routed and governed by Enterprise Hub": "由企业 Hub 统一路由与管控",
   "Waiting for your administrator to assign one": "等待企业管理员为您分配专属工作实例",
   "Waiting for your employee instance": "等待开通员工实例",
+  "Web search and web fetch are centrally configured and routed by your enterprise Hub administrator.":
+    "网页搜索与抓取由企业 Hub 统一配置与转发，企业空间内不展示个人密钥设置。",
+  "Your enterprise workspace is ready. Models and web access are managed by Enterprise Hub.":
+    "企业专属实例已就绪，AI 模型与联网搜索由企业 Hub 统一提供。",
   "Enterprise access has been blocked due to suspension, offboarding, expiration, or stale authorization version.":
     "您的企业访问权限已被拦截（可能因停权、离职、访客到期或权限变更），请联系管理员或重新登录。",
   "Enterprise authentication failed. Verify your enterprise credentials or contact your enterprise administrator.":

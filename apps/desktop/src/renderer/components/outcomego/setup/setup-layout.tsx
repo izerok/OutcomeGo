@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { isEnterpriseSpace } from "../../../client/auth";
 import { useI18n } from "../../../lib/i18n";
 import { LoadingOrb } from "../../ui/loading-orb";
 import { CrossFade } from "./cross-fade";
@@ -24,6 +25,7 @@ import { ignoresSubmit, nextOptionIndex, setupKeyAction } from "./setup-guards";
 import "./setup.css";
 
 export const SETUP_STAGES = ["Server", "AI model", "Web search", "Voice", "First bot"] as const;
+export const ENTERPRISE_SETUP_STAGES = ["Enterprise space", "First bot"] as const;
 const TONES = ["server", "model", "search", "voice", "bot"] as const;
 
 // The stage the progress bar last showed, across screens, so newly reached segments fill
@@ -138,10 +140,13 @@ export function SetupLayout({
   onSubmit?: () => void;
 }) {
   const { t } = useI18n();
+  const enterprise = isEnterpriseSpace();
+  const stages = enterprise ? ENTERPRISE_SETUP_STAGES : SETUP_STAGES;
+  const visibleStage = enterprise ? (stage === 0 ? 0 : 1) : stage;
   const shell = useRef<HTMLElement>(null);
   const panel = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const progressFrom = useProgressFrom(stage);
+  const progressFrom = useProgressFrom(visibleStage);
   useStageTone(TONES[stage] ?? "server");
   useStageSwap(celebrate);
   // Screens that arrive in a view transition are moved by it; a screen's first appearance
@@ -210,20 +215,20 @@ export function SetupLayout({
       <section aria-labelledby="setup-title" className="setup-panel electron-no-drag" ref={panel}>
         <header className="setup-header">
           <div
-            aria-label={t("Setup: {stage}", { stage: t(SETUP_STAGES[stage] ?? "") })}
+            aria-label={t("Setup: {stage}", { stage: t(stages[visibleStage] ?? "") })}
             className="setup-progress"
             role="img"
           >
-            {SETUP_STAGES.map((label, index) => (
+            {stages.map((label, index) => (
               <span
                 data-fill={
-                  index <= stage && index > progressFrom
+                  index <= visibleStage && index > progressFrom
                     ? "in"
-                    : index > stage && index <= progressFrom
+                    : index > visibleStage && index <= progressFrom
                       ? "out"
                       : undefined
                 }
-                data-state={index < stage ? "done" : index === stage ? "active" : "upcoming"}
+                data-state={index < visibleStage ? "done" : index === visibleStage ? "active" : "upcoming"}
                 key={label}
                 style={
                   {
@@ -264,7 +269,7 @@ export function SetupLayout({
           }}
           onSubmit={submit}
         >
-          <p className="setup-eyebrow">{t(SETUP_STAGES[stage] ?? "")}</p>
+          <p className="setup-eyebrow">{t(stages[visibleStage] ?? "")}</p>
           {/* A new title on the same screen ("It works!") cross-fades in place, settling in
               from just below, so the heading is never blank. */}
           <h1

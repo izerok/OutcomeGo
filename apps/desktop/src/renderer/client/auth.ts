@@ -454,7 +454,23 @@ export const handleEnterpriseRuntimeRejection = (
 
 export const authHeaders = (): HeadersInit => {
   const currentToken = getAuthToken();
-  return currentToken ? { authorization: `Bearer ${currentToken}` } : {};
+  const headers: Record<string, string> = {};
+  if (currentToken) {
+    headers.authorization = `Bearer ${currentToken}`;
+  }
+  if (isEnterpriseSpace()) {
+    const meta = getDesktopClientMetadata();
+    if (meta.clientVersion) {
+      headers["X-OutcomeGo-Client-Version"] = meta.clientVersion;
+    }
+    if (meta.clientProtocol !== undefined) {
+      headers["X-OutcomeGo-Client-Protocol"] = String(meta.clientProtocol);
+    }
+    if (meta.clientCapabilities?.length) {
+      headers["X-OutcomeGo-Client-Capabilities"] = meta.clientCapabilities.join(",");
+    }
+  }
+  return headers;
 };
 
 const localizeEnterpriseValidationError = (
