@@ -48,6 +48,8 @@ object UnsupportedFeatureGateway : FeatureGateway {
         removeCompatibleSttKey: Boolean,
         removeCompatibleTtsKey: Boolean,
         clearRouting: Boolean,
+        geminiApiKey: String?,
+        removeGeminiKey: Boolean,
     ) = unavailable<VoiceSettings>()
     override suspend fun listPlugins() = unavailable<List<Plugin>>()
     override suspend fun installPlugin(pluginId: String) = unavailable<Plugin>()

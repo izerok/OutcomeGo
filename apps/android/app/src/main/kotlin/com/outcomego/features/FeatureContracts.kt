@@ -580,6 +580,7 @@ data class VoiceSettings(
     val interaction: com.outcomego.mobile.core.VoiceInteractionSettings? = null,
     val routing: com.outcomego.mobile.core.VoiceRoutingView? = null,
     val effectiveRoute: com.outcomego.mobile.core.VoiceEffectiveRouteView? = null,
+    val gemini: VoiceProviderSettings? = null,
     val workspaceScope: String? = null,
 )
 
@@ -807,6 +808,8 @@ interface FeatureGateway {
         removeCompatibleSttKey: Boolean = false,
         removeCompatibleTtsKey: Boolean = false,
         clearRouting: Boolean = false,
+        geminiApiKey: String? = null,
+        removeGeminiKey: Boolean = false,
     ): Result<VoiceSettings>
     suspend fun checkVoice(stage: String, preview: Boolean = false): Result<VoiceCheckOutcome> =
         Result.failure(UnsupportedOperationException("Voice endpoint check is not available for this session."))

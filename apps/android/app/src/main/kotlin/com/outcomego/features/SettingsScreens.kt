@@ -922,6 +922,11 @@ private val defaultManagedTtsVoices = listOf(
     "zm_001", "zm_002", "zm_003", "zm_004",
     "af_heart", "af_bella", "am_adam",
 )
+private val voiceKeyPages = mapOf(
+    "volcengine" to "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default",
+    "deepgram" to "https://console.deepgram.com/signup?jump=keys",
+    "gemini" to "https://aistudio.google.com/apikey",
+)
 private val voiceRouteKinds = listOf("volcengine", "deepgram", "compatible", "managed")
 private val voiceSilencePresetOptions = listOf(500, 650, 900, 1500, 2500)
 
@@ -1058,6 +1063,8 @@ fun VoiceSettingsScreen(
         removeCompatibleSttKey: Boolean,
         removeCompatibleTtsKey: Boolean,
         clearRouting: Boolean,
+        geminiApiKey: String?,
+        removeGeminiKey: Boolean,
     ) -> Unit,
     onBack: () -> Unit,
     checkBusy: String? = null,
@@ -1091,7 +1098,7 @@ fun VoiceSettingsScreen(
                     language = language,
                     text = text,
                     onSave = { settings, volcKey, dgKey, rmVolc, rmDg ->
-                        onSave(settings, volcKey, dgKey, rmVolc, rmDg, null, null, false, false, false)
+                        onSave(settings, volcKey, dgKey, rmVolc, rmDg, null, null, false, false, false, null, false)
                     },
                 )
                 else -> ModernVoiceSettingsContent(
@@ -1236,7 +1243,7 @@ private fun LegacyVoiceSettingsContent(
                 }
                 SettingsDivider()
                 Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(text("$providerName API key", "$providerName API 密钥"), fontWeight = FontWeight.Medium, color = SpatialTheme.colors.textPrimary)
+                    VoiceKeyTitle(text("$providerName API key", "$providerName API 密钥"), voiceKeyPages[value.defaultProvider], text)
                     Text(
                         when {
                             removeKey -> text("The saved key will be deleted when you save.", "保存时将删除已保存的密钥。")
@@ -1405,6 +1412,8 @@ private fun ModernVoiceSettingsContent(
         removeCompatibleSttKey: Boolean,
         removeCompatibleTtsKey: Boolean,
         clearRouting: Boolean,
+        geminiApiKey: String?,
+        removeGeminiKey: Boolean,
     ) -> Unit,
     checkBusy: String?,
     sttCheck: com.outcomego.mobile.core.VoiceCheckResult?,
@@ -1431,6 +1440,8 @@ private fun ModernVoiceSettingsContent(
     }
     var volcengineApiKey by remember(loaded) { mutableStateOf("") }
     var removeVolcengineKey by remember(loaded) { mutableStateOf(false) }
+    var geminiApiKey by remember(loaded) { mutableStateOf("") }
+    var removeGeminiKey by remember(loaded) { mutableStateOf(false) }
     var deepgramApiKey by remember(loaded) { mutableStateOf("") }
     var removeDeepgramKey by remember(loaded) { mutableStateOf(false) }
     var compatibleSttApiKey by remember(loaded) { mutableStateOf("") }
@@ -1452,8 +1463,10 @@ private fun ModernVoiceSettingsContent(
     val managedTtsVoices = localModels?.models?.firstOrNull { it.id == routing.tts.model }?.voices?.map { it.id }
         ?.takeIf { it.isNotEmpty() } ?: defaultManagedTtsVoices
 
+    val availableKinds = if (value.gemini != null) voiceRouteKinds + "gemini" else voiceRouteKinds
     fun routeKindLabel(kind: String): String = when (kind) {
         "volcengine" -> "Volcengine"
+        "gemini" -> "Gemini Live Voice"
         "deepgram" -> "Deepgram"
         "compatible" -> text("Compatible endpoint", "自建兼容服务")
         "managed" -> text("Local managed", "内置本地模型")
@@ -1489,11 +1502,13 @@ private fun ModernVoiceSettingsContent(
         (!routing.tts.baseUrl.isNullOrBlank() && routing.tts.model.isNotBlank())
     val changed = value != baseline ||
         volcengineApiKey.isNotBlank() || removeVolcengineKey ||
+        geminiApiKey.isNotBlank() || removeGeminiKey ||
         deepgramApiKey.isNotBlank() || removeDeepgramKey ||
         compatibleSttApiKey.isNotBlank() || removeCompatibleSttKey ||
         compatibleTtsApiKey.isNotBlank() || removeCompatibleTtsKey
     val canSave = changed && endSilenceValid && sttCompatibleValid && ttsCompatibleValid
     val usesVolcengine = routing.stt.kind == "volcengine" || routing.tts.kind == "volcengine"
+    val usesGemini = routing.stt.kind == "gemini" || routing.tts.kind == "gemini"
     val usesDeepgram = routing.stt.kind == "deepgram" || routing.tts.kind == "deepgram"
     val canTest = !changed && checkBusy == null
 
@@ -1584,13 +1599,21 @@ private fun ModernVoiceSettingsContent(
                 Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     DropdownSelectorField(
                         selectedValue = routing.stt.kind,
-                        options = if (routing.localOnly) listOf("managed") else voiceRouteKinds,
+                        options = if (routing.localOnly) listOf("managed") else availableKinds,
                         optionLabel = ::routeKindLabel,
                         onSelect = { nextKind ->
                             if (nextKind != routing.stt.kind) {
                                 compatibleSttApiKey = ""
                                 removeCompatibleSttKey = false
                                 updateRouting { current ->
+                                    if (nextKind == "gemini") {
+                                        return@updateRouting current.copy(
+                                            stt = com.outcomego.mobile.core.VoiceStageRouteView(kind = "gemini"),
+                                            tts = if (current.stt.kind == current.tts.kind) {
+                                                com.outcomego.mobile.core.VoiceStageRouteView(kind = "gemini", voice = "Kore", format = "pcm")
+                                            } else current.tts,
+                                        )
+                                    }
                                     val nextModel = when (nextKind) {
                                         "managed" -> managedSttModels.first()
                                         "compatible" -> ""
@@ -1615,6 +1638,7 @@ private fun ModernVoiceSettingsContent(
                 }
                 SettingsDivider()
                 when (routing.stt.kind) {
+                    "gemini" -> Unit
                     "compatible" -> {
                         VoiceField(
                             text("STT base URL", "识别接口地址"),
@@ -1715,7 +1739,7 @@ private fun ModernVoiceSettingsContent(
                 Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     DropdownSelectorField(
                         selectedValue = routing.tts.kind,
-                        options = if (routing.localOnly) listOf("managed") else voiceRouteKinds,
+                        options = if (routing.localOnly) listOf("managed") else availableKinds,
                         optionLabel = ::routeKindLabel,
                         onSelect = { nextKind ->
                             if (nextKind != routing.tts.kind) {
@@ -1727,6 +1751,7 @@ private fun ModernVoiceSettingsContent(
                                         else -> ""
                                     }
                                     val nextVoice = when (nextKind) {
+                                        "gemini" -> "Kore"
                                         "managed" -> managedTtsVoices.first()
                                         else -> ""
                                     }
@@ -1736,6 +1761,7 @@ private fun ModernVoiceSettingsContent(
                                             baseUrl = if (nextKind == "compatible") current.tts.baseUrl.orEmpty() else null,
                                             model = nextModel,
                                             voice = nextVoice,
+                                            language = if (nextKind == "gemini") "" else current.tts.language,
                                             format = if (nextKind == "compatible") (current.tts.format ?: "pcm") else "pcm",
                                             apiKeyConfigured = if (nextKind == "compatible") false else current.tts.apiKeyConfigured,
                                             apiKeySuffix = if (nextKind == "compatible") null else current.tts.apiKeySuffix,
@@ -1751,6 +1777,9 @@ private fun ModernVoiceSettingsContent(
                 }
                 SettingsDivider()
                 when (routing.tts.kind) {
+                    "gemini" -> VoiceField(text("TTS voice", "音色"), routing.tts.voice.orEmpty(), "Kore") { next ->
+                        updateRouting { it.copy(tts = it.tts.copy(voice = next)) }
+                    }
                     "compatible" -> {
                         VoiceField(
                             text("TTS base URL", "合成接口地址"),
@@ -2062,22 +2091,23 @@ private fun ModernVoiceSettingsContent(
                             color = SpatialTheme.colors.textPrimary,
                         )
                         Text(
-                            text("Volcengine / Deepgram keys, endpoints, and narration model", "火山引擎 / Deepgram 密钥、端点与旁白模型"),
+                            text("API keys, endpoints, and narration model", "API 密钥、端点与旁白模型"),
                             style = MaterialTheme.typography.bodySmall,
                             color = SpatialTheme.colors.textSecondary,
                         )
                     }
                     Icon(
-                        if (cloudAdvancedOpen || usesVolcengine || usesDeepgram) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                        if (cloudAdvancedOpen || usesVolcengine || usesDeepgram || usesGemini) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
                         contentDescription = null,
                         tint = SpatialTheme.colors.textSecondary,
                     )
                 }
-                if (cloudAdvancedOpen || usesVolcengine || usesDeepgram) {
+                if (cloudAdvancedOpen || usesVolcengine || usesDeepgram || usesGemini) {
                     if (usesVolcengine || cloudAdvancedOpen) {
                         SettingsDivider()
                         CompatibleKeySection(
                             title = text("Volcengine API key", "Volcengine API 密钥"),
+                            keyUrl = voiceKeyPages["volcengine"],
                             configured = value.volcengine.configured,
                             suffix = value.volcengine.apiKeySuffix,
                             value = volcengineApiKey,
@@ -2099,6 +2129,7 @@ private fun ModernVoiceSettingsContent(
                         SettingsDivider()
                         CompatibleKeySection(
                             title = text("Deepgram API key", "Deepgram API 密钥"),
+                            keyUrl = voiceKeyPages["deepgram"],
                             configured = value.deepgram.configured,
                             suffix = value.deepgram.apiKeySuffix,
                             value = deepgramApiKey,
@@ -2112,6 +2143,28 @@ private fun ModernVoiceSettingsContent(
                             onToggleRemove = {
                                 removeDeepgramKey = !removeDeepgramKey
                                 if (removeDeepgramKey) deepgramApiKey = ""
+                                onClearCheckResults()
+                            },
+                        )
+                    }
+                    if (value.gemini != null && (usesGemini || cloudAdvancedOpen)) {
+                        SettingsDivider()
+                        CompatibleKeySection(
+                            title = text("Gemini Live Voice API key", "Gemini Live Voice API 密钥"),
+                            keyUrl = voiceKeyPages["gemini"],
+                            configured = value.gemini.configured,
+                            suffix = value.gemini.apiKeySuffix,
+                            value = geminiApiKey,
+                            removeKey = removeGeminiKey,
+                            text = text,
+                            onValueChange = {
+                                geminiApiKey = it
+                                if (it.isNotBlank()) removeGeminiKey = false
+                                onClearCheckResults()
+                            },
+                            onToggleRemove = {
+                                removeGeminiKey = !removeGeminiKey
+                                if (removeGeminiKey) geminiApiKey = ""
                                 onClearCheckResults()
                             },
                         )
@@ -2150,6 +2203,7 @@ private fun ModernVoiceSettingsContent(
                 onClick = {
                     val normalizedDefault = when {
                         routing.stt.kind == "deepgram" || routing.tts.kind == "deepgram" -> "deepgram"
+                        usesGemini && !usesVolcengine -> value.defaultProvider
                         else -> "volcengine"
                     }
                     val toSave = value.copy(
@@ -2168,6 +2222,8 @@ private fun ModernVoiceSettingsContent(
                         removeCompatibleSttKey,
                         removeCompatibleTtsKey,
                         false,
+                        geminiApiKey.takeIf { it.isNotBlank() },
+                        removeGeminiKey,
                     )
                 },
                 enabled = canSave,
@@ -2178,8 +2234,22 @@ private fun ModernVoiceSettingsContent(
 }
 
 @Composable
+private fun VoiceKeyTitle(title: String, keyUrl: String?, text: (String, String) -> String) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium, color = SpatialTheme.colors.textPrimary)
+        if (keyUrl != null) {
+            val uriHandler = LocalUriHandler.current
+            TextButton(onClick = { uriHandler.openUri(keyUrl) }) {
+                Text(text("Get a key", "获取密钥"))
+            }
+        }
+    }
+}
+
+@Composable
 private fun CompatibleKeySection(
     title: String,
+    keyUrl: String? = null,
     configured: Boolean,
     suffix: String?,
     value: String,
@@ -2189,7 +2259,7 @@ private fun CompatibleKeySection(
     onToggleRemove: () -> Unit,
 ) {
     Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, fontWeight = FontWeight.Medium, color = SpatialTheme.colors.textPrimary)
+        VoiceKeyTitle(title, keyUrl, text)
         Text(
             when {
                 removeKey -> text("The saved key will be deleted when you save.", "保存时将删除已保存的密钥。")

@@ -1132,6 +1132,8 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
         removeCompatibleSttKey: Boolean,
         removeCompatibleTtsKey: Boolean,
         clearRouting: Boolean,
+        geminiApiKey: String?,
+        removeGeminiKey: Boolean,
     ): Result<VoiceSettings> = runCatching {
         val body = buildJsonObject {
             put("enabled", settings.enabled)
@@ -1152,6 +1154,10 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
             if (removeDeepgramKey) put("deepgramApiKey", JsonNull)
             else if (!deepgramApiKey.isNullOrBlank()) put("deepgramApiKey", deepgramApiKey)
             if (settings.capabilities != null) {
+                if (settings.gemini != null) {
+                    if (removeGeminiKey) put("geminiApiKey", JsonNull)
+                    else if (!geminiApiKey.isNullOrBlank()) put("geminiApiKey", geminiApiKey.trim())
+                }
                 settings.interaction?.let { interaction ->
                     put("interaction", buildJsonObject {
                         put("endSilenceMs", interaction.endSilenceMs)
@@ -1734,6 +1740,7 @@ private fun JsonObject.voiceSettings(): VoiceSettings {
         defaultProvider = string("defaultProvider").ifBlank { "volcengine" },
         volcengine = provider("volcengine"),
         deepgram = provider("deepgram"),
+        gemini = providersObj?.get("gemini")?.jsonObjectOrNull()?.let { provider("gemini") },
         sttModel = string("sttModel"),
         ttsModel = string("ttsModel"),
         voice = string("voice"),

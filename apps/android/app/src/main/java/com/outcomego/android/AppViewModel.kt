@@ -2669,6 +2669,8 @@ class AppViewModel @JvmOverloads constructor(
         removeCompatibleSttKey: Boolean = false,
         removeCompatibleTtsKey: Boolean = false,
         clearRouting: Boolean = false,
+        geminiApiKey: String? = null,
+        removeGeminiKey: Boolean = false,
     ) {
         if (isEnterpriseSession()) {
             reportFeatureFailure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
@@ -2686,6 +2688,8 @@ class AppViewModel @JvmOverloads constructor(
                 removeCompatibleSttKey = removeCompatibleSttKey,
                 removeCompatibleTtsKey = removeCompatibleTtsKey,
                 clearRouting = clearRouting,
+                geminiApiKey = geminiApiKey,
+                removeGeminiKey = removeGeminiKey,
             )
                 .onSuccess { value ->
                     mutableState.update {

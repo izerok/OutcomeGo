@@ -697,6 +697,7 @@ class LiveFeatureGatewayTest {
             put("defaultProvider", "volcengine")
             put("providers", buildJsonObject {
                 put("volcengine", buildJsonObject { put("configured", true); put("stt", true); put("tts", true) })
+                put("gemini", buildJsonObject { put("configured", false); put("stt", false); put("tts", false) })
                 put("deepgram", buildJsonObject { put("configured", false); put("stt", false); put("tts", false) })
             })
             put("capabilities", buildJsonObject {
@@ -762,6 +763,17 @@ class LiveFeatureGatewayTest {
         assertEquals("resident", savedRouting["retention"]?.jsonPrimitive?.content)
         assertEquals("secret-stt-key", savedRouting["stt"]?.jsonObject?.get("apiKey")?.jsonPrimitive?.content)
         assertNull(savedRouting["tts"]?.jsonObject?.get("baseUrl"))
+
+        modernGateway.saveVoiceSettings(
+            modern.copy(routing = VoiceRoutingView(
+                stt = VoiceStageRouteView(kind = "gemini"),
+                tts = VoiceStageRouteView(kind = "gemini", voice = "Kore"),
+            )),
+            geminiApiKey = " example-key ",
+        ).getOrThrow()
+        val geminiBody = modernClient.lastBody!!
+        assertEquals("example-key", geminiBody["geminiApiKey"]?.jsonPrimitive?.content)
+        assertEquals("gemini", geminiBody["routing"]?.jsonObject?.get("stt")?.jsonObject?.get("kind")?.jsonPrimitive?.content)
     }
 
     @Test
