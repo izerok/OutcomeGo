@@ -12,10 +12,18 @@ public enum ComposerTrailingAction: Equatable, Sendable {
   }
 }
 
+/// The two stops a group composer offers. `current` cancels only the
+/// member generating right now; the queue behind it is untouched and the
+/// round relays to the next member. `all` ends the whole round with no
+/// relay.
+public enum GroupStopChoice: Equatable, Sendable {
+  case current, all
+}
+
 /// Wire shape and decisions of the stop endpoints, kept pure so they are
 /// unit-testable without a server. A direct chat cancels the one run that
-/// is generating; a group stops the whole round so the next member does
-/// not simply take over.
+/// is generating; a group chooses between stopping the current bot and
+/// stopping the whole round.
 public enum StopGeneration {
   public static func cancelRunPath(_ runId: String) -> String {
     "/api/v0/runs/\(API.segment(runId))/cancel"
@@ -37,14 +45,57 @@ public enum StopGeneration {
   }
 
   /// Whether Stop is offered at all. Only a bot direct chat with a
-  /// generating run and a group with an active round can be stopped;
-  /// bot-to-bot and external chats never show the button, and a direct
-  /// chat whose runs are all queued has nothing generating to stop.
+  /// generating run and a group with a generating member can be stopped;
+  /// bot-to-bot and external chats never show the button, and a chat
+  /// whose runs are all queued has nothing generating to stop (a queued
+  /// round is preserved work, for example a waiting routine).
   public static func offersStop(channelKind: String, activeRuns: [Run]) -> Bool {
     switch channelKind {
-    case "group": return activeRuns.contains { $0.isActive }
-    case "bot_dm": return directChatTarget(in: activeRuns) != nil
+    case "group", "bot_dm": return directChatTarget(in: activeRuns) != nil
     default: return false
+    }
+  }
+
+  /// One resolved stop: where to send it, what to send, and the runs whose
+  /// departure from the snapshot settles it.
+  public struct StopPlan: Equatable, Sendable {
+    public var path: String
+    public var body: JSON
+    public var targetedRunIds: Set<String>
+    /// True for a whole-round stop, whose response reports stopped ids and
+    /// staleness; false for a single-run cancel, which reports a status.
+    public var isRoundStop: Bool
+  }
+
+  /// Resolves a stop tap (and, in a group, the chosen option) against the
+  /// runs visible at that moment. "Stop current bot" with nobody
+  /// generating resolves to nil rather than escalating to a whole-round
+  /// stop the user did not choose.
+  public static func plan(
+    channelKind: String, channelId: String, choice: GroupStopChoice, activeRuns: [Run]
+  ) -> StopPlan? {
+    switch channelKind {
+    case "group":
+      switch choice {
+      case .current:
+        guard let target = directChatTarget(in: activeRuns) else { return nil }
+        return StopPlan(
+          path: cancelRunPath(target.id), body: .object([:]),
+          targetedRunIds: [target.id], isRoundStop: false)
+      case .all:
+        let ids = activeRuns.filter(\.isActive).map(\.id)
+        guard !ids.isEmpty else { return nil }
+        return StopPlan(
+          path: stopRoundPath(channelId), body: stopRoundBody(expectedRunIds: ids),
+          targetedRunIds: Set(ids), isRoundStop: true)
+      }
+    case "bot_dm":
+      guard let target = directChatTarget(in: activeRuns) else { return nil }
+      return StopPlan(
+        path: cancelRunPath(target.id), body: .object([:]),
+        targetedRunIds: [target.id], isRoundStop: false)
+    default:
+      return nil
     }
   }
 

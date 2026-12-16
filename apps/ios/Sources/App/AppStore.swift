@@ -364,32 +364,26 @@ final class AppStore {
 
   func isStopping(_ channelId: String) -> Bool { stoppingTargets[channelId] != nil }
 
-  /// Stops the generating reply in a direct chat, or the whole round in a
-  /// group. Queued runs behind a direct chat's reply are left alone, and
-  /// bot-to-bot and external chats cannot be stopped from here. Failure
-  /// restores the button and says so; it never claims a stop that the
-  /// server did not confirm.
-  func stopGeneration(_ channel: Channel) async {
+  /// Stops the generating reply in a direct chat. In a group the user
+  /// chose: `current` stops only the member generating now (the queue
+  /// behind it relays on), `all` ends the whole round. Queued runs are
+  /// left alone either way, and bot-to-bot and external chats cannot be
+  /// stopped from here. Failure restores the button and says so; it never
+  /// claims a stop that the server did not confirm.
+  func stopGeneration(_ channel: Channel, choice: GroupStopChoice = .all) async {
     guard stoppingTargets[channel.id] == nil else { return }
-    let runs = activeRuns(channel.id)
-    let targeted: Set<String>
-    let path: String
-    let body: JSON
-    if channel.isGroup {
-      targeted = Set(runs.map(\.id))
-      guard !targeted.isEmpty else { return }
-      path = StopGeneration.stopRoundPath(channel.id)
-      // Name the round being stopped: if a newer round has started by the
-      // time this lands, the server reports it stale instead of stopping
-      // work the user never saw.
-      body = StopGeneration.stopRoundBody(expectedRunIds: runs.map(\.id))
-    } else if channel.kind == "bot_dm", let target = StopGeneration.directChatTarget(in: runs) {
-      targeted = [target.id]
-      path = StopGeneration.cancelRunPath(target.id)
-      body = .object([:])
-    } else {
-      return
-    }
+    // The plan names what it stops from the runs visible now: a round
+    // stop carries those ids so a newer round is reported stale instead
+    // of stopped, and a current-bot stop with nobody generating any more
+    // resolves to nothing instead of escalating to the whole round.
+    guard
+      let plan = StopGeneration.plan(
+        channelKind: channel.kind, channelId: channel.id, choice: choice,
+        activeRuns: activeRuns(channel.id))
+    else { return }
+    let targeted = plan.targetedRunIds
+    let path = plan.path
+    let body = plan.body
     stoppingTargets[channel.id] = targeted
     stoppedNotices[channel.id] = nil
     // If the snapshot never drops the targeted runs, do not wedge the
@@ -409,7 +403,7 @@ final class AppStore {
       // path below restore the button.
       let response = try await request(path, method: "POST", body: body, timeout: 15)
       let landed =
-        channel.isGroup
+        plan.isRoundStop
         ? StopGeneration.shouldRecordNotice(roundStopResponse: response)
         : StopGeneration.shouldRecordNotice(cancelResponse: response)
       if landed {

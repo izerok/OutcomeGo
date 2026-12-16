@@ -15022,6 +15022,36 @@
         }
       }
     },
+    "Stop" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止"
+          }
+        }
+      }
+    },
+    "Stop current bot" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止当前机器人"
+          }
+        }
+      }
+    },
+    "Stop all" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止全部"
+          }
+        }
+      }
+    },
     "Stopping…" : {
       "localizations" : {
         "zh-Hans" : {
