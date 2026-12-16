@@ -913,6 +913,7 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
       transport.request(`/api/v0/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
     getWorkspaceModelPolicy: workspaceModel.getWorkspaceModelPolicy,
     getPersonalTokenUsage: workspaceModel.getPersonalTokenUsage,
+    getPersonalTokenUsageDetails: workspaceModel.getPersonalTokenUsageDetails,
     resolvePausedRunVerification: workspaceModel.resolvePausedRunVerification,
     listExecutionEnvironments: executionEnvironment.listExecutionEnvironments,
     getExecutionEnvironmentTelemetry: executionEnvironment.getExecutionEnvironmentTelemetry,

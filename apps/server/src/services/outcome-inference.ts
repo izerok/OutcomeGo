@@ -129,6 +129,48 @@ export function outcomeInference(
       return { text: result.text };
     }
 
+    const recordPersonalUsage = async (
+      response: ComputerInferenceResponse,
+      fallbackProviderId: string,
+      fallbackModelId: string
+    ) => {
+      if (!governance?.usageMeter) return;
+      const usageStatus =
+        response.usage?.status === "known"
+          ? "known"
+          : response.usage?.status === "not_applicable"
+            ? "not_applicable"
+            : "unknown";
+      const providerId = response.providerId?.trim() || fallbackProviderId || null;
+      const modelId = response.modelId?.trim() || fallbackModelId || null;
+      await governance.usageMeter
+        .recordUsage({
+          invocationId: crypto.randomUUID(),
+          spaceMode: "personal",
+          spaceId: "personal",
+          ownerUserId: "local-owner",
+          botId: null,
+          ownershipEpoch: 0,
+          runId: null,
+          capability: capabilityForOutcomeKind(input.kind),
+          runtimeEngine: "pi",
+          providerId,
+          modelId,
+          taskType: "other",
+          usageStatus,
+          inputTokens: usageStatus === "known" ? (response.usage?.inputTokens ?? null) : null,
+          cachedInputTokens:
+            usageStatus === "known" ? (response.usage?.cachedInputTokens ?? null) : null,
+          outputTokens: usageStatus === "known" ? (response.usage?.outputTokens ?? null) : null,
+          reasoningTokens:
+            usageStatus === "known" ? (response.usage?.reasoningTokens ?? null) : null,
+          costBearer: null,
+          sideEffectPending: false,
+          occurredAt: new Date().toISOString(),
+        })
+        .catch(() => undefined);
+    };
+
     const [globalSettings, utilityModel] = await Promise.all([
       agentData.loadInferenceSettings(),
       loadUtilityModel ? loadUtilityModel().catch(() => null) : Promise.resolve(null),
@@ -138,17 +180,21 @@ export function outcomeInference(
       const globalRef = `${globalSettings.providerId}/${globalSettings.modelId}`;
       const utilityReasoning = utilityModel.reasoning ?? globalSettings.reasoning;
       try {
-        return await invoke(input, utilityRef, utilityReasoning, signal);
+        const response = await invoke(input, utilityRef, utilityReasoning, signal);
+        await recordPersonalUsage(response, utilityModel.providerId, utilityModel.modelId);
+        return response;
       } catch (error) {
         if (signal?.aborted || utilityRef === globalRef) throw error;
         // Utility model may have expired auth or become unavailable; fall back to global inference.
       }
     }
-    return invoke(
+    const response = await invoke(
       input,
       `${globalSettings.providerId}/${globalSettings.modelId}`,
       globalSettings.reasoning,
       signal
     );
+    await recordPersonalUsage(response, globalSettings.providerId, globalSettings.modelId);
+    return response;
   };
 }

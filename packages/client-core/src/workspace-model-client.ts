@@ -1,8 +1,11 @@
 import {
   PAUSE_VERIFICATION_DECISIONS,
+  parsePersonalTokenUsageDetailsView,
   sanitizePersonalEnterpriseTokenUsageView,
   type PauseVerificationDecision,
   type PersonalEnterpriseTokenUsageView,
+  type PersonalTokenUsageDetailsView,
+  type PersonalUsagePeriod,
   type WorkspaceModelPolicyView,
 } from "@outcomego/contracts/model-governance";
 import { OutcomeGoClientError, type createJsonTransport } from "./http";
@@ -11,6 +14,12 @@ type Transport = ReturnType<typeof createJsonTransport>;
 
 export interface GetPersonalTokenUsageOptions {
   window?: string;
+  signal?: AbortSignal;
+}
+
+export interface GetPersonalTokenUsageDetailsOptions {
+  period?: PersonalUsagePeriod;
+  tzOffsetMinutes?: number;
   signal?: AbortSignal;
 }
 
@@ -62,6 +71,31 @@ export const createWorkspaceModelClient = (transport: Transport) => ({
       );
     }
     return sanitizePersonalEnterpriseTokenUsageView(raw);
+  },
+
+  getPersonalTokenUsageDetails: async (
+    options?: GetPersonalTokenUsageDetailsOptions | AbortSignal
+  ): Promise<PersonalTokenUsageDetailsView> => {
+    const resolvedOptions: GetPersonalTokenUsageDetailsOptions =
+      options && typeof (options as AbortSignal).aborted === "boolean"
+        ? { signal: options as AbortSignal }
+        : ((options as GetPersonalTokenUsageDetailsOptions | undefined) ?? {});
+    const params = new URLSearchParams();
+    if (resolvedOptions.period) params.set("period", resolvedOptions.period);
+    if (typeof resolvedOptions.tzOffsetMinutes === "number" && Number.isFinite(resolvedOptions.tzOffsetMinutes)) {
+      params.set("tzOffsetMinutes", String(Math.trunc(resolvedOptions.tzOffsetMinutes)));
+    }
+    const query = params.toString() ? `?${params.toString()}` : "";
+    const raw = await transport.request<unknown>(`/api/workspace/token-usage/details${query}`, {
+      signal: resolvedOptions.signal,
+    });
+    if (!isRecord(raw)) {
+      throw new OutcomeGoClientError(
+        "OutcomeGo returned an invalid personal token usage details response",
+        "invalid_response"
+      );
+    }
+    return parsePersonalTokenUsageDetailsView(raw);
   },
 
   resolvePausedRunVerification: (

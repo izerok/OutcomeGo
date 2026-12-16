@@ -1,4 +1,9 @@
-import { ApiError } from "@outcomego/contracts";
+import {
+  ApiError,
+  ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR,
+  isPersonalUsagePeriod,
+  type PersonalUsagePeriod,
+} from "@outcomego/contracts";
 import { assertEnterpriseClientCapabilities } from "../api-auth";
 import { json } from "../http";
 import type { WorkspaceModelGovernanceService } from "../services/model-governance";
@@ -65,6 +70,46 @@ export async function workspaceModelRoutes(context: RouteContext): Promise<Respo
       bearerToken: extractBearerToken(request),
     });
     return json(usage, 200, { "cache-control": "no-store" });
+  }
+
+  if (request.method === "GET" && path === "/api/workspace/token-usage/details") {
+    if (app.modelGovernance.isEnterprise()) {
+      throw new ApiError(
+        403,
+        ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR,
+        "Detailed model usage breakdown is only available in personal workspaces."
+      );
+    }
+    const rawPeriod = url.searchParams.get("period");
+    let period: PersonalUsagePeriod = "30d";
+    if (rawPeriod !== null && rawPeriod.trim() !== "") {
+      if (!isPersonalUsagePeriod(rawPeriod.trim())) {
+        throw new ApiError(
+          400,
+          "invalid_usage_period",
+          "period must be one of today, 7d, 30d, current_month, or all"
+        );
+      }
+      period = rawPeriod.trim() as PersonalUsagePeriod;
+    }
+    const rawTz = url.searchParams.get("tzOffsetMinutes");
+    let tzOffsetMinutes = 0;
+    if (rawTz !== null && rawTz.trim() !== "") {
+      const parsed = Number(rawTz.trim());
+      if (!Number.isInteger(parsed) || parsed < -840 || parsed > 840) {
+        throw new ApiError(
+          400,
+          "invalid_usage_timezone",
+          "tzOffsetMinutes must be an integer between -840 and 840"
+        );
+      }
+      tzOffsetMinutes = parsed;
+    }
+    const details = await app.modelGovernance.getPersonalTokenUsageDetails({
+      period,
+      tzOffsetMinutes,
+    });
+    return json(details, 200, { "cache-control": "no-store" });
   }
 
   const verificationMatch = path.match(

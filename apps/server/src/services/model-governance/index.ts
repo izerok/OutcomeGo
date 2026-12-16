@@ -1,9 +1,12 @@
 import {
   ApiError,
+  ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR,
   MODEL_CAPABILITY_SLOTS,
   type ModelCapabilitySlot,
   type PauseVerificationDecision,
   type PersonalEnterpriseTokenUsageView,
+  type PersonalTokenUsageDetailsView,
+  type PersonalUsagePeriod,
   type WorkspaceModelPolicyView,
 } from "@outcomego/contracts";
 import type { PrismaClient } from "@outcomego/db";
@@ -259,6 +262,30 @@ export class WorkspaceModelGovernanceService {
       spaceId: "personal",
       ownerUserId: input?.ownerUserId?.trim() || undefined,
       windowLabel: input?.windowLabel,
+    });
+  }
+
+  /**
+   * Returns personal workspace detailed token usage breakdown by period, model, bot, and task type.
+   * Strictly forbidden in enterprise workspaces (`403 enterprise_model_managed_by_hub`).
+   */
+  async getPersonalTokenUsageDetails(input?: {
+    period?: PersonalUsagePeriod;
+    tzOffsetMinutes?: number;
+    now?: Date;
+  }): Promise<PersonalTokenUsageDetailsView> {
+    if (this.isEnterprise()) {
+      throw new ApiError(
+        403,
+        ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR,
+        "Detailed model usage breakdown is only available in personal workspaces."
+      );
+    }
+    return this.usageMeter.getPersonalTokenUsageDetails({
+      spaceId: "personal",
+      period: input?.period,
+      tzOffsetMinutes: input?.tzOffsetMinutes,
+      now: input?.now,
     });
   }
 
