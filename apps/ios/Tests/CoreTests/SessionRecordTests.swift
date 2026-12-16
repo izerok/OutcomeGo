@@ -51,6 +51,24 @@ final class SessionRecordTests: XCTestCase {
     XCTAssertEqual(migrated.displayName, "OutcomeGo owner")
   }
 
+  func testNeedsSignInOnlyForRetainedExpiredEntries() {
+    var expired = migrated
+    expired.token = nil
+    XCTAssertTrue(expired.needsSignIn)
+    expired.token = "  "
+    XCTAssertTrue(expired.needsSignIn)
+    XCTAssertFalse(migrated.needsSignIn)
+    // Auth-disabled spaces legitimately have no token and must stay switchable.
+    var disabled = migrated
+    disabled.mode = "disabled"
+    disabled.token = nil
+    XCTAssertFalse(disabled.needsSignIn)
+    // The retained entry keeps its identity for prefilled re-login.
+    XCTAssertEqual(expired.partitionHash, migrated.partitionHash)
+    XCTAssertEqual(expired.server, migrated.server)
+    XCTAssertEqual(expired.userID, migrated.userID)
+  }
+
   func testExpiredOrMismatchedAccountCannotRestoreCachedIdentity() async throws {
     for value in [JSON.null, response(name: "Another person", id: "other-account")] {
       do {

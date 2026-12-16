@@ -271,7 +271,7 @@ struct SignInView: View {
               .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(store.connecting)
+            .disabled(store.connecting || store.switchingSpace)
           }
         }
       }

@@ -15559,6 +15559,16 @@
         }
       }
     },
+    "Your saved sign-in for that space expired. Sign in again to continue." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "该空间保存的登录状态已失效，请重新登录以继续。"
+          }
+        }
+      }
+    },
     "Your session expired. Sign in again." : {
       "localizations" : {
         "zh-Hans" : {

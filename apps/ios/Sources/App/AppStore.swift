@@ -547,6 +547,15 @@ final class AppStore {
         phase = .signedOut
         return
       }
+      if saved.needsSignIn {
+        // Retained entry whose sign-in expired: prefill re-login for that space.
+        routeToPrefilledSignIn(
+          saved,
+          message: L10n.text(
+            "Your saved sign-in for that space expired. Sign in again to continue.")
+        )
+        return
+      }
       // Restore the established account and its disk cache before doing any
       // networking. Slow identity/bootstrap/settings requests and outbox retries
       // must not trap the user behind the launch robot or hide Re-auth.
@@ -1818,10 +1827,80 @@ final class AppStore {
     }
   }
 
-  /// Switches explicitly to another saved space partition, clearing all in-memory state and
-  /// cancelling SSE/history/voice tasks before activating the target partition.
+  /// True while a saved-space switch is being verified, so switch buttons can disable.
+  var switchingSpace = false
+
+  /// Switches explicitly to another saved space partition. The target's saved sign-in
+  /// is verified first (same identity semantics as restore: personal offline tolerance,
+  /// enterprise fail-closed); a definitively dead sign-in expires the target entry's
+  /// token but keeps the entry, and the current session is left untouched. Only after
+  /// verification does it clear in-memory state and activate the target partition.
   func switchToPartition(_ target: SessionRecord) {
-    guard !testing else { return }
+    guard !testing, !switchingSpace else { return }
+    if target.partitionHash == record?.partitionHash { return }
+    if target.needsSignIn {
+      routeToPrefilledSignIn(
+        target,
+        message: L10n.text("Your saved sign-in for that space expired. Sign in again to continue.")
+      )
+      return
+    }
+    switchingSpace = true
+    let epoch = generation
+    Task { [weak self] in
+      guard let self else { return }
+      defer { switchingSpace = false }
+      do {
+        let outcome = try await target.refreshIdentityOutcome(
+          fetch: {
+            try await API(
+              server: target.server,
+              token: target.token,
+              timeout: 15,
+              spaceIntent: target.isEnterprise ? .enterprise : .personal
+            ).request("/api/auth/get-session")
+          },
+          // Verification must not persist anything before the switch commits;
+          // activate() saves the verified record.
+          save: { _ in }
+        )
+        guard epoch == generation, !Task.isCancelled else { return }
+        switch outcome {
+        case .online(let verified):
+          commitSpaceSwitch(verified)
+        case .enterprisePausedOffline(_, let reason):
+          // Fail-closed target: stay in the current session and say why.
+          if phase == .ready {
+            error = reason
+          } else {
+            authError = reason
+          }
+        }
+      } catch {
+        guard epoch == generation, !Task.isCancelled else { return }
+        let status = (error as? APIError)?.status ?? 0
+        if [401, 403].contains(status) {
+          try? SecureSession.expire(partitionHash: target.partitionHash)
+          if phase == .ready, record != nil {
+            self.error = L10n.text(
+              "Your saved sign-in for that space expired. Sign in again to continue.")
+          } else {
+            routeToPrefilledSignIn(
+              target,
+              message: L10n.text(
+                "Your saved sign-in for that space expired. Sign in again to continue.")
+            )
+          }
+        } else if phase == .ready {
+          self.error = UserFacingError.message(error)
+        } else {
+          authError = UserFacingError.message(error)
+        }
+      }
+    }
+  }
+
+  private func commitSpaceSwitch(_ target: SessionRecord) {
     let previous = record
     teardownActiveSpace(preserveCredentials: true, targetEnterprise: target.isEnterprise)
     #if canImport(UIKit)
@@ -1837,6 +1916,30 @@ final class AppStore {
       phase = .signedOut
       authError = UserFacingError.message(error)
     }
+  }
+
+  /// Lands on the sign-in flow prefilled for a retained expired entry, without
+  /// deleting any saved partition.
+  private func routeToPrefilledSignIn(_ target: SessionRecord, message: String) {
+    teardownActiveSpace(preserveCredentials: true, targetEnterprise: target.isEnterprise)
+    // Keep the retained entry active so a restart prefills the same space.
+    try? SecureSession.setActivePartition(target.partitionHash)
+    server = target.server
+    connectToEnterprise = target.isEnterprise
+    validatedServer = target.server
+    validatedAuthConfig = nil
+    validatedEnterpriseId = target.enterpriseId
+    validatedEnterpriseName = target.enterpriseName
+    if !target.userName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      let bucket = SpacePartitionKey.preAuthBucketHash(
+        spaceKind: target.isEnterprise ? .enterprise : .personal,
+        serverUrl: target.server,
+        enterpriseId: target.enterpriseId
+      )
+      UserDefaults.standard.set(target.userName, forKey: "last-username:" + bucket)
+    }
+    authPath = [.endpoint, .credentials]
+    authError = message
   }
 
   /// Leaves the currently active space for the sign-in flow without deleting saved partitions.
@@ -3487,7 +3590,10 @@ final class AppStore {
       navigation = []
       landing = nil
       if !testing, let revokedPartition {
-        try? SecureSession.clear(partitionHash: revokedPartition)
+        // Keep the entry (without its token) for prefilled re-login; it stays the
+        // active pointer so a restart prefills the same space.
+        try? SecureSession.expire(partitionHash: revokedPartition)
+        try? SecureSession.setActivePartition(revokedPartition)
       }
       connectToEnterprise = wasEnterprise
       validatedServer = server

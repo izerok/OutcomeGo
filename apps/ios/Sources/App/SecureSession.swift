@@ -135,6 +135,15 @@ enum SecureSession {
     }
   }
 
+  /// Drops the target partition's token but keeps the entry (server/account/space
+  /// metadata) so the space stays listed for prefilled re-login. The active pointer
+  /// is left as-is so a restart can prefill from the retained entry.
+  static func expire(partitionHash: String) throws {
+    guard var record = try read(partitionHash: partitionHash), !record.needsSignIn else { return }
+    record.token = nil
+    try save(record, setActive: false)
+  }
+
   /// Removes only the target space partition, preserving all other saved space sessions.
   static func clear(partitionHash: String) throws {
     try deleteRaw(account: partitionAccount(partitionHash))
