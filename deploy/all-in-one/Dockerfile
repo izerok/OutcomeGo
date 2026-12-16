@@ -19,9 +19,15 @@ ARG TARGETARCH
 # pg_dump/restore migration between the two forms stays same-version),
 # supervisord as the in-container process guardian, libopus0 for the server
 # bundle (the only extra library docker/app.Dockerfile adds for it).
+# The computer image redirects apt state into the /usr/local volume and hooks
+# dpkg to record bot installs (docker/apt-keep-installs.conf). That machinery
+# is for runtime bot installs, so park it during this build-time install and
+# refresh the apt baselines afterwards, or PostgreSQL/supervisor would be
+# recorded as bot-installed packages.
 RUN --mount=type=cache,id=apt-${TARGETARCH},target=/var/cache/apt,sharing=locked \
   --mount=type=cache,id=apt-lists-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
   rm -f /etc/apt/apt.conf.d/docker-clean \
+  && mv /etc/apt/apt.conf.d/90outcomego-keep-installs /tmp/90outcomego-keep-installs \
   && apt-get update \
   && apt-get install -y --no-install-recommends gnupg \
   && install -d /usr/share/postgresql-common/pgdg \
@@ -34,7 +40,11 @@ RUN --mount=type=cache,id=apt-${TARGETARCH},target=/var/cache/apt,sharing=locked
        postgresql-17 postgresql-client-17 supervisor libopus0 \
   && rm -rf /var/lib/postgresql/17/main \
   && mkdir -p /var/run/postgresql \
-  && chown postgres:postgres /var/run/postgresql
+  && chown postgres:postgres /var/run/postgresql \
+  && mv /tmp/90outcomego-keep-installs /etc/apt/apt.conf.d/90outcomego-keep-installs \
+  && dpkg-query -W -f='${Package}\n' | sort > /usr/share/outcomego/apt-baseline \
+  && find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d \
+       /etc/apt/preferences.d /usr/share/keyrings -type f 2>/dev/null | sort > /usr/share/outcomego/apt-sources-baseline
 
 # Server bundle + web UI, worker bundle + its Node 22 binary, db migrate tree.
 COPY --from=server /app/main.js /opt/outcomego/server/main.js
