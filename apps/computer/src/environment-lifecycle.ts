@@ -415,6 +415,7 @@ export const isRouteAllowedDuringDrainOrWipe = (method: string, pathname: string
       pathname === "/v1/task-capabilities" ||
       pathname === "/v1/runtime/acp/health" ||
       pathname === "/v1/runtime/lifecycle" ||
+      pathname === "/v1/system/telemetry" ||
       pathname === "/v1/agent-stores"
     ) {
       return true;

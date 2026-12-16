@@ -72,6 +72,48 @@ export interface ExecutionEnvironmentView {
   capabilities: Record<string, unknown>;
 }
 
+export type CloudComputerOsFamily =
+  | "debian"
+  | "ubuntu"
+  | "alpine"
+  | "fedora"
+  | "arch"
+  | "linux"
+  | "macos"
+  | "windows"
+  | "unknown";
+
+export interface CloudComputerOsInfo {
+  platform: "linux" | "darwin" | "win32" | "unknown";
+  name: string;
+  family: CloudComputerOsFamily;
+  arch: string | null;
+  release?: string | null;
+}
+
+export interface CloudComputerResourceUsage {
+  cpuPercent: number | null;
+  memoryPercent: number | null;
+  memoryUsedBytes: number | null;
+  memoryTotalBytes: number | null;
+  diskPercent: number | null;
+  diskUsedBytes: number | null;
+  diskTotalBytes: number | null;
+  sampledAt: string;
+}
+
+export interface CloudComputerTelemetryItem {
+  computerId: string;
+  reachable: boolean;
+  os: CloudComputerOsInfo | null;
+  resources: CloudComputerResourceUsage | null;
+  source: "computer" | "unavailable";
+}
+
+export interface ExecutionEnvironmentTelemetryResponse {
+  items: CloudComputerTelemetryItem[];
+}
+
 export interface ExecutionEnvironmentsResponse {
   spaceKind: "personal" | "enterprise";
   computers: ExecutionEnvironmentView[];

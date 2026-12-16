@@ -3,6 +3,10 @@ import {
   isComputerLifecycleState,
   isComputerRole,
   type BrowserProfileMode,
+  type CloudComputerOsFamily,
+  type CloudComputerOsInfo,
+  type CloudComputerResourceUsage,
+  type CloudComputerTelemetryItem,
   type ComputerLifecycleState,
   type ComputerRole,
   type CreatePersonalComputerInput,
@@ -17,6 +21,16 @@ import { appendSegmentedAuditEvent, metadataRecord, toJson } from "../service-ut
 
 export const DEFAULT_PERSONAL_COMPUTER_ID = "00000000-0000-0000-0000-000000000001";
 export const DEFAULT_HEALTH_FRESHNESS_MS = 60_000;
+
+const activeUserBotWhere = (): Prisma.BotWhereInput => ({
+  status: { not: "archived" },
+  subagentIdentity: { is: null },
+  libraryTrashedAt: null,
+  NOT: {
+    spaceType: "enterprise",
+    enterpriseLifecycleStatus: { in: ["handover_pending", "transferred"] },
+  },
+});
 
 export const CONTROL_EPOCH_HEADER = "x-outcomego-control-epoch";
 export const BROWSER_PROFILE_MODE_HEADER = "x-outcomego-browser-profile-mode";
@@ -367,25 +381,155 @@ export class ComputerRegistry {
 
   async listPublicComputers(): Promise<PublicComputerView[]> {
     const computers = await this.listComputers();
-    const counts =
+    const hasDefault = computers.some((c) => c.role === "default");
+    const [counts, unassignedDefaultCount] =
       computers.length > 0
-        ? await this.prisma.bot.groupBy({
-            by: ["assignedComputerId"],
-            where: {
-              status: { not: "archived" },
-              assignedComputerId: { in: computers.map((c) => c.id) },
-            },
-            _count: { _all: true },
-          })
-        : [];
+        ? await Promise.all([
+            this.prisma.bot.groupBy({
+              by: ["assignedComputerId"],
+              where: {
+                ...activeUserBotWhere(),
+                assignedComputerId: { in: computers.map((c) => c.id) },
+              },
+              _count: { _all: true },
+            }),
+            hasDefault
+              ? this.prisma.bot.count({
+                  where: {
+                    ...activeUserBotWhere(),
+                    assignedComputerId: null,
+                    environmentMode: { not: "headless_only" },
+                  },
+                })
+              : Promise.resolve(0),
+          ])
+        : [[], 0];
     const countMap = new Map<string, number>();
     for (const row of counts) {
       if (row.assignedComputerId) {
         countMap.set(row.assignedComputerId, row._count._all);
       }
     }
-    return computers.map((computer) =>
-      this.toPublicView(computer, countMap.get(computer.id) ?? 0)
+    return computers.map((computer) => {
+      const explicitCount = countMap.get(computer.id) ?? 0;
+      const boundCount =
+        computer.role === "default" ? explicitCount + unassignedDefaultCount : explicitCount;
+      return this.toPublicView(computer, boundCount);
+    });
+  }
+
+  async getPublicComputerTelemetry(
+    options: { timeoutMs?: number } = {}
+  ): Promise<CloudComputerTelemetryItem[]> {
+    const computers = await this.listComputers();
+    const timeoutMs = options.timeoutMs ?? 2_500;
+
+    const parseOsInfo = (raw: unknown): CloudComputerOsInfo | null => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const obj = raw as Record<string, unknown>;
+      if (typeof obj.name !== "string" || !obj.name.trim()) return null;
+      const platform =
+        obj.platform === "linux" || obj.platform === "darwin" || obj.platform === "win32"
+          ? obj.platform
+          : "unknown";
+      const validFamilies: readonly CloudComputerOsFamily[] = [
+        "debian",
+        "ubuntu",
+        "alpine",
+        "fedora",
+        "arch",
+        "linux",
+        "macos",
+        "windows",
+        "unknown",
+      ];
+      const family: CloudComputerOsFamily =
+        typeof obj.family === "string" && (validFamilies as readonly string[]).includes(obj.family)
+          ? (obj.family as CloudComputerOsFamily)
+          : platform === "darwin"
+            ? "macos"
+            : platform === "win32"
+              ? "windows"
+              : platform === "linux"
+                ? "linux"
+                : "unknown";
+      return {
+        platform,
+        name: obj.name.trim(),
+        family,
+        arch: typeof obj.arch === "string" && obj.arch.trim() ? obj.arch.trim() : null,
+        release: typeof obj.release === "string" && obj.release.trim() ? obj.release.trim() : null,
+      };
+    };
+
+    const parseFiniteNumber = (value: unknown): number | null =>
+      typeof value === "number" && Number.isFinite(value) ? value : null;
+
+    const parseResources = (raw: unknown): CloudComputerResourceUsage | null => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const obj = raw as Record<string, unknown>;
+      return {
+        cpuPercent: parseFiniteNumber(obj.cpuPercent),
+        memoryPercent: parseFiniteNumber(obj.memoryPercent),
+        memoryUsedBytes: parseFiniteNumber(obj.memoryUsedBytes),
+        memoryTotalBytes: parseFiniteNumber(obj.memoryTotalBytes),
+        diskPercent: parseFiniteNumber(obj.diskPercent),
+        diskUsedBytes: parseFiniteNumber(obj.diskUsedBytes),
+        diskTotalBytes: parseFiniteNumber(obj.diskTotalBytes),
+        sampledAt:
+          typeof obj.sampledAt === "string" && obj.sampledAt.trim()
+            ? obj.sampledAt
+            : new Date().toISOString(),
+      };
+    };
+
+    return Promise.all(
+      computers.map(async (computer): Promise<CloudComputerTelemetryItem> => {
+        const endpointUrl = this.resolveEndpointUrl(computer);
+        const token = this.resolveControlToken(computer);
+        const headers: Record<string, string> = {
+          authorization: `Bearer ${token}`,
+          [CONTROL_EPOCH_HEADER]: String(computer.controlTokenEpoch),
+        };
+        try {
+          const res = await this.fetcher(
+            new URL("/v1/system/telemetry", endpointUrl).toString(),
+            {
+              method: "GET",
+              headers,
+              signal: AbortSignal.timeout(timeoutMs),
+            }
+          );
+          if (res.ok) {
+            const body = (await res.json().catch(() => null)) as {
+              os?: unknown;
+              resources?: unknown;
+            } | null;
+            return {
+              computerId: computer.id,
+              reachable: true,
+              os: parseOsInfo(body?.os),
+              resources: parseResources(body?.resources),
+              source: "computer",
+            };
+          }
+          return {
+            computerId: computer.id,
+            reachable: res.status < 500,
+            os: null,
+            resources: null,
+            source: "unavailable",
+          };
+        } catch {
+          return {
+            computerId: computer.id,
+            reachable: false,
+            os: null,
+            resources: null,
+            source: "unavailable",
+          };
+        }
+      })
     );
   }
 
@@ -608,7 +752,16 @@ export class ComputerRegistry {
     });
 
     const boundBotCount = await this.prisma.bot.count({
-      where: { assignedComputerId: computerId, status: { not: "archived" } },
+      where:
+        updated.role === "default"
+          ? {
+              ...activeUserBotWhere(),
+              OR: [
+                { assignedComputerId: computerId },
+                { assignedComputerId: null, environmentMode: { not: "headless_only" } },
+              ],
+            }
+          : { ...activeUserBotWhere(), assignedComputerId: computerId },
     });
     return this.toPublicView(updated, boundBotCount);
   }
@@ -775,8 +928,8 @@ export class ComputerRegistry {
 
     const boundBots = await this.prisma.bot.findMany({
       where: {
+        ...activeUserBotWhere(),
         assignedComputerId: computerId,
-        status: { not: "archived" },
       },
       select: { id: true, name: true },
       orderBy: { name: "asc" },

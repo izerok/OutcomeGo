@@ -1316,8 +1316,18 @@ export class AppService {
     );
   }
 
-  async browserNetworkQuality() {
-    const response = await this.computerFetch("/v1/browser-network/quality", { method: "POST", body: "{}", signal: AbortSignal.timeout(24_000) });
+  async browserNetworkQuality(computerId?: string | null) {
+    const response = computerId
+      ? await this.computerClientPool.fetchForComputer(computerId, "/v1/browser-network/quality", {
+          method: "POST",
+          body: "{}",
+          signal: AbortSignal.timeout(24_000),
+        })
+      : await this.computerFetch("/v1/browser-network/quality", {
+          method: "POST",
+          body: "{}",
+          signal: AbortSignal.timeout(24_000),
+        });
     if (!response.ok) throw new ApiError(503, "network_quality_unavailable", "Could not test the active browser connection");
     return await response.json() as import("@outcomego/contracts/browser-network").NetworkQuality;
   }
@@ -1331,8 +1341,13 @@ export class AppService {
     return status.ready ? status.connectivity : undefined;
   }
 
-  async browserNetworkEgress() {
-    const response = await this.computerFetch("/v1/browser-network/egress", { method: "POST", body: "{}" });
+  async browserNetworkEgress(computerId?: string | null) {
+    const response = computerId
+      ? await this.computerClientPool.fetchForComputer(computerId, "/v1/browser-network/egress", {
+          method: "POST",
+          body: "{}",
+        })
+      : await this.computerFetch("/v1/browser-network/egress", { method: "POST", body: "{}" });
     if (!response.ok) throw new ApiError(503, "network_egress_unavailable", "Could not check browser exit connection");
     return await response.json() as import("@outcomego/contracts/browser-network").NetworkEgress;
   }

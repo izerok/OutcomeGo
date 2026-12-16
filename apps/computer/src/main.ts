@@ -34,6 +34,7 @@ import { McpRuntimeRouter } from "./mcp-runtime-router";
 import { resolveScopedWorkspacePath } from "./paths";
 import { ComputerRuntime } from "./runtime";
 import { formatComputerNetworkPolicyStatus } from "./computer-network-policy";
+import { createComputerTelemetryReader } from "./system-telemetry";
 import {
   EnvironmentLifecycleManager,
   extractRequestIsolationContext,
@@ -219,6 +220,8 @@ const conversationEnvelopeFromEvent = (event: TranscriptEventView) => ({
   channel: event.channel,
 });
 
+const readSystemTelemetry = createComputerTelemetryReader(workspaceRoot);
+
 const server = Bun.serve({
   hostname: "0.0.0.0",
   port,
@@ -266,6 +269,9 @@ const server = Bun.serve({
 
     if (url.pathname === "/v1/runtime/lifecycle" && request.method === "GET") {
       return json(lifecycle.status());
+    }
+    if (url.pathname === "/v1/system/telemetry" && request.method === "GET") {
+      return json(await readSystemTelemetry());
     }
     if (url.pathname === COMPUTER_API_PATHS.runtimeDrain && request.method === "POST") {
       return handleRuntimeDrain(request, controlDeps);

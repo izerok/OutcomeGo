@@ -4,6 +4,7 @@ import type {
   EnterpriseComputerImageUpdateItem,
   EnterpriseComputerImageUpdatesResponse,
   EnterpriseComputerImageUpgradeResult,
+  ExecutionEnvironmentTelemetryResponse,
   ExecutionEnvironmentView,
   ExecutionEnvironmentsResponse,
   PersonalComputerTestResult,
@@ -76,6 +77,14 @@ const sanitizeEnterpriseImageUpdateItem = (
 export const createExecutionEnvironmentClient = (transport: Transport) => ({
   listExecutionEnvironments: (signal?: AbortSignal): Promise<ExecutionEnvironmentsResponse> =>
     transport.request<ExecutionEnvironmentsResponse>("/api/execution-environments", { signal }),
+
+  getExecutionEnvironmentTelemetry: (
+    signal?: AbortSignal
+  ): Promise<ExecutionEnvironmentTelemetryResponse> =>
+    transport.request<ExecutionEnvironmentTelemetryResponse>(
+      "/api/execution-environments/telemetry",
+      { signal }
+    ),
 
   createPersonalComputer: async (
     input: CreatePersonalComputerInput

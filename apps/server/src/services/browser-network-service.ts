@@ -790,6 +790,111 @@ export class BrowserNetworkService {
     this.mutation = result.catch(() => {});
     return result;
   }
+  async viewForStore(store: NetworkStore): Promise<BrowserNetworkView> {
+    const [settings, roster] = await Promise.all([store.read(), this.machines.list()]);
+    const primary = settings.sourceOrder[0] ?? "server";
+    const activeMachineId =
+      primary !== "server" && this.eligible(primary) ? primary : null;
+    const state =
+      primary === "server"
+        ? "server"
+        : activeMachineId
+          ? "ready"
+          : "waiting_for_device";
+    return {
+      settings,
+      runtime: {
+        routeEpoch: `${settings.deploymentId}:${settings.revision}`,
+        state,
+        appliedRevision: settings.revision,
+        activeMachineId,
+        activeConnections: 0,
+        bytesSent: 0,
+        bytesReceived: 0,
+        blockedConnections: 0,
+      },
+      devices: roster.map((machine) => ({
+        machineId: machine.machineId,
+        label: machine.label,
+        enabled: machine.enabled,
+        connected: machine.connected,
+        sharingAllowed: this.devices.has(machine.machineId),
+        supported: this.devices.has(machine.machineId),
+        working: machine.enabled && this.eligible(machine.machineId),
+      })),
+    };
+  }
+  async updateForStore(
+    store: NetworkStore,
+    raw: unknown,
+    targetComputerId: string
+  ): Promise<BrowserNetworkView> {
+    const input = raw as Record<string, unknown>;
+    if (
+      !input ||
+      Object.keys(input).some(
+        (k) => !["expectedRevision", "mode", "machineId", "sourceOrder"].includes(k)
+      ) ||
+      !Number.isSafeInteger(input.expectedRevision) ||
+      !["server", "device", "ranked"].includes(String(input.mode)) ||
+      (input.mode !== "device"
+        ? input.machineId !== null
+        : typeof input.machineId !== "string") ||
+      (input.sourceOrder !== undefined &&
+        !validSourceOrder(input.sourceOrder, input.mode === "ranked"))
+    ) {
+      throw new ApiError(400, "network_input_invalid", "Choose a network source");
+    }
+    const settings = await store.read();
+    if (settings.revision !== input.expectedRevision) {
+      throw new ApiError(
+        409,
+        "network_revision_conflict",
+        "The browser connection changed. Refresh settings and try again."
+      );
+    }
+    let order = (input.sourceOrder ?? settings.sourceOrder) as string[];
+    if (input.mode !== "ranked") {
+      const first = input.mode === "server" ? "server" : (input.machineId as string);
+      order = [first, ...order.filter((id) => id !== first)];
+      if (!order.includes("server")) order.push("server");
+    }
+    if (!validSourceOrder(order, true)) {
+      throw new ApiError(
+        400,
+        "network_order_invalid",
+        "Rank connections with the server included once"
+      );
+    }
+    if (this.options.canUseMachineAsEgress) {
+      for (const id of order) {
+        if (id === "server") continue;
+        const allowed = await this.options.canUseMachineAsEgress(id, targetComputerId);
+        if (!allowed) {
+          throw new ApiError(
+            403,
+            "env_host_machine_unauthorized",
+            `Host machine ${id} is not authorized as browser network egress for this environment`
+          );
+        }
+      }
+    }
+    if (
+      settings.mode !== "ranked" ||
+      settings.machineId !== null ||
+      JSON.stringify(order) !== JSON.stringify(settings.sourceOrder)
+    ) {
+      const next = await store.change(settings.revision, "ranked", null, order);
+      if (!next) {
+        throw new ApiError(
+          409,
+          "network_revision_conflict",
+          "The browser connection changed. Refresh settings."
+        );
+      }
+    }
+    return this.viewForStore(store);
+  }
   async retry() {
     if (performance.now() - this.lastRetry < 5000)
       throw new ApiError(429, "network_retry_limited", "Wait before retrying");

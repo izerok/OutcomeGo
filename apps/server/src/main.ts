@@ -530,14 +530,73 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         server,
       };
       if (path === "/api/server-settings/browser-network") {
-        if (request.method === "GET") return json(await browserNetwork.view());
-        if (request.method === "PATCH") return json(await browserNetwork.update(await request.json().catch(() => null)), 202);
+        const computerId = url.searchParams.get("computerId")?.trim() || null;
+        const defaultComputer = computerId
+          ? await app.computerRegistry.getDefaultComputer().catch(() => null)
+          : null;
+        const useScopedStore = Boolean(
+          computerId && (!defaultComputer || computerId !== defaultComputer.id)
+        );
+        if (useScopedStore && computerId) {
+          const scopedStore = networkStore(app.prisma, computerId);
+          if (request.method === "GET") return json(await browserNetwork.viewForStore(scopedStore));
+          if (request.method === "PATCH")
+            return json(
+              await browserNetwork.updateForStore(
+                scopedStore,
+                await request.json().catch(() => null),
+                computerId
+              ),
+              202
+            );
+        } else {
+          if (request.method === "GET") return json(await browserNetwork.view());
+          if (request.method === "PATCH")
+            return json(await browserNetwork.update(await request.json().catch(() => null)), 202);
+        }
       }
-      if (path === "/api/server-settings/browser-network/quality" && request.method === "POST")
-        return json(await browserNetwork.egress(() => app.browserNetworkQuality()));
-      if (path === "/api/server-settings/browser-network/egress" && request.method === "POST")
-        return json(await browserNetwork.egress(() => app.browserNetworkEgress()));
-      if (path === "/api/server-settings/browser-network/retry" && request.method === "POST") return json(await browserNetwork.retry());
+      if (path === "/api/server-settings/browser-network/quality" && request.method === "POST") {
+        const computerId = url.searchParams.get("computerId")?.trim() || null;
+        const defaultComputer = computerId
+          ? await app.computerRegistry.getDefaultComputer().catch(() => null)
+          : null;
+        const useScoped = Boolean(
+          computerId && (!defaultComputer || computerId !== defaultComputer.id)
+        );
+        return json(
+          useScoped
+            ? await app.browserNetworkQuality(computerId)
+            : await browserNetwork.egress(() => app.browserNetworkQuality())
+        );
+      }
+      if (path === "/api/server-settings/browser-network/egress" && request.method === "POST") {
+        const computerId = url.searchParams.get("computerId")?.trim() || null;
+        const defaultComputer = computerId
+          ? await app.computerRegistry.getDefaultComputer().catch(() => null)
+          : null;
+        const useScoped = Boolean(
+          computerId && (!defaultComputer || computerId !== defaultComputer.id)
+        );
+        return json(
+          useScoped
+            ? await app.browserNetworkEgress(computerId)
+            : await browserNetwork.egress(() => app.browserNetworkEgress())
+        );
+      }
+      if (path === "/api/server-settings/browser-network/retry" && request.method === "POST") {
+        const computerId = url.searchParams.get("computerId")?.trim() || null;
+        const defaultComputer = computerId
+          ? await app.computerRegistry.getDefaultComputer().catch(() => null)
+          : null;
+        const useScoped = Boolean(
+          computerId && (!defaultComputer || computerId !== defaultComputer.id)
+        );
+        return json(
+          useScoped && computerId
+            ? await browserNetwork.viewForStore(networkStore(app.prisma, computerId))
+            : await browserNetwork.retry()
+        );
+      }
       for (const route of [
         (context: RouteContext) => humanWorkRoutes(context, app.humanWork, {
           humanReceipts: app.humanReceipts, knowledge: app.knowledge,

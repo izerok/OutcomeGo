@@ -161,6 +161,12 @@ export async function executionEnvironmentRoutes(
     );
   }
 
+  if (path === "/api/execution-environments/telemetry" && request.method === "GET") {
+    assertEnterpriseClientCapabilities(request);
+    const items = await app.computerRegistry.getPublicComputerTelemetry();
+    return json({ items }, 200, { "cache-control": "no-store" });
+  }
+
   if (path === "/api/execution-environments" && request.method === "POST") {
     assertEnterpriseClientCapabilities(request);
     const body = await parseJsonObject(request);
