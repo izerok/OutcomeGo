@@ -55,9 +55,9 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
           bun ./node_modules/electron-builder/cli.js --win nsis --x64 --publish never `
-            -c.publish.provider=github `
-            -c.publish.owner=izerok `
-            -c.publish.repo=OutcomeGo
+            "-c.publish.provider=github" `
+            "-c.publish.owner=izerok" `
+            "-c.publish.repo=OutcomeGo"
           Get-ChildItem release | Format-Table Name, Length
 
       - name: Verify bundle

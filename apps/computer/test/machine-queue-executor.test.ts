@@ -15,10 +15,10 @@ const queued = {
   message: "节点离线，任务已排队，等节点上线后执行",
 };
 
-const server = Bun.serve({
+const server: ReturnType<typeof Bun.serve> = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
-  fetch(request) {
+  fetch(request: Request): Response | Promise<Response> {
     const path = new URL(request.url).pathname;
     if (path.startsWith("/direct-bridge/")) {
       directBridgeHits++;
