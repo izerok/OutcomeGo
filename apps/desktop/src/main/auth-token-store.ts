@@ -383,9 +383,13 @@ export class DesktopAuthTokenStore {
     return this.run(async () => {
       this.checkGeneration(generation);
       const state = structuredClone(await this.load());
-      const savedMeta: SavedServerMeta | undefined =
-        combined && "baseUrl" in combined
-          ? combined
+      // A present-but-empty baseUrl must still reject in upsert below, so
+      // key presence (not truthiness) decides the saved-server view.
+      const hasBaseUrl =
+        combined !== undefined &&
+        "baseUrl" in (combined as unknown as Record<string, unknown>);
+      const savedMeta: SavedServerMeta | undefined = hasBaseUrl
+        ? combined
         : combined?.serverUrl
           ? {
               baseUrl: combined.serverUrl,
