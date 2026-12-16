@@ -563,6 +563,138 @@
   box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
   color: var(--setup-ink);
 }
+/* The personal / enterprise switch: a segmented control whose thumb slides between sides. */
+.setup-switch {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin-bottom: 4px;
+  border-radius: 12px;
+  background: var(--setup-field);
+  padding: 4px;
+}
+.setup-switch > i {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc(50% - 4px);
+  border-radius: 9px;
+  background: var(--setup-panel);
+  box-shadow:
+    0 1px 2px rgb(17 17 19 / 10%),
+    0 0 0 1px var(--setup-line);
+  transition: transform var(--spring-snappy-duration, 260ms) var(--spring-snappy, ease-out);
+}
+.setup-switch[data-value="enterprise"] > i {
+  transform: translateX(100%);
+}
+.setup-switch button {
+  position: relative;
+  display: inline-flex;
+  height: 36px;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-radius: 9px;
+  color: var(--setup-muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  transition: color 200ms ease-out;
+}
+.setup-switch button[aria-checked="true"] {
+  color: var(--setup-ink);
+}
+.setup-switch button:disabled {
+  opacity: 0.6;
+}
+.setup-switch button:focus-visible {
+  outline: 2px solid var(--setup-accent);
+  outline-offset: 1px;
+}
+/* The spaces this app is already connected to, one tap to switch. */
+.setup-spaces {
+  margin-top: 22px;
+}
+.setup-spaces h2 {
+  margin: 0 0 8px;
+  color: var(--setup-muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+}
+.setup-spaces ul {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.setup-space {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 12px;
+  border: 1px solid var(--setup-line);
+  border-radius: 12px;
+  background: var(--setup-panel);
+  padding: 10px 12px;
+  text-align: left;
+  transition:
+    background 160ms ease-out,
+    border-color 160ms ease-out,
+    transform var(--spring-snappy-duration, 260ms) var(--spring-snappy, ease-out);
+}
+.setup-space:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--setup-ink) 22%, transparent);
+  background: var(--setup-field);
+}
+.setup-space:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.setup-space:focus-visible {
+  outline: 2px solid var(--setup-accent);
+  outline-offset: 1px;
+}
+.setup-space-icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--setup-field);
+  color: var(--setup-ink);
+}
+.setup-space[data-kind="enterprise"] .setup-space-icon {
+  background: color-mix(in srgb, var(--setup-accent) 14%, transparent);
+  color: var(--setup-accent);
+}
+.setup-space-text {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+}
+.setup-space-text strong,
+.setup-space-text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.setup-space-text strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+.setup-space-text small {
+  color: var(--setup-muted);
+  font-size: 12px;
+}
+.setup-space > svg:last-child {
+  flex-shrink: 0;
+  color: var(--setup-faint);
+}
 .setup-chips {
   display: flex;
   flex-wrap: wrap;

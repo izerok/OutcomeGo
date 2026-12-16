@@ -4572,6 +4572,8 @@ export const sourceTranslations: Record<string, string> = {
   "Output tokens": "输出 Token",
   "Personal": "个人",
   "Personal space": "个人空间",
+  "Space type": "空间类型",
+  "Connected spaces": "已连接的空间",
   "Read-only usage for your account in the current enterprise space.":
     "仅展示您本人在当前企业空间的只读用量。",
   "Reload latest version": "刷新加载最新版本",

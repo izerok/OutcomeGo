@@ -1,7 +1,17 @@
 import { withDefaultScheme } from "@outcomego/client-core/http";
 import type { SystemVersionView } from "@outcomego/contracts";
 import type { SpaceKind } from "@outcomego/contracts/space-access";
-import { Bot, Check, Copy, Server, ShieldCheck, Sparkles } from "lucide-react";
+import {
+  Bot,
+  Building2,
+  Check,
+  ChevronRight,
+  Copy,
+  Server,
+  ShieldCheck,
+  Sparkles,
+  UserRound,
+} from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   canOpenLocalNetworkSettings,
@@ -442,21 +452,39 @@ export default function SignInFlow({
         title={connectToEnterprise ? t("Connect to Enterprise") : t("Where's your server?")}
         visual={<TerminalVisual highlight="server" />}
       >
-        <label className="mb-3 flex cursor-pointer items-center gap-2 text-[13px]">
-          <input
-            checked={connectToEnterprise}
-            data-enterprise-toggle=""
-            disabled={connecting}
-            onChange={(e) => {
-              setConnectToEnterprise(e.target.checked);
-              setError(null);
-              setFound(null);
-              setLocalNetworkBlocked(false);
-            }}
-            type="checkbox"
-          />
-          <span>{t("Connect to Enterprise")}</span>
-        </label>
+        <div
+          aria-label={t("Space type")}
+          className="setup-switch"
+          data-enterprise-toggle=""
+          data-value={connectToEnterprise ? "enterprise" : "personal"}
+          role="radiogroup"
+        >
+          <i aria-hidden="true" />
+          {(
+            [
+              { enterprise: false, label: "Personal space", Icon: UserRound },
+              { enterprise: true, label: "Enterprise space", Icon: Building2 },
+            ] as const
+          ).map(({ enterprise, label, Icon }) => (
+            <button
+              aria-checked={connectToEnterprise === enterprise}
+              disabled={connecting}
+              key={label}
+              onClick={() => {
+                if (connectToEnterprise === enterprise) return;
+                setConnectToEnterprise(enterprise);
+                setError(null);
+                setFound(null);
+                setLocalNetworkBlocked(false);
+              }}
+              role="radio"
+              type="button"
+            >
+              <Icon aria-hidden="true" className="size-4" />
+              {t(label)}
+            </button>
+          ))}
+        </div>
         <label className="setup-label" htmlFor="server-url">
           {connectToEnterprise ? t("Enterprise Hub address") : t("Server address")}
         </label>
@@ -540,18 +568,39 @@ export default function SignInFlow({
           )}
         </p>
         {savedSpaces.length > 0 ? (
-          <div className="mt-3 flex flex-wrap gap-1.5">
-            {savedSpaces.slice(0, 4).map((s) => (
-              <button
-                className="setup-link-inline text-[12px]"
-                key={s.partitionHash}
-                onClick={() => void switchToSpace(s)}
-                type="button"
-              >
-                {getSpaceDisplayName(s, t)} ({hostOf(s.serverUrl)})
-              </button>
-            ))}
-          </div>
+          <section aria-label={t("Connected spaces")} className="setup-spaces">
+            <h2>{t("Connected spaces")}</h2>
+            <ul>
+              {savedSpaces.slice(0, 4).map((space) => {
+                const enterprise = space.spaceKind === "enterprise";
+                const Icon = enterprise ? Building2 : UserRound;
+                return (
+                  <li key={space.partitionHash}>
+                    <button
+                      className="setup-space"
+                      data-kind={enterprise ? "enterprise" : "personal"}
+                      disabled={connecting}
+                      onClick={() => void switchToSpace(space)}
+                      type="button"
+                    >
+                      <span aria-hidden="true" className="setup-space-icon">
+                        <Icon className="size-4" />
+                      </span>
+                      <span className="setup-space-text">
+                        <strong>{getSpaceDisplayName(space, t)}</strong>
+                        <small>
+                          {[hostOf(space.serverUrl), space.userDisplayName]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </small>
+                      </span>
+                      <ChevronRight aria-hidden="true" className="size-4" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
         ) : null}
       </SetupLayout>
     );
