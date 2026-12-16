@@ -1,15 +1,15 @@
-# 任务清单 - 实时语音控屏（人话版）
+# 任务清单 - 全双工实时语音与实时语音控屏（人话版）
 
 状态：Draft
 父规格：`specs/021-本机屏幕控制/tasks.md`
 
 ## 这份文档是干什么的
 
-这份任务清单把“像 GPT Skydive / freefall Live 一样用实时语音操控 Mac”拆成可逐步落地、每一步都能真机验收的阶段：
-- 阶段 0：先量清楚当前语音 + 控屏每一跳到底慢在哪里，定好规划路径；
-- 阶段 1：先把“语音开关 + 帧流保活 + 语音喊停/插话打断 + 免模型即时指令（滚动/撤销/回车/返回）”跑通，立刻获得百毫秒级实时控屏手感；
-- 阶段 2：把服务端缓存的最新屏幕帧直接喂给低延迟视觉规划与流式播报，做到“边看、边说、边点”；
-- 阶段 3：接入可选的原生多模态实时模型（Gemini Live / OpenAI Realtime），实现亚秒级音视频直连操控。
+这份任务清单按“先打通统一全双工实时大脑，再叠加实时控屏”的顺序拆解，彻底绕开主链路里的 `pi-agent`：
+- **阶段 0**：先用真实 Gemini Live API 跑一次协议冒烟，实锤模型 ID、上下文预热、非阻塞工具与压缩/续传行为；
+- **阶段 1（普通实时语音全面升级）**：上线 Gemini Live 全双工直连 + 按字符上限（`3500 + 4500`）注入人设和近期对话 + `NON_BLOCKING` 后台异步委派 `pi-agent` + 挂断/10 分钟静默消化写回记忆（零二次回复）；
+- **阶段 2（实时语音控屏，对标 GPT Skydive / freefall Live）**：给 `screen-input.swift` 加上 `axList` 精简控件表，打通桌面端通话栏控屏开关、≤ 1 fps 变化帧流直喂 Gemini Live、`host_screen` 直调 `MachineRelay`、以及免模型语音急停；
+- **阶段 3（可选多供应商扩展）**：抽象并接入 OpenAI Realtime / 企业 Hub 实时透传。
 
 ## 状态说明
 
@@ -28,235 +28,241 @@
 
 ---
 
-## 阶段 0：延迟基线与架构决策（先量瓶颈，再写代码）
+## 阶段 0：Gemini Live 全双工协议冒烟与基线实测
 
-- [ ] 0.1 语音控屏端到端延迟拆解与路径选型
+- [ ] 0.1 Gemini Live 全双工协议真机冒烟验证
   - 状态：TODO
-  - 这一步到底做什么：在当前个人空间环境里，实测现有纯语音对话（VAD 结束 → STT 终稿 → 机器人首动作 → TTS 首包）以及普通 `HostScreen` 委派轮次的各段耗时，量化“主机器人委派 `computerUse`”与“语音轮次直连视觉规划”的耗时差，同时验证 `partial transcript` 吐出“停”字的延迟。
-  - 做完你能看到什么：一份带真实毫秒数的瓶颈拆解表，明确阶段 2 是否需要跳过主 Agent 委派层、以及 `fast`（500 ms）断句档位的实际体感。
-  - 先依赖什么：Spec 021 阶段 1–3 已真机验证（已完成）
+  - 这一步到底做什么：写一个独立探测脚本（不改业务代码），用真实 Gemini API Key 验证目标 Live 模型的 6 个关键能力：`setup(systemInstruction + AUDIO)`、`clientContent(turns, turnComplete: false)` 不抢答、`inputAudioTranscription`/`outputAudioTranscription` 中文转写、`NON_BLOCKING` 工具调用 + `scheduling: "WHEN_IDLE"`、图片帧（JPEG）与音频混传、`contextWindowCompression` + `sessionResumption`。
+  - 做完你能看到什么：一份带真实毫秒数（首包音频延迟、工具触发延迟）和锁定模型 ID 的协议核实报告，避免阶段 1/2 踩模型版本差异坑。
+  - 先依赖什么：有效的个人空间 Gemini API Key
   - 开始前先看：
-    - `requirements.md` 非功能需求 1
-    - `design.md` §2.3.3、§8.2
-    - `apps/server/src/services/voice-service.ts`、`apps/server/src/services/voice-turn-controller.ts`
-  - 主要改哪里：`docs/20261217-语音控屏延迟拆解实测.md`（新建实测文档，不改业务代码）
-  - 这一步先不做什么：不写产品代码，不接入阶段 3 实时模型。
+    - `requirements.md` 需求 1、2、3
+    - `design.md` §3.3.2、§8.1、§8.2
+    - `apps/server/src/services/voice-providers/gemini.ts`
+  - 主要改哪里：`docs/20261217-GeminiLive协议冒烟实测.md`（新建实测记录）与 `design.md` §8.2 回写结论
+  - 这一步先不做什么：不改服务端与桌面端业务代码。
   - 怎么算完成：
-    1. 拿到 VAD/STT/委派/截屏/规划/动作/TTS 各跳真实耗时
-    2. 给出阶段 2 规划路径的明确结论并回写 `design.md` §8.2
-  - 怎么验证：在个人空间桌面端跑真实语音样本并记录日志时间线
-  - 对应需求：`requirements.md` 非功能需求 1
-  - 对应设计：`design.md` §2.3.3、§3.2.3、§8.2
+    1. 6 项协议能力逐项有真实报文与延迟数据
+    2. 明确“控屏开关中途开启时是否需重连或预注册 `host_screen` 工具”的决策结论
+  - 怎么验证：运行独立探测脚本并人工核对音频输出与 JSON 事件流
+  - 对应需求：`requirements.md` 需求 1、2、3、非功能需求 1
+  - 对应设计：`design.md` §3.3.2、§8.1、§8.2
 
 ---
 
-## 阶段 1：语音控屏开关、帧流联动、语音急停与免模型即时指令
+## 阶段 1：统一全双工实时语音（Gemini Live + 异步后台 `pi-agent` + 静默消化）
 
-- [ ] 1.1 契约扩展：语音协议新增 `screenControl` 特性与控制消息
-  - 状态：TODO
-  - 这一步到底做什么：在 `packages/contracts/src/voice.ts` 的 `VoiceFeature` 中新增 `"screenControl"`，定义 `screen_control.set`、`screen_control.state`、`screen_control.action` 控制消息 Schema 与校验函数，并保持旧版本客户端（不含该特性）100% 兼容。
-  - 做完你能看到什么：契约包能解析和校验所有语音控屏控制消息，且旧语音协议单元测试全部不受影响。
-  - 先依赖什么：无
-  - 开始前先看：
-    - `requirements.md` 需求 1、需求 6.1、非功能需求 2.1
-    - `design.md` §3.2.1
-    - `packages/contracts/src/voice.ts`
-  - 主要改哪里：
-    - `packages/contracts/src/voice.ts`
-    - `packages/contracts/test/voice.test.ts`（或新增语音控屏契约单测）
-  - 这一步先不做什么：不改音频二进制帧格式，不改 `HOST_SCREEN_TOOL` 动作参数。
-  - 怎么算完成：
-    1. `screenControl` 协商与 3 类控制消息有完整 Schema 与单测
-    2. 现有语音契约测试全部通过
-  - 怎么验证：`bun test packages/contracts`；`bun run --cwd packages/contracts typecheck`
-  - 对应需求：`requirements.md` 需求 1.2、1.3、非功能需求 2.1
-  - 对应设计：`design.md` §3.2.1
-
-- [ ] 1.2 服务端：免模型即时指令解析器与急停词匹配器
-  - 状态：TODO
-  - 这一步到底做什么：新增纯函数模块 `live-screen-instant-commands.ts`，实现中英文免模型即时指令（`scroll_down`、`scroll_up`、`undo`、`enter`、`back`、`stop`）白名单匹配与 `partial transcript` 急停词匹配，严格排除包含复杂意图的复合句。
-  - 做完你能看到什么：输入“往下滚”秒级产出 `{ action: "scroll", dy: 5 }`；输入“往下滚找到提交按钮点一下”返回 `null` 交给视觉规划；输入“停”立刻命中急停。
-  - 先依赖什么：1.1
-  - 开始前先看：
-    - `requirements.md` 需求 3、需求 4.1
-    - `design.md` §2.3.2、§3.2.2
-  - 主要改哪里：
-    - `apps/server/src/services/live-screen-instant-commands.ts`（新增）
-    - `apps/server/test/live-screen-instant-commands.test.ts`（新增）
-  - 这一步先不做什么：不做模糊语义大模型分类，不把点击/输入正文放进免模型路径。
-  - 怎么算完成：
-    1. 正向匹配与复合句负向防误判测试各覆盖 ≥ 20 条中英文样本
-    2. 急停词匹配具备长度与尾部约束，避免常规聊天话术误触发
-  - 怎么验证：`bun test apps/server/test/live-screen-instant-commands.test.ts`
-  - 对应需求：`requirements.md` 需求 3.1、3.2、需求 4.1
-  - 对应设计：`design.md` §2.3.2、§3.2.2
-
-- [ ] 1.3 桌面端：语音控屏保活、缓存帧几何同步与通话栏开关 UI
+- [ ] 1.1 契约扩展：实时模式配置、语音控屏特性与静默消化来源
   - 状态：TODO
   - 这一步到底做什么：
-    1. 扩展 `ScreenController` 与本地桥接，支持 `POST /v1/screen/voice-session`（开启/关闭语音保活以防 30 秒空闲误停帧流，以及接收语音急停进入 `stopped` 态）和 `POST /v1/screen/sync-frame`（校验 `frameSeq` 并同步参考帧几何，若期间发生接管或显示器变化返回 `frame_stale`）。
-    2. 在桌面端实时语音通话控制栏（`use-live-voice.ts` 及通话组件）增加个人空间 macOS 专属的“语音控屏”切换开关与状态胶囊（企业空间不渲染）。
-  - 做完你能看到什么：在桌面端语音通话里可以一键开启/关闭语音控屏，开启后顶部提示条出现且帧流持续保活，关闭或挂断通话后 1 秒内自动停流。
+    1. `packages/contracts/src/voice.ts`：`VoiceFeature` 新增 `"screenControl"`；新增 `VoiceRealtimeMode`（`"auto" | "live" | "classic"`，默认 `"auto"`）；新增 `screen_control.set`、`screen_control.state`、`voice.background_task` 控制消息 Schema。
+    2. `packages/contracts/src/service-protocol.ts`：`ComputerTurnRequest["requestSource"]` 新增 `"voice-digest-silent"`。
+  - 做完你能看到什么：契约包支持全双工模式配置、控屏协商和静默消化轮次类型，旧客户端与既有语音单测 100% 兼容。
+  - 先依赖什么：无
+  - 开始前先看：
+    - `requirements.md` 需求 1、3、4、5、非功能需求 2.1
+    - `design.md` §3.2.2
+    - `packages/contracts/src/voice.ts`、`packages/contracts/src/service-protocol.ts`
+  - 主要改哪里：
+    - `packages/contracts/src/voice.ts`
+    - `packages/contracts/src/service-protocol.ts`
+    - 对应单元测试
+  - 这一步先不做什么：不改音频二进制帧格式，不改 `HOST_SCREEN_TOOL`。
+  - 怎么算完成：新增 Schema 与兼容断言单测全部通过，contracts typecheck 通过。
+  - 怎么验证：`bun test packages/contracts`；`bun run --cwd packages/contracts typecheck`
+  - 对应需求：`requirements.md` 需求 1.4、需求 4.1、需求 5.1、非功能需求 2.1
+  - 对应设计：`design.md` §3.2.2
+
+- [ ] 1.2 服务端：字符预算上下文构建器（`LiveVoiceContextBuilder`）
+  - 状态：TODO
+  - 这一步到底做什么：新增 `live-voice-context.ts`，按最佳实践字符上限组装建连上下文：`systemInstruction ≤ 3,500` 字符（身份人设 ≤ 1200 + 长期记忆摘要 ≤ 1500 + 实时规范 ≤ 800），`clientContent.turns ≤ 4,500` 字符（最多 20 条、单条 > 600 字头尾截断、清洗 base64/工具 JSON/超长代码块、合并相邻同角色、固定 `turnComplete: false`）。
+  - 做完你能看到什么：无论聊天历史多长、含多少代码或图片，建连上下文始终精准控制在 ~8000 字符内，既保留“刚聊到哪儿”又不拖慢建连或撑爆窗口。
   - 先依赖什么：1.1
   - 开始前先看：
-    - `requirements.md` 需求 1、需求 2.4、需求 4.3
-    - `design.md` §2.3.1、§3.1、§3.3.1、§4.2
+    - `requirements.md` 需求 1.2
+    - `design.md` §2.3.1、§3.2.1、§6.2
+  - 主要改哪里：
+    - `apps/server/src/services/live-voice-context.ts`（新增）
+    - `apps/server/test/live-voice-context.test.ts`（新增）
+  - 这一步先不做什么：不改数据库表结构，不调用外部 LLM 做前置总结。
+  - 怎么算完成：边界与裁剪单测覆盖超长人设、超长历史、单条 1 万字代码块、含 base64 图片、空历史等全部场景。
+  - 怎么验证：`bun test apps/server/test/live-voice-context.test.ts`
+  - 对应需求：`requirements.md` 需求 1.2
+  - 对应设计：`design.md` §2.3.1、§3.2.1、§6.2
+
+- [ ] 1.3 服务端：`GeminiLiveSession` 全双工引擎与 `VoiceService` 接入
+  - 状态：TODO
+  - 这一步到底做什么：基于现有 `voice-providers/gemini.ts` 新增 `gemini-live-session.ts` 与抽象接口 `realtime-voice-brain.ts`，实现完整全双工会话：48k Opus ↔ 16k/24k PCM 桥接、上下文预热注入、实时音频双向透传与 Barge-in 打断、`inputAudioTranscription`/`outputAudioTranscription` 实时字幕与聊天落库、`contextWindowCompression`、`sessionResumption`（`goAway` 无感续传）；并接入 `voice-service.ts`（个人空间 `auto/live` 模式走全双工，无密钥/企业空间/`classic` 模式/建连失败自动回退现有经典链路）。
+  - 做完你能看到什么：普通实时语音对话直接进入 Gemini Live 亚秒级全双工通话，开场即记得人设和刚才的聊天，随时插话不卡顿，且 10 分钟连接轮换无感不断线。
+  - 先依赖什么：0.1、1.1、1.2
+  - 开始前先看：
+    - `requirements.md` 需求 1、需求 2、非功能需求 1、2
+    - `design.md` §2.1、§2.3.1、§3.1、§3.3.2、§5.1
+    - `apps/server/src/services/voice-service.ts`、`voice-session.ts`、`voice-providers/gemini.ts`
+  - 主要改哪里：
+    - `apps/server/src/services/realtime-voice-brain.ts`（新增）
+    - `apps/server/src/services/voice-providers/gemini-live-session.ts`（新增）
+    - `apps/server/src/services/voice-service.ts`
+    - `apps/server/test/gemini-live-session.test.ts`（新增）
+  - 这一步先不做什么：不接控屏帧流与 `host_screen`（留给阶段 2）。
+  - 怎么算完成：
+    1. Mock WebSocket 集成单测覆盖建连预热、音频双向流、Barge-in、`goAway` 续传与失败自动回退经典链路
+    2. 既有 `apps/server/test` 语音测试零回归
+  - 怎么验证：`bun test apps/server/test/gemini-live-session.test.ts`；`bun run --cwd apps/server typecheck`
+  - 对应需求：`requirements.md` 需求 1、需求 2、非功能需求 1、2
+  - 对应设计：`design.md` §2.3.1、§3.1、§3.3.2、§5.1
+
+- [ ] 1.4 异步后台 `pi-agent` 委派 + `voice-digest-silent` 静默消化闭环
+  - 状态：TODO
+  - 这一步到底做什么：
+    1. 服务端新增 `live-voice-coordinator.ts` 与 `live-voice-digest.ts`：注册 `dispatch_background_task`/`check_background_task`/`cancel_background_task`（`NON_BLOCKING`），把重任务异步派给后台 `Worker`/`pi-agent`；任务完成时若通话仍在线则以 `WHEN_IDLE` 注入结果口播，若已挂断则直接发回普通聊天窗口。
+    2. 通话结束（及每 10 分钟增量 checkpoint）生成结构化摘要，以游标去重投递 `requestSource: "voice-digest-silent"` 轮次给 `pi-agent`。
+    3. `apps/computer`（`runtime.ts`、`runtime/tools.ts`）支持 `voice-digest-silent`：`isDeliveryOwed` 为 `false`、`directTextReply` 为 `false`，工具目录仅保留记忆工具（移除 `SendToUser`、`ReactToMessage`、`HostScreen`、`Computer`、`Shell`、`Task`）。
+  - 做完你能看到什么：通话中随口布置的深度任务立刻在后台异步跑、完全不卡语音，跑完自动找空档口头汇报；挂断电话后机器人静默吸收整场通话记忆，绝对不会再多发一条重复回复。
+  - 先依赖什么：1.1、1.3
+  - 开始前先看：
+    - `requirements.md` 需求 3、需求 4、需求 7.1
+    - `design.md` §2.3.2、§2.3.3、§3.2.3、§6.1
+    - `apps/computer/src/runtime.ts`（123 行、687 行）、`apps/computer/src/runtime/tools.ts`
+  - 主要改哪里：
+    - `apps/server/src/services/live-voice-coordinator.ts`（新增）
+    - `apps/server/src/services/live-voice-digest.ts`（新增）
+    - `apps/computer/src/runtime.ts`、`apps/computer/src/runtime/tools.ts`
+    - `apps/server/test/live-voice-coordinator.test.ts`（新增）、`apps/computer/test/runtime/voice-digest-silent.test.ts`（新增）
+  - 这一步先不做什么：不改普通文本对话的记忆与回复逻辑。
+  - 怎么算完成：
+    1. 异步委派在线口播与挂断回落文字聊天均有单测覆盖
+    2. `voice-digest-silent` 断言工具列表不含 `SendToUser` 且零外发消息，10 分钟游标去重生效
+    3. 改动 `apps/computer` 后按 `AGENTS.md` 征得用户同意同步并重建远端 `computer` 容器
+  - 怎么验证：`bun test apps/server/test/live-voice-coordinator.test.ts apps/computer/test/runtime/voice-digest-silent.test.ts`；重建远端后跑 `scripts/dev/debug.sh check`
+  - 对应需求：`requirements.md` 需求 3、需求 4、需求 7.1
+  - 对应设计：`design.md` §2.3.2、§2.3.3、§3.2.3、§6.1
+
+### 阶段检查
+
+- [ ] 1.5 阶段 1 真机验收（普通实时语音全双工闭环）
+  - 状态：TODO
+  - 这一步到底做什么：在个人空间真机拨通普通实时语音，逐项验证：带身份与近期聊天开场不抢答、亚秒级回应与自然打断、通话中甩一个后台重任务给 `pi-agent` 继续聊并等它完成汇报、挂断后验证机器人记忆更新且零二次回复、未配 Gemini Key 时正常回退经典链路。
+  - 做完你能看到什么：一份阶段 1 真机实测报告，确认普通实时语音体验站稳，再进入阶段 2 控屏叠加。
+  - 先依赖什么：1.1–1.4
+  - 开始前先看：`requirements.md` 需求 1–4；`design.md` §7.2
+  - 主要改哪里：`docs/20261217-阶段1全双工语音真机验收.md`（新建）与本文件状态
+  - 这一步先不做什么：不提前测控屏。
+  - 怎么算完成：5 项真机场景全部通过并记录真实延迟。
+  - 怎么验证：真机通话实测 + 计时日志核对
+  - 对应需求：`requirements.md` 需求 1–4、非功能需求 1、2
+  - 对应设计：`design.md` §7.2
+
+---
+
+## 阶段 2：实时语音控屏（帧流直连 + 精简 AX 控件表 + 免模型急停）
+
+- [ ] 2.1 桌面端原生 `screen-input.swift` 新增 `axList` 精简控件表导出
+  - 状态：TODO
+  - 这一步到底做什么：在 `apps/desktop/native/screen-input.swift` 新增 `axList` JSON 行命令，复用已验证的 `ensureEnhancedAccessibility`，从当前前台或指定窗口提取至多 `40` 个可交互控件元数据（序号、角色、标题/标识、1280 帧中心坐标，跳过屏外/零宽高元素，`AXSecureTextField` 仅标 `secure: true` 绝不读值），并在桌面端桥接暴露 `POST /v1/screen/ax-list`。
+  - 做完你能看到什么：一条 `< 50 ms` 的命令即可拿到当前原生 App、Electron 或 Edge/Chrome 网页的可交互按钮/输入框清单，且密码框零泄露。
+  - 先依赖什么：Spec 021 任务 2.1 已完成
+  - 开始前先看：
+    - `requirements.md` 需求 5.3、需求 7.2
+    - `design.md` §3.1、§3.3.1、§6.4
+    - `apps/desktop/native/screen-input.swift`
+  - 主要改哪里：
+    - `apps/desktop/native/screen-input.swift`
+    - `apps/desktop/src/main/host/screen/native-input.ts`、`backend.ts`、`electron-capture.ts`、`controller.ts`
+    - `apps/desktop/test/host/screen-ax-list.test.ts`（新增）
+  - 这一步先不做什么：不传完整 DOM HTML，不传控件文本值。
+  - 怎么算完成：`build:native` 编译通过、单测与真机对 Finder/Electron/Edge/密码框的只读 `axList` 复验通过。
+  - 怎么验证：`bun run --cwd apps/desktop build:native`；`bun test apps/desktop/test/host`
+  - 对应需求：`requirements.md` 需求 5.3、需求 7.2
+  - 对应设计：`design.md` §3.1、§3.3.1、§6.4
+
+- [ ] 2.2 桌面端：语音帧流保活、参考帧同步与通话栏“语音控屏”开关
+  - 状态：TODO
+  - 这一步到底做什么：
+    1. `ScreenController` 与本地桥接新增 `POST /v1/screen/voice-session`（开启/关闭语音帧流保活、接收语音急停进入 `stopped` 态）和 `POST /v1/screen/sync-frame`（校验 `frameSeq` 并同步帧几何，若期间发生 `user_took_over`/`display_changed` 返回 `frame_stale`）。
+    2. 桌面端实时语音通话栏（`use-live-voice.ts` 与通话 UI）新增个人空间 macOS 专属“语音控屏”开关与状态胶囊（含后台任务胶囊），企业空间不渲染。
+  - 做完你能看到什么：通话中点一下“语音控屏”即启动帧流保活与顶部提示条，再点关闭或挂断通话 1 秒内自动停流。
+  - 先依赖什么：1.1、2.1
+  - 开始前先看：
+    - `requirements.md` 需求 5.1、5.2、需求 7.3
+    - `design.md` §3.3.1、§4.2
     - `apps/desktop/src/main/host/screen/controller.ts`、`apps/desktop/src/renderer/hooks/use-live-voice.ts`
   - 主要改哪里：
     - `apps/desktop/src/main/host/screen/controller.ts`、`frame-stream.ts`、`capabilities.ts`
     - `apps/desktop/src/main/index.ts`、`apps/desktop/src/preload/index.ts`、`apps/desktop/src/renderer/env.d.ts`
-    - `apps/desktop/src/renderer/hooks/use-live-voice.ts` 及语音通话栏组件、`apps/desktop/src/renderer/lib/i18n-catalog.ts`
+    - `apps/desktop/src/renderer/hooks/use-live-voice.ts`、通话 UI 组件、`apps/desktop/src/renderer/lib/i18n-catalog.ts`
     - `apps/desktop/test/host/screen-controller.test.ts`
-  - 这一步先不做什么：不做自定义即时指令配置页面，不改 `screen-input.swift` 的急停与确认窗安全逻辑。
-  - 怎么算完成：
-    1. 语音保活期间帧流不因 30 秒无工具调用中断，挂断或关闭开关 1 秒内停流
-    2. `sync-frame` 在正常时同步几何、在 `user_took_over`/`display_changed` 后拒绝并返回 `frame_stale`
-    3. 企业空间隐藏语音控屏开关
+  - 这一步先不做什么：不改 `screen-input.swift` 的急停与确认窗核心安全机制。
+  - 怎么算完成：保活、停流、`sync-frame` 过期拒绝与企业空间隐藏 UI 全部单测通过。
   - 怎么验证：`bun test apps/desktop/test/host`；`bun run --cwd apps/desktop typecheck`
-  - 对应需求：`requirements.md` 需求 1.1–1.4、需求 2.4、需求 4.3
-  - 对应设计：`design.md` §2.3.1、§3.1、§3.3.1、§4.2
+  - 对应需求：`requirements.md` 需求 5.1、5.2、需求 7.3
+  - 对应设计：`design.md` §3.3.1、§4.2
 
-- [ ] 1.4 服务端：`LiveScreenVoiceCoordinator` 接入 `VoiceService`（急停 + Barge-in + 即时指令）
-  - 状态：TODO
-  - 这一步到底做什么：新增 `LiveScreenVoiceCoordinator` 并接入 `voice-service.ts`：处理 `screen_control.set` 协商与企业空间拒绝；在 `onPartialTranscript` 挂载急停词中止；在 `onBargeIn` 挂载在途动作取消；在 `onAcceptTranscript` 优先路由免模型即时指令经 `MachineRelay` 执行，并记录 `LiveScreenTurnMetrics` 白名单元数据日志。
-  - 做完你能看到什么：语音通话开启控屏后，说“往下滚”“撤销”百毫秒内直接生效；操作中喊“停”或插话立刻中止并释放按键；挂断后自动通知桌面停流并清帧缓存。
-  - 先依赖什么：1.1、1.2、1.3
-  - 开始前先看：
-    - `requirements.md` 需求 1、需求 3、需求 4、需求 6
-    - `design.md` §2.2、§2.3.1–§2.3.3、§3.2.3、§5、§6
-    - `apps/server/src/services/voice-service.ts`、`apps/server/src/services/screen-frame-stream-service.ts`
-  - 主要改哪里：
-    - `apps/server/src/services/live-screen-voice.ts`（新增）
-    - `apps/server/src/services/voice-service.ts`
-    - `apps/server/test/live-screen-voice.test.ts`（新增）
-  - 这一步先不做什么：不改常规视觉规划链路（留到阶段 2），不接原生多模态实时模型（留到阶段 3）。
-  - 怎么算完成：
-    1. 即时指令、急停词、Barge-in、企业空间拒绝、通话挂断停流清缓存全部有集成单测
-    2. 日志隐私断言：不含截图 base64、输入文字、控件正文
-    3. 现有 `apps/server/test` 语音相关测试零回归
-  - 怎么验证：`bun test apps/server/test/live-screen-voice.test.ts apps/server/test/live-screen-instant-commands.test.ts`；`bun run --cwd apps/server typecheck`
-  - 对应需求：`requirements.md` 需求 1、3、4、6、非功能需求 1、2、3
-  - 对应设计：`design.md` §2.3、§3.2.3、§4.2、§5、§6
-
-### 阶段检查
-
-- [ ] 1.5 阶段 1 真机验证与检查点
-  - 状态：TODO
-  - 这一步到底做什么：在个人空间真机 Mac 上跑通“开语音 → 开控屏 → 说往下滚/撤销 → 喊停/插话 → 触发高风险确认窗验证语音不绕过 → 挂断停流”，记录实际耗时。
-  - 做完你能看到什么：阶段 1 真机实测数据（急停 < 200 ms、即时指令 < 300 ms、静止带宽近零）以及是否进入阶段 2 的确认结论。
-  - 先依赖什么：0.1、1.1–1.4
-  - 开始前先看：`requirements.md` 需求 1、3、4、6；`design.md` §7.3
-  - 主要改哪里：`docs/20261217-阶段1真机验收记录.md`（新建）与本文件状态
-  - 这一步先不做什么：不引入新需求。
-  - 怎么算完成：阶段 1 清单全部通过，回声防误触和延迟达标。
-  - 怎么验证：真机人工验证 + 计时日志核对
-  - 对应需求：`requirements.md` 需求 1、3、4、6、非功能需求 1
-  - 对应设计：`design.md` §7.3、§8.1
-
----
-
-## 阶段 2：缓存帧直连视觉规划、流式执行与实时语音播报
-
-- [ ] 2.1 机器人侧：缓存帧注入、Background 优先提示与 `voice-narration.ts` 覆盖 `HostScreen`
+- [ ] 2.3 服务端：控屏帧流直喂 Gemini Live + `host_screen` 直调 + 免模型急停与快路径
   - 状态：TODO
   - 这一步到底做什么：
-    1. 按 0.1 的路径结论，在语音控屏轮次中直接将服务端 `ScreenFrameStreamService` 提供的最新帧注入规划上下文，并通过 `POST /v1/screen/sync-frame` 对齐桌面端帧几何（遇 `frame_stale` 自动补截一帧）。
-    2. 为语音控屏模式补充专用提示词：优先使用 Background Accessibility（`ax_press`/`ax_focus`/`ax_insert_text`）不抢鼠标，单步/小步流式推进，每次只做必要动作并简短口语反馈。
-    3. 在 `apps/computer/src/runtime/voice-narration.ts` 的 `LABELS` 补充 `HostScreen` 的安全播报短语，确保播报器绝不接触截图、坐标或输入内容。
-  - 做完你能看到什么：语音说出“点开浏览器里的设置”时，机器人不再多跑一次前置截屏，直接基于当前画面用无障碍或点击执行，并自然口播进度。
-  - 先依赖什么：0.1、1.5
+    1. 扩展 `LiveVoiceCoordinator`：处理 `screen_control.set`（企业空间拒绝 `screen_space_unsupported`）；订阅 `ScreenFrameStreamService` 按 `≤ 1 fps`（静止 `0 fps`）向 `GeminiLiveSession` 推变化帧，并在窗口变化/动作后附送 `axList` 精简控件表。
+    2. 为开启控屏的会话启用 `host_screen` / `refresh_screen_controls` 工具，直接经 `MachineRelay` 路由到桌面端 `ScreenController`（自动 `sync-frame`，保留 `Esc×2`/接管/高风险确认窗，确认窗弹出时口播提醒且绝不接受口头“确认”绕过）。
+    3. 新增 `live-screen-instant-commands.ts`：监听 `inputAudioTranscription` 实时匹配急停词（“停/停止/别动/stop”）`< 200 ms` 直发 `emergency_stop` 并停播；匹配高频短指令（滚屏/撤销/回车/返回）直调中继并以 `SILENT` 同步上下文。
+  - 做完你能看到什么：开启语音控屏后，Gemini Live 边看画面和控件表、边聊边操作你的 Mac，说“停”立刻刹车，高风险操作必须屏幕确认。
+  - 先依赖什么：1.4、2.1、2.2
   - 开始前先看：
-    - `requirements.md` 需求 2、需求 5、需求 6.2
-    - `design.md` §2.3.3、§3.1、§3.3.1
-    - `apps/computer/src/runtime/voice-narration.ts`、`apps/computer/src/runtime/tools.ts`、`apps/computer/src/runtime.ts`
+    - `requirements.md` 需求 5、需求 6、需求 7
+    - `design.md` §2.3.4、§3.2.3、§4.2、§6.3、§6.4
   - 主要改哪里：
-    - `apps/computer/src/runtime/voice-narration.ts`
-    - `apps/computer/src/runtime/tools.ts`、`apps/computer/src/runtime.ts`（及新增 `live-screen-turn.ts`）
-    - `apps/server/src/services/live-screen-voice.ts`
-    - 对应单元测试
-  - 这一步先不做什么：不改普通文本聊天的 `HostScreen` 委派行为；不接阶段 3 原生实时模型。
-  - 怎么算完成：
-    1. 缓存帧命中时单测断言零前置 `screenshot` 调用；过期/接管后自动回退补截
-    2. `voice-narration` 覆盖 `HostScreen` 且隐私断言通过
-    3. 改动 `apps/computer` 后按 `AGENTS.md` 经用户同意同步并重建远端 `computer` 容器
-  - 怎么验证：`bun test apps/computer apps/server`；同步重建远端 `computer` 后运行 `scripts/dev/debug.sh check`
-  - 对应需求：`requirements.md` 需求 2、需求 5、需求 6.2
-  - 对应设计：`design.md` §2.3.3、§3.1、§3.3.1
-
-- [ ] 2.2 流式动作执行与插话/高风险确认的语音协同
-  - 状态：TODO
-  - 这一步到底做什么：支持多步语音操控任务逐步派发 `HostScreen` 动作（每步间检查 `AbortSignal` 响应语音急停与 Barge-in）；当桌面端弹出高风险确认窗时，服务端立刻向语音端播报“这个操作需要你在屏幕上确认或取消”，且明确忽略用户口头“确认”以防绕过。
-  - 做完你能看到什么：多步操作中途喊停或插话能在当前步骤后毫秒级刹车；遇到发送/删除/付款时机器人先语音提醒你在屏幕点确认，取消后立刻口头告知已取消。
-  - 先依赖什么：2.1
-  - 开始前先看：
-    - `requirements.md` 需求 4.2、4.4、需求 5.1、5.3
-    - `design.md` §2.3.2、§5.2、§6.1、§6.2
-  - 主要改哪里：
-    - `apps/server/src/services/live-screen-voice.ts`
-    - `apps/computer/src/runtime/` 相关流式派发与取消逻辑
-    - 集成测试
-  - 这一步先不做什么：不支持口头声纹确认放行高风险动作。
-  - 怎么算完成：
-    1. 多步任务中途触发 Barge-in 或急停，后续步骤 0 执行且无卡键
-    2. 高风险确认窗弹出期间口说“确认”不会放行动作
-  - 怎么验证：`bun test apps/server apps/computer apps/desktop/test/host`
-  - 对应需求：`requirements.md` 需求 4.2、4.4、需求 5.1、5.3
-  - 对应设计：`design.md` §2.3.2、§5.2、§6.1、§6.2
+    - `apps/server/src/services/live-screen-instant-commands.ts`（新增）
+    - `apps/server/src/services/live-voice-coordinator.ts`
+    - `apps/server/src/services/voice-providers/gemini-live-session.ts`
+    - `apps/server/test/live-screen-instant-commands.test.ts`（新增）、`apps/server/test/live-voice-coordinator.test.ts`
+  - 这一步先不做什么：不绕过 `ScreenController` 任何安全校验；不把截图字节或密码写入日志。
+  - 怎么算完成：急停、高频即时指令、≤ 1 fps 帧流节流、企业空间拒绝、高风险不可语音绕过与隐私日志断言全部通过。
+  - 怎么验证：`bun test apps/server/test/live-screen-instant-commands.test.ts apps/server/test/live-voice-coordinator.test.ts`；`bun run --cwd apps/server typecheck`
+  - 对应需求：`requirements.md` 需求 5、6、7、非功能需求 1
+  - 对应设计：`design.md` §2.3.4、§3.2.3、§4.2、§6.3、§6.4
 
 ### 阶段检查
 
-- [ ] 2.3 阶段 2 真机端到端验收与检查点
+- [ ] 2.4 阶段 2 真机端到端验收（实时语音控屏闭环）
   - 状态：TODO
-  - 这一步到底做什么：在个人空间真机 Mac 上完整体验多轮“边看边说边点”任务（覆盖原生 App、Electron、Edge/Safari 网页、高风险确认、中途插话打断与 10 分钟稳定性），记录各阶段耗时与用户体验结论。
-  - 做完你能看到什么：默认链路（STT + 缓存帧视觉规划 + TTS）达到日常可用的实时语音控屏交付标准，并决定是否推进阶段 3 原生实时模型。
-  - 先依赖什么：2.1、2.2
-  - 开始前先看：`requirements.md` 需求 1–6；`design.md` §7.3
-  - 主要改哪里：`docs/20261217-阶段2真机端到端验收记录.md`（新建）与本文件状态
-  - 这一步先不做什么：不新增超出需求的功能。
-  - 怎么算完成：全部真机场景通过并有量化耗时对比（对比 Spec 021 普通对话轮次）。
+  - 这一步到底做什么：在个人空间真机 Mac 上完整实测“语音控屏”场景：原生 App + Electron + Edge 网页边说边点（优先 Background 模式不抢鼠标）、免模型滚屏/撤销、语音喊“停”测量中止耗时（目标 `< 200 ms`）、触发发送/删除确认窗验证口头“确认”不放行、控屏期间顺手甩一个后台重任务给 `pi-agent`、持续 10 分钟以上验证压缩/续传与静止零推帧，以及挂断后 1 秒停流清缓存 + 静默消化无二次回复。
+  - 做完你能看到什么：一份对标 GPT Skydive / freefall Live 的完整真机验收记录与量化延迟数据表。
+  - 先依赖什么：1.5、2.1–2.3
+  - 开始前先看：`requirements.md` 需求 1–7；`design.md` §7.2
+  - 主要改哪里：`docs/20261217-阶段2实时语音控屏真机验收.md`（新建）与本文件状态
+  - 这一步先不做什么：不新增超出范围的功能。
+  - 怎么算完成：全部真机项通过，无隐私泄露与安全绕过。
   - 怎么验证：真机实测与计时日志统计
-  - 对应需求：`requirements.md` 需求 1–6、非功能需求 1–3
-  - 对应设计：`design.md` §7.3、§7.4
+  - 对应需求：`requirements.md` 需求 1–7、非功能需求 1–3
+  - 对应设计：`design.md` §7.2、§7.3
 
 ---
 
-## 阶段 3（可选升级）：原生多模态实时模型直连
+## 阶段 3（可选扩展）：多供应商实时引擎适配
 
-- [ ] 3.1 抽象 `LiveScreenBrain` 并实现首个原生多模态实时适配器（如 Gemini Live / OpenAI Realtime）
+- [ ] 3.1 扩展 OpenAI Realtime / 企业 Hub 实时透传适配器
   - 状态：TODO
-  - 这一步到底做什么：将阶段 1–2 的默认实现收敛为 `SttPlannerTtsBrain`，新增可插拔的 `RealtimeMultimodalBrain`：将用户实时音频流与变化门控屏幕帧（上限 1 fps）直连至实时多模态模型 WebSocket，接收模型的实时语音输出并把工具调用统一路由至桌面端 `ScreenController`（完整经过安全闸门）；异常或未配置时无缝回退默认引擎。
-  - 做完你能看到什么：配置了原生实时模型的用户可一键切换为亚秒级“边看边聊边操控”体验，体验对标 GPT Skydive / freefall Live。
-  - 先依赖什么：2.3
-  - 开始前先看：
-    - `requirements.md` 需求 7
-    - `design.md` §2.1、§3.3.2、§5.2、§8.1、§8.2
-  - 主要改哪里：
-    - `apps/server/src/services/live-screen-brain.ts`（新增）
-    - `apps/server/src/services/live-screen-realtime-brain.ts`（新增）
-    - `apps/server/src/services/live-screen-voice.ts`
-    - 对应单测与降级测试
-  - 这一步先不做什么：不强迫所有用户使用实时模型；不绕过桌面端 `ScreenController` 任何安全检查。
-  - 怎么算完成：
-    1. 实时模型工具调用全部经过 `ScreenController` 急停/接管/高风险确认
-    2. 实时模型断连或不可用时自动降级回 `SttPlannerTtsBrain`
-    3. 帧率严格限制 ≤ 1 fps 且静音/挂断立刻断开上游 WS
-  - 怎么验证：`bun test apps/server/test/live-screen-realtime-brain.test.ts` + 真机延迟对比测试
-  - 对应需求：`requirements.md` 需求 7.1–7.3
-  - 对应设计：`design.md` §2.1、§3.3.2、§5.2
+  - 这一步到底做什么：基于阶段 1 沉淀的 `RealtimeVoiceBrain` 接口，按需新增 `OpenAiRealtimeSession`（及未来企业 Hub 实时模型透传适配），复用全部上下文预热、异步后台 `pi-agent`、静默消化与控屏安全闸门。
+  - 做完你能看到什么：不绑定单一供应商，支持多实时模型无缝切换。
+  - 先依赖什么：2.4
+  - 开始前先看：`requirements.md` 需求 8；`design.md` §3.1
+  - 主要改哪里：`apps/server/src/services/voice-providers/openai-realtime-session.ts`（新增）及对应单测
+  - 这一步先不做什么：不改动桌面端与移动端语音协议。
+  - 怎么算完成：新引擎通过与 `GeminiLiveSession` 相同的契约测试套件。
+  - 怎么验证：`bun test apps/server/test/openai-realtime-session.test.ts`
+  - 对应需求：`requirements.md` 需求 8.1
+  - 对应设计：`design.md` §3.1
 
 ### 最终检查
 
 - [ ] 3.2 Spec 021.1 最终检查点
   - 状态：TODO
-  - 这一步到底做什么：逐项核对需求、设计、任务、自动化测试与真机验收记录，确认无遗留缺口、隐私不变量成立、企业空间隔离与旧语音客户端兼容性无回归。
+  - 这一步到底做什么：核对需求、设计、任务与两阶段真机验收报告，确认全部安全与隐私不变量闭环、旧客户端向后兼容、企业空间隔离严格生效。
   - 做完你能看到什么：可交付、可追踪的完整 Spec 021.1 闭环。
-  - 先依赖什么：1.5、2.3（阶段 3 按需完成或明确标注延期）
+  - 先依赖什么：1.5、2.4（3.1 按需完成或标注延期）
   - 开始前先看：`README.md`、`requirements.md`、`design.md`、`tasks.md`、`docs/`
-  - 主要改哪里：本 Spec 全部文档状态更新
+  - 主要改哪里：当前 Spec 全部文档状态更新
   - 这一步先不做什么：不再追加新需求。
-  - 怎么算完成：
-    1. 需求—设计—任务—测试追踪矩阵闭环
-    2. 已知风险、回声控制策略与延期项已清晰记录
-  - 怎么验证：人工走查 + 全量相关单测与真机验收复核
+  - 怎么算完成：需求—设计—任务—验证映射 100% 闭环。
+  - 怎么验证：人工走查 + 全量相关测试通过
   - 对应需求：`requirements.md` 全部需求
   - 对应设计：`design.md` 全文
