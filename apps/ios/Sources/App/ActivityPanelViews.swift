@@ -153,7 +153,7 @@ struct ActivityFloatingCard: View {
   @State private var reloadCounter = 0
 
   private var refreshKey: String {
-    "\(bot.id)|\(store.currentServerID ?? "")|\(store.activityRevision)|\(reloadCounter)"
+    "\(bot.id)|\(store.accountServer)|\(store.activityRevision)|\(reloadCounter)"
   }
 
   var body: some View {
@@ -252,7 +252,7 @@ struct ActivityPanelSheet: View {
   @State private var toast: ActivityToast?
 
   private var refreshKey: String {
-    "\(bot.id)|\(store.currentServerID ?? "")|\(store.activityRevision)|\(reloadCounter)"
+    "\(bot.id)|\(store.accountServer)|\(store.activityRevision)|\(reloadCounter)"
   }
   private var summary: ActivityBotSummary? { data?.summary }
   private var approvals: [ActivityApproval] { data?.approvals ?? [] }
