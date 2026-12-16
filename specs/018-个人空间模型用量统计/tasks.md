@@ -1,6 +1,6 @@
 # 任务清单 - 个人空间模型用量统计（018）
 
-状态：Draft
+状态：Implemented & Verified（2026-12-16 全部 3 个阶段已完成并验证）
 
 [总览](README.md) · [需求](requirements.md) · [设计](design.md) · [验收场景](docs/README.md)
 
@@ -15,8 +15,8 @@
 ## 阶段 1：契约、数据库扩展与全链路采集
 
 <a id="t1-1"></a>
-- [ ] 1.1 扩展共享契约、事件结构与任务类型分类函数
-  - 状态：TODO
+- [x] 1.1 扩展共享契约、事件结构与任务类型分类函数
+  - 状态：DONE
   - 这一步到底做什么：在 `packages/contracts` 中定义个人详细用量的共享类型（`PersonalUsagePeriod`、`UsageTaskType`、`PersonalTokenUsageDetailsView`）、统一任务分类纯函数 `classifyUsageTaskType`（含云电脑工具名判定），并在 `usage.reported` 事件协议中追加可选字段 `providerId`、`modelId`、`usedCloudComputerTool`。
   - 做完你能看到什么：前后端和执行端有一份唯一权威的契约类型和分类逻辑，且完全兼容未升级的旧事件结构。
   - 先依赖什么：无
@@ -39,8 +39,8 @@
   - 对应设计：`design.md` [§2.3](design.md#s2-3)、[§3.2](design.md#s3-2)
 
 <a id="t1-2"></a>
-- [ ] 1.2 扩展 `ModelUsageRecord` 数据库表结构与索引
-  - 状态：TODO
+- [x] 1.2 扩展 `ModelUsageRecord` 数据库表结构与索引
+  - 状态：DONE
   - 这一步到底做什么：在 `packages/db/prisma/schema.prisma` 的 `ModelUsageRecord` 模型新增可空字段 `providerId`、`modelId`、`taskType` 以及个人空间时间范围/任务类型查询索引，并生成对应 Prisma Migration 与重新生成 Prisma Client。
   - 做完你能看到什么：数据库支持保存每次调用的实际服务商、模型与任务类型，并具备支撑周期查询的索引，旧数据无缝兼容。
   - 先依赖什么：1.1
@@ -60,8 +60,8 @@
   - 对应设计：`design.md` [§3.2.1](design.md#s3-2)、[§4.1](design.md#s4-1)
 
 <a id="t1-3"></a>
-- [ ] 1.3 补齐 `computer`、`worker` 与个人后台推理的全链路采集落库
-  - 状态：TODO
+- [x] 1.3 补齐 `computer`、`worker` 与个人后台推理的全链路采集落库
+  - 状态：DONE
   - 这一步到底做什么：
     1. 在 `apps/computer` 的 `inference-metrics.ts` 与 `acp-adapter.ts` 中，在 `usage.reported` 事件里带上实际命中的 `providerId`、`modelId` 与 `usedCloudComputerTool`；
     2. 在 `apps/computer` 的 `/inference` 接口返回 `providerId`、`modelId` 与 `usage`，并在 `apps/server/src/services/outcome-inference.ts` 个人模式分支调用 `usageMeter.recordUsage()` 写入 `taskType = "other"`；
@@ -91,8 +91,8 @@
 ### 阶段检查
 
 <a id="t1-4"></a>
-- [ ] 1.4 阶段 1 检查点（采集与存储基线验证）
-  - 状态：TODO
+- [x] 1.4 阶段 1 检查点（采集与存储基线验证）
+  - 状态：DONE
   - 这一步到底做什么：确认契约、迁移、采集与落库链路已站稳，且未对 `017.2` 企业逻辑造成任何回归。
   - 做完你能看到什么：所有阶段 1 单元测试与数据库迁移测试全绿，可安全进入聚合接口开发。
   - 先依赖什么：1.1、1.2、1.3
@@ -113,8 +113,8 @@
 ## 阶段 2：服务端按周期聚合与四维拆分接口
 
 <a id="t2-1"></a>
-- [ ] 2.1 实现个人空间按周期聚合与四维拆分服务
-  - 状态：TODO
+- [x] 2.1 实现个人空间按周期聚合与四维拆分服务
+  - 状态：DONE
   - 这一步到底做什么：在 `UsageMeterService` 新增 `getPersonalTokenUsageDetails`，实现按 `period` + `tzOffsetMinutes` 计算时间范围与空桶补齐、关联 `Bot` 名称与模型目录展示名、回填历史空字段、计算 `byPeriod` / `byModel` / `byBot` / `byTaskType` 四个维度的 Token 与占比，并正确输出 `empty` / `ready` / `partial` / `unknown` 四种状态。
   - 做完你能看到什么：服务端核心聚合逻辑完成，任意周期与四个维度的统计守恒且不再因单条 `unknown` 记录而抹掉全部已知统计。
   - 先依赖什么：1.4
@@ -135,8 +135,8 @@
   - 对应设计：`design.md` [§3.3](design.md#s3-3)、[§4.1](design.md#s4-1)、[§4.2](design.md#s4-2)、[§6.1](design.md#s6)
 
 <a id="t2-2"></a>
-- [ ] 2.2 注册个人详细用量 HTTP 接口与 `client-core` 客户端方法
-  - 状态：TODO
+- [x] 2.2 注册个人详细用量 HTTP 接口与 `client-core` 客户端方法
+  - 状态：DONE
   - 这一步到底做什么：在 `apps/server/src/routes/workspace-model.ts` 注册 `GET /api/workspace/token-usage/details`（含参数校验与企业空间 `403 enterprise_model_managed_by_hub` 强拦截），并在 `packages/client-core/src/workspace-model-client.ts` 与 `client.ts` 暴露 `getPersonalTokenUsageDetails`。
   - 做完你能看到什么：桌面/Web 与所有 TS 客户端可直接调用类型安全的 `api.getPersonalTokenUsageDetails()`；企业空间请求会被服务端直接拒绝。
   - 先依赖什么：2.1
@@ -161,8 +161,8 @@
 ### 阶段检查
 
 <a id="t2-3"></a>
-- [ ] 2.3 阶段 2 检查点（数据库集成测试与企业隔离回归）
-  - 状态：TODO
+- [x] 2.3 阶段 2 检查点（数据库集成测试与企业隔离回归）
+  - 状态：DONE
   - 这一步到底做什么：新增 `apps/server/test/personal-token-usage.integration.test.ts`，在真实一次性 PostgreSQL 容器中端到端验证周期过滤、四维守恒、历史空字段回填、已删除 Bot 归类、部分未知状态及企业态 `403` 隔离，并回归既有企业空间测试。
   - 做完你能看到什么：后端与共享客户端契约完全就绪并经真实数据库验证通过。
   - 先依赖什么：2.1、2.2
@@ -185,8 +185,8 @@
 ## 阶段 3：桌面 / Web、iOS 与 Android 三端 UI 实现与整体验收
 
 <a id="t3-1"></a>
-- [ ] 3.1 桌面 / Web 端：在“模型”设置页增加用量汇总卡片与四维详细统计
-  - 状态：TODO
+- [x] 3.1 桌面 / Web 端：在“模型”设置页增加用量汇总卡片与四维详细统计
+  - 状态：DONE
   - 这一步到底做什么：新建 `personal-token-usage.tsx` 组件（汇总卡片 + 详细统计弹窗，支持 5 个周期切换、按周期趋势柱状图、按模型/Bot/任务类型列表与占比条、空态/部分未知/404 降级/错误重试），将其接入 `PersonalModelSettings` 顶部，并补齐中英文 i18n 文案与单元测试。
   - 做完你能看到什么：在桌面端和 Web 端个人模式的“设置 → 模型”页顶部直接看到用量汇总卡片，点击“查看详情”即可按周期/模型/Bot/任务类型查看完整统计，企业模式不受任何影响。
   - 先依赖什么：2.3
@@ -209,8 +209,8 @@
   - 对应设计：`design.md` [§3.1](design.md#s3-1)、[§3.4](design.md#s3-4)
 
 <a id="t3-2"></a>
-- [ ] 3.2 iOS 端：补齐 Core 契约/API，并在 `ModelSettingsView` 增加汇总卡片与详情页
-  - 状态：TODO
+- [x] 3.2 iOS 端：补齐 Core 契约/API，并在 `ModelSettingsView` 增加汇总卡片与详情页
+  - 状态：DONE
   - 这一步到底做什么：在 `apps/ios/Sources/Core/SpaceAccess.swift` 与 `API.swift` 新增 `PersonalTokenUsageDetailsView` 结构体解析与 `/api/workspace/token-usage/details` 请求方法；在 `AppStore.swift` 封装加载接口；新建 `apps/ios/Sources/App/PersonalTokenUsageViews.swift` 实现汇总卡片 Section 与四维详细统计页，并接入 `ModelSetupViews.swift` 的 `ModelSettingsForm` 顶部与中英文文案。
   - 做完你能看到什么：iOS 个人空间进入 `Settings → Model` 即可在顶部看到原生风格的用量汇总卡片，点进详情页可分段查看按周期/模型/Bot/任务类型的明细；企业模式保持原只读视图不变。
   - 先依赖什么：2.3
@@ -234,8 +234,8 @@
   - 对应设计：`design.md` [§3.1](design.md#s3-1)、[§3.4](design.md#s3-4)
 
 <a id="t3-3"></a>
-- [ ] 3.3 Android 端：补齐 KMP 共享模型、Gateway 与 AI 模型页汇总卡片/详情页
-  - 状态：TODO
+- [x] 3.3 Android 端：补齐 KMP 共享模型、Gateway 与 AI 模型页汇总卡片/详情页
+  - 状态：DONE
   - 这一步到底做什么：在 `mobile/shared/src/commonMain/kotlin/com/outcomego/mobile/core/SpaceAccess.kt` 定义 `PersonalTokenUsageDetailsView` 模型与解析逻辑并补充单测；在 `FeatureContracts.kt`、`LiveFeatureGateway.kt`、`AppViewModel.kt` 接入拉取与周期切换状态；在 `SettingsScreens.kt` 与 `OutcomeGoApp.kt` 中为个人 AI 模型设置页顶部增加汇总卡片，并新增 `PersonalTokenUsageDetailScreen` 支持四维切换与中英文文案。
   - 做完你能看到什么：Android 个人空间进入“设置 → AI 模型”即可在顶部看到用量汇总卡片，点击进入详细统计页查看按周期/模型/Bot/任务类型拆分；企业模式零回归。
   - 先依赖什么：2.3
@@ -264,8 +264,8 @@
 ### 最终检查
 
 <a id="t3-4"></a>
-- [ ] 3.4 最终检查点（全链路回归与验收闭环）
-  - 状态：TODO
+- [x] 3.4 最终检查点（全链路回归与验收闭环）
+  - 状态：DONE
   - 这一步到底做什么：逐项对照 `docs/README.md` 场景 S1–S4 完成全链路测试回归（含 DB 集成、桌面/Web 构建、iOS 测试、Android Debug 打包），更新本 Spec 所有文档状态并记录是否需要同步远端调试机 `openteam-debug`。
   - 做完你能看到什么：需求、设计、代码、测试与多端产物全部对齐闭环。
   - 先依赖什么：3.1、3.2、3.3

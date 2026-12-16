@@ -1,6 +1,6 @@
 # 需求文档 - 个人空间模型用量统计（018）
 
-状态：Draft
+状态：Implemented & Verified
 
 [总览](README.md) · [设计](design.md) · [任务清单](tasks.md) · [验收场景](docs/README.md)
 
