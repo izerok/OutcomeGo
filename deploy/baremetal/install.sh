@@ -15,7 +15,7 @@ OG_VERSION="${OUTCOMEGO_VERSION:-0.1.9}"
 # branch's changes), overrides the pin. SOURCE_REF_OK below verifies
 # the baked source really is the requested commit.
 REPO_URL="${OUTCOMEGO_REPO_URL:-https://github.com/izerok/OutcomeGo.git}"
-REPO_REF="${OUTCOMEGO_REPO_REF:-${OUTCOMEGO_REF:-dd7175f0cd19c31f0589c814b72b983222b9a050}}"
+REPO_REF="${OUTCOMEGO_REPO_REF:-${OUTCOMEGO_REF:-21e2919d92bfbb3b61bcee37d5d0543dd62272f5}}"
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 BUN_VERSION="1.4.2"          # packageManager in upstream package.json
 NODE_VERSION="22.14.0"       # worker image is node:22-bookworm-slim

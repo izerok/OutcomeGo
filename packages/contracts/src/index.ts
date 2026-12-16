@@ -445,7 +445,7 @@ export const SetChannelNotificationMuteInput = Schema.Struct({ muted: Schema.Boo
 export const ChannelRoundStopInput = Schema.Struct({
   expectedRunIds: Schema.optional(
     Schema.Array(Schema.String.pipe(Schema.minLength(1), Schema.maxLength(120))).pipe(
-      Schema.maxItems(64)
+      Schema.maxItems(256)
     )
   ),
 });

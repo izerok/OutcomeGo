@@ -274,6 +274,7 @@ jobs:
           test "$(post_status /api/auth/setup-owner "$BODY")" = 404 && echo SETUP_ENDPOINT_GONE
           test "$(login_status smoke-test-password-2)" = 200 && echo LOGIN_AFTER_REBOOT_OK
           $SSH 'for plugin in bark-notify ntfy-notify telegram-notify wecom-notify gotify-notify pushplus-notify serverchan-notify discord-notify smtp-notify; do ls /opt/outcomego/src-*/packages/plugins/$plugin/plugin.json >/dev/null || { echo MISSING_PLUGIN_$plugin; exit 1; }; done; echo PLUGINS_PRESENT'
+          $SSH 'for f in apps/server/src/services/activity-panel.ts apps/server/src/services/group-coordination-tools.ts packages/messaging/src/group-coordination.ts apps/server/src/setup-route.ts deploy/baremetal/banner.sh deploy/baremetal/setup-token.sh; do ls /opt/outcomego/src-*/$f >/dev/null 2>&1 || { echo MISSING_FEATURE_FILE_$f; exit 1; }; done; grep -rq "round/stop" /opt/outcomego/src-*/apps/server/src/routes/ || { echo MISSING_STOP_ROUTE; exit 1; }; echo FEATURES_PRESENT'
           $SSH 'systemctl poweroff' || true
           for i in $(seq 1 60); do kill -0 "$(cat smoke.pid)" 2>/dev/null || break; sleep 5; done
           rm -f smoke.qcow2

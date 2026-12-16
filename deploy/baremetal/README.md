@@ -16,8 +16,8 @@
 交互创建 owner 账号（用户名 + 密码），之后 App 连 `http://<VM IP>:8787` 登录。
 
 构建来源是 fork `izerok/OutcomeGo`（裸机与首启改动在 fork 里，不在上游）。
-`OUTCOMEGO_REF` 钉住要构建的 commit/tag/分支，默认跟 fork 默认分支
-`OutcomeGo`；qcow2 workflow 传它正在构建的 commit SHA，镜像可复现。
+`OUTCOMEGO_REF` 钉住要构建的 commit/tag/分支，默认钉整合发版提交
+`21e2919d92bfbb3b61bcee37d5d0543dd62272f5`；qcow2 workflow 传它正在构建的 commit SHA，镜像可复现。
 手动安装要可复现就显式钉版：`OUTCOMEGO_REF=<commit 或 tag> ./install.sh`。
 
 升级到新版：`OUTCOMEGO_VERSION=<新版本> ./install.sh`（构建失败时旧版服务
