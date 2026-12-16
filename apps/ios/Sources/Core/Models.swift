@@ -253,6 +253,8 @@ public struct Run: Codable, Identifiable, Sendable {
   public var botId: String
   public var channelId: String?
   public var status: String
+  /// Run origin ("user", "group", "routine", …); nil on older snapshots.
+  public var origin: String? = nil
   public var isActive: Bool { ["queued", "running"].contains(status) }
 }
 public struct Bootstrap: Codable, Sendable {

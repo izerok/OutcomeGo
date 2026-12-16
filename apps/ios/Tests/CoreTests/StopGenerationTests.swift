@@ -37,6 +37,19 @@ final class StopGenerationTests: XCTestCase {
     XCTAssertNil(StopGeneration.directChatTarget(in: []))
   }
 
+  func testRoutineRunNeverBecomesTheStopTarget() {
+    var routine = run("r", "running")
+    routine.origin = "routine"
+    XCTAssertNil(StopGeneration.directChatTarget(in: [routine]))
+    XCTAssertFalse(StopGeneration.offersStop(channelKind: "group", activeRuns: [routine]))
+    XCTAssertNil(
+      StopGeneration.plan(
+        channelKind: "group", channelId: "chan", choice: .current, activeRuns: [routine]))
+    // The generating member behind the routine is still the target.
+    XCTAssertEqual(
+      StopGeneration.directChatTarget(in: [run("a", "running"), routine])?.id, "a")
+  }
+
   func testOffersStopByChannelKind() {
     let running = [run("a", "running")]
     let queued = [run("a", "queued")]

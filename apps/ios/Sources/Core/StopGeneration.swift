@@ -41,7 +41,9 @@ public enum StopGeneration {
   /// started generating, and stopping the current reply must not discard
   /// it, so queued runs are never the target and survive the stop.
   public static func directChatTarget(in runs: [Run]) -> Run? {
-    runs.last { $0.status == "running" }
+    // A routine running alongside is scheduled work, not the reply being
+    // watched, so it never becomes the stop target.
+    runs.last { $0.status == "running" && $0.origin != "routine" }
   }
 
   /// Whether Stop is offered at all. Only a bot direct chat with a
