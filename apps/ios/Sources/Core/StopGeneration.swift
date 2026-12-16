@@ -43,7 +43,7 @@ public enum StopGeneration {
   public static func directChatTarget(in runs: [Run]) -> Run? {
     // A routine running alongside is scheduled work, not the reply being
     // watched, so it never becomes the stop target.
-    runs.last { $0.status == "running" && $0.origin != "routine" }
+    runs.last { $0.status == "running" && !$0.isRoutine }
   }
 
   /// Whether Stop is offered at all. Only a bot direct chat with a
@@ -85,11 +85,17 @@ public enum StopGeneration {
           path: cancelRunPath(target.id), body: .object([:]),
           targetedRunIds: [target.id], isRoundStop: false)
       case .all:
-        let ids = activeRuns.filter(\.isActive).map(\.id)
-        guard !ids.isEmpty else { return nil }
+        // Expected names the active non-routine runs so the server can
+        // tell this round from a newer one; only the running members
+        // settle the stop, because queued work behind the round is
+        // preserved and must not wedge the button in "Stopping…".
+        // Routine runs are neither named nor waited for.
+        let expected = activeRuns.filter { $0.isActive && !$0.isRoutine }.map(\.id)
+        let targeted = activeRuns.filter { $0.status == "running" && !$0.isRoutine }.map(\.id)
+        guard !targeted.isEmpty else { return nil }
         return StopPlan(
-          path: stopRoundPath(channelId), body: stopRoundBody(expectedRunIds: ids),
-          targetedRunIds: Set(ids), isRoundStop: true)
+          path: stopRoundPath(channelId), body: stopRoundBody(expectedRunIds: expected),
+          targetedRunIds: Set(targeted), isRoundStop: true)
       }
     case "bot_dm":
       guard let target = directChatTarget(in: activeRuns) else { return nil }

@@ -26,12 +26,16 @@ const matches = (row: Row, where: Row): boolean =>
     return (row[key] ?? null) === value;
   });
 
-function fixture(computerFetch?: (path: string) => Promise<Response>) {
+function fixture(
+  computerFetch?: (path: string) => Promise<Response>,
+  options: { clientPool?: unknown } = {}
+) {
   const channel: Row = { id: "chan", kind: "group", archivedAt: null };
   const rounds: Row[] = [];
   const deliveries: Row[] = [];
   const runs: Record<string, Row> = {};
   const subagents: Row[] = [];
+  const routineRoots = new Set<string>();
   const events: Row[] = [];
   const inbox: Record<string, Row> = {};
   const items: Record<string, Row[]> = {};
@@ -67,6 +71,7 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
       runStatus: string;
       deliveryStatus: string;
       backgroundWorkPending?: boolean;
+      targetComputerId?: string;
     }>
   ) => {
     roundCount += 1;
@@ -81,6 +86,7 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
     for (const member of members) {
       addRun(member.runId, member.botId, member.runStatus, {
         deliveryId: `delivery-${member.runId}`,
+        targetComputerId: member.targetComputerId ?? null,
         backgroundWorkPending: member.backgroundWorkPending ?? false,
         completedAt: ["completed", "failed"].includes(member.runStatus) ? new Date() : null,
       });
@@ -174,7 +180,13 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
         return delivery;
       },
     },
-    channelMessage: { count: async () => 0 },
+    channelMessage: {
+      count: async () => 0,
+      findMany: async ({ where }: any) =>
+        [...routineRoots]
+          .filter((id) => where.id.in.includes(id))
+          .map((id) => ({ id, routineExecution: { id: `execution-${id}` } })),
+    },
     idempotencyRecord: { findMany: async () => [] },
     automationResult: { findUnique: async () => null, findMany: async () => [] },
     run: {
@@ -260,7 +272,7 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
   const service = new SubagentService(
     db,
     messaging as never,
-    new RunService(db, recordingFetch as never),
+    new RunService(db, recordingFetch as never, options.clientPool as never),
     "/workspace",
     recordingFetch as never,
     {} as never
@@ -278,6 +290,7 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
     turnCancels,
     addRun,
     addRound,
+    markRoutineRoot: (rootMessageId: string) => routineRoots.add(rootMessageId),
     addSubagent,
     seedStoppedEvent,
     completedDeliveries,
@@ -524,4 +537,104 @@ test("a repeat stop-current after the fence settles a delivery the first stop mi
     { deliveryId: "delivery-run-a", status: "failed", runId: "run-a" },
   ]);
   expect(f.runs["run-b"]!.status).toBe("queued");
+});
+
+test("stop all cancels a member on its own computer, never the default one", async () => {
+  const poolCalls: string[] = [];
+  const clientPool = {
+    fetchForComputer: async (computerId: string, path: string) => {
+      poolCalls.push(`computer:${computerId}:${path}`);
+      return Response.json({ ok: true });
+    },
+    fetchForBot: async (botId: string, path: string) => {
+      poolCalls.push(`bot:${botId}:${path}`);
+      return Response.json({ ok: true });
+    },
+  };
+  const f = fixture(undefined, { clientPool });
+  f.addRound("root-a", "running", [
+    {
+      runId: "run-a",
+      botId: "bot-a",
+      runStatus: "running",
+      deliveryStatus: "processing",
+      targetComputerId: "computer-remote",
+    },
+    // No pinned target: routed by the member bot's own computer (relay).
+    { runId: "run-b", botId: "bot-b", runStatus: "running", deliveryStatus: "processing" },
+  ]);
+
+  const result = await stop(f, ["run-a", "run-b"]);
+  expect([...result.stoppedRunIds].sort()).toEqual(["run-a", "run-b"]);
+  expect(poolCalls.some((call) => call.startsWith("computer:computer-remote:") && call.includes("/turns/run-a/cancel"))).toBe(true);
+  expect(poolCalls.some((call) => call.startsWith("bot:bot-b:") && call.includes("/turns/run-b/cancel"))).toBe(true);
+  // The default computer fetch never saw either cancel.
+  expect(f.turnCancels()).toEqual([]);
+});
+
+test("stop all answers 503 when a member's computer is unreachable", async () => {
+  const clientPool = {
+    fetchForComputer: async () => {
+      throw new Error("relay unreachable");
+    },
+    fetchForBot: async () => Response.json({ ok: true }),
+  };
+  const f = fixture(undefined, { clientPool });
+  f.addRound("root-a", "running", [
+    {
+      runId: "run-a",
+      botId: "bot-a",
+      runStatus: "running",
+      deliveryStatus: "processing",
+      targetComputerId: "computer-remote",
+    },
+  ]);
+
+  const exit = await Effect.runPromiseExit(f.service.stopChannelRound("chan", ["run-a"]));
+  expect(exit._tag).toBe("Failure");
+  if (exit._tag === "Failure")
+    expect(Cause.squash(exit.cause)).toMatchObject({
+      status: 503,
+      code: "round_stop_incomplete",
+    });
+  // The fence landed; only the cancel on the member's computer is outstanding.
+  expect(f.runs["run-a"]!.status).toBe("cancelled");
+});
+
+test("a running routine chain is never a stop target", async () => {
+  const f = fixture();
+  f.addRound("root-routine", "running", [
+    { runId: "run-routine", botId: "bot-a", runStatus: "running", deliveryStatus: "processing" },
+  ]);
+  f.markRoutineRoot("root-routine");
+
+  // Only the routine is generating: the stop is stale, nothing is fenced.
+  const result = await stop(f, ["run-routine"]);
+  expect(result).toEqual({
+    ok: true,
+    stoppedRunIds: [],
+    backgroundWorkPending: false,
+    stale: true,
+  });
+  expect(f.runs["run-routine"]!.status).toBe("running");
+  expect(f.rounds[0]!.status).toBe("running");
+  expect(f.turnCancels()).toEqual([]);
+});
+
+test("stopping the user's reply alongside a routine leaves the routine running", async () => {
+  const f = fixture();
+  f.addRound("root-user", "running", [
+    { runId: "run-user", botId: "bot-a", runStatus: "running", deliveryStatus: "processing" },
+  ]);
+  f.addRound("root-routine", "running", [
+    { runId: "run-routine", botId: "bot-b", runStatus: "running", deliveryStatus: "processing" },
+  ]);
+  f.markRoutineRoot("root-routine");
+
+  const result = await stop(f, ["run-user"]);
+  expect(result.stoppedRunIds).toEqual(["run-user"]);
+  expect(f.runs["run-user"]!.status).toBe("cancelled");
+  expect(f.runs["run-routine"]!.status).toBe("running");
+  expect(f.rounds[1]!.status).toBe("running");
+  expect(f.turnCancels()).toEqual(["run-user"]);
 });

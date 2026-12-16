@@ -18,7 +18,7 @@ import { Prisma, type PrismaClient } from "@outcomego/db";
 import { type AgentDataStore, type AgentMessaging, PRIORITY, type ToolContext } from "@outcomego/messaging";
 import { Effect, Schema } from "effect";
 import { fromPrisma } from "pg-boss";
-import { turnNotActive, type RunService } from "../run-service";
+import type { RunService } from "../run-service";
 import { appendEvent, type ComputerFetch, hashRequest, serviceEffect, stopSubagentShells, toJson } from "../service-utils";
 import { taskInference, parseTaskConfiguration } from "@outcomego/contracts/task-configuration";
 import { normalizeSubagentTypeName, parentOnlyDispatchNotice, subagentTitle, withSiteDispatchNotes } from "@outcomego/contracts/subagent-dispatch";
@@ -549,7 +549,10 @@ export class SubagentService {
     const unique = [...new Set(runIds)];
     if (!unique.length) return { backgroundWorkPending: false, failed: false };
     const cancels = await Promise.allSettled(
-      unique.map((runId) => this.cancelTurnOnComputer(runId))
+      // Routed to each run's own computer: a member on a non-default
+      // computer or behind a relay must still hear the cancel, and an
+      // unreachable target fails the stop instead of faking success.
+      unique.map((runId) => this.runs.cancelTurnForRun(runId))
     );
     const stops = await Promise.allSettled(
       unique.map((runId) => Effect.runPromise(this.stopRun(runId)))
@@ -562,28 +565,6 @@ export class SubagentService {
         cancels.some((cancel) => cancel.status === "rejected") ||
         stops.some((stop) => stop.status === "rejected"),
     };
-  }
-
-  /**
-   * One turn cancel on the computer. The computer having no live turn for
-   * the run (never dispatched, or already settled there) counts as stopped;
-   * any other refusal or a transport failure throws, matching the direct
-   * message stop, which also fails instead of fencing a live turn.
-   */
-  private async cancelTurnOnComputer(runId: string): Promise<void> {
-    const response = await this.computerFetch(COMPUTER_API_PATHS.turnCancel(runId), {
-      method: "POST",
-      body: JSON.stringify({ reason: "stop" }),
-    });
-    if (response.ok) return;
-    const body = await response.text().catch(() => "");
-    if (turnNotActive(response.status, body)) return;
-    throw new ApiError(
-      503,
-      "round_stop_incomplete",
-      "The round stopped, but a turn could not be cancelled. Try Stop again.",
-      { retryable: true }
-    );
   }
 
   /**

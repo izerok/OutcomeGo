@@ -383,3 +383,77 @@ test.skipIf(!db)("a failed turn cancel answers 503 and a repeat stop finishes it
     await f.cleanup();
   }
 });
+
+test.skipIf(!db)("a running routine chain is not stopped and its runs are marked routine", async () => {
+  const f = await fixture();
+  try {
+    const accepted = await f.post("Routine topic");
+    await f.messaging.advanceRound(accepted.round.id);
+    const memberRun = await db!.run.findFirstOrThrow({
+      where: { delivery: { roundId: accepted.round.id } },
+    });
+    await db!.run.update({ where: { id: memberRun.id }, data: { status: "running" } });
+    const routine = await db!.routine.create({
+      data: {
+        channelId: f.channel.id,
+        slug: `round-stop-${randomUUID()}`,
+        name: "Round stop routine",
+        prompt: "Discuss",
+        scheduleText: "daily",
+        scheduleKind: "cron",
+        cronExpression: "0 9 * * *",
+        timezone: "UTC",
+      },
+    });
+    const revision = await db!.routineRevision.create({
+      data: {
+        routineId: routine.id,
+        revision: 1,
+        name: routine.name,
+        prompt: routine.prompt,
+        scheduleText: routine.scheduleText,
+        scheduleKind: routine.scheduleKind,
+        cronExpression: routine.cronExpression,
+        timezoneMode: routine.timezoneMode,
+        timezone: routine.timezone,
+        enabled: true,
+        source: "test",
+      },
+    });
+    await db!.routineExecution.create({
+      data: {
+        routineId: routine.id,
+        routineRevisionId: revision.id,
+        channelMessageId: accepted.round.rootMessageId,
+        kind: "scheduled",
+        status: "running",
+        dedupeKey: `round-stop-${randomUUID()}`,
+        scheduledFor: new Date(),
+      },
+    });
+
+    // Clients can tell the scheduled chain from a reply being watched.
+    const snapshots = new SnapshotService(db!, "/tmp", "http://127.0.0.1:1", () => true, 100);
+    const bootstrap = await Effect.runPromise(snapshots.bootstrap());
+    expect(bootstrap.activeRuns.find((run) => run.id === memberRun.id)?.routine).toBe(true);
+
+    const stopped = await Effect.runPromise(
+      f.subagents.stopChannelRound(f.channel.id, [memberRun.id])
+    );
+    expect(stopped).toEqual({
+      ok: true,
+      stoppedRunIds: [],
+      backgroundWorkPending: false,
+      stale: true,
+    });
+    expect((await db!.run.findUniqueOrThrow({ where: { id: memberRun.id } })).status).toBe(
+      "running"
+    );
+    expect(
+      (await db!.channelRound.findUniqueOrThrow({ where: { id: accepted.round.id } })).status
+    ).toBe("running");
+    expect(f.computerCalls.some((path) => path.includes(memberRun.id))).toBe(false);
+  } finally {
+    await f.cleanup();
+  }
+});

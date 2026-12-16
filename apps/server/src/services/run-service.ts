@@ -250,6 +250,45 @@ export class RunService {
     }
   }
 
+  /**
+   * Cancels one run's turn on the computer that owns it, routed by the
+   * run's target computer (or its bot's computer) exactly like the direct
+   * cancel below — never the default computer, which a member running on
+   * another computer or behind a relay would never hear. The computer
+   * having no live turn for the run (never dispatched, or already settled
+   * there) counts as stopped; any other refusal or a transport failure
+   * throws a retryable 503, so a caller finishing a durable stop fence
+   * reports the stop as incomplete instead of claiming success.
+   */
+  async cancelTurnForRun(runId: string): Promise<void> {
+    const run = await this.prisma.run.findUnique({
+      where: { id: runId },
+      select: { botId: true, targetComputerId: true },
+    });
+    if (!run)
+      throw new ApiError(503, "turn_cancel_incomplete", "The run to cancel no longer exists", {
+        retryable: true,
+      });
+    const response = await this.fetchForRunTarget(
+      run.botId,
+      run.targetComputerId,
+      COMPUTER_API_PATHS.turnCancel(runId),
+      {
+        method: "POST",
+        body: JSON.stringify({ reason: "stop" }),
+      }
+    );
+    if (response.ok) return;
+    const body = await response.text().catch(() => "");
+    if (turnNotActive(response.status, body)) return;
+    throw new ApiError(
+      503,
+      "turn_cancel_incomplete",
+      "The turn could not be cancelled on its computer. Try Stop again.",
+      { retryable: true }
+    );
+  }
+
   /** Whether background shells this run started have not reported back yet. */
   async backgroundWorkPendingFor(runId: string): Promise<boolean> {
     return this.backgroundWorkPending(

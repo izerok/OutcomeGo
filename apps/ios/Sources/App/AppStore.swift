@@ -232,6 +232,12 @@ final class AppStore {
       questionReceiptOrder.removeAll()
       draftPresses.removeAll()
       draftPressFailures.removeAll()
+      // Signing out or switching space must not carry one space's stop
+      // state (or its trace) into the next.
+      stoppingTargets.removeAll()
+      stoppedNotices.removeAll()
+      for timeout in stoppingTimeouts.values { timeout.cancel() }
+      stoppingTimeouts.removeAll()
       memoryVersions.removeAll()
       unseenMemoryBots.removeAll()
       memoryReconnect += 1
@@ -384,6 +390,7 @@ final class AppStore {
     let targeted = plan.targetedRunIds
     let path = plan.path
     let body = plan.body
+    let epoch = generation
     stoppingTargets[channel.id] = targeted
     stoppedNotices[channel.id] = nil
     // If the snapshot never drops the targeted runs, do not wedge the
@@ -406,13 +413,25 @@ final class AppStore {
         plan.isRoundStop
         ? StopGeneration.shouldRecordNotice(roundStopResponse: response)
         : StopGeneration.shouldRecordNotice(cancelResponse: response)
+      // A sign-out or space switch while the request was in flight
+      // cleared this stop; its result must not land in the new session.
+      guard generation == epoch else { return }
       if landed {
         stoppedNotices[channel.id] = StoppedNotice(
           backgroundWorkPending: StopGeneration.backgroundWorkPending(in: response),
           at: Date(), targetedRunIds: targeted)
+        reconcileStopping(channel.id)
+      } else if stoppingTargets[channel.id] == targeted {
+        // Nothing was stopped on the user's behalf (stale round, or the
+        // run had already finished): unlock at once so a fresh tap can
+        // target whatever is running now, instead of waiting for runs
+        // this stop never owned to leave the snapshot.
+        stoppingTargets[channel.id] = nil
+        stoppingTimeouts[channel.id]?.cancel()
+        stoppingTimeouts[channel.id] = nil
       }
-      reconcileStopping(channel.id)
     } catch {
+      guard generation == epoch else { return }
       if stoppingTargets[channel.id] == targeted {
         stoppingTargets[channel.id] = nil
         stoppingTimeouts[channel.id]?.cancel()

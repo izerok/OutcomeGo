@@ -77,6 +77,7 @@ import com.outcomego.features.ChannelRun
 import com.outcomego.features.GroupStopChoice
 import com.outcomego.features.StoppedNotice
 import com.outcomego.features.performStop
+import com.outcomego.features.stopTimeoutWarningApplies
 import com.outcomego.features.stopLeavesTrace
 import com.outcomego.features.stopNoticeSuperseded
 import com.outcomego.features.stopSettled
@@ -1153,10 +1154,18 @@ class AppViewModel @JvmOverloads constructor(
                 mutableState.update {
                     it.copy(
                         stoppingByChannel = withoutStopping(it.stoppingByChannel, channelId),
-                        stopWarning = it.stopWarning ?: stopText(
-                            "Stopping is taking longer than expected. You can try again.",
-                            "停止耗时超出预期，可以重试。",
-                        ),
+                        // Unlock either way, but warn only in the channel
+                        // the stop belongs to, never in one switched to since.
+                        stopWarning = it.stopWarning ?: if (
+                            stopTimeoutWarningApplies(it.activeConversationId, channelId)
+                        ) {
+                            stopText(
+                                "Stopping is taking longer than expected. You can try again.",
+                                "停止耗时超出预期，可以重试。",
+                            )
+                        } else {
+                            null
+                        },
                     )
                 }
             }

@@ -22,10 +22,10 @@
 
 新增 `POST /api/v0/channels/:id/round/stop`（`SubagentService.stopChannelRound`，client-core `stopChannelRound`）：
 
-- 停该频道全部含 running round 的 root 链，并发回复全停；纯 queued 的后续消息/routine 保留；
-- deliveries skipped、run cancelled（`cancelled_by_user`）、turnCancel 派发、成员子代理连带停（含已回复完成员的遗留子代理）；
+- 停该频道全部含 running round 的 root 链，并发回复全停；纯 queued 的后续消息保留；routine 自己的 root 链永不成为停止目标（与 supersession 同口径，按根消息的 routineExecution 排除），只跑 routine 时不亮停止键、停全部也不误停它。群聊 routine 成员 run 的 origin 是 `group`，服务端在 RunView 上以 `routine: true` 标记该链，三端据此排除；
+- deliveries skipped、run cancelled（`cancelled_by_user`）、turnCancel 按每个成员 run 的目标 computer 路由派发（`RunService.cancelTurnForRun`，非默认 computer/中继成员同样可达，绝不直打默认 computer）、成员子代理连带停（含已回复完成员的遗留子代理）；
 - `expectedRunIds` 与当前运行链无交集时返回 `stale: true`，不误停新轮；
-- turnCancel 传输失败返回 503 `round_stop_incomplete`，围栏已落盘，重复停止补发 turnCancel 并补停子代理；
+- turnCancel 传输失败（含成员 computer 不可达）返回 503 `round_stop_incomplete`，围栏已落盘，重复停止补发 turnCancel 并补停子代理；
 - round 状态记 completed，无 DB 迁移；幂等。
 
 ## D4 取消死角与停当前结算（R5）
@@ -36,10 +36,10 @@
 
 ## D5 状态与痕迹（R1/R6）
 
-- 停止中状态按频道隔离，目标 run 离开活跃快照即解锁；30 秒未解锁自动恢复并提示可重试，请求本身 15 秒超时。
+- 停止中状态按频道隔离，目标 run 离开活跃快照即解锁；30 秒未解锁自动恢复并提示可重试，请求本身 15 秒超时。停全部的解锁目标只含点击时 running 的非 routine 成员：queued 后续消息被服务端保留，不得把停止键卡在「停止中…」或触发虚假超时告警。stale/未落地的停止立即解锁。
 - 痕迹只认服务端确认：整轮停看 `stoppedRunIds` 非空且非 stale，单 run 取消看 `status == "cancelled"`。
 - cancel 与整轮停响应带 `backgroundWorkPending`（向后兼容新增字段），为真时提示后台任务可能仍在运行。
-- Android 会话 epoch：登录/登出/切换空间时递增，旧会话的停止结果与 run 快照不得落到新会话。
+- Android 会话 epoch：登录/登出/切换空间时递增，旧会话的停止结果与 run 快照不得落到新会话；30 秒超时告警只在原频道仍打开时显示，不串频道。iOS 登出/切空间同样清理停止状态与痕迹，在途结果不落新会话。
 
 ## D6 并发与边界
 

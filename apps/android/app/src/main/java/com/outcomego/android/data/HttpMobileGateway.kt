@@ -1882,6 +1882,7 @@ internal fun channelRunsFrom(
                 status = it.text("status"),
                 origin = it.text("origin"),
                 createdAt = it.text("createdAt"),
+                routine = it["routine"]?.jsonPrimitive?.booleanOrNull == true,
             )
         }
         .filter { it.id.isNotBlank() }

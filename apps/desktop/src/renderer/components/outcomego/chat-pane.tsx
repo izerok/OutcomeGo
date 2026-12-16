@@ -113,6 +113,7 @@ import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import {
   channelActiveRunIds,
+  channelRunningRunIds,
   groupRoundStoppable,
   groupStopTargetFor,
   selectCurrentGroupRun,
@@ -1787,6 +1788,12 @@ export const ChatPane = memo(function ChatPane({
     [channel.id, runs]
   );
   const channelActiveIdSet = useMemo(() => new Set(channelActiveIds), [channelActiveIds]);
+  // Only running members settle a whole-round stop: queued work behind the
+  // round is preserved by the server and must not wedge "Stopping…".
+  const channelRunningIds = useMemo(
+    () => channelRunningRunIds(runs, channel.id),
+    [channel.id, runs]
+  );
   const stopTarget = stopTargetFor({
     channelKind: channel.kind,
     channelId: channel.id,
@@ -1797,6 +1804,7 @@ export const ChatPane = memo(function ChatPane({
     // round (for example a waiting routine) offers no stop.
     groupRunning: channel.kind === "group" && groupRoundStoppable(runs, channel.id),
     groupActiveRunIds: channelActiveIds,
+    groupRunningRunIds: channelRunningIds,
   });
   const [stopping, setStopping] = useState<StoppingByChannel>(new Map());
   const stoppingHere = stopping.get(channel.id);
@@ -1839,7 +1847,7 @@ export const ChatPane = memo(function ChatPane({
   const stopGenerating = useCallback(
     (target = stopTarget) => {
       if (!target || stoppingHere) return;
-      const runIds = target.kind === "run" ? [target.runId] : [...target.expectedRunIds];
+      const runIds = target.kind === "run" ? [target.runId] : [...target.targetedRunIds];
       setStopping((current) => withStopping(current, channel.id, runIds));
       void performStop(target, api)
       .then((outcome) => {
@@ -1885,10 +1893,11 @@ export const ChatPane = memo(function ChatPane({
         channelId: channel.id,
         currentRunId: selectCurrentGroupRun(runs, channel.id)?.id,
         groupActiveRunIds: channelActiveIds,
+        groupRunningRunIds: channelRunningIds,
       });
       if (target) stopGenerating(target);
     },
-    [channel.id, channelActiveIds, runs, stopGenerating]
+    [channel.id, channelActiveIds, channelRunningIds, runs, stopGenerating]
   );
   const lastImageRun = useRef<string | null>(null);
   const imageActivity = (() => {

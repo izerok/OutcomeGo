@@ -18,7 +18,8 @@ class StopGenerationTest {
         origin: String = "user",
         channelId: String = "c1",
         createdAt: String = "2026-12-15T00:00:00Z",
-    ) = ChannelRun(id, channelId, status, origin, createdAt)
+        routine: Boolean = false,
+    ) = ChannelRun(id, channelId, status, origin, createdAt, routine)
 
     @Test
     fun composerTrailingActionKeepsSendWithPayload() {
@@ -121,12 +122,13 @@ class StopGenerationTest {
                 choice = GroupStopChoice.Current,
             ),
         )
-        // Stop all still ends the whole round.
+        // Stop all ends the whole round but neither names nor waits for
+        // the routine running alongside it.
         assertEquals(
             StopTarget.ChannelRound(
                 channelId = "c1",
-                expectedRunIds = listOf("a", "b", "routine"),
-                runningRunIds = setOf("a", "routine"),
+                expectedRunIds = listOf("a", "b"),
+                runningRunIds = setOf("a"),
             ),
             stopTargetFor(
                 "c1", isGroup = true, isBotDm = false, runs = runs,
@@ -152,6 +154,44 @@ class StopGenerationTest {
                 choice = GroupStopChoice.Current,
             ),
         )
+    }
+
+    @Test
+    fun groupWhereOnlyARoutineIsGeneratingOffersNoStop() {
+        // A group routine's member runs carry origin "group"; the server
+        // marks the chain, and that mark alone keeps Stop dark.
+        val routineMember = run("r", origin = "group", routine = true)
+        assertNull(
+            stopTargetFor("c1", isGroup = true, isBotDm = false, runs = listOf(routineMember)),
+        )
+        assertNull(
+            stopTargetFor(
+                "c1", isGroup = true, isBotDm = false, runs = listOf(routineMember),
+                choice = GroupStopChoice.Current,
+            ),
+        )
+        // The reply generating alongside it is still stoppable, and stop-all
+        // neither names nor waits for the routine member.
+        val reply = run("a", origin = "group", createdAt = "2026-12-15T00:01:00Z")
+        assertEquals(
+            StopTarget.ChannelRound(
+                channelId = "c1",
+                expectedRunIds = listOf("a"),
+                runningRunIds = setOf("a"),
+            ),
+            stopTargetFor(
+                "c1", isGroup = true, isBotDm = false,
+                runs = listOf(routineMember, reply),
+                choice = GroupStopChoice.All,
+            ),
+        )
+    }
+
+    @Test
+    fun stopTimeoutWarningOnlyAppliesToItsOwnChannel() {
+        assertTrue(stopTimeoutWarningApplies("c1", "c1"))
+        assertFalse(stopTimeoutWarningApplies("c2", "c1"))
+        assertFalse(stopTimeoutWarningApplies(null, "c1"))
     }
 
     @Test

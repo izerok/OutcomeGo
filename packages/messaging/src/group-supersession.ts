@@ -148,10 +148,12 @@ export type StopGroupRoundResult =
  * The user stops the room's running turns: every root chain that contains a
  * running round is fenced as a whole, so concurrent replies all stop and no
  * member relays after the stop. A root whose rounds are all still queued (a
- * later message or routine waiting its turn) is left alone. When
- * `expectedRunIds` names the runs the client saw and none of them belongs to
- * a running chain, the stop is stale: nothing is fenced, so a late stop
- * cannot kill a newer reply.
+ * later message or routine waiting its turn) is left alone, and a routine's
+ * own chain is never a stop target: scheduled work keeps running even when
+ * it is the only thing generating in the room, and stopping the user's
+ * reply alongside it must not kill it. When `expectedRunIds` names the runs
+ * the client saw and none of them belongs to a running chain, the stop is
+ * stale: nothing is fenced, so a late stop cannot kill a newer reply.
  */
 export async function stopGroupRoundChain(
   tx: Prisma.TransactionClient,
@@ -164,11 +166,24 @@ export async function stopGroupRoundChain(
     include: { deliveries: { include: { run: { select: { id: true, status: true } } } } },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }],
   });
-  const runningRoots = [
+  const runningRootCandidates = [
     ...new Set(
       activeRounds.filter((round) => round.status === "running").map((round) => round.rootMessageId)
     ),
   ];
+  if (!runningRootCandidates.length) return { outcome: "none" };
+  // A routine's seed message carries its execution; that chain is scheduled
+  // work, not the reply the user is watching, so it is excluded exactly as
+  // supersession excludes it.
+  const routineRoots = new Set(
+    (
+      await tx.channelMessage.findMany({
+        where: { id: { in: runningRootCandidates }, routineExecution: { isNot: null } },
+        select: { id: true },
+      })
+    ).map((message) => message.id)
+  );
+  const runningRoots = runningRootCandidates.filter((root) => !routineRoots.has(root));
   if (!runningRoots.length) return { outcome: "none" };
   const targetRounds = activeRounds.filter((round) => runningRoots.includes(round.rootMessageId));
   // Members of rounds of these chains that already finished still belong to

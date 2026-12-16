@@ -29,9 +29,14 @@ data class ChannelRun(
     val status: String,
     val origin: String = "",
     val createdAt: String = "",
+    /** Server-marked routine chain member; group routine runs carry origin "group". */
+    val routine: Boolean = false,
 ) {
     val isActive: Boolean get() = status == "queued" || status == "running"
     val isRunning: Boolean get() = status == "running"
+
+    /** Scheduled work, never a stop target. */
+    val isRoutine: Boolean get() = routine || origin == "routine"
 }
 
 /** What a stop tap should stop, resolved from the runs visible at tap time. */
@@ -81,7 +86,7 @@ data class StoppedNotice(
  */
 fun selectDirectStopRun(runs: List<ChannelRun>): ChannelRun? =
     runs
-        .filter { it.isRunning && it.origin != "routine" }
+        .filter { it.isRunning && !it.isRoutine }
         .maxWithOrNull(compareBy({ it.createdAt }, { it.id }))
 
 /**
@@ -102,14 +107,18 @@ fun stopTargetFor(
 ): StopTarget? {
     val channelRuns = runs.filter { it.channelId == channelId && it.isActive }
     if (isGroup) {
-        val running = channelRuns.filter { it.isRunning }
+        // A routine is scheduled work, never a stop target: a group where
+        // only a routine is generating offers no stop, and stop-all neither
+        // names nor waits for routine runs.
+        val stoppable = channelRuns.filter { !it.isRoutine }
+        val running = stoppable.filter { it.isRunning }
         if (running.isEmpty()) return null
         if (choice == GroupStopChoice.Current) {
             return selectDirectStopRun(channelRuns)?.let { StopTarget.Run(it.id) }
         }
         return StopTarget.ChannelRound(
             channelId = channelId,
-            expectedRunIds = channelRuns.map { it.id }.filter(String::isNotBlank).distinct(),
+            expectedRunIds = stoppable.map { it.id }.filter(String::isNotBlank).distinct(),
             runningRunIds = running.map { it.id }.filter(String::isNotBlank).toSet(),
         )
     }
@@ -210,3 +219,12 @@ suspend fun performStop(target: StopTarget, gateway: FeatureGateway): Result<Sto
         is StopTarget.Run -> gateway.cancelRun(target.runId)
         is StopTarget.ChannelRound -> gateway.stopChannelRound(target.channelId, target.expectedRunIds)
     }
+
+/**
+ * Whether a stop's 30-second timeout warning may be shown: only while the
+ * channel it belongs to is still open, so the warning never lands in a
+ * different conversation the user switched to meanwhile. The stop itself
+ * still unlocks either way.
+ */
+fun stopTimeoutWarningApplies(activeChannelId: String?, stoppingChannelId: String): Boolean =
+    activeChannelId == stoppingChannelId

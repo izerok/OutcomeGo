@@ -2051,6 +2051,13 @@ export interface RunView {
   runtimeTurnId: string | null;
   origin: RunOrigin;
   isFork?: boolean;
+  /**
+   * This run belongs to a routine's chain. A group routine's member runs
+   * carry origin "group" like any member turn, so clients cannot tell
+   * scheduled work from the reply being watched by origin alone; the
+   * server marks the chain's runs here. Absent on older servers.
+   */
+  routine?: boolean;
   channelId: string | null;
   deliveryId: string | null;
   error: unknown;
