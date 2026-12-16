@@ -64,6 +64,11 @@ jobs:
           }
           wait_healthy() {
             for i in $(seq 1 60); do
+              if [ "$(docker inspect -f '{{.State.Running}}' outcomego-aio-smoke 2>/dev/null)" != "true" ]; then
+                echo "container exited during boot" >&2
+                docker logs --tail 200 outcomego-aio-smoke >&2 || true
+                return 1
+              fi
               if curl -fsS http://127.0.0.1:8787/api/v0/health | grep -q '"status":"ready"'; then
                 echo "health ready after ${i}0s (approx)"; return 0
               fi

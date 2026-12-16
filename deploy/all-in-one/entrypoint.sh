@@ -16,6 +16,9 @@ PGBIN=/usr/lib/postgresql/17/bin
 export PATH=/usr/lib/outcomego/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 [ "$(id -u)" -eq 0 ] || { echo "all-in-one entrypoint must run as root" >&2; exit 1; }
+# The image WORKDIR is /workspace, which is about to become a symlink into
+# /data; do not sit in a directory we delete.
+cd /
 
 # --- /data layout + hard-coded path symlinks --------------------------------
 mkdir -p "$ETC" "$DATA/home" "$DATA/workspace" "$DATA/asset-store" \
@@ -110,7 +113,8 @@ fi
 
 # Start PostgreSQL directly for provisioning/migration; supervisord owns it
 # for the container's lifetime afterwards.
-runuser -u postgres -- "$PGBIN/pg_ctl" -D "$PGDATA" -w -t 60 -l "$DATA/postgres.log" start >/dev/null
+touch "$DATA/postgres.log"; chown postgres:postgres "$DATA/postgres.log"
+runuser -u postgres -- "$PGBIN/pg_ctl" -D "$PGDATA" -w -t 60 -l "$DATA/postgres.log" start
 for _ in $(seq 1 60); do
   runuser -u postgres -- "$PGBIN/pg_isready" -h 127.0.0.1 -q && break
   sleep 1
