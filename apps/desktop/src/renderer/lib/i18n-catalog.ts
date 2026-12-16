@@ -809,7 +809,7 @@ export const sourceTranslations: Record<string, string> = {
   "Stale source": "资料已过期",
   Source: "来源",
   Scope: "范围",
-  Digest: "摘要校验值",
+  Digest: "摘要",
   "Loading source…": "正在读取资料…",
   "Read source": "读取资料",
   "Read source again": "重新读取资料",
