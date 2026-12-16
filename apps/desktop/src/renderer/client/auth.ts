@@ -22,14 +22,17 @@ import { translateCurrent } from "../lib/i18n-catalog";
 import {
   buildActiveSpaceDescriptor,
   clearActiveSpace,
+  findSavedSpaceCustomName,
   getDesktopClientCompatibilitySubject,
   getDesktopClientMetadata,
+  getSpaceDisplayName,
   migrateLegacyPersonalStorage,
   readActiveSpace,
   readPartitionedStorageItem,
   readSavedSpaces,
   removePartitionedStorageItem,
   removeSavedSpaceRecord,
+  renameSavedSpace,
   upsertSavedSpace,
   writeActiveSpace,
   writePartitionedStorageItem,
@@ -52,12 +55,14 @@ export type {
   OutcomeGoAuthUser,
 } from "@outcomego/client-core/auth";
 export { parseAuthUser } from "@outcomego/client-core/auth";
+export { getSpaceDisplayName } from "../lib/space-partition";
 export type { ActiveSpaceDescriptor, SavedSpaceRecord } from "../lib/space-partition";
 
 const API_BASE = resolveRendererApiBase();
 const LEGACY_USER_KEY = "outcomego:auth-user";
 export const WEB_AUTH_TOKEN_KEY = "outcomego:web-auth-token";
 export const AUTH_REQUIRED_EVENT = "outcomego:auth-required";
+export const ACTIVE_SPACE_CHANGED_EVENT = "outcomego:active-space-changed";
 
 const safeLocalStorage = (): Storage | undefined => {
   try {
@@ -76,6 +81,14 @@ let activeSpace: ActiveSpaceDescriptor = (() => {
   return resolved;
 })();
 
+const emitActiveSpaceChanged = (): void => {
+  try {
+    globalThis.window?.dispatchEvent(new Event(ACTIVE_SPACE_CHANGED_EVENT));
+  } catch {
+    // Ignore when running outside a browser window.
+  }
+};
+
 const setActiveSpaceInMemory = (next: ActiveSpaceDescriptor, persist = true): void => {
   activeSpace = next;
   const storage = safeLocalStorage();
@@ -83,6 +96,7 @@ const setActiveSpaceInMemory = (next: ActiveSpaceDescriptor, persist = true): vo
     migrateLegacyPersonalStorage(storage, next.serverUrl, next.partitionHash);
   }
   if (persist) writeActiveSpace(storage, next);
+  emitActiveSpaceChanged();
 };
 
 export const getActiveSpace = (): ActiveSpaceDescriptor => activeSpace;
@@ -93,6 +107,18 @@ export const getActiveSpaceKind = (): SpaceKind =>
 export const getActivePartitionHash = (): string => activeSpace.partitionHash;
 export const isEnterpriseSpace = (): boolean => getActiveSpaceKind() === "enterprise";
 export const getSavedSpaces = (): SavedSpaceRecord[] => readSavedSpaces(safeLocalStorage());
+
+export const updateActiveSpaceName = (customName: string | null): ActiveSpaceDescriptor => {
+  const normalized = customName?.trim() || null;
+  const next: ActiveSpaceDescriptor = {
+    ...activeSpace,
+    customName: normalized,
+  };
+  const storage = safeLocalStorage();
+  renameSavedSpace(storage, next, normalized);
+  setActiveSpaceInMemory(next, true);
+  return next;
+};
 
 const readCachedUser = (space: ActiveSpaceDescriptor = activeSpace): OutcomeGoAuthUser | null => {
   try {
@@ -519,7 +545,7 @@ export const refreshAuthSession = (): Promise<OutcomeGoAuthSnapshot> => {
               : {}),
           });
         }
-        const nextSpace = buildActiveSpaceDescriptor({
+        const nextSpaceBase = buildActiveSpaceDescriptor({
           spaceKind: validated.spaceKind,
           serverUrl: API_BASE,
           enterpriseId: validated.space?.enterpriseId ?? null,
@@ -530,6 +556,16 @@ export const refreshAuthSession = (): Promise<OutcomeGoAuthSnapshot> => {
               ? activeSpace.userId
               : null,
         });
+        const preservedCustomName =
+          activeSpace.spaceKind === nextSpaceBase.spaceKind &&
+          activeSpace.serverUrl === nextSpaceBase.serverUrl &&
+          activeSpace.enterpriseId === nextSpaceBase.enterpriseId
+            ? activeSpace.customName ?? findSavedSpaceCustomName(safeLocalStorage(), nextSpaceBase)
+            : findSavedSpaceCustomName(safeLocalStorage(), nextSpaceBase);
+        const nextSpace: ActiveSpaceDescriptor = {
+          ...nextSpaceBase,
+          customName: preservedCustomName,
+        };
         if (nextSpace.partitionHash !== activeSpace.partitionHash) {
           token = null;
         }
@@ -582,7 +618,7 @@ export const refreshAuthSession = (): Promise<OutcomeGoAuthSnapshot> => {
     }
 
     if (assessment.status === "authenticated") {
-      const reconciledSpace = buildActiveSpaceDescriptor({
+      const reconciledBase = buildActiveSpaceDescriptor({
         spaceKind: assessment.spaceKind ?? effectiveSpace.spaceKind,
         serverUrl: API_BASE,
         enterpriseId:
@@ -591,6 +627,12 @@ export const refreshAuthSession = (): Promise<OutcomeGoAuthSnapshot> => {
           assessment.spaceContext?.enterpriseName ?? effectiveSpace.enterpriseName ?? null,
         userId: assessment.user?.id ?? effectiveSpace.userId ?? null,
       });
+      const preservedCustomName =
+        effectiveSpace.customName ?? findSavedSpaceCustomName(safeLocalStorage(), reconciledBase);
+      const reconciledSpace: ActiveSpaceDescriptor = {
+        ...reconciledBase,
+        customName: preservedCustomName,
+      };
       if (reconciledSpace.partitionHash !== effectiveSpace.partitionHash && token) {
         // Promote pre-auth/pending token into the canonical user-bound partition.
         const currentToken = token;
@@ -681,13 +723,18 @@ export const refreshAuthSession = (): Promise<OutcomeGoAuthSnapshot> => {
 
 export const signIn = async (username: string, password: string): Promise<OutcomeGoAuthSnapshot> => {
   const result = await requestSignIn(API_BASE, username, password, activeSpace.spaceKind);
-  const nextSpace = buildActiveSpaceDescriptor({
+  const nextSpaceBase = buildActiveSpaceDescriptor({
     spaceKind: result.spaceContext?.spaceKind ?? activeSpace.spaceKind,
     serverUrl: API_BASE,
     enterpriseId: result.spaceContext?.enterpriseId ?? activeSpace.enterpriseId,
     enterpriseName: result.spaceContext?.enterpriseName ?? activeSpace.enterpriseName,
     userId: result.user?.id ?? activeSpace.userId,
   });
+  const nextSpace: ActiveSpaceDescriptor = {
+    ...nextSpaceBase,
+    customName:
+      activeSpace.customName ?? findSavedSpaceCustomName(safeLocalStorage(), nextSpaceBase),
+  };
   await persistAuthToken(result.token, nextSpace);
   setActiveSpaceInMemory(nextSpace, true);
   token = result.token;
@@ -896,7 +943,11 @@ export const selectPendingSpace = async (input: {
   enterpriseId?: string | null;
   enterpriseName?: string | null;
 }): Promise<ActiveSpaceDescriptor> => {
-  const next = buildActiveSpaceDescriptor(input);
+  const nextBase = buildActiveSpaceDescriptor(input);
+  const next: ActiveSpaceDescriptor = {
+    ...nextBase,
+    customName: findSavedSpaceCustomName(safeLocalStorage(), nextBase),
+  };
   credentialGeneration += 1;
   invalidateScreenBotAccount();
   token = null;
@@ -950,13 +1001,17 @@ export const signInToServer = async (
   const normalizedUrl = normalizeBaseUrl(serverUrl);
   const spaceKind = targetSpace?.spaceKind ?? "personal";
   const result = await requestSignIn(normalizedUrl, username, password, spaceKind);
-  const nextSpace = buildActiveSpaceDescriptor({
+  const nextSpaceBase = buildActiveSpaceDescriptor({
     spaceKind: result.spaceContext?.spaceKind ?? spaceKind,
     serverUrl: normalizedUrl,
     enterpriseId: result.spaceContext?.enterpriseId ?? targetSpace?.enterpriseId ?? null,
     enterpriseName: result.spaceContext?.enterpriseName ?? targetSpace?.enterpriseName ?? null,
     userId: result.user?.id ?? null,
   });
+  const nextSpace: ActiveSpaceDescriptor = {
+    ...nextSpaceBase,
+    customName: findSavedSpaceCustomName(safeLocalStorage(), nextSpaceBase),
+  };
   await persistAuthToken(result.token, nextSpace);
   setActiveSpaceInMemory(nextSpace, true);
   cacheUser(result.user, nextSpace);

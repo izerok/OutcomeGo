@@ -19,6 +19,7 @@ import {
   changeServer as forgetServer,
   getActiveSpace,
   getSavedSpaces,
+  getSpaceDisplayName,
   isLocalNetworkDeniedError,
   openLocalNetworkSettings,
   selectPendingSpace,
@@ -63,8 +64,12 @@ export const canShowServerLocationSwitcher = (
   supportsLocalServices: boolean = Boolean(
     globalThis.window?.outcomego?.localServer?.status &&
       ["win32", "darwin"].includes(globalThis.window?.outcomego?.platform ?? "")
-  )
-): boolean => supportsLocalServices || !hostedWeb;
+  ),
+  localStackState?: LocalServerStatus["stack"]["state"]
+): boolean =>
+  !hostedWeb &&
+  supportsLocalServices &&
+  Boolean(localStackState && localStackState !== "not-installed");
 
 export default function ServerLocationSettings() {
   const { t } = useI18n();
@@ -112,7 +117,9 @@ export default function ServerLocationSettings() {
     };
   }, [bridge, supportsLocalServices]);
 
-  if (!canShowServerLocationSwitcher(hostedWeb, supportsLocalServices)) return null;
+  if (!canShowServerLocationSwitcher(hostedWeb, supportsLocalServices, snapshot?.stack.state)) {
+    return null;
+  }
   const local = supportsLocalServices && isLocalServer(API_BASE, snapshot?.apiPort ?? null);
   const state = supportsLocalServices ? snapshot?.stack.state : undefined;
   const working = busy || state === "starting" || state === "removing" || state === "updating";
@@ -205,9 +212,7 @@ export default function ServerLocationSettings() {
 
   const primaryTitle = supportsLocalServices
     ? t(local ? "On this computer" : "Remote server")
-    : activeSpace.spaceKind === "enterprise"
-      ? (activeSpace.enterpriseName ?? t("Enterprise space"))
-      : t("Personal space");
+    : getSpaceDisplayName(activeSpace, t);
 
   return (
     <section
@@ -370,9 +375,7 @@ export default function ServerLocationSettings() {
                     onClick={() => void switchToSpace(space)}
                     type="button"
                   >
-                    {space.spaceKind === "enterprise"
-                      ? space.enterpriseName ?? t("Enterprise space")
-                      : t("Personal space")}
+                    {getSpaceDisplayName(space, t)}
                   </button>
                 ))}
               </div>

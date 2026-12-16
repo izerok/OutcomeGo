@@ -49,9 +49,11 @@ import calendarLogo from "../../assets/apps/google-calendar.svg?url";
 import notionLogo from "../../assets/apps/notion.svg?url";
 import slackLogo from "../../assets/apps/slack.svg?url";
 import {
+  ACTIVE_SPACE_CHANGED_EVENT,
   changeServer,
   getActiveSpace,
   getSavedSpaces,
+  getSpaceDisplayName,
   isEnterpriseSpace,
   signOut,
   switchToSpace,
@@ -259,6 +261,24 @@ function sameUnreadJumpTargets(left: SidebarUnreadJumpTargets, right: SidebarUnr
 type SidebarVirtualJumpHandler = (id: string) => boolean;
 const VIRTUAL_SECTIONS_JUMP_KEY = "virtual-sections";
 
+function useSpaceState() {
+  const [state, setState] = useState(() => ({
+    activeSpace: getActiveSpace(),
+    savedSpaces: getSavedSpaces(),
+  }));
+  useEffect(() => {
+    const sync = () => {
+      setState({
+        activeSpace: getActiveSpace(),
+        savedSpaces: getSavedSpaces(),
+      });
+    };
+    window.addEventListener(ACTIVE_SPACE_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(ACTIVE_SPACE_CHANGED_EVENT, sync);
+  }, []);
+  return state;
+}
+
 export function AccountMenu({
   children,
   compact = false,
@@ -349,8 +369,7 @@ export function AccountMenu({
   };
   const menuItem = "h-[34px] gap-2.5 rounded-[8px] px-2.5 text-[13px] font-normal leading-[19.5px]";
   const openExternal = (url: string) => window.open(url, "_blank", "noopener,noreferrer");
-  const activeSpace = getActiveSpace();
-  const savedSpaces = getSavedSpaces();
+  const { activeSpace, savedSpaces } = useSpaceState();
   const isEnterprise =
     auth.spaceKind === "enterprise" ||
     auth.spaceContext?.spaceKind === "enterprise" ||
@@ -433,7 +452,14 @@ export function AccountMenu({
             )}
             <div className="min-w-0 flex-1">
               <div className="truncate text-[12px] font-semibold text-foreground">
-                {isEnterprise ? (enterpriseName ?? t("Enterprise space")) : t("Personal space")}
+                {getSpaceDisplayName(
+                  {
+                    spaceKind: isEnterprise ? "enterprise" : "personal",
+                    enterpriseName,
+                    customName: activeSpace.customName,
+                  },
+                  t
+                )}
               </div>
               <div className="truncate text-[11px] text-foreground-secondary">
                 {activeSpace.serverUrl}
@@ -489,9 +515,7 @@ export function AccountMenu({
                       <UserRound className="size-3.5 shrink-0 text-foreground-secondary" />
                     )}
                     <span className="min-w-0 flex-1 truncate">
-                      {space.spaceKind === "enterprise"
-                        ? (space.enterpriseName ?? t("Enterprise space"))
-                        : t("Personal space")}
+                      {getSpaceDisplayName(space, t)}
                     </span>
                     {isCurrent ? <Check className="size-3.5 shrink-0 text-primary" /> : null}
                   </DropdownMenuItem>
@@ -2563,6 +2587,7 @@ export const Sidebar = memo(function Sidebar({
   preferences: SidebarPreferencesController;
 }) {
   const { t } = useI18n();
+  const { activeSpace } = useSpaceState();
   const auth = useAuthSession();
   const isEnterprise =
     auth.spaceKind === "enterprise" ||
@@ -3569,9 +3594,11 @@ export const Sidebar = memo(function Sidebar({
               <span className="sidebar-account-name flex min-w-0 flex-col items-start">
                 <span className="w-full truncate">{account.name}</span>
                 <span className="w-full truncate text-[10px] font-normal text-foreground-secondary">
-                  {getActiveSpace().spaceKind === "enterprise"
-                    ? `${t("Enterprise")} · ${getActiveSpace().enterpriseName ?? getActiveSpace().serverUrl}`
-                    : t("Personal")}
+                  {activeSpace.spaceKind === "enterprise"
+                    ? `${t("Enterprise")} · ${activeSpace.enterpriseName ?? activeSpace.serverUrl}`
+                    : activeSpace.customName
+                      ? `${t("Personal")} · ${activeSpace.customName}`
+                      : t("Personal")}
                 </span>
               </span>
             </button>

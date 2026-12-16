@@ -33,6 +33,7 @@ export interface ActiveSpaceDescriptor {
   serverUrl: string;
   enterpriseId: string | null;
   enterpriseName: string | null;
+  customName?: string | null;
   userId: string | null;
   partitionKey: string;
   partitionHash: string;
@@ -71,16 +72,34 @@ export const getDesktopClientCompatibilitySubject = (): EnterpriseClientCompatib
   capabilities: DESKTOP_ENTERPRISE_CLIENT_CAPABILITIES,
 });
 
+const normalizeCustomName = (value: string | null | undefined): string | null => {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+};
+
+export const getSpaceDisplayName = (
+  space: Pick<ActiveSpaceDescriptor, "spaceKind" | "enterpriseName" | "customName">,
+  t: (key: string) => string = (key) => key
+): string => {
+  const custom = normalizeCustomName(space.customName);
+  if (space.spaceKind === "enterprise") {
+    return custom || space.enterpriseName?.trim() || t("Enterprise space");
+  }
+  return custom || t("Personal space");
+};
+
 export const buildActiveSpaceDescriptor = (input: {
   spaceKind: SpaceKind;
   serverUrl: string;
   enterpriseId?: string | null;
   enterpriseName?: string | null;
+  customName?: string | null;
   userId?: string | null;
 }): ActiveSpaceDescriptor => {
   const serverUrl = normalizeBaseUrl(input.serverUrl);
   const enterpriseId = input.enterpriseId?.trim() || null;
   const enterpriseName = input.enterpriseName?.trim() || null;
+  const customName = normalizeCustomName(input.customName);
   const userId = input.userId?.trim() || null;
 
   let partitionKey: string;
@@ -104,6 +123,7 @@ export const buildActiveSpaceDescriptor = (input: {
     serverUrl,
     enterpriseId: input.spaceKind === "enterprise" ? enterpriseId : null,
     enterpriseName: input.spaceKind === "enterprise" ? enterpriseName : null,
+    customName,
     userId,
     partitionKey,
     partitionHash,
@@ -124,6 +144,7 @@ const parseSpaceDescriptor = (value: unknown): ActiveSpaceDescriptor | null => {
       enterpriseId: typeof candidate.enterpriseId === "string" ? candidate.enterpriseId : null,
       enterpriseName:
         typeof candidate.enterpriseName === "string" ? candidate.enterpriseName : null,
+      customName: typeof candidate.customName === "string" ? candidate.customName : null,
       userId: typeof candidate.userId === "string" ? candidate.userId : null,
     });
   } catch {
@@ -152,10 +173,16 @@ export const readActiveSpace = (
   } catch {
     // Corrupt or inaccessible storage falls back to the personal space descriptor.
   }
-  return buildActiveSpaceDescriptor({
+  const fallback = buildActiveSpaceDescriptor({
     spaceKind: "personal",
     serverUrl: fallbackServerUrl,
   });
+  const matchingSaved = readSavedSpaces(storage).find(
+    (entry) =>
+      entry.partitionHash === fallback.partitionHash ||
+      (entry.spaceKind === "personal" && entry.serverUrl === fallback.serverUrl)
+  );
+  return matchingSaved?.customName ? { ...fallback, customName: matchingSaved.customName } : fallback;
 };
 
 export const writeActiveSpace = (
@@ -208,29 +235,51 @@ export const readSavedSpaces = (storage: StorageLike | undefined): SavedSpaceRec
   }
 };
 
+const matchesSavedSpace = (
+  entry: SavedSpaceRecord,
+  target: Pick<ActiveSpaceDescriptor, "partitionHash" | "spaceKind" | "serverUrl" | "enterpriseId" | "userId">
+): boolean => {
+  if (entry.partitionHash === target.partitionHash) return true;
+  // Upgrade a pending/local entry for the same server+space+enterprise once userId is known.
+  return (
+    entry.spaceKind === target.spaceKind &&
+    entry.serverUrl === target.serverUrl &&
+    entry.enterpriseId === target.enterpriseId &&
+    (!entry.userId || !target.userId || entry.userId === target.userId)
+  );
+};
+
+export const findSavedSpaceCustomName = (
+  storage: StorageLike | undefined,
+  target: Pick<ActiveSpaceDescriptor, "partitionHash" | "spaceKind" | "serverUrl" | "enterpriseId" | "userId">
+): string | null => {
+  const match = readSavedSpaces(storage).find((entry) => matchesSavedSpace(entry, target));
+  return normalizeCustomName(match?.customName);
+};
+
 export const upsertSavedSpace = (
   storage: StorageLike | undefined,
-  input: ActiveSpaceDescriptor & { userDisplayName?: string | null }
+  input: Omit<ActiveSpaceDescriptor, "customName"> & {
+    customName?: string | null;
+    userDisplayName?: string | null;
+  }
 ): SavedSpaceRecord[] => {
   const existing = readSavedSpaces(storage);
+  const matched = existing.find((entry) => matchesSavedSpace(entry, input));
+  const resolvedCustomName =
+    input.customName !== undefined
+      ? normalizeCustomName(input.customName)
+      : normalizeCustomName(matched?.customName);
   const nextEntry: SavedSpaceRecord = {
     ...input,
-    userDisplayName: input.userDisplayName?.trim() || null,
+    customName: resolvedCustomName,
+    userDisplayName:
+      input.userDisplayName !== undefined
+        ? input.userDisplayName?.trim() || null
+        : matched?.userDisplayName ?? null,
     lastUsedAt: new Date().toISOString(),
   };
-  const filtered = existing.filter((entry) => {
-    if (entry.partitionHash === nextEntry.partitionHash) return false;
-    // Upgrade a pending/local entry for the same server+space+enterprise once userId is known.
-    if (
-      entry.spaceKind === nextEntry.spaceKind &&
-      entry.serverUrl === nextEntry.serverUrl &&
-      entry.enterpriseId === nextEntry.enterpriseId &&
-      (!entry.userId || entry.userId === nextEntry.userId)
-    ) {
-      return false;
-    }
-    return true;
-  });
+  const filtered = existing.filter((entry) => !matchesSavedSpace(entry, nextEntry));
   const next = [nextEntry, ...filtered].slice(0, 20);
   try {
     storage?.setItem(SAVED_SPACES_STORAGE_KEY, JSON.stringify(next));
@@ -238,6 +287,38 @@ export const upsertSavedSpace = (
     // Ignore restricted storage.
   }
   return next;
+};
+
+export const renameSavedSpace = (
+  storage: StorageLike | undefined,
+  space: ActiveSpaceDescriptor,
+  customName: string | null
+): SavedSpaceRecord[] => {
+  const existing = readSavedSpaces(storage);
+  const normalized = normalizeCustomName(customName);
+  let updated = false;
+  const next = existing.map((entry) => {
+    if (!matchesSavedSpace(entry, space)) return entry;
+    updated = true;
+    return { ...entry, customName: normalized };
+  });
+  const finalList = updated
+    ? next
+    : [
+        {
+          ...space,
+          customName: normalized,
+          userDisplayName: null,
+          lastUsedAt: new Date().toISOString(),
+        },
+        ...next,
+      ].slice(0, 20);
+  try {
+    storage?.setItem(SAVED_SPACES_STORAGE_KEY, JSON.stringify(finalList));
+  } catch {
+    // Ignore restricted storage.
+  }
+  return finalList;
 };
 
 export const removeSavedSpaceRecord = (

@@ -10,6 +10,7 @@ import {
   changeServer,
   getActiveSpace,
   getSavedSpaces,
+  getSpaceDisplayName,
   refreshAuthSession,
   selectPendingSpace,
   switchToSpace,
@@ -356,9 +357,7 @@ function EnterpriseBlockingGate({
                   onClick={() => void switchToSpace(space)}
                   type="button"
                 >
-                  {space.spaceKind === "enterprise"
-                    ? space.enterpriseName ?? t("Enterprise space")
-                    : t("Personal space")}
+                  {getSpaceDisplayName(space, t)}
                 </button>
               ))}
             </div>

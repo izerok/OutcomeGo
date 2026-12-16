@@ -8,6 +8,7 @@ import {
   getActiveSpace,
   getSavedSpaces,
   getServerSignOut,
+  getSpaceDisplayName,
   isLocalNetworkDeniedError,
   openLocalNetworkSettings,
   refreshAuthSession,
@@ -543,10 +544,7 @@ export default function SignInFlow({
                 onClick={() => void switchToSpace(s)}
                 type="button"
               >
-                {s.spaceKind === "enterprise"
-                  ? s.enterpriseName ?? t("Enterprise space")
-                  : t("Personal space")}{" "}
-                ({hostOf(s.serverUrl)})
+                {getSpaceDisplayName(s, t)} ({hostOf(s.serverUrl)})
               </button>
             ))}
           </div>

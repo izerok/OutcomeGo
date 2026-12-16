@@ -16,11 +16,14 @@ import { parseOutcomeGoDeepLink } from "../src/renderer/lib/app-deep-links";
 import {
   DESKTOP_ENTERPRISE_CLIENT_CAPABILITIES,
   buildActiveSpaceDescriptor,
+  findSavedSpaceCustomName,
+  getSpaceDisplayName,
   migrateLegacyPersonalStorage,
   readActiveSpace,
   readPartitionedStorageItem,
   readSavedSpaces,
   removeSavedSpaceRecord,
+  renameSavedSpace,
   spaceStorageKey,
   upsertSavedSpace,
   writeActiveSpace,
@@ -212,14 +215,58 @@ describe("017.1 Renderer space partitioning & legacy personal migration", () => 
     expect(DESKTOP_ENTERPRISE_CLIENT_CAPABILITIES).toContain("enterprise_exit_notice_v1");
   });
 
-  test("resolves policy notice banners for restricted_expired and exiting states and exposes server switcher on Linux/non-hosted Web", () => {
+  test("resolves policy notice banners for restricted_expired and exiting states and shows server location only when local services are installed", () => {
     expect(enterprisePolicyNoticeFor("active")).toBeNull();
     expect(enterprisePolicyNoticeFor("restricted_expired")?.policyState).toBe("restricted_expired");
     expect(enterprisePolicyNoticeFor("exiting")?.policyState).toBe("exiting");
 
-    expect(canShowServerLocationSwitcher(false, true)).toBe(true);
-    expect(canShowServerLocationSwitcher(false, false)).toBe(true);
-    expect(canShowServerLocationSwitcher(true, false)).toBe(false);
+    expect(canShowServerLocationSwitcher(false, true, "running")).toBe(true);
+    expect(canShowServerLocationSwitcher(false, true, "stopped")).toBe(true);
+    expect(canShowServerLocationSwitcher(false, true, "not-installed")).toBe(false);
+    expect(canShowServerLocationSwitcher(false, true, undefined)).toBe(false);
+    expect(canShowServerLocationSwitcher(false, false, "running")).toBe(false);
+    expect(canShowServerLocationSwitcher(true, true, "running")).toBe(false);
+  });
+
+  test("persists custom personal space names without changing partitionHash and falls back cleanly when cleared", () => {
+    const storage = createMemoryStorage();
+    const homeSpace = buildActiveSpaceDescriptor({
+      spaceKind: "personal",
+      serverUrl: "http://10.255.0.83:8788",
+    });
+    const originalHash = homeSpace.partitionHash;
+
+    upsertSavedSpace(storage, { ...homeSpace, userDisplayName: "Jackson" });
+    expect(getSpaceDisplayName(homeSpace)).toBe("Personal space");
+
+    renameSavedSpace(storage, homeSpace, "  Home NAS  ");
+    const renamed = readSavedSpaces(storage)[0]!;
+    expect(renamed.partitionHash).toBe(originalHash);
+    expect(renamed.customName).toBe("Home NAS");
+    expect(renamed.userDisplayName).toBe("Jackson");
+    expect(getSpaceDisplayName(renamed)).toBe("Home NAS");
+    expect(findSavedSpaceCustomName(storage, homeSpace)).toBe("Home NAS");
+
+    // Re-upserting without customName preserves the saved custom name.
+    upsertSavedSpace(storage, {
+      spaceKind: homeSpace.spaceKind,
+      serverUrl: homeSpace.serverUrl,
+      enterpriseId: homeSpace.enterpriseId,
+      enterpriseName: homeSpace.enterpriseName,
+      userId: homeSpace.userId,
+      partitionKey: homeSpace.partitionKey,
+      partitionHash: homeSpace.partitionHash,
+      userDisplayName: "Jackson",
+    });
+    expect(readSavedSpaces(storage)[0]?.customName).toBe("Home NAS");
+
+    // Fallback readActiveSpace picks up the saved customName for the same server.
+    expect(readActiveSpace(storage, homeSpace.serverUrl).customName).toBe("Home NAS");
+
+    // Clearing the name falls back to the default Personal space label.
+    renameSavedSpace(storage, homeSpace, "   ");
+    expect(readSavedSpaces(storage)[0]?.customName).toBeNull();
+    expect(getSpaceDisplayName(readSavedSpaces(storage)[0]!)).toBe("Personal space");
   });
 });
 
