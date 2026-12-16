@@ -831,6 +831,9 @@ class LiveFeatureGatewayTest {
         assertEquals("/api/v0/server-settings/voice/models/actions", client.lastPath)
         assertEquals("warm", client.lastBody?.get("action")?.jsonPrimitive?.content)
         assertFalse(models.models.single().diskStatus == "failed")
+    }
+
+    @Test
     fun stopAfterSendUsesCancelAndRoundStopRoutes() = runBlocking {
         val client = RecordingFeatureClient(
             responsesByPath = mapOf(

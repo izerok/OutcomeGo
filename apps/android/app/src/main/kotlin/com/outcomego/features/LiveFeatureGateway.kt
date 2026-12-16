@@ -1095,6 +1095,9 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
                 val obj = elem.jsonObjectOrNull() ?: return@mapNotNull null
                 "${obj.string("fieldPath")}: ${obj.string("message")}".trim(':', ' ')
             },
+        )
+    }.onFailure { if (it is CancellationException) throw it }
+
     override suspend fun cancelRun(runId: String): Result<StopOutcome> = runCatching {
         stopOutcomeFrom(client.request(HttpMethod.POST, "/api/v0/runs/${segment(runId)}/cancel"))
     }.onFailure { if (it is CancellationException) throw it }
