@@ -15,6 +15,7 @@ export default function VncComputer({
   serverUrl,
   createSession,
   clipboard,
+  initialFrame,
   viewOnly = false,
   onReady,
   onClose,
@@ -24,6 +25,8 @@ export default function VncComputer({
   serverUrl: string;
   createSession: (botId: string, signal: AbortSignal) => Promise<ScreenVncSessionView>;
   clipboard?: (input: ScreenClipboardInput, signal: AbortSignal) => Promise<ScreenClipboardView>;
+  /** Last preview frame to show immediately while the live VNC handshake completes. */
+  initialFrame?: string | null;
   /** Observation mode: the screen is shown but no key, pointer or clipboard input is sent. */
   viewOnly?: boolean;
   onReady: () => void;
@@ -39,7 +42,7 @@ export default function VncComputer({
     if (rfb.current) rfb.current.viewOnly = viewOnly;
   }, [viewOnly]);
   const [state, setState] = useState("connecting");
-  const [lastFrame, setLastFrame] = useState<string | null>(null);
+  const [lastFrame, setLastFrame] = useState<string | null>(() => initialFrame ?? null);
   const [error, setError] = useState<string | null>(null);
   const clipboardAPI = useRef(clipboard);
   clipboardAPI.current = clipboard;
