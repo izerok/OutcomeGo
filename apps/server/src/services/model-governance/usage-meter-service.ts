@@ -332,15 +332,22 @@ export class UsageMeterService {
       now
     );
 
+    type BotSummaryRow = {
+      id: string;
+      name: string;
+      icon: string | null;
+      color: string | null;
+      avatarPath: string | null;
+      updatedAt: Date;
+    };
+
     type UsageRowWithRelations = ModelUsageRecord & {
-      bot?: {
-        id: string;
-        name: string;
-        icon: string | null;
-        color: string | null;
-        avatarPath: string | null;
-        updatedAt: Date;
-      } | null;
+      bot?: (BotSummaryRow & {
+        subagentIdentity?: {
+          subagentType: string;
+          parentBot: BotSummaryRow | null;
+        } | null;
+      }) | null;
       run?: {
         id: string;
         origin: string;
@@ -366,6 +373,21 @@ export class UsageMeterService {
             color: true,
             avatarPath: true,
             updatedAt: true,
+            subagentIdentity: {
+              select: {
+                subagentType: true,
+                parentBot: {
+                  select: {
+                    id: true,
+                    name: true,
+                    icon: true,
+                    color: true,
+                    avatarPath: true,
+                    updatedAt: true,
+                  },
+                },
+              },
+            },
           },
         },
         run: {
@@ -462,6 +484,8 @@ export class UsageMeterService {
       }
       addContribution(modelEntry.acc, contribution);
 
+      const subagentIdentity = row.bot?.subagentIdentity ?? null;
+      const resolvedBot = subagentIdentity?.parentBot ?? row.bot ?? null;
       let botKey: string;
       let botId: string | null;
       let botName: string | null;
@@ -471,19 +495,19 @@ export class UsageMeterService {
       let botUpdatedAt: string | null = null;
       let deleted = false;
       let system = false;
-      if (row.bot) {
-        botKey = row.bot.id;
-        botId = row.bot.id;
-        botName = row.bot.name;
+      if (resolvedBot) {
+        botKey = resolvedBot.id;
+        botId = resolvedBot.id;
+        botName = resolvedBot.name;
         const avatar = resolveBotAvatarMark({
-          agentId: row.bot.id,
-          avatarShape: row.bot.icon,
-          avatarColor: row.bot.color,
+          agentId: resolvedBot.id,
+          avatarShape: resolvedBot.icon,
+          avatarColor: resolvedBot.color,
         });
         botIcon = avatar.shape;
         botColor = avatar.color;
-        hasAvatar = Boolean(row.bot.avatarPath);
-        botUpdatedAt = row.bot.updatedAt instanceof Date ? row.bot.updatedAt.toISOString() : null;
+        hasAvatar = Boolean(resolvedBot.avatarPath);
+        botUpdatedAt = resolvedBot.updatedAt instanceof Date ? resolvedBot.updatedAt.toISOString() : null;
       } else if (row.botId) {
         botKey = row.botId;
         botId = row.botId;
@@ -518,10 +542,14 @@ export class UsageMeterService {
       }
       addContribution(botEntry.acc, contribution);
 
+      const isComputerUseSubagent = subagentIdentity?.subagentType === "computerUse";
       const taskType = classifyUsageTaskType({
-        explicitTaskType: row.taskType ?? null,
+        explicitTaskType:
+          isComputerUseSubagent && row.taskType === "chat"
+            ? "cloud_computer"
+            : (row.taskType ?? null),
         runOrigin: row.run?.origin ?? null,
-        capability: row.capability,
+        capability: isComputerUseSubagent ? "computer_use" : row.capability,
         desktopRequired: row.run?.desktopRequired === true,
         hasDedicatedComputerTarget: Boolean(row.run?.targetComputerId),
       });
