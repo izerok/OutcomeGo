@@ -1745,6 +1745,9 @@ export type ComputerEvent =
       invocationId: string;
       runtimeEngine?: RuntimeEngine;
       adapterId?: string | null;
+      providerId?: string | null;
+      modelId?: string | null;
+      usedCloudComputerTool?: boolean;
       usageStatus: UsageStatus;
       inputTokens?: number | null;
       cachedInputTokens?: number | null;

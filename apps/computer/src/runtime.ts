@@ -1062,6 +1062,36 @@ export class ComputerRuntime {
     retryBudget?: RetryBudget | null;
     signal?: AbortSignal;
   }): Promise<string> {
+    const result = await this.inferWithMetrics(request);
+    return result.text;
+  }
+
+  async inferWithMetrics(request: {
+    kind?: ComputerInferenceRequest["kind"];
+    capability?: ModelCapabilitySlot;
+    images?: RuntimeImage[];
+    instructions: string;
+    prompt: string;
+    cwd: string;
+    timeoutMs: number;
+    model: string;
+    reasoning: PiReasoningLevel;
+    maxTokens?: number;
+    enterprisePolicy?: ComputerEnterprisePolicyEnvelope | null;
+    retryBudget?: RetryBudget | null;
+    signal?: AbortSignal;
+  }): Promise<{
+    text: string;
+    providerId?: string | null;
+    modelId?: string | null;
+    usage?: {
+      status: "known" | "unknown" | "not_applicable";
+      inputTokens?: number | null;
+      cachedInputTokens?: number | null;
+      outputTokens?: number | null;
+      reasoningTokens?: number | null;
+    };
+  }> {
     if (request.signal?.aborted) throw new Error("Memory inference canceled");
     const capability: ModelCapabilitySlot =
       request.capability ??
@@ -1087,7 +1117,7 @@ export class ComputerRuntime {
           throw new Error("Enterprise inference cannot use personal execution");
         },
       });
-      return result.text;
+      return { text: result.text };
     }
     await this.start();
     const modelRef = parsePiModelRef(request.model);
@@ -1106,7 +1136,22 @@ export class ComputerRuntime {
       signal: request.signal,
       personalExecute: async (slot) => this.inferPersonal(request, modelRef, slot),
     });
-    return gatewayResult.text;
+    return {
+      text: gatewayResult.text,
+      providerId: modelRef.providerId,
+      modelId: modelRef.modelId,
+      ...(gatewayResult.usage
+        ? {
+            usage: {
+              status: gatewayResult.usage.usageStatus,
+              inputTokens: gatewayResult.usage.inputTokens,
+              cachedInputTokens: gatewayResult.usage.cachedInputTokens,
+              outputTokens: gatewayResult.usage.outputTokens,
+              reasoningTokens: gatewayResult.usage.reasoningTokens,
+            },
+          }
+        : {}),
+    };
   }
 
   private async inferPersonal(

@@ -1,5 +1,6 @@
 import {
   agentNotificationPresentation,
+  classifyUsageTaskType,
   DEFAULT_RUNTIME_ENGINE,
   isUsageStatus,
   type ComputerEvent,
@@ -88,6 +89,7 @@ export async function persistUsageReportedEvent(
         ownershipEpoch: true,
         runtimeEngine: true,
         runtimeAdapterId: true,
+        environmentMode: true,
       },
     }),
     tx.run.findUnique({
@@ -98,11 +100,15 @@ export async function persistUsageReportedEvent(
         runtimeEngine: true,
         runtimeAdapterId: true,
         externalSideEffectState: true,
+        inferenceProvider: true,
+        inferenceModel: true,
+        desktopRequired: true,
+        targetComputerId: true,
       },
     }),
     tx.modelUsageRecord.findUnique({
       where: { invocationId: event.invocationId },
-      select: { id: true, usageStatus: true },
+      select: { id: true, usageStatus: true, providerId: true, modelId: true, taskType: true },
     }),
   ]);
 
@@ -123,6 +129,34 @@ export async function persistUsageReportedEvent(
         ? "known"
         : "unknown";
 
+  const enterprise = isEnterpriseWorkerSpace({
+    spaceType: bot?.spaceType,
+    enterpriseId: bot?.enterpriseId,
+  });
+  const capability =
+    run?.origin === "routine" || run?.origin === "event"
+      ? "routine"
+      : run?.origin === "outcome_thread"
+        ? "planning"
+        : "chat";
+  const providerId = enterprise
+    ? null
+    : event.providerId?.trim() || run?.inferenceProvider?.trim() || null;
+  const modelId = enterprise
+    ? null
+    : event.modelId?.trim() || run?.inferenceModel?.trim() || null;
+  const taskType = enterprise
+    ? null
+    : classifyUsageTaskType({
+        runOrigin: run?.origin ?? null,
+        capability,
+        desktopRequired: run?.desktopRequired === true,
+        usedCloudComputerTool: event.usedCloudComputerTool === true,
+        hasDedicatedComputerTarget: Boolean(
+          run?.targetComputerId && bot?.environmentMode !== "headless_only"
+        ),
+      });
+
   if (existing) {
     // Idempotent deduplication: never duplicate or downgrade an already-known usage record.
     if (existing.usageStatus === "unknown" && effectiveStatus === "known") {
@@ -134,6 +168,9 @@ export async function persistUsageReportedEvent(
           cachedInputTokens,
           outputTokens,
           reasoningTokens,
+          ...(!enterprise && !existing.providerId && providerId ? { providerId } : {}),
+          ...(!enterprise && !existing.modelId && modelId ? { modelId } : {}),
+          ...(!enterprise && !existing.taskType && taskType ? { taskType } : {}),
           ...(event.mediaUnits !== undefined
             ? { mediaUnits: event.mediaUnits === null ? Prisma.DbNull : json(event.mediaUnits) }
             : {}),
@@ -144,10 +181,6 @@ export async function persistUsageReportedEvent(
     return { created: false, updated: false };
   }
 
-  const enterprise = isEnterpriseWorkerSpace({
-    spaceType: bot?.spaceType,
-    enterpriseId: bot?.enterpriseId,
-  });
   const spaceMode = enterprise ? "enterprise" : "personal";
   const spaceId = enterprise
     ? bot?.enterpriseId?.trim() || process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() || "enterprise"
@@ -155,7 +188,6 @@ export async function persistUsageReportedEvent(
   const ownerUserId =
     bot?.ownerUserId?.trim() || process.env.OUTCOMEGO_OWNER_USER_ID?.trim() || "local-owner";
   const ownershipEpoch = run?.ownershipEpoch ?? bot?.ownershipEpoch ?? 1;
-  const capability = run?.origin === "outcome_thread" ? "planning" : "chat";
   const occurredAt = Number.isNaN(Date.parse(event.occurredAt))
     ? new Date()
     : new Date(event.occurredAt);
@@ -172,6 +204,9 @@ export async function persistUsageReportedEvent(
       capability,
       runtimeEngine: event.runtimeEngine ?? run?.runtimeEngine ?? bot?.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE,
       adapterId: event.adapterId ?? run?.runtimeAdapterId ?? bot?.runtimeAdapterId ?? null,
+      providerId,
+      modelId,
+      taskType,
       usageStatus: effectiveStatus,
       inputTokens: effectiveStatus === "known" ? inputTokens : null,
       cachedInputTokens: effectiveStatus === "known" ? cachedInputTokens : null,

@@ -1021,7 +1021,7 @@ const server = Bun.serve({
             : undefined;
           request.signal.throwIfAborted();
           if (observation && observation.type !== "image") throw new Error("Review screen observation could not be processed");
-          const text = await runtime.infer({
+          const inferred = await runtime.inferWithMetrics({
             kind: body.kind,
             instructions: body.instructions,
             prompt: body.prompt,
@@ -1034,7 +1034,7 @@ const server = Bun.serve({
             ...(body.retryBudget ? { retryBudget: body.retryBudget } : {}),
             signal: request.signal,
           });
-          return json({ text });
+          return json(inferred);
         } catch (error) {
           const failure = inferenceFailure(error);
           return json({ error: failure.error }, failure.status);

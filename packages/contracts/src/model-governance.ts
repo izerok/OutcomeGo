@@ -128,6 +128,9 @@ export interface UsageReportEvent {
   capability: ModelCapabilitySlot;
   runtimeEngine: RuntimeEngine;
   adapterId?: string | null;
+  providerId?: string | null;
+  modelId?: string | null;
+  taskType?: UsageTaskType | null;
   usageStatus: UsageStatus;
   usageCompleteness?: UsageCompleteness;
   inputTokens: number | null;
@@ -140,6 +143,322 @@ export interface UsageReportEvent {
   occurredAt: string;
   reportedAt?: string;
 }
+
+export const PERSONAL_USAGE_PERIODS = [
+  "today",
+  "7d",
+  "30d",
+  "current_month",
+  "all",
+] as const;
+export type PersonalUsagePeriod = (typeof PERSONAL_USAGE_PERIODS)[number];
+
+export const isPersonalUsagePeriod = (value: unknown): value is PersonalUsagePeriod =>
+  typeof value === "string" && (PERSONAL_USAGE_PERIODS as readonly string[]).includes(value);
+
+export const USAGE_TASK_TYPES = [
+  "chat",
+  "routine",
+  "cloud_computer",
+  "other",
+] as const;
+export type UsageTaskType = (typeof USAGE_TASK_TYPES)[number];
+
+export const isUsageTaskType = (value: unknown): value is UsageTaskType =>
+  typeof value === "string" && (USAGE_TASK_TYPES as readonly string[]).includes(value);
+
+export const PERSONAL_USAGE_SUMMARY_STATUSES = [
+  "ready",
+  "partial",
+  "empty",
+  "unknown",
+] as const;
+export type PersonalUsageSummaryStatus = (typeof PERSONAL_USAGE_SUMMARY_STATUSES)[number];
+
+const CLOUD_COMPUTER_TOOL_PREFIXES = [
+  "screen_",
+  "desktop_",
+  "browser_",
+  "computer_",
+] as const;
+
+const CLOUD_COMPUTER_TOOL_EXACT_NAMES = new Set([
+  "screen",
+  "desktop",
+  "browser",
+  "computer",
+  "screenshot",
+  "take_screenshot",
+  "click",
+  "mouse_click",
+  "type_text",
+  "key_press",
+]);
+
+/** Identifies whether a tool name represents cloud computer desktop/screen/browser operation. */
+export const isCloudComputerToolName = (toolName: string | null | undefined): boolean => {
+  const normalized = toolName?.trim().toLowerCase() ?? "";
+  if (!normalized) return false;
+  if (CLOUD_COMPUTER_TOOL_EXACT_NAMES.has(normalized)) return true;
+  return CLOUD_COMPUTER_TOOL_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+};
+
+const ROUTINE_RUN_ORIGINS = new Set(["routine", "event"]);
+const CHAT_RUN_ORIGINS = new Set([
+  "user",
+  "group",
+  "agent",
+  "connector",
+  "broadcast",
+  "handoff_resume",
+  "background_revival",
+]);
+const CHAT_CAPABILITIES = new Set([
+  "chat",
+  "image_generate",
+  "image_edit",
+  "image_generation",
+  "stt",
+  "tts",
+  "realtime_voice",
+  "transcription",
+]);
+
+export interface UsageTaskTypeClassificationInput {
+  explicitTaskType?: string | null;
+  runOrigin?: string | null;
+  capability?: string | null;
+  desktopRequired?: boolean | null;
+  usedCloudComputerTool?: boolean | null;
+  hasDedicatedComputerTarget?: boolean | null;
+}
+
+/**
+ * Classifies a model invocation into a single mutually-exclusive personal analytics task type:
+ * priority: routine > cloud_computer > chat > other.
+ */
+export const classifyUsageTaskType = (
+  input: UsageTaskTypeClassificationInput
+): UsageTaskType => {
+  if (isUsageTaskType(input.explicitTaskType)) {
+    return input.explicitTaskType;
+  }
+  const origin = input.runOrigin?.trim().toLowerCase() ?? "";
+  const capability = input.capability?.trim().toLowerCase() ?? "";
+
+  if (ROUTINE_RUN_ORIGINS.has(origin) || capability === "routine") {
+    return "routine";
+  }
+
+  if (
+    input.usedCloudComputerTool === true ||
+    input.desktopRequired === true ||
+    input.hasDedicatedComputerTarget === true ||
+    capability === "computer_use"
+  ) {
+    return "cloud_computer";
+  }
+
+  if (CHAT_RUN_ORIGINS.has(origin) || (!origin && CHAT_CAPABILITIES.has(capability))) {
+    return "chat";
+  }
+
+  return "other";
+};
+
+export interface TokenUsageMetrics {
+  totalTokens: number | null;
+  inputTokens: number | null;
+  cachedInputTokens: number | null;
+  outputTokens: number | null;
+  reasoningTokens: number | null;
+  invocationCount: number;
+  knownInvocationCount: number;
+  unknownInvocationCount: number;
+  notApplicableInvocationCount: number;
+}
+
+export interface PersonalUsagePeriodBucket extends TokenUsageMetrics {
+  bucketKey: string;
+  label: string;
+  startAt: string;
+  endAt: string;
+}
+
+export interface PersonalUsageModelItem extends TokenUsageMetrics {
+  key: string;
+  providerId: string | null;
+  providerName: string | null;
+  modelId: string | null;
+  modelName: string | null;
+  sharePercent: number;
+}
+
+export interface PersonalUsageBotItem extends TokenUsageMetrics {
+  key: string;
+  botId: string | null;
+  botName: string | null;
+  botIcon?: string | null;
+  botColor?: string | null;
+  hasAvatar?: boolean;
+  botUpdatedAt?: string | null;
+  deleted: boolean;
+  system: boolean;
+  sharePercent: number;
+}
+
+export interface PersonalUsageTaskTypeItem extends TokenUsageMetrics {
+  taskType: UsageTaskType;
+  sharePercent: number;
+}
+
+export interface PersonalTokenUsageDetailsView {
+  spaceMode: "personal";
+  period: PersonalUsagePeriod;
+  bucketGranularity: "hour" | "day" | "month";
+  rangeStartAt: string | null;
+  rangeEndAt: string;
+  status: PersonalUsageSummaryStatus;
+  summary: TokenUsageMetrics;
+  byPeriod: PersonalUsagePeriodBucket[];
+  byModel: PersonalUsageModelItem[];
+  byBot: PersonalUsageBotItem[];
+  byTaskType: PersonalUsageTaskTypeItem[];
+  updatedAt: string | null;
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+const nonNegativeInt = (value: unknown): number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
+
+const nonNegativeIntOrNull = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null;
+
+const clampPercent = (value: unknown): number => {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value * 10) / 10));
+};
+
+const parseTokenUsageMetrics = (raw: unknown): TokenUsageMetrics => {
+  const rec = isPlainObject(raw) ? raw : {};
+  return {
+    totalTokens: nonNegativeIntOrNull(rec.totalTokens),
+    inputTokens: nonNegativeIntOrNull(rec.inputTokens),
+    cachedInputTokens: nonNegativeIntOrNull(rec.cachedInputTokens),
+    outputTokens: nonNegativeIntOrNull(rec.outputTokens),
+    reasoningTokens: nonNegativeIntOrNull(rec.reasoningTokens),
+    invocationCount: nonNegativeInt(rec.invocationCount),
+    knownInvocationCount: nonNegativeInt(rec.knownInvocationCount),
+    unknownInvocationCount: nonNegativeInt(rec.unknownInvocationCount),
+    notApplicableInvocationCount: nonNegativeInt(rec.notApplicableInvocationCount),
+  };
+};
+
+const trimStringOrNull = (value: unknown): string | null =>
+  typeof value === "string" && value.trim() ? value.trim() : null;
+
+/** Validates and normalizes an API payload into `PersonalTokenUsageDetailsView`. */
+export const parsePersonalTokenUsageDetailsView = (
+  raw: unknown
+): PersonalTokenUsageDetailsView => {
+  if (!isPlainObject(raw)) {
+    throw new Error("PersonalTokenUsageDetailsView must be an object");
+  }
+  if (raw.spaceMode !== undefined && raw.spaceMode !== "personal") {
+    throw new Error("PersonalTokenUsageDetailsView requires personal spaceMode");
+  }
+  const period: PersonalUsagePeriod = isPersonalUsagePeriod(raw.period) ? raw.period : "30d";
+  const bucketGranularity: "hour" | "day" | "month" =
+    raw.bucketGranularity === "hour" ||
+    raw.bucketGranularity === "day" ||
+    raw.bucketGranularity === "month"
+      ? raw.bucketGranularity
+      : "day";
+  const statusCandidate = raw.status;
+  const status: PersonalUsageSummaryStatus =
+    statusCandidate === "ready" ||
+    statusCandidate === "partial" ||
+    statusCandidate === "empty" ||
+    statusCandidate === "unknown"
+      ? statusCandidate
+      : "unknown";
+  const rangeStartAt = trimStringOrNull(raw.rangeStartAt);
+  const rangeEndAt = trimStringOrNull(raw.rangeEndAt) ?? new Date().toISOString();
+  const updatedAt = trimStringOrNull(raw.updatedAt);
+
+  const byPeriod: PersonalUsagePeriodBucket[] = Array.isArray(raw.byPeriod)
+    ? raw.byPeriod
+        .filter(isPlainObject)
+        .map((entry) => ({
+          ...parseTokenUsageMetrics(entry),
+          bucketKey: trimStringOrNull(entry.bucketKey) ?? "",
+          label: trimStringOrNull(entry.label) ?? "",
+          startAt: trimStringOrNull(entry.startAt) ?? rangeEndAt,
+          endAt: trimStringOrNull(entry.endAt) ?? rangeEndAt,
+        }))
+        .filter((entry) => entry.bucketKey.length > 0)
+    : [];
+
+  const byModel: PersonalUsageModelItem[] = Array.isArray(raw.byModel)
+    ? raw.byModel
+        .filter(isPlainObject)
+        .map((entry) => ({
+          ...parseTokenUsageMetrics(entry),
+          key: trimStringOrNull(entry.key) ?? "unknown::unknown",
+          providerId: trimStringOrNull(entry.providerId),
+          providerName: trimStringOrNull(entry.providerName),
+          modelId: trimStringOrNull(entry.modelId),
+          modelName: trimStringOrNull(entry.modelName),
+          sharePercent: clampPercent(entry.sharePercent),
+        }))
+    : [];
+
+  const byBot: PersonalUsageBotItem[] = Array.isArray(raw.byBot)
+    ? raw.byBot
+        .filter(isPlainObject)
+        .map((entry) => ({
+          ...parseTokenUsageMetrics(entry),
+          key: trimStringOrNull(entry.key) ?? "__system__",
+          botId: trimStringOrNull(entry.botId),
+          botName: trimStringOrNull(entry.botName),
+          botIcon: trimStringOrNull(entry.botIcon),
+          botColor: trimStringOrNull(entry.botColor),
+          hasAvatar: entry.hasAvatar === true,
+          botUpdatedAt: trimStringOrNull(entry.botUpdatedAt),
+          deleted: entry.deleted === true,
+          system: entry.system === true,
+          sharePercent: clampPercent(entry.sharePercent),
+        }))
+    : [];
+
+  const byTaskType: PersonalUsageTaskTypeItem[] = Array.isArray(raw.byTaskType)
+    ? raw.byTaskType
+        .filter(isPlainObject)
+        .filter((entry) => isUsageTaskType(entry.taskType))
+        .map((entry) => ({
+          ...parseTokenUsageMetrics(entry),
+          taskType: entry.taskType as UsageTaskType,
+          sharePercent: clampPercent(entry.sharePercent),
+        }))
+    : [];
+
+  return {
+    spaceMode: "personal",
+    period,
+    bucketGranularity,
+    rangeStartAt,
+    rangeEndAt,
+    status,
+    summary: parseTokenUsageMetrics(raw.summary),
+    byPeriod,
+    byModel,
+    byBot,
+    byTaskType,
+    updatedAt,
+  };
+};
 
 /**
  * Strict allow-list keys for the employee-facing read-only enterprise Token usage view.

@@ -1233,6 +1233,13 @@ export class AcpRuntimeAdapter implements AgentRuntimeAdapter {
           invocationId: typeof params.invocationId === "string" ? params.invocationId : undefined,
           turnId: active.turnId,
           adapterId: active.adapterId,
+          ...(!active.enterpriseMode && typeof params.providerId === "string"
+            ? { providerId: params.providerId }
+            : {}),
+          ...(!active.enterpriseMode && typeof params.modelId === "string"
+            ? { modelId: params.modelId }
+            : {}),
+          ...(params.usedCloudComputerTool === true ? { usedCloudComputerTool: true } : {}),
           meteringMode: reportedMetering,
           usageStatus: explicitStatus,
           inputTokens: params.inputTokens,

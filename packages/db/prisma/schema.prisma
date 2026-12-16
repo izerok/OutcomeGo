@@ -3028,6 +3028,9 @@ model ModelUsageRecord {
   capability String
   runtimeEngine String @default("pi")
   adapterId String?
+  providerId String?
+  modelId String?
+  taskType String?
   usageStatus String
   inputTokens Int?
   cachedInputTokens Int?
@@ -3042,6 +3045,8 @@ model ModelUsageRecord {
   updatedAt DateTime @updatedAt
 
   @@index([spaceMode, spaceId, ownerUserId, occurredAt], map: "outcomego_model_usage_space_owner_occurred_idx")
+  @@index([spaceMode, spaceId, occurredAt], map: "outcomego_model_usage_space_occurred_idx")
+  @@index([spaceMode, spaceId, taskType, occurredAt], map: "outcomego_model_usage_space_task_occurred_idx")
   @@index([botId, ownershipEpoch, occurredAt], map: "outcomego_model_usage_bot_epoch_occurred_idx")
   @@index([spaceMode, reportedToHubAt, occurredAt], map: "outcomego_model_usage_hub_sync_idx")
   @@index([runId], map: "outcomego_model_usage_run_id_idx")

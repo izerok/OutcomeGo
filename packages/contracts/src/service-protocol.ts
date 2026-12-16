@@ -219,6 +219,15 @@ export const parseComputerEvent = (value: unknown): ComputerEvent => {
       if (value.runtimeEngine !== undefined && !isRuntimeEngine(value.runtimeEngine)) {
         throw new Error("Usage runtimeEngine is invalid");
       }
+      if (value.providerId !== undefined && value.providerId !== null && typeof value.providerId !== "string") {
+        throw new Error("Usage providerId is invalid");
+      }
+      if (value.modelId !== undefined && value.modelId !== null && typeof value.modelId !== "string") {
+        throw new Error("Usage modelId is invalid");
+      }
+      if (value.usedCloudComputerTool !== undefined && typeof value.usedCloudComputerTool !== "boolean") {
+        throw new Error("Usage usedCloudComputerTool is invalid");
+      }
       break;
     case "side_effect.recorded":
       for (const field of ["actionId", "actionType", "classification", "status", "initiatedAt"] as const) {
@@ -271,8 +280,19 @@ export interface ComputerInferenceRequest {
   retryBudget?: RetryBudget;
 }
 
+export interface ComputerInferenceUsage {
+  status: "known" | "unknown" | "not_applicable";
+  inputTokens?: number | null;
+  cachedInputTokens?: number | null;
+  outputTokens?: number | null;
+  reasoningTokens?: number | null;
+}
+
 export interface ComputerInferenceResponse {
   text: string;
+  providerId?: string | null;
+  modelId?: string | null;
+  usage?: ComputerInferenceUsage;
 }
 
 export const parseComputerInferenceRequest = (value: unknown): ComputerInferenceRequest => {

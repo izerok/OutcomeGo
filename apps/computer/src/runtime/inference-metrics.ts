@@ -3,6 +3,7 @@ import { getOpenAICodexWebSocketDebugStats } from "@earendil-works/pi-ai/api/ope
 import {
   ACP_RUNTIME_ENGINE,
   DEFAULT_RUNTIME_ENGINE,
+  isCloudComputerToolName,
   type ComputerEvent,
   type RuntimeEngine,
   type UsageStatus,
@@ -34,6 +35,9 @@ export function buildUsageReportedEvent(input: {
   turnId?: string;
   runtimeEngine?: RuntimeEngine;
   adapterId?: string | null;
+  providerId?: string | null;
+  modelId?: string | null;
+  usedCloudComputerTool?: boolean;
   stopReason?: string | null;
   usage?: {
     input?: unknown;
@@ -72,12 +76,28 @@ export function buildUsageReportedEvent(input: {
     usageStatus = "known";
   }
 
+  const providerId =
+    typeof input.providerId === "string" && input.providerId.trim()
+      ? input.providerId.trim()
+      : input.providerId === null
+        ? null
+        : undefined;
+  const modelId =
+    typeof input.modelId === "string" && input.modelId.trim()
+      ? input.modelId.trim()
+      : input.modelId === null
+        ? null
+        : undefined;
+
   return {
     type: "usage.reported",
     ...(input.turnId ? { turnId: input.turnId } : {}),
     invocationId: input.invocationId ?? randomUUID(),
     runtimeEngine: input.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE,
     ...(input.adapterId !== undefined ? { adapterId: input.adapterId } : {}),
+    ...(providerId !== undefined ? { providerId } : {}),
+    ...(modelId !== undefined ? { modelId } : {}),
+    ...(input.usedCloudComputerTool === true ? { usedCloudComputerTool: true } : {}),
     usageStatus,
     inputTokens: usageStatus === "known" ? inputTokens : null,
     cachedInputTokens: usageStatus === "known" ? cachedInputTokens : null,
@@ -108,6 +128,9 @@ export function buildAcpUsageReportedEvent(input: {
   invocationId?: string;
   turnId?: string;
   adapterId?: string | null;
+  providerId?: string | null;
+  modelId?: string | null;
+  usedCloudComputerTool?: boolean;
   meteringMode: AcpMeteringMode;
   usageStatus?: UsageStatus;
   inputTokens?: unknown;
@@ -124,6 +147,9 @@ export function buildAcpUsageReportedEvent(input: {
     turnId: input.turnId,
     runtimeEngine: ACP_RUNTIME_ENGINE,
     adapterId: input.adapterId,
+    providerId: input.providerId,
+    modelId: input.modelId,
+    usedCloudComputerTool: input.usedCloudComputerTool,
     usageStatus: mappedStatus,
     usage:
       mappedStatus === "known"
@@ -154,6 +180,8 @@ export function inferenceMetricsExtension(
     factory(pi) {
       let request: Record<string, unknown> | null = null;
       let invocationId = "";
+      let activeProviderId: string | null = null;
+      let activeModelId: string | null = null;
       let startedAt = 0;
       let firstDeltaMs: number | null = null;
       let firstTextDeltaMs: number | null = null;
@@ -194,6 +222,17 @@ export function inferenceMetricsExtension(
         updates = textCharacters = thinkingCharacters = toolArgumentCharacters = 0;
         lastUpdateAt = startedAt;
         invocationId = randomUUID();
+        const ctxModel = (ctx as { model?: { provider?: unknown; id?: unknown } }).model;
+        activeProviderId =
+          typeof ctxModel?.provider === "string" && ctxModel.provider.trim()
+            ? ctxModel.provider.trim()
+            : null;
+        activeModelId =
+          typeof ctxModel?.id === "string" && ctxModel.id.trim()
+            ? ctxModel.id.trim()
+            : typeof payload.model === "string" && payload.model.trim()
+              ? payload.model.trim()
+              : null;
         request = {
           runId,
           invocationId,
@@ -247,12 +286,32 @@ export function inferenceMetricsExtension(
       pi.on("message_end", (event) => {
         if (!request || event.message.role !== "assistant") return;
         stopProgress();
-        const message = event.message;
+        const message = event.message as typeof event.message & {
+          provider?: unknown;
+          model?: unknown;
+        };
+        const toolCallParts = message.content.filter(
+          (part): part is { type: "toolCall"; name?: string } => part.type === "toolCall"
+        );
+        const usedCloudComputerTool = toolCallParts.some((part) =>
+          isCloudComputerToolName(part.name)
+        );
+        const resolvedProviderId =
+          typeof message.provider === "string" && message.provider.trim()
+            ? message.provider.trim()
+            : activeProviderId;
+        const resolvedModelId =
+          typeof message.model === "string" && message.model.trim()
+            ? message.model.trim()
+            : activeModelId;
         const usageEvent = buildUsageReportedEvent({
           invocationId: invocationId || randomUUID(),
           turnId: options.turnId ?? runId,
           runtimeEngine: options.runtimeEngine,
           adapterId: options.adapterId,
+          ...(resolvedProviderId ? { providerId: resolvedProviderId } : {}),
+          ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
+          ...(usedCloudComputerTool ? { usedCloudComputerTool: true } : {}),
           stopReason: message.stopReason,
           usage: message.usage,
         });

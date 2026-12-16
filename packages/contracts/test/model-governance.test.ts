@@ -4,7 +4,10 @@ import {
   MODEL_CAPABILITY_SLOTS,
   MODEL_ERROR_CATEGORIES,
   PERSONAL_ENTERPRISE_TOKEN_USAGE_ALLOWED_KEYS,
+  classifyUsageTaskType,
+  isCloudComputerToolName,
   normalizeUsageStatusFromAdapter,
+  parsePersonalTokenUsageDetailsView,
   sanitizePersonalEnterpriseTokenUsageView,
   type AcpRuntimeAdmissionEntry,
   type EnterpriseModelInvocationEnvelope,
@@ -198,5 +201,169 @@ describe("model-governance contracts", () => {
       occurredAt: "2026-12-15T10:00:00Z",
     };
     expect(usageReport.usageStatus).toBe("known");
+  });
+
+  test("classifies usage task types with deterministic priority (routine > cloud_computer > chat > other)", () => {
+    // Routine always wins even if desktop/browser tools were invoked inside the routine
+    expect(
+      classifyUsageTaskType({
+        runOrigin: "routine",
+        desktopRequired: true,
+        usedCloudComputerTool: true,
+      })
+    ).toBe("routine");
+    expect(classifyUsageTaskType({ runOrigin: "event" })).toBe("routine");
+    expect(classifyUsageTaskType({ capability: "routine" })).toBe("routine");
+
+    // Cloud computer wins over normal chat when desktop/browser tools or desktopRequired are used
+    expect(
+      classifyUsageTaskType({
+        runOrigin: "user",
+        usedCloudComputerTool: true,
+      })
+    ).toBe("cloud_computer");
+    expect(
+      classifyUsageTaskType({
+        runOrigin: "user",
+        desktopRequired: true,
+      })
+    ).toBe("cloud_computer");
+    expect(
+      classifyUsageTaskType({
+        runOrigin: "group",
+        hasDedicatedComputerTarget: true,
+      })
+    ).toBe("cloud_computer");
+    expect(classifyUsageTaskType({ capability: "computer_use" })).toBe("cloud_computer");
+
+    // Standard chat origins and media capabilities
+    expect(classifyUsageTaskType({ runOrigin: "user", capability: "chat" })).toBe("chat");
+    expect(classifyUsageTaskType({ runOrigin: "group" })).toBe("chat");
+    expect(classifyUsageTaskType({ capability: "transcription" })).toBe("chat");
+
+    // Outcomes, bootstrap, utility, summaries -> other
+    expect(classifyUsageTaskType({ runOrigin: "outcome" })).toBe("other");
+    expect(classifyUsageTaskType({ runOrigin: "outcome_thread", capability: "planning" })).toBe("other");
+    expect(classifyUsageTaskType({ runOrigin: "bootstrap" })).toBe("other");
+    expect(classifyUsageTaskType({ capability: "utility" })).toBe("other");
+
+    // Explicit stored taskType takes precedence
+    expect(classifyUsageTaskType({ explicitTaskType: "cloud_computer", runOrigin: "user" })).toBe(
+      "cloud_computer"
+    );
+
+    // Cloud computer tool matcher
+    expect(isCloudComputerToolName("browser_navigate")).toBe(true);
+    expect(isCloudComputerToolName("screen_click")).toBe(true);
+    expect(isCloudComputerToolName("desktop_type")).toBe(true);
+    expect(isCloudComputerToolName("computer_desktop")).toBe(true);
+    expect(isCloudComputerToolName("web_search")).toBe(false);
+    expect(isCloudComputerToolName("read_file")).toBe(false);
+  });
+
+  test("validates extended usage.reported fields and parses PersonalTokenUsageDetailsView", () => {
+    const extendedEvent = parseComputerEvent({
+      type: "usage.reported",
+      invocationId: "inv-ext-1",
+      providerId: "magpie01",
+      modelId: "deepseek-v4.1-flash-1214",
+      usedCloudComputerTool: true,
+      usageStatus: "known",
+      inputTokens: 1200,
+      cachedInputTokens: 300,
+      outputTokens: 450,
+      reasoningTokens: 100,
+      occurredAt: "2026-12-16T01:00:00Z",
+    });
+    expect(extendedEvent.type).toBe("usage.reported");
+    if (extendedEvent.type === "usage.reported") {
+      expect(extendedEvent.providerId).toBe("magpie01");
+      expect(extendedEvent.modelId).toBe("deepseek-v4.1-flash-1214");
+      expect(extendedEvent.usedCloudComputerTool).toBe(true);
+    }
+
+    const parsed = parsePersonalTokenUsageDetailsView({
+      spaceMode: "personal",
+      period: "7d",
+      bucketGranularity: "day",
+      rangeStartAt: "2026-12-10T00:00:00Z",
+      rangeEndAt: "2026-12-16T23:59:59Z",
+      status: "partial",
+      summary: {
+        totalTokens: 2050,
+        inputTokens: 1500,
+        cachedInputTokens: 300,
+        outputTokens: 550,
+        reasoningTokens: 100,
+        invocationCount: 3,
+        knownInvocationCount: 2,
+        unknownInvocationCount: 1,
+        notApplicableInvocationCount: 0,
+      },
+      byPeriod: [
+        {
+          bucketKey: "2026-12-16",
+          label: "12-16",
+          startAt: "2026-12-16T00:00:00Z",
+          endAt: "2026-12-16T23:59:59Z",
+          totalTokens: 2050,
+          inputTokens: 1500,
+          cachedInputTokens: 300,
+          outputTokens: 550,
+          reasoningTokens: 100,
+          invocationCount: 3,
+          knownInvocationCount: 2,
+          unknownInvocationCount: 1,
+          notApplicableInvocationCount: 0,
+        },
+      ],
+      byModel: [
+        {
+          key: "magpie01::deepseek-v4.1-flash-1214",
+          providerId: "magpie01",
+          providerName: "magpie01",
+          modelId: "deepseek-v4.1-flash-1214",
+          modelName: "DeepSeek V4.1 Flash 1214",
+          totalTokens: 2050,
+          inputTokens: 1500,
+          cachedInputTokens: 300,
+          outputTokens: 550,
+          reasoningTokens: 100,
+          invocationCount: 3,
+          knownInvocationCount: 2,
+          unknownInvocationCount: 1,
+          notApplicableInvocationCount: 0,
+          sharePercent: 100,
+        },
+      ],
+      byBot: [],
+      byTaskType: [
+        {
+          taskType: "cloud_computer",
+          totalTokens: 2050,
+          inputTokens: 1500,
+          cachedInputTokens: 300,
+          outputTokens: 550,
+          reasoningTokens: 100,
+          invocationCount: 3,
+          knownInvocationCount: 2,
+          unknownInvocationCount: 1,
+          notApplicableInvocationCount: 0,
+          sharePercent: 100,
+        },
+      ],
+      updatedAt: "2026-12-16T01:00:00Z",
+    });
+
+    expect(parsed.status).toBe("partial");
+    expect(parsed.summary.totalTokens).toBe(2050);
+    expect(parsed.summary.unknownInvocationCount).toBe(1);
+    expect(parsed.byTaskType[0]?.taskType).toBe("cloud_computer");
+
+    expect(() =>
+      parsePersonalTokenUsageDetailsView({
+        spaceMode: "enterprise",
+      })
+    ).toThrow("personal spaceMode");
   });
 });
