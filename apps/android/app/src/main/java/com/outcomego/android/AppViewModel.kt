@@ -1752,6 +1752,7 @@ class AppViewModel @JvmOverloads constructor(
     private fun flushOutbox() {
         if (mutableState.value.enterprisePausedOffline != null) return
         if (outboxJob?.isActive == true) return
+        val generation = sessionGeneration
         outboxJob = viewModelScope.launch {
             val live = activeGateway as? LiveMessagingApi ?: return@launch
             while (isActive) {
