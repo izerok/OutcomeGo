@@ -125,7 +125,7 @@ export function generateImageTool(
           content: [{ type: "text", text: `${path} (${result.mimeType}, ${result.bytes.byteLength} bytes)\n${deliveryHint(active, path)}` }],
           details: {
             providerId: enterprise ? "hub-managed" : providerId,
-            modelId: enterprise ? (mode === "edit" ? "image_edit" : "image_generate") : modelId,
+            modelId: enterprise ? (mode === "edit" ? "image_edit" : "image_gen") : modelId,
             mode, inputImageCount: images.length, path,
             mimeType: result.mimeType, bytes: result.bytes.byteLength, durationMs: Math.round(performance.now() - started),
           },

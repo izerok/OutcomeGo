@@ -532,37 +532,58 @@ export class AppService {
       settingsOptions: {
         workspaceMode: () => (this.modelGovernance.isEnterprise() ? "enterprise" : "personal"),
         enterpriseVoiceAuthorized: () =>
-          this.modelGovernance.isCapabilityEnabledSync("stt") &&
-          this.modelGovernance.isCapabilityEnabledSync("tts"),
+          this.modelGovernance.isCapabilityEnabledSync("realtime_stt") &&
+          this.modelGovernance.isCapabilityEnabledSync("realtime_tts"),
       },
       confirmEnterpriseVoicePolicy: async () => {
         const policy = await this.modelGovernance.getWorkspaceModelPolicy();
         return (
           policy.policyConfirmed &&
-          policy.enabledCapabilities.includes("stt") &&
-          policy.enabledCapabilities.includes("tts")
+          policy.enabledCapabilities.includes("realtime_stt") &&
+          policy.enabledCapabilities.includes("realtime_tts")
         );
       },
       authorizeEnterpriseVoice: async ({ botId, ownerUserId, ownershipEpoch }) => {
-        const [sttAuth, ttsAuth] = await Promise.all([
+        const authorizeStage = (capability: "realtime_stt" | "realtime_tts", signal?: AbortSignal) =>
           this.modelGovernance.authorizeEnterpriseCapability({
-            capability: "stt",
+            capability,
             botId,
             ownerUserId,
             ownershipEpoch,
-          }),
-          this.modelGovernance.authorizeEnterpriseCapability({
-            capability: "tts",
-            botId,
-            ownerUserId,
-            ownershipEpoch,
-          }),
+            signal,
+          });
+        const [initialSttAuth, initialTtsAuth] = await Promise.all([
+          authorizeStage("realtime_stt"),
+          authorizeStage("realtime_tts"),
         ]);
+        let pendingSttAuth: typeof initialSttAuth | null = initialSttAuth;
+        let pendingTtsAuth: typeof initialTtsAuth | null = initialTtsAuth;
+        const toHeaders = (
+          auth: typeof initialSttAuth,
+          capability: "realtime_stt" | "realtime_tts"
+        ): Record<string, string> => ({
+          Authorization: `Bearer ${auth.invocationToken}`,
+          "X-Hub-Execution-Lease": auth.handle,
+          "X-OutcomeGo-Capability-Slot": capability,
+          "X-OutcomeGo-Invocation-Id": auth.invocationId,
+          ...(auth.enterpriseId ? { "X-OutcomeGo-Enterprise-Id": auth.enterpriseId } : {}),
+          ...(auth.ownerUserId ? { "X-OutcomeGo-Member-Id": auth.ownerUserId } : {}),
+        });
         return {
-          sttGatewayUrl: sttAuth.gatewayUrl,
-          sttToken: sttAuth.invocationToken,
-          ttsGatewayUrl: ttsAuth.gatewayUrl,
-          ttsToken: ttsAuth.invocationToken,
+          sttGatewayUrl: initialSttAuth.gatewayUrl,
+          sttToken: initialSttAuth.invocationToken,
+          ttsGatewayUrl: initialTtsAuth.gatewayUrl,
+          ttsToken: initialTtsAuth.invocationToken,
+          resolveSttHeaders: async (signal) => {
+            const auth = pendingSttAuth ?? (await authorizeStage("realtime_stt", signal));
+            pendingSttAuth = null;
+            return toHeaders(auth, "realtime_stt");
+          },
+          resolveTtsHeaders: async (signal) => {
+            const auth = pendingTtsAuth ?? (await authorizeStage("realtime_tts", signal));
+            pendingTtsAuth = null;
+            return toHeaders(auth, "realtime_tts");
+          },
         };
       },
     });

@@ -1,6 +1,7 @@
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import {
   ApiError,
+  HUB_INTERNAL_HEADERS,
   VOICE_MAX_SESSION_MS,
   VOICE_FRAME_MS,
   VOICE_MAX_TURN_MS,
@@ -81,9 +82,32 @@ export interface EnterpriseVoiceGatewayRoute {
   sttToken: string;
   ttsGatewayUrl: string;
   ttsToken: string;
+  resolveSttHeaders?: (signal?: AbortSignal) => Promise<Record<string, string>>;
+  resolveTtsHeaders?: (signal?: AbortSignal) => Promise<Record<string, string>>;
   language?: string;
   voice?: string;
 }
+
+const toHubGatewayV1Url = (gatewayUrl: string): string => {
+  const clean = gatewayUrl.trim().replace(/\/+$/, "");
+  return clean.endsWith("/v1") ? clean : `${clean}/v1`;
+};
+
+const buildVoiceLeaseHeaders = (auth: {
+  invocationToken: string;
+  handle: string;
+  invocationId: string;
+  capability: "realtime_stt" | "realtime_tts";
+  enterpriseId?: string;
+  ownerUserId?: string;
+}): Record<string, string> => ({
+  Authorization: `Bearer ${auth.invocationToken}`,
+  [HUB_INTERNAL_HEADERS.executionLease]: auth.handle,
+  [HUB_INTERNAL_HEADERS.capabilitySlot]: auth.capability,
+  [HUB_INTERNAL_HEADERS.invocationId]: auth.invocationId,
+  ...(auth.enterpriseId ? { [HUB_INTERNAL_HEADERS.enterpriseId]: auth.enterpriseId } : {}),
+  ...(auth.ownerUserId ? { [HUB_INTERNAL_HEADERS.memberId]: auth.ownerUserId } : {}),
+});
 
 export interface VoiceServiceOptions {
   settingsOptions?: VoiceSettingsServiceOptions;
@@ -628,16 +652,18 @@ export class VoiceService {
         legacyProvider: "volcengine",
         stt: {
           kind: "compatible",
-          baseUrl: hubRoute.sttGatewayUrl,
+          baseUrl: toHubGatewayV1Url(hubRoute.sttGatewayUrl),
           apiKey: hubRoute.sttToken,
-          model: "hub-managed",
+          resolveRequestHeaders: hubRoute.resolveSttHeaders,
+          model: "realtime_stt",
           language,
         },
         tts: {
           kind: "compatible",
-          baseUrl: hubRoute.ttsGatewayUrl,
+          baseUrl: toHubGatewayV1Url(hubRoute.ttsGatewayUrl),
           apiKey: hubRoute.ttsToken,
-          model: "hub-managed",
+          resolveRequestHeaders: hubRoute.resolveTtsHeaders,
+          model: "realtime_tts",
           voice,
           language,
           format: "pcm",
@@ -731,55 +757,67 @@ export class VoiceService {
       process.env.OUTCOMEGO_ENTERPRISE_OWNER_USER_ID?.trim() ||
       "enterprise_owner";
     const ownershipEpoch = botOwnership.ownershipEpoch;
-    const [sttAuth, ttsAuth] = await Promise.all([
-      hubClient.authorizeInvocation({
-        invocationId: crypto.randomUUID(),
-        spaceMode: "enterprise",
-        spaceId: enterpriseId,
-        ownerUserId,
-        botId: input.botId,
-        ownershipEpoch,
-        runId: null,
-        capability: "stt",
-        runtimeEngine: "pi",
-        costBearer: { enterpriseId },
-        sideEffectPending: false,
-        retryBudget: {
-          retryOwner: "hub",
-          attemptNo: 1,
-          maxAttempts: 1,
-          allowPiInternalRetries: false,
-          allowQueueReplay: false,
+    const authorizeStage = (capability: "realtime_stt" | "realtime_tts", signal?: AbortSignal) =>
+      hubClient.authorizeInvocation(
+        {
+          invocationId: crypto.randomUUID(),
+          spaceMode: "enterprise",
+          spaceId: enterpriseId,
+          ownerUserId,
+          botId: input.botId,
+          ownershipEpoch,
+          runId: null,
+          capability,
+          runtimeEngine: "pi",
+          costBearer: { enterpriseId },
+          sideEffectPending: false,
+          retryBudget: {
+            retryOwner: "hub",
+            attemptNo: 1,
+            maxAttempts: 1,
+            allowPiInternalRetries: false,
+            allowQueueReplay: false,
+          },
+          modelSourceMode: "hub_managed",
         },
-        modelSourceMode: "hub_managed",
-      }),
-      hubClient.authorizeInvocation({
-        invocationId: crypto.randomUUID(),
-        spaceMode: "enterprise",
-        spaceId: enterpriseId,
-        ownerUserId,
-        botId: input.botId,
-        ownershipEpoch,
-        runId: null,
-        capability: "tts",
-        runtimeEngine: "pi",
-        costBearer: { enterpriseId },
-        sideEffectPending: false,
-        retryBudget: {
-          retryOwner: "hub",
-          attemptNo: 1,
-          maxAttempts: 1,
-          allowPiInternalRetries: false,
-          allowQueueReplay: false,
-        },
-        modelSourceMode: "hub_managed",
-      }),
+        { signal }
+      );
+    const [initialSttAuth, initialTtsAuth] = await Promise.all([
+      authorizeStage("realtime_stt"),
+      authorizeStage("realtime_tts"),
     ]);
+    let pendingSttAuth: typeof initialSttAuth | null = initialSttAuth;
+    let pendingTtsAuth: typeof initialTtsAuth | null = initialTtsAuth;
+
     return {
-      sttGatewayUrl: sttAuth.gatewayUrl,
-      sttToken: sttAuth.invocationToken,
-      ttsGatewayUrl: ttsAuth.gatewayUrl,
-      ttsToken: ttsAuth.invocationToken,
+      sttGatewayUrl: initialSttAuth.gatewayUrl,
+      sttToken: initialSttAuth.invocationToken,
+      ttsGatewayUrl: initialTtsAuth.gatewayUrl,
+      ttsToken: initialTtsAuth.invocationToken,
+      resolveSttHeaders: async (signal) => {
+        const auth = pendingSttAuth ?? (await authorizeStage("realtime_stt", signal));
+        pendingSttAuth = null;
+        return buildVoiceLeaseHeaders({
+          invocationToken: auth.invocationToken,
+          handle: auth.handle,
+          invocationId: auth.invocationId,
+          capability: "realtime_stt",
+          enterpriseId: auth.enterpriseId ?? enterpriseId,
+          ownerUserId: auth.ownerUserId ?? ownerUserId,
+        });
+      },
+      resolveTtsHeaders: async (signal) => {
+        const auth = pendingTtsAuth ?? (await authorizeStage("realtime_tts", signal));
+        pendingTtsAuth = null;
+        return buildVoiceLeaseHeaders({
+          invocationToken: auth.invocationToken,
+          handle: auth.handle,
+          invocationId: auth.invocationId,
+          capability: "realtime_tts",
+          enterpriseId: auth.enterpriseId ?? enterpriseId,
+          ownerUserId: auth.ownerUserId ?? ownerUserId,
+        });
+      },
     };
   }
 

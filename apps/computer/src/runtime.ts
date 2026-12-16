@@ -616,7 +616,7 @@ export class ComputerRuntime {
     const modelRef = enterpriseMode
       ? {
           providerId: "hub-managed",
-          modelId: request.subagentType === "computerUse" ? "computer_use" : "chat",
+          modelId: request.subagentType === "computerUse" ? "automation" : "chat",
         }
       : parsePiModelRef(request.model);
     if (this.activeByRun.has(request.runId)) {
@@ -762,7 +762,7 @@ export class ComputerRuntime {
       } else {
         this.resolveModel(modelRef);
         const personalSlot = gateway.accountPool.selectSlot(modelRef.providerId, {
-          capability: active.subagentType === "computerUse" ? "computer_use" : "chat",
+          capability: active.subagentType === "computerUse" ? "automation" : "chat",
           requiresImageInput: active.subagentType === "computerUse",
         });
         const resolvedSlotCred = await resolveAccountSlotCredential(personalSlot, {
@@ -1105,8 +1105,8 @@ export class ComputerRuntime {
       (request.kind === "planning"
         ? "planning"
         : request.kind === "verification" || request.kind === "prereview"
-          ? "utility"
-          : "utility");
+          ? "review"
+          : "background");
     const gateway = this.getModelGateway();
     if (gateway.isEnterpriseMode(request.enterprisePolicy)) {
       const result = await gateway.executeText({
@@ -1378,7 +1378,7 @@ export class ComputerRuntime {
     const personalSlot =
       !enterpriseMode && modelRef?.providerId
         ? gateway.accountPool.selectSlot(modelRef.providerId, {
-            capability: active.subagentType === "computerUse" ? "computer_use" : "chat",
+            capability: active.subagentType === "computerUse" ? "automation" : "chat",
             requiresImageInput: active.subagentType === "computerUse",
           })
         : null;
@@ -1401,7 +1401,7 @@ export class ComputerRuntime {
       ? withAgentOutputBudget(
           gateway.buildEnterprisePiModel(
             active.enterprisePolicy,
-            active.subagentType === "computerUse" ? "computer_use" : "chat"
+            active.subagentType === "computerUse" ? "automation" : "chat"
           ).model
         )
       : this.resolveModel(modelRef, contextBudget);

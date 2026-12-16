@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
   ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR,
+  HUB_INTERNAL_HEADERS,
+  mapHubGatewayErrorCategory,
   type ModelCapabilitySlot,
   type RetryBudget,
   type UsageStatus,
@@ -472,7 +474,7 @@ export class ModelExecutionGateway {
     };
   }
 
-  /** Builds canonical Hub 003 gateway headers aligned with `HubModelClient`. */
+  /** Builds canonical Hub 003 / 003.1 gateway headers aligned with `HubModelClient`. */
   buildHubGatewayHeaders(
     route: EnterpriseHubRoute,
     options: {
@@ -481,16 +483,18 @@ export class ModelExecutionGateway {
       contentType?: string | null;
     }
   ): Record<string, string> {
+    const internalToken = this.env.OUTCOMEGO_HUB_INSTANCE_TOKEN?.trim() || "";
     return {
       ...(options.contentType !== null
         ? { "content-type": options.contentType ?? "application/json" }
         : {}),
       authorization: `Bearer ${route.invocationToken}`,
-      "x-invocation-id": options.invocationId,
-      "x-invocation-handle": route.routeHandle,
-      "x-outcomego-capability": options.capability,
-      ...(route.spaceId ? { "x-enterprise-id": route.spaceId } : {}),
-      ...(route.ownerUserId ? { "x-enterprise-user-id": route.ownerUserId } : {}),
+      ...(internalToken ? { [HUB_INTERNAL_HEADERS.internalToken]: internalToken } : {}),
+      [HUB_INTERNAL_HEADERS.executionLease]: route.routeHandle,
+      [HUB_INTERNAL_HEADERS.capabilitySlot]: options.capability,
+      [HUB_INTERNAL_HEADERS.invocationId]: options.invocationId,
+      ...(route.spaceId ? { [HUB_INTERNAL_HEADERS.enterpriseId]: route.spaceId } : {}),
+      ...(route.ownerUserId ? { [HUB_INTERNAL_HEADERS.memberId]: route.ownerUserId } : {}),
     };
   }
 
@@ -509,7 +513,7 @@ export class ModelExecutionGateway {
       name: `Hub Managed (${capability})`,
       api: "openai-completions",
       provider: "hub-managed",
-      baseUrl: `${route.gatewayUrl}/openai`,
+      baseUrl: `${route.gatewayUrl}/v1`,
       reasoning: true,
       input: ["text", "image"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -554,30 +558,40 @@ export class ModelExecutionGateway {
     }
     const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 
+    const messages: Array<Record<string, unknown>> = [];
+    if (request.instructions.trim()) {
+      messages.push({ role: "system", content: request.instructions });
+    }
+    if (request.images?.length) {
+      messages.push({
+        role: "user",
+        content: [
+          { type: "text", text: request.prompt },
+          ...request.images.map((image) => ({
+            type: "image_url",
+            image_url: {
+              url: `data:${image.mimeType};base64,${image.data}`,
+            },
+          })),
+        ],
+      });
+    } else {
+      messages.push({ role: "user", content: request.prompt });
+    }
+
     let response: Response;
     try {
-      response = await this.fetchImpl(`${route.gatewayUrl}/inference`, {
+      response = await this.fetchImpl(`${route.gatewayUrl}/v1/chat/completions`, {
         method: "POST",
         headers: this.buildHubGatewayHeaders(route, {
           invocationId,
           capability: request.capability,
         }),
         body: JSON.stringify({
-          invocationId,
-          handle: route.routeHandle,
-          spaceMode: "enterprise",
-          spaceId: route.spaceId,
-          ownerUserId: route.ownerUserId,
-          ownershipEpoch: route.ownershipEpoch,
-          capability: request.capability,
-          kind: request.kind ?? request.capability,
-          costBearer: request.enterprisePolicy?.costBearer ?? null,
-          instructions: request.instructions,
-          prompt: request.prompt,
-          ...(request.images?.length ? { images: request.images } : {}),
-          ...(request.maxTokens ? { maxTokens: request.maxTokens } : {}),
-          ...(typeof request.timeoutMs === "number" ? { timeoutMs: request.timeoutMs } : {}),
-          ...(request.retryBudget ? { retryBudget: request.retryBudget } : {}),
+          model: request.capability,
+          stream: false,
+          messages,
+          ...(request.maxTokens ? { max_tokens: request.maxTokens } : {}),
         }),
         signal,
       });
@@ -594,15 +608,53 @@ export class ModelExecutionGateway {
     if (!response.ok) {
       throw this.hubHttpFailure(response.status, payload);
     }
-    const text = typeof payload?.text === "string" ? payload.text : "";
+    const choices = Array.isArray(payload?.choices) ? payload.choices : [];
+    const firstChoice = choices[0] as Record<string, unknown> | undefined;
+    const message =
+      firstChoice?.message && typeof firstChoice.message === "object"
+        ? (firstChoice.message as Record<string, unknown>)
+        : null;
+    const rawContent = message?.content;
+    const text =
+      typeof rawContent === "string"
+        ? rawContent
+        : Array.isArray(rawContent)
+          ? rawContent
+              .map((part) =>
+                typeof part === "string"
+                  ? part
+                  : part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
+                    ? String((part as { text: string }).text)
+                    : ""
+              )
+              .join("")
+          : "";
     if (!text.trim()) {
       throw new ModelGatewayError("unknown", "Hub model gateway returned no text output.", {
         status: 502,
       });
     }
-    const usage = normalizeGatewayUsage(
+    const rawUsage =
       payload?.usage && typeof payload.usage === "object" && !Array.isArray(payload.usage)
         ? (payload.usage as Record<string, unknown>)
+        : null;
+    const promptDetails =
+      rawUsage?.prompt_tokens_details && typeof rawUsage.prompt_tokens_details === "object"
+        ? (rawUsage.prompt_tokens_details as Record<string, unknown>)
+        : null;
+    const completionDetails =
+      rawUsage?.completion_tokens_details && typeof rawUsage.completion_tokens_details === "object"
+        ? (rawUsage.completion_tokens_details as Record<string, unknown>)
+        : null;
+    const usage = normalizeGatewayUsage(
+      rawUsage
+        ? {
+            inputTokens: rawUsage.prompt_tokens ?? rawUsage.input_tokens ?? rawUsage.inputTokens,
+            outputTokens:
+              rawUsage.completion_tokens ?? rawUsage.output_tokens ?? rawUsage.outputTokens,
+            cachedInputTokens: promptDetails?.cached_tokens ?? rawUsage.cachedInputTokens,
+            reasoningTokens: completionDetails?.reasoning_tokens ?? rawUsage.reasoningTokens,
+          }
         : null
     );
     return { invocationId, text, slot: null, usage };
@@ -614,39 +666,58 @@ export class ModelExecutionGateway {
   ): Promise<ImageResult & { invocationId: string }> {
     const route = this.resolveEnterpriseHubRoute(request.enterprisePolicy);
     const capability: ModelCapabilitySlot =
-      request.mode === "edit" ? "image_edit" : "image_generate";
+      request.mode === "edit" ? "image_edit" : "image_gen";
+    const useMultipartEdit = request.mode === "edit" && Boolean(request.images?.length);
 
     let response: Response;
     try {
-      response = await this.fetchImpl(`${route.gatewayUrl}/images`, {
-        method: "POST",
-        headers: this.buildHubGatewayHeaders(route, {
-          invocationId,
-          capability,
-        }),
-        body: JSON.stringify({
-          invocationId,
-          handle: route.routeHandle,
-          spaceMode: "enterprise",
-          spaceId: route.spaceId,
-          ownerUserId: route.ownerUserId,
-          ownershipEpoch: route.ownershipEpoch,
-          capability,
-          mode: request.mode,
-          prompt: request.prompt,
-          ...(request.size ? { size: request.size } : {}),
-          ...(request.images?.length
-            ? {
-                images: request.images.map((image) => ({
-                  mimeType: image.mimeType,
-                  dataBase64: Buffer.from(image.bytes).toString("base64"),
-                })),
-              }
-            : {}),
-          costBearer: request.enterprisePolicy?.costBearer ?? null,
-        }),
-        signal: request.signal,
-      });
+      if (useMultipartEdit) {
+        const form = new FormData();
+        form.append("model", capability);
+        form.append("prompt", request.prompt);
+        form.append("response_format", "b64_json");
+        if (request.size) form.append("size", request.size);
+        const images = request.images ?? [];
+        const fieldName = images.length > 1 ? "image[]" : "image";
+        images.forEach((image, idx) => {
+          const ext =
+            image.mimeType === "image/jpeg"
+              ? "jpg"
+              : image.mimeType === "image/webp"
+                ? "webp"
+                : "png";
+          form.append(
+            fieldName,
+            new Blob([image.bytes as BlobPart], { type: image.mimeType }),
+            `input-${idx + 1}.${ext}`
+          );
+        });
+        response = await this.fetchImpl(`${route.gatewayUrl}/v1/images/edits`, {
+          method: "POST",
+          headers: this.buildHubGatewayHeaders(route, {
+            invocationId,
+            capability,
+            contentType: null,
+          }),
+          body: form,
+          signal: request.signal,
+        });
+      } else {
+        response = await this.fetchImpl(`${route.gatewayUrl}/v1/images/generations`, {
+          method: "POST",
+          headers: this.buildHubGatewayHeaders(route, {
+            invocationId,
+            capability,
+          }),
+          body: JSON.stringify({
+            model: capability,
+            prompt: request.prompt,
+            response_format: "b64_json",
+            ...(request.size ? { size: request.size } : {}),
+          }),
+          signal: request.signal,
+        });
+      }
     } catch (error) {
       if (request.signal?.aborted) throw error;
       throw new ModelGatewayError(
@@ -660,21 +731,77 @@ export class ModelExecutionGateway {
     if (!response.ok) {
       throw this.hubHttpFailure(response.status, payload);
     }
-    const dataBase64 = typeof payload?.bytesBase64 === "string" ? payload.bytesBase64 : "";
-    const mimeType = payload?.mimeType as ImageMimeType | undefined;
-    if (
-      !dataBase64 ||
-      (mimeType !== "image/png" && mimeType !== "image/jpeg" && mimeType !== "image/webp")
-    ) {
-      throw new ModelGatewayError("unknown", "Hub image gateway returned an invalid image payload.", {
-        status: 502,
-      });
+    const firstItem = Array.isArray(payload?.data)
+      ? (payload.data[0] as Record<string, unknown> | undefined)
+      : undefined;
+    const rawFormat =
+      typeof payload?.output_format === "string"
+        ? payload.output_format.toLowerCase()
+        : typeof firstItem?.mime_type === "string"
+          ? firstItem.mime_type.toLowerCase()
+          : "";
+    const defaultMimeType: ImageMimeType =
+      rawFormat === "jpeg" || rawFormat === "jpg" || rawFormat === "image/jpeg"
+        ? "image/jpeg"
+        : rawFormat === "webp" || rawFormat === "image/webp"
+          ? "image/webp"
+          : "image/png";
+
+    const dataBase64 = typeof firstItem?.b64_json === "string" ? firstItem.b64_json : "";
+    if (dataBase64) {
+      return {
+        invocationId,
+        bytes: Buffer.from(dataBase64, "base64"),
+        mimeType: defaultMimeType,
+      };
     }
-    return {
-      invocationId,
-      bytes: Buffer.from(dataBase64, "base64"),
-      mimeType,
-    };
+
+    const imageUrl = typeof firstItem?.url === "string" ? firstItem.url.trim() : "";
+    if (imageUrl) {
+      const dataUrlMatch = /^data:(image\/(?:png|jpeg|webp));base64,(.+)$/i.exec(imageUrl);
+      if (dataUrlMatch) {
+        return {
+          invocationId,
+          bytes: Buffer.from(dataUrlMatch[2]!, "base64"),
+          mimeType: dataUrlMatch[1]!.toLowerCase() as ImageMimeType,
+        };
+      }
+      if (/^https?:\/\//i.test(imageUrl)) {
+        let downloadRes: Response;
+        try {
+          downloadRes = await this.fetchImpl(imageUrl, { signal: request.signal });
+        } catch (error) {
+          if (request.signal?.aborted) throw error;
+          throw new ModelGatewayError("hub_unreachable", "Failed to download generated image URL.", {
+            cause: error,
+          });
+        }
+        if (!downloadRes.ok) {
+          throw new ModelGatewayError(
+            "unknown",
+            `Generated image URL returned HTTP ${downloadRes.status}.`,
+            { status: 502 }
+          );
+        }
+        const ct = (downloadRes.headers.get("content-type") ?? "").toLowerCase();
+        const resolvedMime: ImageMimeType = ct.includes("image/jpeg")
+          ? "image/jpeg"
+          : ct.includes("image/webp")
+            ? "image/webp"
+            : ct.includes("image/png")
+              ? "image/png"
+              : defaultMimeType;
+        return {
+          invocationId,
+          bytes: new Uint8Array(await downloadRes.arrayBuffer()),
+          mimeType: resolvedMime,
+        };
+      }
+    }
+
+    throw new ModelGatewayError("unknown", "Hub image gateway returned an invalid image payload.", {
+      status: 502,
+    });
   }
 
   private async invokePersonalText(
@@ -757,7 +884,7 @@ export class ModelExecutionGateway {
   ): Promise<ImageResult & { invocationId: string }> {
     const providerId = request.providerId?.trim().toLowerCase();
     const capability: ModelCapabilitySlot =
-      request.mode === "edit" ? "image_edit" : "image_generate";
+      request.mode === "edit" ? "image_edit" : "image_gen";
     const hasPoolSlots = providerId ? this.accountPool.listSlots(providerId).length > 0 : false;
     if (!providerId || !hasPoolSlots) {
       const result = await request.personalExecute(null);
@@ -813,22 +940,60 @@ export class ModelExecutionGateway {
   }
 
   private hubHttpFailure(status: number, payload: Record<string, unknown> | null): ModelGatewayError {
-    if (status >= 502 && status <= 504 && !payload?.error) {
+    if (status >= 502 && status <= 504 && !payload?.error && !payload?.decision && !payload?.reasonCode) {
       return new ModelGatewayError(
         "hub_unreachable",
         `OutcomeGo Hub 003 gateway returned HTTP ${status}.`,
         { status }
       );
     }
+    const nestedError =
+      payload?.error && typeof payload.error === "object" && !Array.isArray(payload.error)
+        ? (payload.error as Record<string, unknown>)
+        : null;
+    const decision = typeof payload?.decision === "string" ? payload.decision : null;
+    const reasonCode = typeof payload?.reasonCode === "string" ? payload.reasonCode : null;
+    const errorCode =
+      typeof nestedError?.code === "string"
+        ? nestedError.code
+        : typeof payload?.code === "string"
+          ? payload.code
+          : null;
+    const message =
+      typeof nestedError?.message === "string"
+        ? nestedError.message
+        : typeof payload?.message === "string"
+          ? payload.message
+          : reasonCode
+            ? `Hub model gateway denied request (${reasonCode})`
+            : `Hub model gateway request failed (${status})`;
+
+    if (decision || reasonCode || errorCode) {
+      const mapped = mapHubGatewayErrorCategory({
+        decision,
+        reasonCode,
+        errorCode,
+        httpStatus: status,
+      });
+      const localCategory =
+        mapped === "quota_exhausted"
+          ? "account_quota_exhausted"
+          : mapped === "owner_revoked"
+            ? "auth_revoked"
+            : mapped === "acp_admission_denied"
+              ? "capability_disabled"
+              : mapped === "transient_stream_stall"
+                ? "transient_network"
+                : mapped === "cancelled"
+                  ? "unknown"
+                  : mapped;
+      return new ModelGatewayError(localCategory, message, { status });
+    }
+
     const classified = classifyModelError({
       status,
       ...(payload ?? {}),
-      message:
-        typeof payload?.message === "string"
-          ? payload.message
-          : typeof (payload?.error as { message?: unknown } | undefined)?.message === "string"
-            ? String((payload?.error as { message?: unknown }).message)
-            : `Hub model gateway request failed (${status})`,
+      message,
     });
     return new ModelGatewayError(classified.category, classified.message, {
       status: classified.status,

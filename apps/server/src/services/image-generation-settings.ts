@@ -69,7 +69,7 @@ export class ImageGenerationSettingsService {
         catalogError: null,
         enterpriseManaged: true,
         policyConfirmed: policy?.policyConfirmed ?? false,
-        imageGenerateEnabled: enabledCapabilities.includes("image_generate"),
+        imageGenerateEnabled: enabledCapabilities.includes("image_gen"),
         imageEditEnabled: enabledCapabilities.includes("image_edit"),
       } as ImageGenerationSettingsView;
     }

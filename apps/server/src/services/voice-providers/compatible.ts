@@ -27,6 +27,7 @@ export interface CompatibleSttConfig {
   kind: Extract<VoiceRouteKind, "compatible" | "managed">;
   baseUrl: string;
   apiKey?: string;
+  resolveRequestHeaders?: (signal?: AbortSignal) => Promise<Record<string, string>>;
   model: string;
   language?: string;
   timeoutMs?: number;
@@ -37,6 +38,7 @@ export interface CompatibleTtsConfig {
   kind: Extract<VoiceRouteKind, "compatible" | "managed">;
   baseUrl: string;
   apiKey?: string;
+  resolveRequestHeaders?: (signal?: AbortSignal) => Promise<Record<string, string>>;
   model: string;
   voice: string;
   format: VoiceCompatibleTtsFormat;
@@ -536,6 +538,9 @@ class CompatibleBatchStt implements StreamingStt {
     const timer = setTimeout(() => this.abort.abort(new Error("Voice STT request timed out")), timeoutMs);
 
     try {
+      if (this.config.resolveRequestHeaders) {
+        Object.assign(headers, await this.config.resolveRequestHeaders(this.abort.signal));
+      }
       const response = await fetchFn(`${this.config.baseUrl.replace(/\/+$/, "")}/audio/transcriptions`, {
         method: "POST",
         headers,
@@ -677,6 +682,9 @@ class CompatibleChunkedTts implements StreamingTts {
     if (this.config.apiKey) headers.Authorization = `Bearer ${this.config.apiKey}`;
 
     try {
+      if (this.config.resolveRequestHeaders) {
+        Object.assign(headers, await this.config.resolveRequestHeaders(segmentAbort.signal));
+      }
       const response = await withTimeout(
         fetchFn(`${this.config.baseUrl.replace(/\/+$/, "")}/audio/speech`, {
           method: "POST",

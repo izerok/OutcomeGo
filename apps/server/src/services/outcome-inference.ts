@@ -18,10 +18,13 @@ export type OutcomeInference = (input: Pick<ComputerInferenceRequest, "kind" | "
 
 const capabilityForOutcomeKind = (kind: string): ModelCapabilitySlot => {
   const normalized = kind.toLowerCase();
-  if (normalized.includes("plan") || normalized.includes("review")) {
+  if (normalized.includes("review")) {
+    return "review";
+  }
+  if (normalized.includes("plan")) {
     return "planning";
   }
-  return "utility";
+  return "background";
 };
 
 export function outcomeInference(

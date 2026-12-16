@@ -476,7 +476,7 @@ export async function inferCompaction(
       ? request.systemPrompt
       : botSummarySystemPrompt(request.systemPrompt);
     const result = await activeGateway.executeText({
-      capability: "compaction",
+      capability: "compression",
       instructions,
       prompt,
       maxTokens: request.external?.maxTokens,

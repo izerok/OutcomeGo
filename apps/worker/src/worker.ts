@@ -646,7 +646,7 @@ export class WakeWorker {
         const [globalInference, featureSettings] =
           strategy.mode === "enterprise"
             ? [
-                { providerId: "hub-managed", modelId: "utility", reasoning: "off" as const },
+                { providerId: "hub-managed", modelId: "background", reasoning: "off" as const },
                 null,
               ]
             : await Promise.all([
@@ -667,7 +667,7 @@ export class WakeWorker {
             ? {
                 spaceId: process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() || "enterprise",
                 enterpriseId: process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() || "enterprise",
-                capability: "utility",
+                capability: "background",
               }
             : undefined
         );

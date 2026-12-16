@@ -549,7 +549,7 @@ export class UsageMeterService {
             ? "cloud_computer"
             : (row.taskType ?? null),
         runOrigin: row.run?.origin ?? null,
-        capability: isComputerUseSubagent ? "computer_use" : row.capability,
+        capability: isComputerUseSubagent ? "automation" : row.capability,
         desktopRequired: row.run?.desktopRequired === true,
         hasDedicatedComputerTarget: Boolean(row.run?.targetComputerId),
       });

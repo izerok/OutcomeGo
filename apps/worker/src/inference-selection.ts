@@ -2,6 +2,9 @@ import { randomUUID } from "node:crypto";
 import {
   DEFAULT_RUNTIME_ENGINE,
   formatPiModelRef,
+  HUB_INTERNAL_HEADERS,
+  mapHubGatewayErrorCategory,
+  parseHubWorkspacePolicyResponse,
   type CostBearerRef,
   type EnterpriseModelInvocationEnvelope,
   type InferenceFallbackRecord,
@@ -168,7 +171,7 @@ export const inferEnterpriseCapabilitySlot = (context: {
   origin?: string | null;
 }): ModelCapabilitySlot => {
   if (context.capability) return context.capability;
-  if (context.subagentType === "computerUse") return "computer_use";
+  if (context.subagentType === "computerUse") return "automation";
   if (context.origin === "outcome_thread") return "planning";
   return "chat";
 };
@@ -308,7 +311,42 @@ const KNOWN_HUB_ERROR_CODES = new Set<string>([
   "quota_exhausted",
   "account_quota_exhausted",
   "auth_invalid",
+  "acp_admission_denied",
 ]);
+
+const httpStatusForWorkerError = (code: EnterpriseWorkerErrorCode, fallbackStatus: number): number => {
+  if (fallbackStatus >= 400) return fallbackStatus;
+  switch (code) {
+    case "budget_exhausted":
+      return 402;
+    case "rate_limited":
+      return 429;
+    case "owner_revoked":
+    case "auth_invalid":
+    case "auth_revoked":
+    case "acp_admission_denied":
+      return 403;
+    default:
+      return 503;
+  }
+};
+
+const inferWorkerHubRuntimeType = (
+  envelope: Pick<EnterpriseModelInvocationEnvelope, "runtimeEngine" | "capability">
+): "pi" | "acp" | "media" | "system" => {
+  if (envelope.runtimeEngine === "acp") return "acp";
+  if (
+    envelope.capability === "image_gen" ||
+    envelope.capability === "image_edit" ||
+    envelope.capability === "transcription" ||
+    envelope.capability === "realtime_stt" ||
+    envelope.capability === "realtime_tts" ||
+    envelope.capability === "voice_narration"
+  ) {
+    return "media";
+  }
+  return "pi";
+};
 
 const classifyHubAuthorizationHttpError = (
   body: unknown,
@@ -322,29 +360,44 @@ const classifyHubAuthorizationHttpError = (
     record?.error && typeof record.error === "object" && !Array.isArray(record.error)
       ? (record.error as Record<string, unknown>)
       : record;
-  const rawCode = typeof nested?.code === "string" ? nested.code.trim().toLowerCase() : "";
+  const rawCode = typeof nested?.code === "string" ? nested.code.trim() : "";
+  const rawDecision = typeof record?.decision === "string" ? record.decision.trim() : "";
+  const rawReasonCode = typeof record?.reasonCode === "string" ? record.reasonCode.trim() : "";
   const message =
     typeof nested?.message === "string" && nested.message.trim()
       ? nested.message.trim()
-      : `Enterprise Hub model authorization failed with HTTP ${status}`;
-  if (KNOWN_HUB_ERROR_CODES.has(rawCode)) {
-    return { code: rawCode as EnterpriseWorkerErrorCode, message, status: status >= 400 ? status : 503 };
+      : rawReasonCode
+        ? `Enterprise Hub model authorization denied (${rawReasonCode})`
+        : `Enterprise Hub model authorization failed with HTTP ${status}`;
+  if (KNOWN_HUB_ERROR_CODES.has(rawCode.toLowerCase())) {
+    const code = rawCode.toLowerCase() as EnterpriseWorkerErrorCode;
+    return { code, message, status: httpStatusForWorkerError(code, status) };
   }
-  if (status === 401 || status === 403) {
-    return { code: "owner_revoked", message, status: 403 };
+  if (rawDecision || rawReasonCode || rawCode) {
+    const mapped = mapHubGatewayErrorCategory({
+      decision: rawDecision || null,
+      reasonCode: rawReasonCode || null,
+      errorCode: rawCode || null,
+      httpStatus: status,
+    });
+    const code = (
+      KNOWN_HUB_ERROR_CODES.has(mapped) ? mapped : "policy_unconfirmed"
+    ) as EnterpriseWorkerErrorCode;
+    return { code, message, status: httpStatusForWorkerError(code, status) };
   }
-  if (status === 402) {
-    return { code: "budget_exhausted", message, status: 402 };
+  if (status >= 502 && status <= 504) {
+    return { code: "hub_unreachable", message, status: 503 };
   }
-  if (status === 429) {
-    return { code: "rate_limited", message, status: 429 };
-  }
-  return { code: "hub_unreachable", message, status: 503 };
+  const mapped = mapHubGatewayErrorCategory({ httpStatus: status });
+  const code = (
+    KNOWN_HUB_ERROR_CODES.has(mapped) ? mapped : "policy_unconfirmed"
+  ) as EnterpriseWorkerErrorCode;
+  return { code, message, status: httpStatusForWorkerError(code, status) };
 };
 
 /**
  * Calls Hub 003 `POST /api/v1/models/authorize-invocation` to obtain a short-lived
- * controlled invocation handle and budget reservation before dispatching an enterprise turn.
+ * controlled execution lease and budget reservation before dispatching an enterprise turn.
  * Strictly fail-closed on network/HTTP/schema errors.
  */
 export async function authorizeEnterpriseInvocationWithHub(
@@ -371,6 +424,10 @@ export async function authorizeEnterpriseInvocationWithHub(
   const instanceId = (env.OUTCOMEGO_INSTANCE_ID ?? "").trim();
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
+  const enterpriseId = envelope.costBearer?.enterpriseId || envelope.spaceId;
+  const ownershipEpoch = envelope.botId
+    ? Math.max(1, Math.trunc(envelope.ownershipEpoch || 1))
+    : null;
 
   let response: Response;
   try {
@@ -378,35 +435,35 @@ export async function authorizeEnterpriseInvocationWithHub(
       method: "POST",
       headers: {
         "content-type": "application/json",
-        ...(token
-          ? {
-              authorization: `Bearer ${token}`,
-              "x-hub-internal-token": token,
-            }
-          : {}),
-        ...(envelope.spaceId
-          ? {
-              "x-enterprise-id": envelope.spaceId,
-              "x-outcomego-enterprise-id": envelope.spaceId,
-            }
-          : {}),
-        ...(instanceId
-          ? {
-              "x-instance-id": instanceId,
-              "x-outcomego-instance-id": instanceId,
-            }
-          : {}),
-        ...(envelope.ownerUserId
-          ? {
-              "x-enterprise-user-id": envelope.ownerUserId,
-              "x-outcomego-member-id": envelope.ownerUserId,
-            }
-          : {}),
+        ...(token ? { [HUB_INTERNAL_HEADERS.internalToken]: token } : {}),
+        ...(enterpriseId ? { [HUB_INTERNAL_HEADERS.enterpriseId]: enterpriseId } : {}),
+        ...(instanceId ? { [HUB_INTERNAL_HEADERS.instanceId]: instanceId } : {}),
+        ...(envelope.ownerUserId ? { [HUB_INTERNAL_HEADERS.memberId]: envelope.ownerUserId } : {}),
       },
       body: JSON.stringify({
-        ...envelope,
-        spaceMode: "enterprise",
-        modelSourceMode: "hub_managed",
+        invocationId: envelope.invocationId,
+        enterpriseId,
+        spaceId: envelope.spaceId,
+        memberId: envelope.ownerUserId,
+        ownerUserId: envelope.ownerUserId,
+        botId: envelope.botId,
+        ownershipEpoch,
+        taskId: envelope.runId,
+        delegationId: envelope.costBearer?.delegationId ?? null,
+        capabilitySlot: envelope.capability,
+        runtimeType: inferWorkerHubRuntimeType(envelope),
+        acpRuntimeId: envelope.adapterId ?? null,
+        acpModelSourceMode: envelope.runtimeEngine === "acp" ? "hub_managed" : null,
+        costBearer: {
+          enterpriseId,
+          departmentId: envelope.costBearer?.departmentId ?? null,
+          projectId: envelope.costBearer?.projectId ?? null,
+          memberId: envelope.ownerUserId,
+          delegationId: envelope.costBearer?.delegationId ?? null,
+          verified: true,
+        },
+        sideEffectPending: envelope.sideEffectPending,
+        cancelled: false,
       }),
       signal: options.signal ?? AbortSignal.timeout(timeoutMs),
     });
@@ -428,26 +485,24 @@ export async function authorizeEnterpriseInvocationWithHub(
     body && typeof body === "object" && !Array.isArray(body)
       ? (body as Record<string, unknown>)
       : null;
+  if (record?.allowed === false) {
+    const classified = classifyHubAuthorizationHttpError(record, 200);
+    throw new EnterpriseHubAuthorizationError(classified.code, classified.message, classified.status);
+  }
+
   const invocationHandle =
-    typeof record?.invocationHandle === "string" && record.invocationHandle.trim()
-      ? record.invocationHandle.trim()
-      : typeof record?.handle === "string" && record.handle.trim()
-        ? record.handle.trim()
-        : typeof record?.executionLeaseId === "string" && record.executionLeaseId.trim()
-          ? record.executionLeaseId.trim()
-          : null;
+    typeof record?.executionLeaseId === "string" && record.executionLeaseId.trim()
+      ? record.executionLeaseId.trim()
+      : null;
   const gatewayUrl =
     typeof record?.gatewayUrl === "string" && record.gatewayUrl.trim()
       ? record.gatewayUrl.trim().replace(/\/+$/, "")
       : `${rawHubUrl}/api/v1/models/gateway`;
-  const invocationToken =
-    typeof record?.invocationToken === "string" && record.invocationToken.trim()
-      ? record.invocationToken.trim()
-      : invocationHandle ?? "";
+  const invocationToken = invocationHandle ?? "";
   if (!invocationHandle || !invocationToken) {
     throw new EnterpriseHubAuthorizationError(
       "policy_unconfirmed",
-      "Enterprise Hub returned an incomplete invocation authorization handle.",
+      "Enterprise Hub returned an incomplete execution lease.",
       503
     );
   }
@@ -500,10 +555,10 @@ export async function fetchEnterpriseWorkspaceImagePolicy(options: {
       method: "GET",
       headers: {
         "content-type": "application/json",
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-        "x-enterprise-id": enterpriseId,
-        ...(instanceId ? { "x-instance-id": instanceId } : {}),
-        ...(ownerUserId ? { "x-enterprise-user-id": ownerUserId } : {}),
+        ...(token ? { [HUB_INTERNAL_HEADERS.internalToken]: token } : {}),
+        [HUB_INTERNAL_HEADERS.enterpriseId]: enterpriseId,
+        ...(instanceId ? { [HUB_INTERNAL_HEADERS.instanceId]: instanceId } : {}),
+        ...(ownerUserId ? { [HUB_INTERNAL_HEADERS.memberId]: ownerUserId } : {}),
       },
       signal: options.signal ?? AbortSignal.timeout(options.timeoutMs ?? 5_000),
     });
@@ -514,16 +569,14 @@ export async function fetchEnterpriseWorkspaceImagePolicy(options: {
     if (!body || body.policyConfirmed === false) {
       return { policyConfirmed: false, enabledCapabilities: [] };
     }
-    const enabledCapabilities = Array.isArray(body.enabledCapabilities)
-      ? body.enabledCapabilities.filter((item): item is string => typeof item === "string")
-      : [];
+    const parsed = parseHubWorkspacePolicyResponse(body);
     const maxCallsPerTurn =
       typeof body.maxCallsPerTurn === "number" && Number.isInteger(body.maxCallsPerTurn)
         ? body.maxCallsPerTurn
         : null;
     return {
       policyConfirmed: true,
-      enabledCapabilities,
+      enabledCapabilities: parsed.enabledCapabilities,
       ...(maxCallsPerTurn !== null ? { maxCallsPerTurn } : {}),
     };
   } catch {
@@ -570,7 +623,7 @@ export class EnterpriseHubModelResolutionStrategy implements ModelResolutionStra
     },
     context?: EnterpriseResolutionContext
   ): Promise<EnterpriseResolvedModelPlan> {
-    const capability = context?.capability ?? "utility";
+    const capability = context?.capability ?? "background";
     return this.buildPlan(capability, context, "off");
   }
 
@@ -592,7 +645,7 @@ export class EnterpriseHubModelResolutionStrategy implements ModelResolutionStra
     enterprisePlan: EnterpriseResolvedModelPlan;
   }> {
     // Strictly ignore VoiceSettings.narrationModel and FeatureSettings.utilityModel in enterprise spaces.
-    const enterprisePlan = await this.buildPlan("utility", context, "off");
+    const enterprisePlan = await this.buildPlan("background", context, "off");
     return {
       modelRef: formatPiModelRef(enterprisePlan.settings),
       reasoning: "off",
@@ -745,6 +798,7 @@ export const NON_QUEUE_RETRYABLE_ENTERPRISE_ERRORS = [
   "quota_exhausted",
   "account_quota_exhausted",
   "auth_invalid",
+  "acp_admission_denied",
 ] as const;
 
 export type EnterpriseWorkerErrorCode = (typeof NON_QUEUE_RETRYABLE_ENTERPRISE_ERRORS)[number];
