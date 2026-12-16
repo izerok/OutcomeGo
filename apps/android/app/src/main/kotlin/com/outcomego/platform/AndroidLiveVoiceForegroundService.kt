@@ -68,9 +68,13 @@ object AndroidLiveVoiceForeground {
     }
 
     fun stop(context: Context) {
-        context.startService(Intent(context, AndroidLiveVoiceForegroundService::class.java).apply {
-            action = ACTION_STOP
-        })
+        val stopped = runCatching {
+            context.stopService(Intent(context, AndroidLiveVoiceForegroundService::class.java))
+        }.getOrDefault(false)
+        if (!stopped) {
+            publishConversationId(null)
+            publish(AndroidLiveVoiceSnapshot())
+        }
     }
 
     fun setMicrophoneMuted(context: Context, muted: Boolean) {
@@ -140,14 +144,29 @@ class AndroidLiveVoiceForegroundService : Service() {
     private var session: AndroidLiveVoiceSession? = null
     private var sessionKey: String? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var foregroundStarted = false
 
     override fun onCreate() {
         super.onCreate()
         NotificationChannels(this).create()
-        startForeground(NOTIFICATION_ID, notification(AndroidLiveVoiceState.Connecting))
-        wakeLock = getSystemService(PowerManager::class.java)
-            ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:realtime-voice")
-            ?.apply { setReferenceCounted(false); acquire() }
+    }
+
+    private fun ensureForeground(): Boolean {
+        if (foregroundStarted) return true
+        return runCatching {
+            startForeground(NOTIFICATION_ID, notification(AndroidLiveVoiceState.Connecting))
+            wakeLock = getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:realtime-voice")
+                ?.apply { setReferenceCounted(false); acquire() }
+            foregroundStarted = true
+            true
+        }.getOrElse { error ->
+            AndroidLiveVoiceForeground.publishError(
+                error.message ?: "Microphone permission is required for realtime voice.",
+            )
+            stopSelf()
+            false
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -159,11 +178,19 @@ class AndroidLiveVoiceForegroundService : Service() {
                 val inputMode = intent.getStringExtra(AndroidLiveVoiceForeground.EXTRA_INPUT_MODE)
                     ?: com.outcomego.mobile.core.VOICE_INPUT_MODE_OPEN
                 val advertiseCapabilities = intent.getBooleanExtra(AndroidLiveVoiceForeground.EXTRA_ADVERTISE_CAPABILITIES, true)
-                if (botId.isNotBlank() && channelId.isNotBlank()) {
-                    startSession(botId, channelId, participants, inputMode, advertiseCapabilities)
+                if (botId.isBlank() || channelId.isBlank()) {
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
+                if (!ensureForeground()) {
+                    return START_NOT_STICKY
+                }
+                startSession(botId, channelId, participants, inputMode, advertiseCapabilities)
             }
-            AndroidLiveVoiceForeground.ACTION_STOP -> stopSession()
+            AndroidLiveVoiceForeground.ACTION_STOP -> {
+                stopSession()
+                return START_NOT_STICKY
+            }
             AndroidLiveVoiceForeground.ACTION_MICROPHONE ->
                 session?.setMicrophoneMuted(intent.getBooleanExtra(AndroidLiveVoiceForeground.EXTRA_MUTED, false))
             AndroidLiveVoiceForeground.ACTION_SPEAKER ->
@@ -177,6 +204,12 @@ class AndroidLiveVoiceForegroundService : Service() {
             AndroidLiveVoiceForeground.ACTION_PTT_END -> session?.pttEnd()
             AndroidLiveVoiceForeground.ACTION_PTT_CANCEL -> session?.pttCancel()
             AndroidLiveVoiceForeground.ACTION_CANCEL_TURN -> session?.cancelTurn()
+            else -> {
+                if (session == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            }
         }
         return START_STICKY
     }
