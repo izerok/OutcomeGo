@@ -2421,13 +2421,22 @@ export class AgentMessaging {
     const firingRoutineId = automation && context?.scopeId
       ? (await this.prisma.routineExecution.findUnique({ where: { runId: context.scopeId }, select: { routineId: true } }))?.routineId
       : null;
+    const siblings = await listSiblingThreads(this.prisma, botId, contextSessionId);
     const frozen = await this.agentData.preparePlatformSections(botId, contextSessionId, agentPrompt.compactionEpoch, {
       agent_instructions: renderAgentIdentity(bot.instructions),
       automations: "",
       agent_directory: `## Teammates and groups\n${teammates ? TEAMMATES_POINTER : NO_TEAMMATES_SECTION}`,
       mcp_instructions: connectorInstructions,
+      other_conversations: renderOtherActiveConversations(siblings),
+      disconnected_connectors:
+        disconnected.length > 0
+          ? `Disconnected connector platforms: ${disconnected.map(({ platform }) => platform).join(", ")}`
+          : "",
+      filesystem_warnings:
+        agentPrompt.warnings.length > 0
+          ? `Agent-data filesystem warnings. Invalid settings/skill/automation edits were preserved and fallback values may be active; fix them before relying on those edits:\n${agentPrompt.warnings.map((warning) => `- ${warning}`).join("\n")}`
+          : "",
     }, agentPrompt.memory, renderAutomationStatusReminder(routines, timeZone, firingRoutineId));
-    const siblings = await listSiblingThreads(this.prisma, botId, contextSessionId);
     // The reference order: base, Untrusted content, Agent profile, user line, Delegating, Time,
     // memory, other conversations, Routines, Skills, channels, Teammates, connector instructions,
     // Your box, The box desktop, so per-turn changes sit late in the cached prefix.
@@ -2443,20 +2452,16 @@ export class AgentMessaging {
       automation ? AUTOMATION_DELEGATING_SECTION : DELEGATING_SECTION,
       renderWorkerTimeSection(timeZone),
       agentPrompt.memory.policy,
-      renderOtherActiveConversations(siblings),
+      frozen.sections.other_conversations,
       ROUTINES_SECTION,
       renderSkillsSection(this.agentData.root),
-      disconnected.length > 0
-        ? `Disconnected connector platforms: ${disconnected.map(({ platform }) => platform).join(", ")}`
-        : "",
+      frozen.sections.disconnected_connectors,
       // OutcomeGo's peer messages and rooms; the reference keeps its rules in SendToAgent and the room wake.
       `${frozen.sections.agent_directory}\n\n${A2A_PLATFORM_INSTRUCTIONS}`,
       frozen.sections.mcp_instructions,
       renderMainBoxSection(bot.defaultDirectory),
       graphicalDelegationInstructions(taskConfiguration),
-      agentPrompt.warnings.length > 0
-        ? `Agent-data filesystem warnings. Invalid settings/skill/automation edits were preserved and fallback values may be active; fix them before relying on those edits:\n${agentPrompt.warnings.map((warning) => `- ${warning}`).join("\n")}`
-        : "",
+      frozen.sections.filesystem_warnings,
       automation
         ? `Use cursor.ReadTranscript with in="${botId}" only when the saved task needs earlier conversation detail; the parent conversation has deliberately not been copied into this automation context.`
         : "",

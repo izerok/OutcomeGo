@@ -44,6 +44,9 @@ export const SECTION_LABELS: Record<string, string> = {
   agent_directory: "Teammates and groups",
   mcp_instructions: "Connector instructions",
   agent_instructions: "Identity",
+  other_conversations: "Other active conversations",
+  disconnected_connectors: "Disconnected connector platforms",
+  filesystem_warnings: "Agent-data filesystem warnings",
 };
 
 export function parsePromptSections(value: unknown): Record<string, PromptSectionSnapshot> {
