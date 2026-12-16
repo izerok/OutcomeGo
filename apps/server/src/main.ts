@@ -8,7 +8,7 @@ import { Effect } from "effect";
 import { timingSafeEqual } from "node:crypto";
 import { AppService } from "./app-service";
 import { assertEnterpriseClientCapabilities } from "./api-auth";
-import { verifyHubProxyRequest } from "./hub-proxy-auth";
+import { ensureHubProxyShadowSession, verifyHubProxyRequest } from "./hub-proxy-auth";
 import { assetResponse } from "./asset-http";
 import { auth, authPrisma } from "./auth";
 import { parseAuthMode } from "./auth-mode";
@@ -502,6 +502,7 @@ const server = Bun.serve<ServerWebSocketData>({
           );
         }
         if (hubProxyAuth.kind === "verified") {
+          await ensureHubProxyShadowSession(app.prisma, hubProxyAuth.identity);
           authenticatedSessionId = hubProxyAuth.identity.sessionId;
           authenticatedUserId = hubProxyAuth.identity.memberId;
           authenticatedUserName = hubProxyAuth.identity.memberId;

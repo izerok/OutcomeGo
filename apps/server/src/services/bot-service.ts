@@ -260,6 +260,56 @@ export class BotService {
       if (!store.ok) {
         throw new ApiError(503, "agent_store_unavailable", await store.text());
       }
+      if (
+        spaceConfig.spaceKind === "enterprise" &&
+        spaceConfig.hubUrl &&
+        spaceConfig.enterpriseId &&
+        spaceConfig.enterpriseOwnerUserId
+      ) {
+        try {
+          const registerRes = await fetch(
+            `${spaceConfig.hubUrl}/api/v1/internal/handovers/bots/register`,
+            {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                accept: "application/json",
+                ...(spaceConfig.hubInstanceToken
+                  ? {
+                      authorization: `Bearer ${spaceConfig.hubInstanceToken}`,
+                      "x-hub-internal-token": spaceConfig.hubInstanceToken,
+                    }
+                  : {}),
+                "x-outcomego-enterprise-id": spaceConfig.enterpriseId,
+                ...(spaceConfig.instanceId
+                  ? { "x-outcomego-instance-id": spaceConfig.instanceId }
+                  : {}),
+              },
+              body: JSON.stringify({
+                enterpriseId: spaceConfig.enterpriseId,
+                botId: bot.id,
+                spaceType: "enterprise",
+                botName: bot.name,
+                botRoleSummary: bot.title || bot.description || "",
+                ownerUserId: spaceConfig.enterpriseOwnerUserId,
+                boundInstanceId: spaceConfig.instanceId ?? null,
+                boundCloudComputerId: bot.assignedComputerId ?? null,
+              }),
+              signal: AbortSignal.timeout(5_000),
+            }
+          );
+          if (!registerRes.ok) {
+            console.warn(
+              `[bot-service] Hub ownership registration returned HTTP ${registerRes.status} for bot ${bot.id}`
+            );
+          }
+        } catch (err) {
+          console.warn(
+            `[bot-service] Failed to register enterprise bot ${bot.id} with Hub ownership ledger:`,
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+      }
       return toBotView(bot);
     });
 

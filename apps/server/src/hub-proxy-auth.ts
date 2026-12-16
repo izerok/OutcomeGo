@@ -1,4 +1,4 @@
-import { createPublicKey, verify as cryptoVerify } from "node:crypto";
+import { createPublicKey, randomBytes, verify as cryptoVerify } from "node:crypto";
 import type { ServerSpaceConfig } from "./space-mode";
 
 export interface VerifiedHubProxyIdentity {
@@ -92,6 +92,109 @@ const resolvePublicKeyPem = async (
 
 export const clearHubProxyPublicKeyCache = (): void => {
   publicKeyCache.clear();
+};
+
+const SHADOW_SESSION_CACHE_TTL_MS = 5 * 60 * 1000;
+const SHADOW_SESSION_EXPIRY_MS = 24 * 60 * 60 * 1000;
+const syncedHubSessions = new Map<string, number>();
+const inflightHubSessionSyncs = new Map<string, Promise<void>>();
+
+export interface HubProxyShadowSessionStore {
+  user: {
+    upsert: (args: {
+      where: { id: string };
+      update: Record<string, never>;
+      create: {
+        id: string;
+        name: string;
+        email: string;
+        username: string;
+        emailVerified: boolean;
+      };
+    }) => Promise<unknown>;
+  };
+  session: {
+    upsert: (args: {
+      where: { id: string };
+      update: { expiresAt: Date };
+      create: {
+        id: string;
+        userId: string;
+        token: string;
+        expiresAt: Date;
+      };
+    }) => Promise<unknown>;
+  };
+}
+
+/**
+ * Ensures a local shadow `outcomego_user` and `outcomego_session` row exists for a
+ * cryptographically verified Hub reverse-proxy identity so all downstream Prisma foreign keys
+ * and session lookups (outcomes, notifications, calendar feeds, VNC, machines) succeed seamlessly.
+ * The shadow token is random and never exposed to any client; Hub remains the sole auth authority.
+ */
+export const ensureHubProxyShadowSession = async (
+  store: HubProxyShadowSessionStore,
+  identity: VerifiedHubProxyIdentity,
+  nowMs = Date.now()
+): Promise<void> => {
+  const cacheKey = `${identity.memberId}::${identity.sessionId}`;
+  const cachedAt = syncedHubSessions.get(cacheKey);
+  if (cachedAt && nowMs - cachedAt < SHADOW_SESSION_CACHE_TTL_MS) {
+    return;
+  }
+
+  const inflight = inflightHubSessionSyncs.get(cacheKey);
+  if (inflight) {
+    await inflight;
+    return;
+  }
+
+  const work = (async () => {
+    const expiresAt = new Date(nowMs + SHADOW_SESSION_EXPIRY_MS);
+    try {
+      await store.user.upsert({
+        where: { id: identity.memberId },
+        update: {},
+        create: {
+          id: identity.memberId,
+          name: identity.memberId,
+          email: `hub-member-${identity.memberId}@enterprise.local`,
+          username: identity.memberId,
+          emailVerified: true,
+        },
+      });
+    } catch (err) {
+      if ((err as { code?: string })?.code !== "P2002") throw err;
+    }
+
+    try {
+      await store.session.upsert({
+        where: { id: identity.sessionId },
+        update: { expiresAt },
+        create: {
+          id: identity.sessionId,
+          userId: identity.memberId,
+          token: `hub-proxy-shadow-${randomBytes(24).toString("hex")}`,
+          expiresAt,
+        },
+      });
+    } catch (err) {
+      if ((err as { code?: string })?.code !== "P2002") throw err;
+    }
+
+    syncedHubSessions.set(cacheKey, nowMs);
+  })().finally(() => {
+    inflightHubSessionSyncs.delete(cacheKey);
+  });
+
+  inflightHubSessionSyncs.set(cacheKey, work);
+  await work;
+};
+
+export const clearHubProxyShadowSessionCache = (): void => {
+  syncedHubSessions.clear();
+  inflightHubSessionSyncs.clear();
 };
 
 /**
