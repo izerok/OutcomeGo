@@ -20,6 +20,7 @@ import type { RunService } from "../run-service";
 import { appendEvent, type ComputerFetch, hashRequest, serviceEffect, stopSubagentShells, toJson } from "../service-utils";
 import { taskInference, parseTaskConfiguration } from "@outcomego/contracts/task-configuration";
 import { normalizeSubagentTypeName, parentOnlyDispatchNotice, subagentTitle, withSiteDispatchNotes } from "@outcomego/contracts/subagent-dispatch";
+import { isEnterpriseModelManaged } from "../model-governance/workspace-model-guard";
 
 const ACTIVE_STATUSES = ["provisioning", "queued", "running"] as const;
 const OPEN_STATUSES = [...ACTIVE_STATUSES, "waiting"] as const;
@@ -651,8 +652,9 @@ export class SubagentService {
   }
 
   private async launch(context: ToolContext, input: TaskInput, restoredId?: string) {
+    const enterpriseManaged = isEnterpriseModelManaged();
     const [configuredInference, currentConfig, parentRun] = await Promise.all([
-      this.agentData.loadInferenceSettings(),
+      this.agentData.loadInferenceSettings(enterpriseManaged ? { allowUnconfigured: true } : undefined),
       this.agentData.loadTaskConfiguration(),
       this.prisma.run.findUnique({ where: { id: context.runId } }),
     ]);
@@ -660,15 +662,25 @@ export class SubagentService {
     const type = input.subagent_type ?? "executor";
     if (type === "computerUse" && config.graphicalAvailable === false)
       throw new ApiError(409, "graphical_worker_unavailable", "Browser and desktop workers are unavailable on this computer.");
-    const inherited = { ...configuredInference,
-      ...(parentRun?.inferenceProvider && parentRun.inferenceModel ? {
-        providerId: parentRun.inferenceProvider, modelId: parentRun.inferenceModel,
-        reasoning: parentRun.inferenceReasoning ? normalizePiReasoningLevel(parentRun.inferenceReasoning) : configuredInference.reasoning,
-      } : {}),
-    };
     let selectedInference;
-    try { selectedInference = taskInference(config, input, inherited); }
-    catch (error) { throw new ApiError(400, "invalid_executor_profile", (error as Error).message); }
+    if (enterpriseManaged) {
+      selectedInference = {
+        providerId: "hub-managed",
+        modelId: type === "computerUse" ? "automation" : "chat",
+        reasoning: parentRun?.inferenceReasoning
+          ? normalizePiReasoningLevel(parentRun.inferenceReasoning)
+          : configuredInference.reasoning,
+      };
+    } else {
+      const inherited = { ...configuredInference,
+        ...(parentRun?.inferenceProvider && parentRun.inferenceModel ? {
+          providerId: parentRun.inferenceProvider, modelId: parentRun.inferenceModel,
+          reasoning: parentRun.inferenceReasoning ? normalizePiReasoningLevel(parentRun.inferenceReasoning) : configuredInference.reasoning,
+        } : {}),
+      };
+      try { selectedInference = taskInference(config, input, inherited); }
+      catch (error) { throw new ApiError(400, "invalid_executor_profile", (error as Error).message); }
+    }
     const selectedModel = formatPiModelRef(selectedInference);
     const parent = await this.prisma.bot.findUnique({ where: { id: context.botId } });
     if (!parent || parent.status !== "active") {
@@ -706,6 +718,14 @@ export class SubagentService {
           status: "provisioning",
           onboardingStatus: "skipped_by_user",
           onboardingCompletedAt: new Date(),
+          ...(parent.spaceType === "enterprise"
+            ? {
+                spaceType: "enterprise" as const,
+                enterpriseId: parent.enterpriseId,
+                ownerUserId: parent.ownerUserId,
+                ownershipEpoch: parent.ownershipEpoch,
+              }
+            : {}),
           conversation: { create: { id: conversationId } },
         },
       });
