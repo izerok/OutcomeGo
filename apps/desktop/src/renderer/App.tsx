@@ -24,6 +24,11 @@ import { startOutcomeNotificationSync } from "./lib/notifications";
 import { webNotifications } from "./lib/web-notifications";
 import { preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/outcomego/chat-pane";
+import {
+  ActivityFloatingCard,
+  ActivityPanelProvider,
+  type ActivityPanelTab,
+} from "./components/outcomego/activity-panel";
 import { DesktopHeader } from "./components/outcomego/desktop-header";
 import type { SearchAction } from "./components/outcomego/search-dialog";
 import { Sidebar } from "./components/outcomego/sidebar";
@@ -327,6 +332,7 @@ export default function App() {
   const inspectorPanelRef = useRef<HTMLDivElement | null>(null);
   const inspectorContentRef = useRef<HTMLDivElement | null>(null);
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>("summary");
+  const [activityTab, setActivityTab] = useState<ActivityPanelTab>("activity");
   // A routine opened from bot settings returns there, not to the details summary.
   const [routineReturnMode, setRoutineReturnMode] = useState<"summary" | "settings">("summary");
   const [enabledScreenIds, setEnabledScreenIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -371,11 +377,10 @@ export default function App() {
   }, [toastInsetRight]);
   const detailsOverlay = detailsOpen && !detailsDocked;
   const inspectorMaxWidth = maxInspectorWidthForLayout(viewportWidth, effectiveSidebarWidth);
-  const renderedInspectorWidth = clampInspectorWidth(
-    inspectorWidth,
-    viewportWidth,
-    effectiveSidebarWidth
-  );
+  const renderedInspectorWidth =
+    viewportWidth <= 760 && inspectorMode === "activity"
+      ? viewportWidth
+      : clampInspectorWidth(inspectorWidth, viewportWidth, effectiveSidebarWidth);
   const handleSidebarLayoutChange = useCallback((layout: { compact: boolean; width: number }) => {
     setSidebarLayout((current) =>
       current.compact === layout.compact && current.width === layout.width ? current : layout
@@ -1064,7 +1069,8 @@ export default function App() {
       setNewBotPicker(false);
       markChannelRead(id);
       setSelectedId(id);
-      setInspectorMode("summary");
+      setActivityTab("activity");
+      setInspectorMode((mode) => (mode === "activity" ? "activity" : "summary"));
     },
     [
       invalidateSearchNavigation,
@@ -1329,6 +1335,17 @@ export default function App() {
     },
     [index.botById, selectSidebarChannel]
   );
+  const openBotActivityPanel = useCallback(
+    (botId: string, tab: ActivityPanelTab) => {
+      const target = index.botById.get(botId);
+      if (!target) return;
+      selectSidebarChannel(target.dmChannelId);
+      setActivityTab(tab);
+      setInspectorMode("activity");
+      setDetailsOpen(true);
+    },
+    [index.botById, selectSidebarChannel]
+  );
   const openTranscriptBotProfile = useCallback(
     (botId: string) => {
       const target = index.botById.get(botId);
@@ -1581,6 +1598,7 @@ export default function App() {
       runsByChannel={index.runsByChannel}
     >
       <TooltipProvider>
+        <ActivityPanelProvider onOpenBotPanel={openBotActivityPanel}>
         <main className="relative flex h-screen overflow-hidden bg-background text-foreground">
           {notificationOpening && (
             <div
@@ -1604,6 +1622,7 @@ export default function App() {
             </div>
           )}
           <div aria-hidden="true" className="electron-window-drag-strip" />
+          <div className={viewportWidth <= 760 ? "hidden" : "contents"}>
           <Sidebar
             itemsByRun={index.itemsByRun}
             activeRunByChannel={index.activeRunByChannel}
@@ -1659,6 +1678,7 @@ export default function App() {
                   : selectedId
             }
           />
+          </div>
 
           {outcomesEnabled && selectedBot && selectedBot.id === chatGoalsBotId && (
             <Suspense fallback={null}>
@@ -1730,7 +1750,7 @@ export default function App() {
                   botById={index.botById}
                   detailsOpen={visibleDetailsOpen}
                   directPerspectiveBotId={directPerspectiveBotId}
-                  inspectorWidth={inspectorWidth}
+                  inspectorWidth={renderedInspectorWidth}
                   inspectorMode={inspectorMode}
                   liveVoice={
                     selected && selectedVoiceBots.length > 0 ? (
@@ -1957,6 +1977,16 @@ export default function App() {
                         </div>
                       );
                     })}
+                    {selectedBot && selected.kind === "bot_dm" && !a2aExchangeChannel && (
+                      <ActivityFloatingCard
+                        bot={selectedBot}
+                        onOpen={(tab) => {
+                          setActivityTab(tab);
+                          setInspectorMode("activity");
+                          setDetailsOpen(true);
+                        }}
+                      />
+                    )}
                     {a2aExchange && a2aExchangeChannel && (
                       <Suspense fallback={null}>
                         <A2AExchangeSheet
@@ -1998,7 +2028,7 @@ export default function App() {
                     aria-label={t("Conversation details")}
                     aria-hidden={!visibleDetailsOpen}
                     className={cn(
-                      "shrink-0 overflow-hidden bg-inspector opacity-100",
+                      "max-w-full shrink-0 overflow-hidden bg-inspector opacity-100",
                       detailsOverlay && "absolute inset-y-0 right-0 z-20 shadow-2xl",
                       !visibleDetailsOpen && "pointer-events-none opacity-0"
                     )}
@@ -2008,7 +2038,7 @@ export default function App() {
                   >
                     <div
                       className={cn(
-                        "relative h-full",
+                        "relative h-full max-w-full",
                         visibleDetailsOpen
                           ? "[transform:translateX(0)] opacity-100 transition-[transform,opacity] duration-[var(--motion-reveal)] ease-[var(--ease-pane)]"
                           : "[transform:translateX(40px)] opacity-0"
@@ -2130,6 +2160,16 @@ export default function App() {
                               }
                               onUpdateBot={updateInspectorBot}
                               onBotAction={handleStandardBotRowAction}
+                              activityTab={activityTab}
+                              onActivityTabChange={setActivityTab}
+                              onSelectBotActivity={(botId) =>
+                                openBotActivityPanel(botId, "activity")
+                              }
+                              onOpenGoal={(goalId) => {
+                                setDetailsOpen(false);
+                                setOutcomeTarget({ outcomeId: goalId });
+                              }}
+                              onCloseActivity={() => setDetailsOpen(false)}
                             />
                           </Suspense>
                         </div>
@@ -2253,6 +2293,7 @@ export default function App() {
             </Suspense>
           )}
         </main>
+        </ActivityPanelProvider>
       </TooltipProvider>
     </BotAvatarActivityProvider>
     </WorkThreadNavigation.Provider>

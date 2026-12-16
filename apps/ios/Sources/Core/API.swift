@@ -10,11 +10,15 @@ public struct APIError: Error, LocalizedError, Sendable {
 
   public let status: Int
   public let message: String
+  /// Stable server error code (`error.code`), when the server sent one.
+  /// Callers map codes they know to guidance instead of showing raw text.
+  public let code: String?
   var isInvalidResponse: Bool { status == 0 && message == Self.invalidResponseText.key }
   public var errorDescription: String? { isInvalidResponse ? L10n.text(Self.invalidResponseText) : message }
-  public init(_ message: String, status: Int = 0) {
+  public init(_ message: String, status: Int = 0, code: String? = nil) {
     self.status = status
     self.message = UserFacingError.redact(message)
+    self.code = code
   }
   public var unauthorized: Bool { status == 401 }
 }
@@ -266,10 +270,11 @@ public struct API: Sendable {
       let message = [json["error"]["message"].string, json["message"].string].first {
         !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       }
+      let code = json["error"]["code"].string
       throw APIError(
         message
           ?? UserFacingError.fallback(status: http.statusCode, signingIn: path == "/api/auth/login"),
-        status: http.statusCode)
+        status: http.statusCode, code: code.isEmpty ? nil : code)
     }
     return (result, http)
   }

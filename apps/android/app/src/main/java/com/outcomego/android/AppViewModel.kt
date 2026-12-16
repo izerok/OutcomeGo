@@ -17,6 +17,15 @@ import com.outcomego.android.data.ReplyPreview
 import com.outcomego.android.data.ReplyPreviewSnapshot
 import com.outcomego.mobile.core.OutcomeGoRequestException
 import com.outcomego.android.data.MobileGateway
+import com.outcomego.android.data.PanelApproval
+import com.outcomego.android.data.PanelApprovalGuidance
+import com.outcomego.android.data.PanelBotData
+import com.outcomego.android.data.PanelTaskDetail
+import com.outcomego.android.data.panelApprovalGuidance
+import com.outcomego.android.data.parsePanelApprovalDecision
+import com.outcomego.android.data.parsePanelBotData
+import com.outcomego.android.data.parsePanelTaskDetail
+import com.outcomego.android.data.shouldRefreshPanelForTopic
 import com.outcomego.android.data.MobileFeatureApi
 import com.outcomego.android.data.MessageAttachment
 import com.outcomego.android.data.MobileSession
@@ -174,6 +183,8 @@ data class AppState(
     val memoryRefresh: Map<String, Long> = emptyMap(),
     val memoryReconnect: Long = 0,
     val unseenMemoryBots: Set<String> = emptySet(),
+    /** Activity panel projection for the open bot conversation. */
+    val activityPanel: ActivityPanelUiState = ActivityPanelUiState(),
 )
 
 data class FeatureState(
@@ -188,6 +199,32 @@ data class FeatureState(
     val settings: AppSettings = AppSettings(),
     val operation: FeatureOperationState = FeatureOperationState.Idle,
     val routineDraft: Routine? = null,
+)
+
+/** One transient panel notice; the UI renders it in the app language. */
+sealed interface PanelNotice {
+    val id: Long
+    data class Approved(override val id: Long, val kind: String) : PanelNotice
+    data class Rejected(override val id: Long) : PanelNotice
+    data class Guidance(override val id: Long, val guidance: PanelApprovalGuidance) : PanelNotice
+    data class ServerError(override val id: Long, val message: String) : PanelNotice
+    data class DecideFailed(override val id: Long, val approve: Boolean) : PanelNotice
+}
+
+/**
+ * Activity panel state for the bot whose conversation is open. [streamHealthy]
+ * tracks the product-event channel: events drive refreshes while it is up,
+ * and a 3s poll covers the gap while it is down.
+ */
+data class ActivityPanelUiState(
+    val botId: String? = null,
+    val data: PanelBotData? = null,
+    val loaded: Boolean = false,
+    val loadError: Boolean = false,
+    val stale: Boolean = false,
+    val streamHealthy: Boolean = false,
+    val busyApprovalId: String? = null,
+    val notice: PanelNotice? = null,
 )
 
 class AppViewModel @JvmOverloads constructor(
@@ -226,6 +263,10 @@ class AppViewModel @JvmOverloads constructor(
     private var syncJob: Job? = null
     private var directoryRefreshJob: Job? = null
     private var activityJob: Job? = null
+    private var panelJob: Job? = null
+    private var panelPollJob: Job? = null
+    private var panelQueued = false
+    private var panelNoticeSeq = 0L
 
     /** Serializes sidebar saves so each one is based on the version the previous one produced. */
     private val sidebarSaveLock = Mutex()
@@ -583,6 +624,7 @@ class AppViewModel @JvmOverloads constructor(
             loadDirectory()
             mutableState.value.activeConversationId?.let(::scheduleConversationRefresh)
             scheduleActivityRefresh()
+            scheduleActivityPanelRefresh()
             startLiveSync()
             flushOutbox()
         }
@@ -593,9 +635,12 @@ class AppViewModel @JvmOverloads constructor(
         outboxJob?.cancel()
         directoryRefreshJob?.cancel()
         activityJob?.cancel()
+        panelJob?.cancel()
+        panelPollJob?.cancel()
         conversationRefreshJob?.cancel()
         directoryRefreshQueued = false
         activityQueued = false
+        panelQueued = false
         conversationRefreshQueued = null
     }
 
@@ -657,6 +702,7 @@ class AppViewModel @JvmOverloads constructor(
                 features = FeatureState(settings = it.features.settings),
                 memoryRefresh = emptyMap(),
                 unseenMemoryBots = emptySet(),
+                activityPanel = ActivityPanelUiState(),
             )
         }
         refreshSavedServers()
@@ -730,12 +776,229 @@ class AppViewModel @JvmOverloads constructor(
         }
     }
 
+    /** The bot the activity panel describes: the open single-bot conversation, if any. */
+    private fun activePanelBotId(): String? {
+        val state = mutableState.value
+        val conversationId = state.activeConversationId ?: return null
+        return state.conversations.firstOrNull { it.id == conversationId && it.isBot }?.botId
+            ?.takeIf(String::isNotBlank)
+    }
+
+    /** Re-reads the open bot's activity panel now (panel open, retry, reconnect). */
+    fun refreshActivityPanel() = scheduleActivityPanelRefresh()
+
+    /**
+     * Event bursts collapse into one request in flight plus at most one queued
+     * re-run after a short debounce, mirroring the desktop panel. Live product
+     * events drive this while the event channel is healthy; the 3s poll in
+     * [setPanelStreamHealthy] is only the disconnected fallback.
+     */
+    private fun scheduleActivityPanelRefresh() {
+        if (panelJob?.isActive == true) {
+            panelQueued = true
+            return
+        }
+        val generation = sessionGeneration
+        panelJob = viewModelScope.launch {
+            do {
+                panelQueued = false
+                loadActivityPanelNow(generation)
+                if (panelQueued) delay(300)
+            } while (panelQueued && isActive && generation == sessionGeneration)
+        }
+    }
+
+    private suspend fun loadActivityPanelNow(generation: Long) {
+        val botId = activePanelBotId() ?: return
+        val api = activeGateway as? MobileFeatureApi
+        if (api == null) {
+            mutableState.update { state ->
+                if (state.activityPanel.botId != null && state.activityPanel.botId != botId) state
+                else state.copy(
+                    activityPanel = state.activityPanel.copy(
+                        botId = botId, loaded = true, loadError = true,
+                    ),
+                )
+            }
+            return
+        }
+        runCatching {
+            api.request(HttpMethod.GET, "/api/activity/panel/bots/${panelPathSegment(botId)}")
+        }.onSuccess { payload ->
+            if (generation != sessionGeneration || activePanelBotId() != botId) return@onSuccess
+            val data = parsePanelBotData(payload)
+            mutableState.update { state ->
+                if (state.activityPanel.botId != null && state.activityPanel.botId != botId) state
+                else state.copy(
+                    activityPanel = state.activityPanel.copy(
+                        botId = botId,
+                        data = data,
+                        loaded = true,
+                        loadError = false,
+                        stale = false,
+                    ),
+                )
+            }
+        }.onFailure { error ->
+            if (error is kotlinx.coroutines.CancellationException) return@onFailure
+            if (generation != sessionGeneration || activePanelBotId() != botId) return@onFailure
+            mutableState.update { state ->
+                if (state.activityPanel.botId != null && state.activityPanel.botId != botId) state
+                else state.copy(
+                    activityPanel = state.activityPanel.copy(
+                        botId = botId,
+                        loaded = true,
+                        loadError = true,
+                        stale = state.activityPanel.data != null,
+                    ),
+                )
+            }
+        }
+    }
+
+    /** Full step log for one panel task; the caller keeps selection across refreshes. */
+    suspend fun loadActivityTaskDetail(taskId: String): Result<PanelTaskDetail> {
+        val api = activeGateway as? MobileFeatureApi
+            ?: return Result.failure(IllegalStateException("Activity needs a connected server."))
+        return runCatching {
+            parsePanelTaskDetail(
+                api.request(HttpMethod.GET, "/api/activity/panel/tasks/${panelPathSegment(taskId)}"),
+            )
+        }
+    }
+
+    /**
+     * Decides one approval object through the panel endpoint, keyed by the
+     * same approval id the chat card uses, so every entry point converges on
+     * one state. Repeat taps are dropped while a decision is in flight.
+     * Returns true when the object is settled or gone (success or 409), so
+     * the confirmation layer can close; false keeps it open for guidance.
+     */
+    suspend fun decideActivityApproval(approval: PanelApproval, approve: Boolean): Boolean {
+        if (mutableState.value.activityPanel.busyApprovalId != null) return false
+        val api = activeGateway as? MobileFeatureApi ?: return false
+        val generation = sessionGeneration
+        mutableState.update {
+            it.copy(activityPanel = it.activityPanel.copy(busyApprovalId = approval.id))
+        }
+        try {
+            val decision = if (approve) "approve" else "reject"
+            val payload = api.request(
+                HttpMethod.POST,
+                "/api/activity/panel/approvals/${panelPathSegment(approval.id)}/$decision",
+                JsonObject(emptyMap()),
+            )
+            val result = parsePanelApprovalDecision(payload, approval.id)
+            if (generation == sessionGeneration) {
+                mutableState.update { state ->
+                    val panel = state.activityPanel
+                    state.copy(
+                        activityPanel = panel.copy(
+                            // Drop it at once; the reload confirms, and a failed
+                            // reload must not resurrect a decided approval.
+                            data = panel.data?.copy(
+                                approvals = panel.data.approvals.filterNot { it.id == approval.id },
+                            ),
+                            notice = if (approve) {
+                                PanelNotice.Approved(++panelNoticeSeq, result.kind.ifEmpty { approval.kind })
+                            } else {
+                                PanelNotice.Rejected(++panelNoticeSeq)
+                            },
+                        ),
+                    )
+                }
+                scheduleActivityPanelRefresh()
+                scheduleDirectoryRefresh()
+            }
+            return true
+        } catch (error: OutcomeGoRequestException) {
+            if (generation == sessionGeneration) {
+                val guidance = panelApprovalGuidance(error.error.code)
+                mutableState.update { state ->
+                    state.copy(
+                        activityPanel = state.activityPanel.copy(
+                            notice = when {
+                                guidance != null -> PanelNotice.Guidance(++panelNoticeSeq, guidance)
+                                error.error.status >= 400 && error.error.message.isNotBlank() ->
+                                    PanelNotice.ServerError(++panelNoticeSeq, error.error.message)
+                                else -> PanelNotice.DecideFailed(++panelNoticeSeq, approve)
+                            },
+                        ),
+                    )
+                }
+                if (error.error.status == 409) {
+                    // The object moved on: resync the queue instead of blind-retrying.
+                    scheduleActivityPanelRefresh()
+                    return true
+                }
+            }
+            return false
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (generation == sessionGeneration) {
+                mutableState.update { state ->
+                    state.copy(
+                        activityPanel = state.activityPanel.copy(
+                            notice = PanelNotice.DecideFailed(++panelNoticeSeq, approve),
+                        ),
+                    )
+                }
+            }
+            return false
+        } finally {
+            mutableState.update { state ->
+                if (state.activityPanel.busyApprovalId != approval.id) state
+                else state.copy(activityPanel = state.activityPanel.copy(busyApprovalId = null))
+            }
+        }
+    }
+
+    fun clearActivityPanelNotice(id: Long) {
+        mutableState.update { state ->
+            if (state.activityPanel.notice?.id != id) state
+            else state.copy(activityPanel = state.activityPanel.copy(notice = null))
+        }
+    }
+
+    /**
+     * Tracks the product-event channel for the panel: while it is down a 3s
+     * poll keeps the panel fresh; the moment it recovers, polling stops and
+     * one refresh catches up on anything missed.
+     */
+    private fun setPanelStreamHealthy(healthy: Boolean) {
+        val wasHealthy = mutableState.value.activityPanel.streamHealthy
+        if (wasHealthy == healthy && (healthy || panelPollJob?.isActive == true)) return
+        mutableState.update {
+            it.copy(activityPanel = it.activityPanel.copy(streamHealthy = healthy))
+        }
+        if (healthy) {
+            panelPollJob?.cancel()
+            panelPollJob = null
+            scheduleActivityPanelRefresh()
+        } else if (panelPollJob?.isActive != true) {
+            val generation = sessionGeneration
+            panelPollJob = viewModelScope.launch {
+                while (isActive && generation == sessionGeneration &&
+                    !mutableState.value.activityPanel.streamHealthy
+                ) {
+                    delay(3_000)
+                    if (mutableState.value.session != null) scheduleActivityPanelRefresh()
+                }
+            }
+        }
+    }
+
+    private fun panelPathSegment(value: String): String =
+        java.net.URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
+
     /** Called when the app returns to the foreground: catch up on anything missed while away. */
     fun onForeground() {
         if (mutableState.value.session == null) return
         if (syncJob?.isActive != true) startLiveSync()
         scheduleDirectoryRefresh()
         scheduleActivityRefresh()
+        scheduleActivityPanelRefresh()
         refreshServerUpdate()
         mutableState.value.activeConversationId?.let(::scheduleConversationRefresh)
     }
@@ -749,6 +1012,13 @@ class AppViewModel @JvmOverloads constructor(
                 .onSuccess { rows ->
                     if (generation != sessionGeneration) return@onSuccess
                     mutableState.update { it.copy(conversations = rows) }
+                    // A deep link can open a chat before the directory (and its
+                    // bot id) arrives; load the panel once it is known.
+                    if (activePanelBotId() != null &&
+                        mutableState.value.activityPanel.botId != activePanelBotId()
+                    ) {
+                        scheduleActivityPanelRefresh()
+                    }
                     if (routineOwnerId == null) loadRoutines()
                     val searchItems = rows.map { row ->
                         SearchableItem(row.id, row.title, row.subtitle, row.preview.orEmpty(), android.net.Uri.parse("outcomego://chat/${android.net.Uri.encode(row.id)}"))
@@ -924,11 +1194,16 @@ class AppViewModel @JvmOverloads constructor(
                 hasMoreHistory = false,
                 historyLoading = false,
                 activity = null,
+                activityPanel = ActivityPanelUiState(
+                    botId = ownerId?.takeIf(String::isNotBlank),
+                    streamHealthy = it.activityPanel.streamHealthy,
+                ),
                 error = null,
             )
         }
         if (!ownerId.isNullOrBlank()) loadRoutines(ownerId)
         scheduleActivityRefresh()
+        scheduleActivityPanelRefresh()
         val generation = sessionGeneration
         val gatewayAtStart = activeGateway
         viewModelScope.launch {
@@ -1227,10 +1502,12 @@ class AppViewModel @JvmOverloads constructor(
                     live.syncEvents { event ->
                         if (generation == sessionGeneration) handleProductEvent(event)
                     }
+                    if (generation == sessionGeneration) setPanelStreamHealthy(true)
                     if (failureDelay > 500L) refreshMemoryAfterReconnect()
                     flushOutbox()
                     failureDelay = 500L
                 } catch (_: Throwable) {
+                    if (generation == sessionGeneration) setPanelStreamHealthy(false)
                     delay(failureDelay)
                     failureDelay = (failureDelay * 2).coerceAtMost(15_000L)
                 }
@@ -1247,6 +1524,11 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     private fun handleProductEvent(event: ProductEvent) {
+        // The activity panel rides the same event channel as the chat; token
+        // deltas and streaming run items change no panel state.
+        if (shouldRefreshPanelForTopic(event.topic) && shouldRefreshForEvent(event)) {
+            scheduleActivityPanelRefresh()
+        }
         if (event.topic == "memory.changed" || event.topic == "memory.curation.changed") {
             val botId = event.entityId ?: return
             mutableState.update { state ->
