@@ -58,6 +58,7 @@ COPY --from=migrate /app /opt/outcomego/db
 COPY deploy/all-in-one/entrypoint.sh /usr/lib/outcomego/bin/outcomego-aio-entrypoint
 COPY deploy/all-in-one/create-account.sh /usr/local-aio/bin/outcomego-create-account
 COPY deploy/all-in-one/backup.sh /usr/local-aio/bin/outcomego-backup
+COPY deploy/all-in-one/worker-run.sh /usr/local-aio/bin/outcomego-worker-run
 COPY deploy/all-in-one/supervisord.conf /etc/supervisor/supervisord.conf
 
 # /data is the single volume. The application hard-codes /home/box, /workspace,
@@ -68,6 +69,7 @@ COPY deploy/all-in-one/supervisord.conf /etc/supervisor/supervisord.conf
 RUN chmod 0755 /usr/lib/outcomego/bin/outcomego-aio-entrypoint \
       /usr/local-aio/bin/outcomego-create-account \
       /usr/local-aio/bin/outcomego-backup \
+      /usr/local-aio/bin/outcomego-worker-run \
   && ln -s /usr/local-aio/bin/outcomego-create-account /usr/bin/outcomego-create-account \
   && ln -s /usr/local-aio/bin/outcomego-backup /usr/bin/outcomego-backup \
   && rm -rf /usr/local \
