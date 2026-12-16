@@ -14,6 +14,7 @@ import {
   isEnterpriseModelManaged,
   type WorkspaceModelGovernanceService,
 } from "../services/model-governance";
+import type { VoiceService } from "../services/voice-service";
 import type { TranscriptionStore } from "./store";
 
 const AUDIO_FORMATS: Record<string, string> = {
@@ -116,13 +117,13 @@ const providerFailure = (status: number) =>
     status === 429 ? 429 : 502,
     "transcription_provider_error",
     status === 401 || status === 403
-      ? "The transcription provider rejected the API key. Check Voice notes settings."
+      ? "The transcription provider rejected the API key. Check Voice settings."
       : status === 404
-        ? "The transcription endpoint or model was not found. Check the base URL and model in Voice notes settings."
+        ? "The transcription endpoint or model was not found. Check the base URL and model in Voice settings."
         : status === 429
           ? "The transcription provider is busy or its quota has been reached. Try again later."
           : status === 400 || status === 415 || status === 422
-            ? "The transcription provider rejected this recording or model. Check its supported audio formats and Voice notes settings."
+            ? "The transcription provider rejected this recording or model. Check its supported audio formats and Voice settings."
             : `The transcription provider failed (HTTP ${status}). Try again later.`
   );
 
@@ -158,8 +159,26 @@ export class TranscriptionService {
       | "hubClient"
       | "usageMeter"
       | "spaceConfig"
-    >
+    >,
+    private readonly voice?: () => Pick<VoiceService, "noteTranscriptionEnabled" | "transcribeNote" | "check">
   ) {}
+
+  async status(): Promise<"configured" | "missing" | "invalid"> {
+    if (this.governance?.isEnterprise() || isEnterpriseModelManaged()) {
+      return (await this.view()).configured ? "configured" : "missing";
+    }
+    const enabled = this.voice?.().noteTranscriptionEnabled;
+    if (enabled === undefined) return this.store.status();
+    return enabled ? "configured" : "missing";
+  }
+
+  async save(input: unknown): Promise<TranscriptionSettingsView> {
+    assertModelConfigWritable("transcription_settings");
+    if (this.voice?.().noteTranscriptionEnabled !== undefined) {
+      throw new ApiError(409, "voice_transcription_managed", "Manage voice transcription in Voice settings.");
+    }
+    return this.store.save(input);
+  }
 
   async view(): Promise<TranscriptionSettingsView> {
     if (this.governance?.isEnterprise() || isEnterpriseModelManaged()) {
@@ -180,7 +199,20 @@ export class TranscriptionService {
         configured: enabled,
       };
     }
-    return this.store.view();
+    const enabled = this.voice?.().noteTranscriptionEnabled;
+    if (enabled === undefined) return this.store.view();
+    // Older clients only understand the existing provider enum. Do not expose
+    // the shared endpoint, internal token or any stale independent credential.
+    return {
+      enabled,
+      configured: enabled,
+      provider: "openai-compatible",
+      baseUrl: "",
+      model: "",
+      language: "",
+      hasApiKey: false,
+      apiKeySuffix: null,
+    };
   }
 
   async models(input: unknown): Promise<{ models: string[] }> {
@@ -227,20 +259,28 @@ export class TranscriptionService {
 
   async check(): Promise<TranscriptionCheck> {
     assertModelConfigWritable("transcription_check");
-    const status = await this.store.status();
+    const voice = this.voice?.();
+    if (voice?.noteTranscriptionEnabled) {
+      const result = await voice.check({ stage: "stt" });
+      if (!(result instanceof Response) && result.ok) {
+        return { level: "pass", status: "ready", detail: "Voice recognition is ready." };
+      }
+      return { level: "fail", status: "unavailable", detail: "Check the recognition provider in Voice settings." };
+    }
+    const status = await this.status();
     if (status === "missing")
       return {
         level: "warn",
         status: "missing",
         detail:
-          "Not configured; voice notes are disabled. Set up transcription in Voice notes settings.",
+          "Not configured; voice notes are disabled. Set up transcription in Voice settings.",
       };
     if (status === "invalid")
       return {
         level: "fail",
         status: "invalid",
         detail:
-          "Saved transcription settings or credentials are invalid. Save them again in Voice notes settings.",
+          "Saved transcription settings or credentials are invalid. Save them again in Voice settings.",
       };
     try {
       const settings = await this.store.credentials();
@@ -322,7 +362,12 @@ export class TranscriptionService {
 
   async transcribe(request: Request): Promise<TranscriptionResult> {
     const enterprise = Boolean(this.governance?.isEnterprise() || isEnterpriseModelManaged());
-    const settings = enterprise ? null : await this.store.credentials();
+    const voice = enterprise ? undefined : this.voice?.();
+    const shared = voice?.noteTranscriptionEnabled;
+    if (shared === false) {
+      throw new ApiError(503, "transcription_not_configured", "Enable transcription in Voice settings.");
+    }
+    const settings = enterprise || shared ? null : await this.store.credentials();
     if (this.active >= 2)
       throw new ApiError(
         429,
@@ -432,6 +477,12 @@ export class TranscriptionService {
         request.signal.throwIfAborted();
         return { text: result.text };
       }
+      if (shared && voice) {
+        return { text: await voice.transcribeNote(bytes, signal) };
+      }
+      if (voice?.noteTranscriptionEnabled !== undefined) {
+        throw new ApiError(409, "voice_settings_changed", "Voice settings changed. Retry the recording.");
+      }
       const personalSettings = settings!;
       let url = `${personalSettings.baseUrl}/audio/transcriptions`;
       let body: BodyInit;
@@ -503,7 +554,7 @@ export class TranscriptionService {
       throw new ApiError(
         502,
         "transcription_unavailable",
-        "Transcription failed. Check the provider connection in Voice notes settings and try again."
+        "Transcription failed. Check the provider connection in Voice settings and try again."
       );
     } finally {
       this.active--;

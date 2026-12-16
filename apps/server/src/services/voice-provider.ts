@@ -3,8 +3,11 @@ import type { VoiceCompatibleTtsFormat, VoiceProviderId, VoiceRouteKind } from "
 export interface SttResult { text: string; language?: string; providerMetadata?: Record<string, string | number | boolean> }
 export interface SttEvent { text: string; isFinal: boolean; language?: string }
 export interface StreamingStt {
+  /** Verify provider acceptance without sending a silent sample when the protocol supports it. */
+  checkConnection?(): Promise<void>;
   pushPcm(pcm: Int16Array): Promise<void>;
-  finish(): Promise<SttResult | null>;
+  /** Uploaded recordings arrive faster than live speech and need a longer finalization window. */
+  finish(options?: { recording: boolean }): Promise<SttResult | null>;
   cancel(): Promise<void>;
   onResult(listener: (event: SttEvent) => void): void;
 }

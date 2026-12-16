@@ -25,7 +25,7 @@ export class VolcengineVoiceProvider implements VoiceProvider {
       "X-Api-Sequence": "-1",
       "X-Api-Connect-Id": crypto.randomUUID(),
     });
-    return new VolcengineStt(socket);
+    return new VolcengineStt(socket, this.options.sttModel || "bigmodel");
   }
 
   async tts(input: { language: string; voice: string }): Promise<StreamingTts> {
@@ -65,7 +65,8 @@ class VolcengineStt implements StreamingStt {
   private completed: Promise<void>;
   private markCompleted!: () => void;
 
-  constructor(private readonly socket: WebSocket) {
+  constructor(private readonly socket: WebSocket, private readonly model: string) {
+    socket.binaryType = "arraybuffer";
     this.completed = new Promise<void>(resolve => { this.markCompleted = resolve; });
     socket.addEventListener("message", event => this.handle(event.data));
     socket.addEventListener("close", () => this.markCompleted());
@@ -80,7 +81,7 @@ class VolcengineStt implements StreamingStt {
         user: { uid: "outcomego-voice" },
         audio: { format: "pcm", codec: "raw", rate: 16_000, bits: 16, channel: 1 },
         request: {
-          model_name: "bigmodel",
+          model_name: this.model,
           enable_itn: true,
           enable_punc: true,
           enable_ddc: true,
@@ -94,13 +95,22 @@ class VolcengineStt implements StreamingStt {
     this.socket.send(volcengineFrame(2, 0, 0, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)));
   }
 
-  async finish(): Promise<{ text: string } | null> {
+  async finish(options?: { recording: boolean }): Promise<{ text: string } | null> {
     if (!this.closed) {
       await this.open();
       if (this.started) {
         this.socket.send(volcengineFrame(2, 2, 0, new Uint8Array(0)));
         // The server answers the last audio packet with a final result (flag 0x2); cap the wait so a stalled provider cannot hang the turn.
-        await Promise.race([this.completed, new Promise(resolve => setTimeout(resolve, STT_FINAL_TIMEOUT_MS))]);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([this.completed, new Promise<void>((resolve, reject) => {
+            timer = options?.recording
+              ? setTimeout(() => reject(new Error("Volcengine transcription timed out")), 20_000)
+              : setTimeout(resolve, STT_FINAL_TIMEOUT_MS);
+          })]);
+        } finally {
+          clearTimeout(timer);
+        }
       }
     }
     if (this.error && !this.finalText.trim()) throw this.error;

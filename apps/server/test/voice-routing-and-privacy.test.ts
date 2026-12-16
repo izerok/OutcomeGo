@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { ApiError, type VoiceRouteKind } from "@outcomego/contracts";
+import { Schema } from "effect";
+import { ApiError, VoiceSettingsInput, type VoiceRouteKind } from "@outcomego/contracts";
 import { VoiceProviderRegistry } from "../src/services/voice-provider-registry";
 import {
   CompatibleVoiceSttFactory,
@@ -9,6 +10,7 @@ import {
   splitTtsSentences,
   type FetchLike,
 } from "../src/services/voice-providers/compatible";
+import { TranscriptionService } from "../src/transcription/service";
 import { VoiceService } from "../src/services/voice-service";
 import { VoiceSettingsService, resolveVoiceForTtsRoute } from "../src/services/voice-settings";
 
@@ -94,12 +96,12 @@ function buildWavWithExtraChunks(sampleRate: number, channels: number, sampleFra
 }
 
 describe("Task 2.1 independent STT/TTS routing & compatibility (V4)", () => {
-  test("all 16 (4x4) STT x TTS combinations resolve to the right factories, capabilities, and defaults", async () => {
+  test("all 25 (5x5) STT x TTS combinations resolve to the right factories, capabilities, and defaults", async () => {
     const db = createInMemoryPrisma();
     const settings = new VoiceSettingsService(db.prisma, { secret: () => SECRET });
     const registry = new VoiceProviderRegistry(p => settings.runtime(p));
 
-    const kinds: VoiceRouteKind[] = ["volcengine", "deepgram", "compatible", "managed"];
+    const kinds: VoiceRouteKind[] = ["volcengine", "deepgram", "gemini", "compatible", "managed"];
     for (const sttKind of kinds) {
       for (const ttsKind of kinds) {
         await settings.save({
@@ -107,6 +109,7 @@ describe("Task 2.1 independent STT/TTS routing & compatibility (V4)", () => {
           defaultProvider: "volcengine",
           volcengineApiKey: "volc-secret-1234",
           deepgramApiKey: "dg-secret-5678",
+          geminiApiKey: "gemini-secret-1234",
           routing: {
             localOnly: false,
             retention: "balanced",
@@ -128,12 +131,89 @@ describe("Task 2.1 independent STT/TTS routing & compatibility (V4)", () => {
         const ttsFactory = registry.ttsFactory(resolved.tts);
         expect(sttFactory.kind).toBe(sttKind);
         expect(ttsFactory.kind).toBe(ttsKind);
-        expect(sttFactory.capabilities.partial).toBe(sttKind === "volcengine" || sttKind === "deepgram");
+        expect(sttFactory.capabilities.partial).toBe(sttKind === "volcengine" || sttKind === "deepgram" || sttKind === "gemini");
         expect(ttsFactory.capabilities.warmable).toBe(ttsKind === "volcengine" || ttsKind === "deepgram");
         expect(resolved.effectiveRoute.stt.available).toBe(true);
         expect(resolved.effectiveRoute.tts.available).toBe(true);
       }
     }
+  });
+
+  test("Gemini connection check requires setup acknowledgement without waiting for a silent turn", async () => {
+    const db = createInMemoryPrisma();
+    const service = new VoiceService(db.prisma, {} as never, {} as never, {
+      settingsOptions: { secret: () => SECRET },
+      localClientOptions: { fetchImpl: async () => Response.json({}) },
+    });
+    await service.saveSettings({
+      enabled: true, defaultProvider: "volcengine", geminiApiKey: "test-key",
+      routing: { stt: { kind: "gemini" }, tts: { kind: "gemini" } },
+    });
+
+    const original = globalThis.WebSocket;
+    const sent: string[] = [];
+    let closed = 0;
+    let rejectSetup = false;
+    class ProbeSocket extends EventTarget {
+      constructor() {
+        super();
+        queueMicrotask(() => this.dispatchEvent(new Event("open")));
+      }
+      send(frame: string) {
+        const message = JSON.parse(frame);
+        sent.push(...Object.keys(message));
+        if (!message.setup) return;
+        const reply = rejectSetup ? { error: { message: "sensitive details" } } : { setupComplete: {} };
+        queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(reply) })));
+      }
+      close() { closed++; }
+    }
+    try {
+      globalThis.WebSocket = ProbeSocket as unknown as typeof WebSocket;
+      expect(await service.check({ stage: "stt" })).toMatchObject({ ok: true, stage: "stt" });
+      expect(sent).toEqual(["setup"]);
+      expect(closed).toBe(1);
+      rejectSetup = true;
+      expect(await service.check({ stage: "stt" })).toMatchObject({
+        ok: false, stage: "stt", message: "Gemini Live rejected the request",
+      });
+      expect(closed).toBe(2);
+    } finally {
+      globalThis.WebSocket = original;
+    }
+  });
+
+  test("Gemini shares one encrypted key across Live and TTS without inheriting legacy speech defaults", async () => {
+    const db = createInMemoryPrisma();
+    const settings = new VoiceSettingsService(db.prisma, { secret: () => SECRET });
+    const input = {
+      enabled: true, defaultProvider: "volcengine", voice: "zh_female_vv_uranus_bigtts", language: "zh-CN",
+      routing: { transcribeNotes: true, stt: { kind: "gemini" }, tts: { kind: "gemini" } },
+    } as const;
+    await expect(settings.save(input)).rejects.toThrow("gemini_api_key_missing");
+    const saved = await settings.save({ ...input, geminiApiKey: "gemini-secret-1234" });
+    expect(saved.providers.gemini).toMatchObject({ configured: true, apiKeySuffix: "1234" });
+    expect(saved.effectiveRoute?.stt).toMatchObject({ kind: "gemini", model: "gemini-transcribe-live-1", language: "", dataLocation: "cloud" });
+    expect(saved.effectiveRoute?.tts).toMatchObject({ kind: "gemini", model: "gemini-3.8-flash-tts", voice: "Kore" });
+    expect(JSON.stringify(saved)).not.toContain("encryptedGemini");
+    expect(JSON.stringify(saved)).not.toContain("gemini-secret");
+    expect(JSON.stringify(db.getStored())).not.toContain("gemini-secret");
+
+    const restarted = new VoiceSettingsService(db.prisma, { secret: () => SECRET });
+    await restarted.load();
+    await restarted.save(input);
+    const { stt, tts } = restarted.resolveEffectiveRoute();
+    expect(stt.apiKey).toBe("gemini-secret-1234");
+    expect(tts.apiKey).toBe(stt.apiKey);
+    expect(resolveVoiceForTtsRoute("Puck", tts)).toBe("Puck");
+    expect(resolveVoiceForTtsRoute(input.voice, tts)).toBe("Kore");
+    expect(resolveVoiceForTtsRoute("Puck", { kind: "volcengine", voice: input.voice })).toBe(input.voice);
+    await expect(restarted.save({ ...input, routing: { ...input.routing, localOnly: true } })).rejects.toThrow("local-only");
+    const cleared = await restarted.save({
+      ...input, enabled: false, geminiApiKey: null, routing: { ...input.routing, transcribeNotes: false },
+    });
+    expect(cleared.providers.gemini?.configured).toBe(false);
+    expect(JSON.stringify(db.getStored())).not.toContain("encryptedGemini");
   });
 
   test("omitted routing preserves independent config, null clears compatible keys, unknown kinds & conflicts rejected", async () => {
@@ -513,6 +593,7 @@ describe("Task 2.3 local-only privacy, credential hygiene, settings invalidation
 
     const view = await service.settings.view();
     expect(view.workspaceScope).toBe("enterprise");
+    expect(view.providers.gemini).toBeUndefined();
     expect(view.capabilities?.managedModels).toBe(false);
     expect(view.capabilities?.splitSpeech).toBe(false);
     expect(view.routing).toBeNull();
@@ -527,5 +608,174 @@ describe("Task 2.3 local-only privacy, credential hygiene, settings invalidation
     await expect(
       service.create({ botId: "bot-1", channelId: "chan-1", clientPlatform: "macos", clientInstanceId: "client-12345678" }, null, null),
     ).rejects.toMatchObject({ status: 403, code: "enterprise_voice_unauthorized" });
+  });
+});
+
+describe("Voice note transcription with the saved recognition route", () => {
+  const settings = {
+    enabled: false,
+    defaultProvider: "volcengine",
+    routing: {
+      transcribeNotes: true,
+      stt: { kind: "volcengine", model: "bigmodel" },
+      tts: { kind: "deepgram" },
+    },
+  } as const;
+
+  test("requires only recognition credentials and preserves the switch across older client saves", async () => {
+    const db = createInMemoryPrisma();
+    const service = new VoiceSettingsService(db.prisma, { secret: () => SECRET });
+    await expect(service.save(settings)).rejects.toThrow("Voice STT");
+    const saved = await service.save({ ...settings, volcengineApiKey: "dummy-key" });
+    expect(saved.capabilities?.voiceTranscription).toBe(true);
+    expect(saved.routing?.transcribeNotes).toBe(true);
+    expect(JSON.stringify(saved)).not.toContain("dummy-key");
+    expect(JSON.stringify(db.getStored())).not.toContain("dummy-key");
+    const restarted = new VoiceSettingsService(db.prisma, { secret: () => SECRET });
+    await restarted.load();
+    const { stt, tts } = settings.routing;
+    const legacy = await restarted.save({ ...settings, routing: { stt, tts } });
+    expect(legacy.routing?.transcribeNotes).toBe(true);
+    expect(restarted.resolveEffectiveRoute().stt.apiKey).toBe("dummy-key");
+    await expect(restarted.save({ ...settings, enabled: true })).rejects.toThrow("Voice TTS");
+  });
+
+  test("Gemini routes a recorded message, session and playable voice preview through one saved key", async () => {
+    const db = createInMemoryPrisma();
+    const credentials: string[] = [];
+    const voice = new VoiceService(db.prisma, {} as never, {} as never, {
+      settingsOptions: { secret: () => SECRET },
+      localClientOptions: { fetchImpl: async () => Response.json({}) },
+      fetchImpl: async (url, options) => {
+        expect(String(url)).toBe("https://generativelanguage.googleapis.com/v1beta/interactions");
+        credentials.push(new Headers(options?.headers).get("x-goog-api-key") ?? "");
+        const body = JSON.parse(String(options?.body));
+        expect(body.generation_config.speech_config).toEqual([{ voice: "Puck" }]);
+        return new Response('data: {"event_type":"step.delta","delta":{"type":"audio","data":"AQACAA=="}}\n\n');
+      },
+    });
+    await voice.saveSettings(Schema.decodeUnknownSync(VoiceSettingsInput)({
+      enabled: true, defaultProvider: "volcengine", geminiApiKey: "shared-voice-key",
+      routing: { transcribeNotes: true, stt: { kind: "gemini" }, tts: { kind: "gemini", voice: "Puck" } },
+    }));
+    const session = await voice.create(
+      { botId: "bot-1", channelId: "chan-1", clientPlatform: "macos", clientInstanceId: "client-12345678" },
+      null, null,
+    );
+    expect(session.routeSummary).toMatchObject({ sttKind: "gemini", ttsKind: "gemini", ttsVoice: "Puck" });
+    expect(JSON.stringify(session)).not.toContain("shared-voice-key");
+    const original = globalThis.WebSocket;
+    let pcmBytes = 0;
+    class LiveSocket extends EventTarget {
+      constructor(_url: string, options: { headers: Record<string, string> }) {
+        super();
+        credentials.push(options.headers["x-goog-api-key"] ?? "");
+        queueMicrotask(() => this.dispatchEvent(new Event("open")));
+      }
+      send(frame: string) {
+        const { setup, realtimeInput } = JSON.parse(frame);
+        if (setup) this.dispatchEvent(new MessageEvent("message", { data: '{"setupComplete":{}}' }));
+        if (realtimeInput?.audio) pcmBytes += Buffer.from(realtimeInput.audio.data, "base64").length;
+        if (realtimeInput?.activityEnd) this.dispatchEvent(new MessageEvent("message", {
+          data: JSON.stringify({ serverContent: { inputTranscription: { text: "voice note" }, turnComplete: true } }),
+        }));
+      }
+      close() {}
+    }
+    try {
+      globalThis.WebSocket = LiveSocket as unknown as typeof WebSocket;
+      const notes = new TranscriptionService({} as never, fetch, undefined, () => voice);
+      const uploaded = new Request("http://localhost/api/transcriptions", {
+        method: "POST", headers: { "content-type": "audio/wav" },
+        body: buildWavWithExtraChunks(48_000, 2, 48_000) as Uint8Array<ArrayBuffer>,
+      });
+      expect(await notes.transcribe(uploaded)).toEqual({ text: "voice note" });
+      expect(pcmBytes).toBe(32_000);
+    } finally {
+      globalThis.WebSocket = original;
+    }
+    const preview = await voice.check({ stage: "tts", preview: true });
+    expect(preview).toBeInstanceOf(Response);
+    const wav = new DataView(await (preview as Response).arrayBuffer());
+    expect(wav.getUint32(24, true)).toBe(24_000);
+    expect(wav.getUint32(40, true)).toBe(4);
+    expect(credentials).toEqual(["shared-voice-key", "shared-voice-key"]);
+  });
+
+  test("transcribes a recording through Volcengine with calls off and never falls back after disable", async () => {
+    const db = createInMemoryPrisma();
+    const voice = new VoiceService(db.prisma, {} as never, {} as never, {
+      settingsOptions: { secret: () => SECRET },
+    });
+    const notes = new TranscriptionService({} as never, fetch, undefined, () => voice);
+    await voice.saveSettings({ ...settings, volcengineApiKey: "shared-test-key" });
+    expect(await notes.status()).toBe("configured");
+    expect(await notes.view()).toMatchObject({ configured: true, hasApiKey: false });
+    const recording = () => new Request("http://localhost/api/transcriptions", {
+      method: "POST",
+      headers: { "content-type": "audio/wav" },
+      body: buildWavWithExtraChunks(48_000, 2, 48_000) as Uint8Array<ArrayBuffer>,
+    });
+    let key = "";
+    let model = "";
+    let pcmBytes = 0;
+    const original = globalThis.WebSocket;
+    class MockSocket extends EventTarget {
+      static OPEN = 1;
+      readyState = MockSocket.OPEN;
+      constructor(_url: string, options: { headers: Record<string, string> }) {
+        super();
+        key = options.headers["X-Api-Key"] ?? "";
+      }
+      send(frame: Uint8Array) {
+        if (frame[1] === 0x10) {
+          model = JSON.parse(new TextDecoder().decode(frame.subarray(8))).request.model_name;
+        } else if (frame[1] === 0x20) {
+          pcmBytes += frame.length - 8;
+        } else if (frame[1] === 0x22) {
+          const payload = new TextEncoder().encode(JSON.stringify({ result: { text: "voice note" } }));
+          const data = new Uint8Array(payload.length + 8);
+          data.set([0x11, 0x92, 0x10, 0]);
+          new DataView(data.buffer).setUint32(4, payload.length);
+          data.set(payload, 8);
+          this.dispatchEvent(new MessageEvent("message", { data: data.buffer }));
+        }
+      }
+      close() {}
+    }
+    try {
+      globalThis.WebSocket = MockSocket as unknown as typeof WebSocket;
+      expect(await notes.transcribe(recording())).toEqual({ text: "voice note" });
+      expect(key).toBe("shared-test-key");
+      expect(model).toBe("bigmodel");
+      expect(pcmBytes).toBe(32_000);
+    } finally {
+      globalThis.WebSocket = original;
+    }
+    await voice.saveSettings({ ...settings, routing: { ...settings.routing, transcribeNotes: false } });
+    expect(await notes.status()).toBe("missing");
+    await expect(notes.transcribe(recording())).rejects.toMatchObject({ code: "transcription_not_configured" });
+  });
+
+  test("a long local recording reaches the managed endpoint in full, without cloud credentials", async () => {
+    const db = createInMemoryPrisma();
+    const chunks: number[] = [];
+    const voice = new VoiceService(db.prisma, {} as never, {} as never, {
+      settingsOptions: { secret: () => SECRET },
+      localClientOptions: { baseUrl: () => "http://voice-local:8795", token: () => "internal-token" },
+      fetchImpl: async (url, init) => {
+        expect(String(url)).toBe("http://voice-local:8795/v1/audio/transcriptions");
+        const form = init?.body as FormData;
+        chunks.push((form.get("file") as Blob).size - 44);
+        return Response.json({ text: "part" + chunks.length });
+      },
+    });
+    await voice.saveSettings({
+      ...settings,
+      routing: { transcribeNotes: true, localOnly: true, stt: { kind: "managed" }, tts: { kind: "managed" } },
+    });
+    const wav = encodePcm16Wav(new Uint8Array(61 * 32_000), 16_000);
+    expect(await voice.transcribeNote(wav, AbortSignal.timeout(10_000))).toBe("part1 part2");
+    expect(chunks).toEqual([60 * 32_000, 32_000]);
   });
 });

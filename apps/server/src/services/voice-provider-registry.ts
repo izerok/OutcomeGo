@@ -1,4 +1,5 @@
 import { ApiError, type VoiceCompatibleTtsFormat, type VoiceProviderId, type VoiceRouteKind } from "@outcomego/contracts";
+import { GeminiLiveStt, GeminiTts } from "./voice-providers/gemini";
 import { DeepgramVoiceProvider } from "./voice-providers/deepgram";
 import { VolcengineVoiceProvider } from "./voice-providers/volcengine";
 import {
@@ -72,8 +73,15 @@ export class VoiceProviderRegistry {
     });
   }
 
-  /** Creates an independent STT adapter factory for any of the 4 route kinds. */
+  /** Creates an independent STT adapter factory for the resolved route. */
   sttFactory(stage: ResolvedSttStage): VoiceSttFactory {
+    if (stage.kind === "gemini") {
+      return {
+        kind: "gemini",
+        capabilities: { partial: true },
+        open: async input => new GeminiLiveStt(stage.apiKey, stage.model, input.language || stage.language, input.signal),
+      };
+    }
     if (stage.kind === "volcengine") {
       const provider = new VolcengineVoiceProvider({
         apiKey: stage.apiKey,
@@ -130,8 +138,15 @@ export class VoiceProviderRegistry {
     throw new ApiError(400, "invalid_voice_settings", `Unsupported STT route kind: ${String(stage.kind)}`);
   }
 
-  /** Creates an independent TTS adapter factory for any of the 4 route kinds. */
+  /** Creates an independent TTS adapter factory for the resolved route. */
   ttsFactory(stage: ResolvedTtsStage): VoiceTtsFactory {
+    if (stage.kind === "gemini") {
+      return {
+        kind: "gemini",
+        capabilities: { warmable: false, format: "pcm" },
+        open: async input => new GeminiTts(stage.apiKey, stage.model, input.voice || stage.voice, input.signal, this.options.fetchImpl),
+      };
+    }
     if (stage.kind === "volcengine") {
       const provider = new VolcengineVoiceProvider({
         apiKey: stage.apiKey,

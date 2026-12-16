@@ -41,6 +41,7 @@ import {
 import { VoiceProviderRegistry } from "./voice-provider-registry";
 import { VoiceLocalClient, type VoiceLocalClientOptions } from "./voice-local-client";
 import { encodePcm16Wav, type FetchLike } from "./voice-providers/compatible";
+import { transcribeVoiceNote } from "../transcription/voice-notes";
 import { NativeOpusCodec } from "./native-opus";
 import { normalizeVoiceText, stripVoiceMentions, unspokenRemainder } from "./voice-text";
 import { pickGreeting, pickOpening } from "./voice-opening";
@@ -287,13 +288,15 @@ export class VoiceService {
   }
 
   private requiresImmediateInvalidation(previous: VoiceRuntimeSettings, next: VoiceRuntimeSettings): boolean {
-    // Only disable, enabling localOnly, or revoking an API key immediately terminates active sessions.
+    // Disabling transcription cancels pending uploads without closing compliant calls.
     // Plain future route changes take effect on new sessions without disrupting compliant ongoing calls.
     if (previous.enabled && !next.enabled) return true;
+    if (previous.routing?.transcribeNotes && !next.routing?.transcribeNotes) return true;
     const prevLocalOnly = previous.routing?.localOnly ?? false;
     const nextLocalOnly = next.routing?.localOnly ?? false;
     if (!prevLocalOnly && nextLocalOnly) return true;
     if (previous.volcengineApiKey && !next.volcengineApiKey) return true;
+    if (previous.geminiApiKey && !next.geminiApiKey) return true;
     if (previous.deepgramApiKey && !next.deepgramApiKey) return true;
     if (previous.sttApiKey && !next.sttApiKey) return true;
     if (previous.ttsApiKey && !next.ttsApiKey) return true;
@@ -315,6 +318,7 @@ export class VoiceService {
       }
       if (snapshot.route.stt.kind === "volcengine" && !next.volcengineApiKey) return true;
       if (snapshot.route.tts.kind === "volcengine" && !next.volcengineApiKey) return true;
+      if ((snapshot.route.stt.kind === "gemini" || snapshot.route.tts.kind === "gemini") && !next.geminiApiKey) return true;
       if (snapshot.route.stt.kind === "deepgram" && !next.deepgramApiKey) return true;
       if (snapshot.route.tts.kind === "deepgram" && !next.deepgramApiKey) return true;
       if (snapshot.route.stt.kind === "compatible" && snapshot.route.stt.apiKey && !next.sttApiKey) return true;
@@ -360,8 +364,36 @@ export class VoiceService {
     }
   }
 
+  get noteTranscriptionEnabled(): boolean | undefined {
+    const enabled = this.settings.runtime().routing?.transcribeNotes;
+    if (!enabled) return enabled;
+    return this.settings.resolveEffectiveRoute().effectiveRoute.stt.available;
+  }
+
+  async transcribeNote(bytes: Uint8Array, signal: AbortSignal): Promise<string> {
+    if (this.settings.isEnterpriseWorkspace() || !this.noteTranscriptionEnabled || this.switchingSettings) {
+      throw new ApiError(409, "voice_settings_changed", "Voice settings changed. Retry the recording.");
+    }
+    const route = this.settings.resolveEffectiveRoute();
+    if (!route.effectiveRoute.stt.available) {
+      throw new ApiError(503, "transcription_not_configured", "Check the recognition provider in Voice settings.");
+    }
+    const controller = new AbortController();
+    this.activeOperations.add(controller);
+    try {
+      return await transcribeVoiceNote(
+        bytes,
+        this.providers.sttFactory(route.stt),
+        route.stt.language,
+        AbortSignal.any([signal, controller.signal]),
+      );
+    } finally {
+      this.activeOperations.delete(controller);
+    }
+  }
+
   /**
-   * Tests the saved effective STT or TTS route independently using fixed short samples.
+   * Tests the saved STT or TTS route using provider setup or fixed short samples.
    * Creates zero sessions, messages, or runs. Returns audio/wav when preview=true on TTS.
    */
   async check(input: VoiceCheckInput): Promise<VoiceCheckResultView | Response> {
@@ -394,10 +426,13 @@ export class VoiceService {
         const factory = this.providers.sttFactory(route.stt);
         const stt = await factory.open({ language: route.stt.language, signal: abort.signal });
         try {
-          // 400 ms fixed silent PCM16 sample at 16 kHz — no user recording ever touched.
-          const sample = new Int16Array(6_400);
-          await stt.pushPcm(sample);
-          await stt.finish();
+          if (stt.checkConnection) {
+            await stt.checkConnection();
+          } else {
+            // Providers that authenticate on the first audio request need a 400 ms silent sample.
+            await stt.pushPcm(new Int16Array(6_400));
+            await stt.finish();
+          }
           return {
             stage: "stt",
             ok: true,

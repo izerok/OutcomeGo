@@ -316,7 +316,8 @@ export class AppService {
     this.transcription = new TranscriptionService(
       new TranscriptionStore(join(this.agentData.root, "transcription.json")),
       fetch,
-      this.modelGovernance
+      this.modelGovernance,
+      () => this.voice
     );
     this.screens = new ScreenService(
       this.prisma,
@@ -401,7 +402,7 @@ export class AppService {
       },
       2_500,
       () => this.agentData.loadInferenceSettings({ allowUnconfigured: true }),
-      () => this.transcription.store.status(),
+      () => this.transcription.status(),
       authMode,
       this.computerRegistry
     );

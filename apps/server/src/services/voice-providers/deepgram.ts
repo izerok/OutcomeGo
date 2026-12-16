@@ -47,11 +47,23 @@ class DeepgramStt implements StreamingStt {
   }
   onResult(listener: (event: SttEvent) => void): void { this.listener = listener; }
   async pushPcm(pcm: Int16Array): Promise<void> { if (!this.closed) { await this.open(); this.socket.send(pcm); } }
-  async finish() {
+  async finish(options?: { recording: boolean }) {
     if (!this.closed) {
       await this.open();
-      if (this.socket.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify({ type: "CloseStream" }));
-      await new Promise(resolve => setTimeout(resolve, 180));
+      if (options?.recording) {
+        // Wait for the final transcript before closing a fast-uploaded note.
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("Deepgram transcription timed out")), 20_000);
+          this.socket.addEventListener("close", () => {
+            clearTimeout(timer);
+            resolve();
+          }, { once: true });
+          this.socket.send(JSON.stringify({ type: "CloseStream" }));
+        });
+      } else {
+        if (this.socket.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify({ type: "CloseStream" }));
+        await new Promise(resolve => setTimeout(resolve, 180));
+      }
     }
     return this.finalText.trim() ? { text: this.finalText } : null;
   }

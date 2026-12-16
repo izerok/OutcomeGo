@@ -1,5 +1,5 @@
 import { json } from "../http";
-import { assertModelConfigWritable, isEnterpriseModelManaged } from "../services/model-governance";
+import { assertModelConfigWritable } from "../services/model-governance";
 import type { RouteContext } from "./context";
 
 /** Called only after owner authentication, or after internal control-token verification. */
@@ -10,15 +10,11 @@ export async function transcriptionRoutes({
 }: RouteContext): Promise<Response | undefined> {
   if (path === "/api/server-settings/transcription") {
     if (request.method === "GET") {
-      return json(
-        isEnterpriseModelManaged()
-          ? await app.transcription.view()
-          : await app.transcription.store.view()
-      );
+      return json(await app.transcription.view());
     }
     if (request.method === "PUT") {
       assertModelConfigWritable("transcription_settings");
-      return json(await app.transcription.store.save(await request.json().catch(() => null)));
+      return json(await app.transcription.save(await request.json().catch(() => null)));
     }
   }
   if (path === "/api/server-settings/transcription/models" && request.method === "POST") {

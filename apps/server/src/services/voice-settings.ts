@@ -1,6 +1,8 @@
 import {
   ApiError,
   DEFAULT_VOICE_INTERACTION,
+  GEMINI_VOICE_DEFAULTS,
+  GEMINI_VOICE_NAMES,
   VOICE_MAX_END_SILENCE_MS,
   VOICE_MIN_END_SILENCE_MS,
   type VoiceCapabilitiesView,
@@ -40,7 +42,7 @@ const PROVIDER_SPEECH_DEFAULTS: Record<VoiceProviderId, { sttModel: string; ttsM
   deepgram: { sttModel: "nova-3", ttsModel: "aura-2-thalia-en", voice: "alloy", language: "en-US" },
 };
 
-const VALID_ROUTE_KINDS = new Set<VoiceRouteKind>(["volcengine", "deepgram", "compatible", "managed"]);
+const VALID_ROUTE_KINDS = new Set<VoiceRouteKind>(["volcengine", "deepgram", "gemini", "compatible", "managed"]);
 const VALID_RETENTIONS = new Set<VoiceModelRetention>(["release", "balanced", "resident"]);
 const VALID_FORMATS = new Set<VoiceCompatibleTtsFormat>(["pcm", "wav"]);
 
@@ -66,6 +68,7 @@ export interface StoredStageRoute {
 }
 
 export interface StoredVoiceRouting {
+  transcribeNotes?: boolean;
   localOnly: boolean;
   retention: VoiceModelRetention;
   stt: StoredStageRoute;
@@ -81,6 +84,7 @@ export interface VoiceRuntimeSettings {
   volcengineTtsUrl: string;
   volcengineSttResourceId: string;
   volcengineTtsResourceId: string;
+  geminiApiKey: string;
   deepgramApiKey: string;
   deepgramBaseUrl: string;
   sttModel: string;
@@ -121,6 +125,7 @@ const defaults = (): VoiceRuntimeSettings => ({
   volcengineTtsUrl: "",
   volcengineSttResourceId: DEFAULT_VOLCENGINE_STT_RESOURCE_ID,
   volcengineTtsResourceId: DEFAULT_VOLCENGINE_TTS_RESOURCE_ID,
+  geminiApiKey: "",
   deepgramApiKey: "",
   deepgramBaseUrl: DEFAULT_DEEPGRAM_BASE_URL,
   sttModel: "",
@@ -229,6 +234,7 @@ interface ParsedStageRoute extends StoredStageRoute {
 }
 
 interface ParsedRoutingInput {
+  transcribeNotes?: boolean;
   localOnly: boolean;
   retention: VoiceModelRetention;
   stt: ParsedStageRoute;
@@ -285,6 +291,9 @@ function parseStageRoute(raw: unknown, stage: "stt" | "tts"): ParsedStageRoute {
       apiKey: null,
     };
   } else {
+    if (kind === "gemini" && stage === "tts" && voice && !GEMINI_VOICE_NAMES.includes(voice)) {
+      throw invalid("Unsupported Gemini voice.");
+    }
     // Cloud provider: ignore custom stage baseUrl/apiKey (reuses top-level provider credentials).
     if (rawBaseUrl) throw invalid(`Voice routing.${stage}.baseUrl is only allowed for compatible endpoints.`);
   }
@@ -307,6 +316,10 @@ function parseRouting(raw: unknown): ParsedRoutingInput | null | undefined {
     throw invalid("Voice routing must be an object or null.");
   }
   const value = raw as Record<string, unknown>;
+  const transcribeNotes = value.transcribeNotes;
+  if (transcribeNotes !== undefined && typeof transcribeNotes !== "boolean") {
+    throw invalid("Voice routing.transcribeNotes must be a boolean.");
+  }
   const localOnly = value.localOnly === undefined ? false : value.localOnly;
   if (typeof localOnly !== "boolean") throw invalid("Voice routing.localOnly must be a boolean.");
   const retention = value.retention === undefined ? "balanced" : value.retention;
@@ -319,6 +332,7 @@ function parseRouting(raw: unknown): ParsedRoutingInput | null | undefined {
     throw invalid("When local-only voice mode is enabled, both STT and TTS must use managed local models.");
   }
   return {
+    transcribeNotes,
     localOnly,
     retention: retention as VoiceModelRetention,
     stt,
@@ -332,6 +346,7 @@ function hydrateRouting(raw: unknown): StoredVoiceRouting | null {
     const parsed = parseRouting(raw);
     if (!parsed) return null;
     return {
+      transcribeNotes: parsed.transcribeNotes,
       localOnly: parsed.localOnly,
       retention: parsed.retention,
       stt: {
@@ -365,6 +380,7 @@ interface ParsedSettings {
   volcengineTtsUrl: string;
   volcengineSttResourceId: string;
   volcengineTtsResourceId: string;
+  geminiApiKey?: string | null;
   deepgramApiKey?: string | null;
   deepgramBaseUrl: string;
   sttModel: string;
@@ -425,7 +441,7 @@ function parseInput(input: unknown): ParsedSettings {
     parsed.narrationModel = narrationModel;
   }
 
-  for (const field of ["volcengineApiKey", "deepgramApiKey"] as const) {
+  for (const field of ["volcengineApiKey", "deepgramApiKey", "geminiApiKey"] as const) {
     const key = optionalSecret(value[field], field, 20_000);
     if (key !== undefined) parsed[field] = key;
   }
@@ -452,6 +468,9 @@ const maskSuffix = (key: string): string | null => (key.length > 4 ? key.slice(-
 export function resolveVoiceForTtsRoute(botVoice: string | undefined, tts: Pick<ResolvedTtsStage, "kind" | "voice">): string {
   const candidate = (botVoice ?? "").trim();
   if (!candidate) return tts.voice;
+  const geminiVoice = GEMINI_VOICE_NAMES.includes(candidate);
+  if (tts.kind === "gemini") return geminiVoice ? candidate : tts.voice;
+  if (geminiVoice) return tts.voice;
   const looksVolcengine = /_bigtts$|_mars_bigtts$|^BV\d+|^zh_(?:female|male)_.*bigtts/i.test(candidate);
   const looksDeepgram = /^aura-/i.test(candidate);
   const looksManagedKokoro = MANAGED_TTS_VOICES.has(candidate);
@@ -547,6 +566,7 @@ export class VoiceSettingsService {
     const row = await this.prisma.voiceSettings.findUnique({ where: { id: ID } });
     if (!row) return defaults();
     const rowRecord = row as Record<string, unknown>;
+    const encryptedGeminiKey = (rowRecord.routing as { encryptedGeminiApiKey?: unknown } | null)?.encryptedGeminiApiKey;
     return {
       enabled: row.enabled,
       defaultProvider: row.provider === "deepgram" ? "deepgram" : "volcengine",
@@ -558,6 +578,9 @@ export class VoiceSettingsService {
       volcengineTtsUrl: row.volcengineTtsUrl ?? "",
       volcengineSttResourceId: row.volcengineSttResourceId,
       volcengineTtsResourceId: row.volcengineTtsResourceId,
+      geminiApiKey: typeof encryptedGeminiKey === "string" && encryptedGeminiKey
+        ? this.decryptSavedKey(encryptedGeminiKey, "gemini")
+        : "",
       deepgramApiKey: row.encryptedDeepgramApiKey
         ? this.decryptSavedKey(row.encryptedDeepgramApiKey, "deepgram")
         : "",
@@ -721,6 +744,15 @@ export class VoiceSettingsService {
   }
 
   private resolveStageStt(settings: VoiceRuntimeSettings, stage: StoredStageRoute): ResolvedSttStage {
+    if (stage.kind === "gemini") {
+      return {
+        kind: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        apiKey: settings.geminiApiKey,
+        model: stage.model || GEMINI_VOICE_DEFAULTS.sttModel,
+        language: stage.language,
+      };
+    }
     if (stage.kind === "volcengine") {
       const def = PROVIDER_SPEECH_DEFAULTS.volcengine;
       return {
@@ -762,6 +794,17 @@ export class VoiceSettingsService {
   }
 
   private resolveStageTts(settings: VoiceRuntimeSettings, stage: StoredStageRoute): ResolvedTtsStage {
+    if (stage.kind === "gemini") {
+      return {
+        kind: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        apiKey: settings.geminiApiKey,
+        model: stage.model || GEMINI_VOICE_DEFAULTS.ttsModel,
+        language: stage.language,
+        voice: stage.voice || GEMINI_VOICE_DEFAULTS.voice,
+        format: "pcm",
+      };
+    }
     if (stage.kind === "volcengine") {
       const def = PROVIDER_SPEECH_DEFAULTS.volcengine;
       return {
@@ -811,7 +854,7 @@ export class VoiceSettingsService {
   }
 
   private stageAvailability(stage: "stt" | "tts", resolved: ResolvedSttStage | ResolvedTtsStage): { available: boolean; reason?: string } {
-    if (resolved.kind === "volcengine" || resolved.kind === "deepgram") {
+    if (resolved.kind === "volcengine" || resolved.kind === "deepgram" || resolved.kind === "gemini") {
       return resolved.apiKey
         ? { available: true }
         : { available: false, reason: `${resolved.kind}_api_key_missing` };
@@ -825,9 +868,9 @@ export class VoiceSettingsService {
     return { available: true };
   }
 
-  private providerView(settings: VoiceRuntimeSettings, provider: VoiceProviderId): VoiceSettingsView["providers"][VoiceProviderId] {
-    const key = provider === "volcengine" ? settings.volcengineApiKey : settings.deepgramApiKey;
-    const baseUrl = provider === "volcengine" ? settings.volcengineBaseUrl : settings.deepgramBaseUrl;
+  private providerView(settings: VoiceRuntimeSettings, provider: VoiceProviderId | "gemini"): VoiceSettingsView["providers"][VoiceProviderId] {
+    const key = settings[`${provider}ApiKey`];
+    const baseUrl = provider === "gemini" ? null : settings[`${provider}BaseUrl`];
     return {
       configured: Boolean(key),
       stt: Boolean(key),
@@ -847,8 +890,9 @@ export class VoiceSettingsService {
 
   private routingView(settings: VoiceRuntimeSettings): VoiceRoutingView | null {
     if (!settings.routing) return null;
-    const { localOnly, retention, stt, tts } = settings.routing;
+    const { transcribeNotes, localOnly, retention, stt, tts } = settings.routing;
     return {
+      transcribeNotes,
       localOnly,
       retention,
       stt: {
@@ -884,6 +928,7 @@ export class VoiceSettingsService {
       };
     }
     return {
+      voiceTranscription: true,
       splitSpeech: true,
       pauseOutput: true,
       pushToTalk: true,
@@ -920,6 +965,7 @@ export class VoiceSettingsService {
       providers: {
         volcengine: this.providerView(settings, "volcengine"),
         deepgram: this.providerView(settings, "deepgram"),
+        gemini: this.providerView(settings, "gemini"),
       },
       sttModel: settings.sttModel,
       ttsModel: settings.ttsModel,
@@ -953,6 +999,7 @@ export class VoiceSettingsService {
     let nextTtsKey = previous.ttsApiKey;
 
     if (parsed.routing === null) {
+      // Explicitly resetting all routing restores independent legacy settings.
       nextRouting = null;
       nextSttKey = "";
       nextTtsKey = "";
@@ -985,6 +1032,7 @@ export class VoiceSettingsService {
       }
 
       nextRouting = {
+        transcribeNotes: parsed.routing.transcribeNotes ?? previous.routing?.transcribeNotes,
         localOnly: parsed.routing.localOnly,
         retention: parsed.routing.retention,
         stt: {
@@ -1006,7 +1054,11 @@ export class VoiceSettingsService {
       };
     }
 
+    if (!nextRouting && parsed.geminiApiKey) throw invalid("Gemini requires voice routing.");
     const next: VoiceRuntimeSettings = {
+      geminiApiKey: nextRouting
+        ? (parsed.geminiApiKey === undefined ? previous.geminiApiKey : parsed.geminiApiKey ?? "")
+        : "",
       enabled: parsed.enabled,
       defaultProvider: parsed.defaultProvider,
       volcengineApiKey:
@@ -1037,11 +1089,11 @@ export class VoiceSettingsService {
 
     // Validate effective route on save when enabled (never requiring unrelated cloud keys!).
     const effective = this.resolveEffectiveRoute(next);
-    if (next.enabled) {
+    if (next.enabled || next.routing?.transcribeNotes) {
       if (!effective.effectiveRoute.stt.available) {
         throw invalid(`Voice STT (${effective.stt.kind}) is not configured (${effective.effectiveRoute.stt.reason ?? "missing credentials"}).`);
       }
-      if (!effective.effectiveRoute.tts.available) {
+      if (next.enabled && !effective.effectiveRoute.tts.available) {
         throw invalid(`Voice TTS (${effective.tts.kind}) is not configured (${effective.effectiveRoute.tts.reason ?? "missing credentials"}).`);
       }
     }
@@ -1069,7 +1121,10 @@ export class VoiceSettingsService {
       language: next.language,
       narrationModel: next.narrationModel,
       interaction: next.interaction,
-      routing: next.routing,
+      // Only the persisted JSON carries this shared secret. hydrateRouting whitelists public route fields.
+      routing: next.routing && next.geminiApiKey
+        ? { ...next.routing, encryptedGeminiApiKey: this.encrypt(next.geminiApiKey) }
+        : next.routing,
       encryptedSttKey: next.sttApiKey ? this.encrypt(next.sttApiKey) : null,
       encryptedTtsKey: next.ttsApiKey ? this.encrypt(next.ttsApiKey) : null,
     };

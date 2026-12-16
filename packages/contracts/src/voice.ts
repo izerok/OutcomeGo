@@ -29,7 +29,20 @@ export const VoiceClientPlatform = Schema.Literal("macos", "windows", "ios", "an
 export type VoiceClientPlatform = typeof VoiceClientPlatform.Type;
 export const VoiceProviderId = Schema.Literal("volcengine", "deepgram");
 export type VoiceProviderId = typeof VoiceProviderId.Type;
-export const VoiceRouteKind = Schema.Literal("volcengine", "deepgram", "compatible", "managed");
+// New providers use routing. VoiceProviderId is retained for legacy session clients.
+export const GEMINI_VOICE_DEFAULTS = {
+  sttModel: "gemini-transcribe-live-1",
+  ttsModel: "gemini-3.8-flash-tts",
+  voice: "Kore",
+  language: "",
+} as const;
+export const GEMINI_VOICE_NAMES: readonly string[] = [
+  "Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe",
+  "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi",
+  "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi",
+  "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat",
+];
+export const VoiceRouteKind = Schema.Literal("volcengine", "deepgram", "gemini", "compatible", "managed");
 export type VoiceRouteKind = typeof VoiceRouteKind.Type;
 export const VoiceVadMode = Schema.Literal("energy", "silero");
 export type VoiceVadMode = typeof VoiceVadMode.Type;
@@ -73,6 +86,7 @@ export const VoiceStageRouteInputSchema = Schema.Struct({
 export type VoiceStageRouteInput = typeof VoiceStageRouteInputSchema.Type;
 
 export const VoiceRoutingInputSchema = Schema.Struct({
+  transcribeNotes: Schema.optional(Schema.Boolean),
   localOnly: Schema.optional(Schema.Boolean),
   retention: Schema.optional(VoiceModelRetention),
   stt: VoiceStageRouteInputSchema,
@@ -100,6 +114,7 @@ export const VoiceSettingsInput = Schema.Struct({
   volcengineTtsUrl: Schema.optional(Schema.String.pipe(Schema.maxLength(500))),
   volcengineSttResourceId: Schema.optional(Schema.String.pipe(Schema.maxLength(200))),
   volcengineTtsResourceId: Schema.optional(Schema.String.pipe(Schema.maxLength(200))),
+  geminiApiKey: Schema.optional(Schema.NullOr(Schema.String.pipe(Schema.maxLength(20_000)))),
   deepgramApiKey: Schema.optional(Schema.NullOr(Schema.String.pipe(Schema.maxLength(20_000)))),
   deepgramBaseUrl: Schema.optional(Schema.String.pipe(Schema.maxLength(500))),
   sttModel: Schema.optional(Schema.String.pipe(Schema.maxLength(200))),
@@ -167,6 +182,7 @@ export interface VoiceProviderSettingsView {
   apiKeySuffix?: string | null;
 }
 export interface VoiceCapabilitiesView {
+  voiceTranscription?: boolean;
   splitSpeech: boolean;
   pauseOutput: boolean;
   pushToTalk: boolean;
@@ -183,6 +199,8 @@ export interface VoiceStageRouteView {
   apiKeySuffix?: string | null;
 }
 export interface VoiceRoutingView {
+  /** Omitted until the owner switches from independent transcription settings. */
+  transcribeNotes?: boolean;
   localOnly: boolean;
   retention: VoiceModelRetention;
   stt: VoiceStageRouteView;
@@ -206,7 +224,7 @@ export interface VoiceEffectiveRouteView {
 export interface VoiceSettingsView {
   enabled: boolean;
   defaultProvider: VoiceProviderId;
-  providers: Record<VoiceProviderId, VoiceProviderSettingsView>;
+  providers: Record<VoiceProviderId, VoiceProviderSettingsView> & { gemini?: VoiceProviderSettingsView };
   sttModel: string;
   ttsModel: string;
   voice: string;
