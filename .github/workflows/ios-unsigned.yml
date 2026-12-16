@@ -112,6 +112,14 @@ jobs:
           assert fold_old in hsrc, 'HomeView fold probe not found'
           home.write_text(hsrc.replace(fold_old, '    return nil // SDK lacks reservedRegions'))
           print('HomeView fold probe stubbed')
+          # Xcode 26.3 (macos-15-intel image) cannot infer the numeric type
+          # in this upstream expression; spell the literals as Double.
+          preview = pathlib.Path('apps/ios/Sources/App/NativeFilePreview.swift')
+          psrc = preview.read_text()
+          ambiguous = '0.42 * (1 - min(1, drag / 400))'
+          assert ambiguous in psrc, 'NativeFilePreview opacity expression not found'
+          preview.write_text(psrc.replace(ambiguous, '0.42 * (1.0 - min(1.0, drag / 400))'))
+          print('NativeFilePreview opacity typed')
           import pathlib
           for swift in pathlib.Path('apps/ios/Sources').rglob('*.swift'):
               text = swift.read_text()
