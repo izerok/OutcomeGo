@@ -30,6 +30,10 @@ export class AgentDirectoryInventory {
       this.directoryInventory.pending.add(agentId);
     }
   }
+
+  clear(): void {
+    this.directoryInventory = null;
+  }
   constructor(private readonly root: string) {}
   private directoryInventory: {
     rootStamp: string;

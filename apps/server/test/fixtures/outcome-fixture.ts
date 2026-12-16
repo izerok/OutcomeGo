@@ -39,7 +39,11 @@ export function outcomeFixture() {
       await prisma.$transaction(tx => outcomes.recomputeStatus(tx, result.outcome.id, "system:test"));
       return { ...result, revision, item, output, required: revision.criteria.find(c => c.required)!, optional: revision.criteria.find(c => !c.required)! };
     },
-    async close() { await prisma.bot.deleteMany({ where: { id: { in: bots } } }); await prisma.$disconnect(); },
+    async close() {
+      await prisma.outcome.deleteMany({ where: { botId: { in: bots } } });
+      await prisma.bot.deleteMany({ where: { id: { in: bots } } });
+      await prisma.$disconnect();
+    },
   };
 }
 export async function failureCode(effect: Effect.Effect<unknown, Error>) {

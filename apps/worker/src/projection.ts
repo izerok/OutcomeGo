@@ -1,5 +1,15 @@
-import { agentNotificationPresentation, type ComputerEvent } from "@outcomego/contracts";
-import type { Prisma, PrismaClient, RunItemKind, RunItemStatus } from "@outcomego/db";
+import {
+  agentNotificationPresentation,
+  classifyUsageTaskType,
+  DEFAULT_RUNTIME_ENGINE,
+  isUsageStatus,
+  type ComputerEvent,
+  type InferenceFallbackRecord,
+  type ModelCapabilitySlot,
+  type UsageMediaUnits,
+  type UsageReportEvent,
+} from "@outcomego/contracts";
+import { Prisma, type PrismaClient, type RunItemKind, type RunItemStatus } from "@outcomego/db";
 import {
   type AgentDataStore,
   saveSilentAutomationResult,
@@ -8,11 +18,295 @@ import {
   markSettlementMessage,
   runHasOpenWork,
 } from "@outcomego/messaging";
+import { HUB_MANAGED_PROVIDER_SENTINEL, isEnterpriseWorkerSpace } from "./inference-selection";
 import { postgresJson } from "./postgres-json";
 import { lockWakeAttempt, ownsWakeAttempt, type WakeAttempt } from "./wake-attempt";
 
 const json = (value: unknown): Prisma.InputJsonValue =>
   postgresJson(value) as Prisma.InputJsonValue;
+
+const optionalNonNegativeCount = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null;
+
+/**
+ * Redacts underlying provider, model, and account details from `bot.session.attached` payloads
+ * in enterprise spaces so clients never observe Hub-managed upstream model identities.
+ */
+export function sanitizeEnterpriseSessionAttachedEvent(
+  event: Extract<ComputerEvent, { type: "session.attached" }>
+): Record<string, unknown> {
+  return {
+    type: event.type,
+    runtimeEngine: event.runtimeEngine,
+    inferenceProvider: HUB_MANAGED_PROVIDER_SENTINEL,
+    contextSessionId: event.contextSessionId,
+    sessionId: event.sessionId,
+    sessionPath: event.sessionPath,
+    model: HUB_MANAGED_PROVIDER_SENTINEL,
+  };
+}
+
+/**
+ * Redacts underlying provider/model/account identifiers from `run.inference_fallback` payloads
+ * when operating in an enterprise space.
+ */
+export function sanitizeEnterpriseInferenceFallbackPayload(payload: {
+  runId: string;
+  botId: string;
+  fallback?: InferenceFallbackRecord | null;
+}): Record<string, unknown> {
+  return {
+    runId: payload.runId,
+    botId: payload.botId,
+    fromLevel: payload.fallback?.fromLevel ?? "bot",
+    toLevel: "global",
+    requestedProviderId: HUB_MANAGED_PROVIDER_SENTINEL,
+    requestedModelId: HUB_MANAGED_PROVIDER_SENTINEL,
+    reason: "Managed by OutcomeGo Hub",
+  };
+}
+
+/**
+ * Idempotently persists a `usage.reported` event into `ModelUsageRecord` keyed by `invocationId`.
+ * Missing token metrics remain `null` and are never coerced to `0`.
+ */
+export async function persistUsageReportedEvent(
+  tx: Prisma.TransactionClient,
+  input: {
+    runId: string;
+    botId: string;
+    event: Extract<ComputerEvent, { type: "usage.reported" }>;
+  }
+): Promise<{ created: boolean; updated: boolean }> {
+  const { runId, botId, event } = input;
+  const [bot, run, existing] = await Promise.all([
+    tx.bot.findUnique({
+      where: { id: botId },
+      select: {
+        spaceType: true,
+        enterpriseId: true,
+        ownerUserId: true,
+        ownershipEpoch: true,
+        runtimeEngine: true,
+        runtimeAdapterId: true,
+        environmentMode: true,
+      },
+    }),
+    tx.run.findUnique({
+      where: { id: runId },
+      select: {
+        origin: true,
+        ownershipEpoch: true,
+        runtimeEngine: true,
+        runtimeAdapterId: true,
+        externalSideEffectState: true,
+        inferenceProvider: true,
+        inferenceModel: true,
+        desktopRequired: true,
+        targetComputerId: true,
+      },
+    }),
+    tx.modelUsageRecord.findUnique({
+      where: { invocationId: event.invocationId },
+      select: { id: true, usageStatus: true, providerId: true, modelId: true, taskType: true },
+    }),
+  ]);
+
+  const isKnown = event.usageStatus === "known";
+  const inputTokens = isKnown ? optionalNonNegativeCount(event.inputTokens) : null;
+  const cachedInputTokens = isKnown ? optionalNonNegativeCount(event.cachedInputTokens) : null;
+  const outputTokens = isKnown ? optionalNonNegativeCount(event.outputTokens) : null;
+  const reasoningTokens = isKnown ? optionalNonNegativeCount(event.reasoningTokens) : null;
+  const hasAnyToken =
+    inputTokens !== null ||
+    cachedInputTokens !== null ||
+    outputTokens !== null ||
+    reasoningTokens !== null;
+  const effectiveStatus =
+    event.usageStatus === "not_applicable"
+      ? "not_applicable"
+      : isKnown && hasAnyToken
+        ? "known"
+        : "unknown";
+
+  const enterprise = isEnterpriseWorkerSpace({
+    spaceType: bot?.spaceType,
+    enterpriseId: bot?.enterpriseId,
+  });
+  const capability =
+    run?.origin === "routine" || run?.origin === "event"
+      ? "routine"
+      : run?.origin === "outcome_thread"
+        ? "planning"
+        : "chat";
+  const providerId = enterprise
+    ? null
+    : event.providerId?.trim() || run?.inferenceProvider?.trim() || null;
+  const modelId = enterprise
+    ? null
+    : event.modelId?.trim() || run?.inferenceModel?.trim() || null;
+  const taskType = enterprise
+    ? null
+    : classifyUsageTaskType({
+        runOrigin: run?.origin ?? null,
+        capability,
+        desktopRequired: run?.desktopRequired === true,
+        usedCloudComputerTool: event.usedCloudComputerTool === true,
+        hasDedicatedComputerTarget: Boolean(
+          run?.targetComputerId && bot?.environmentMode !== "headless_only"
+        ),
+      });
+
+  if (existing) {
+    // Idempotent deduplication: never duplicate or downgrade an already-known usage record.
+    if (existing.usageStatus === "unknown" && effectiveStatus === "known") {
+      await tx.modelUsageRecord.update({
+        where: { invocationId: event.invocationId },
+        data: {
+          usageStatus: effectiveStatus,
+          inputTokens,
+          cachedInputTokens,
+          outputTokens,
+          reasoningTokens,
+          ...(!enterprise && !existing.providerId && providerId ? { providerId } : {}),
+          ...(!enterprise && !existing.modelId && modelId ? { modelId } : {}),
+          ...(!enterprise && !existing.taskType && taskType ? { taskType } : {}),
+          ...(event.mediaUnits !== undefined
+            ? { mediaUnits: event.mediaUnits === null ? Prisma.DbNull : json(event.mediaUnits) }
+            : {}),
+        },
+      });
+      return { created: false, updated: true };
+    }
+    return { created: false, updated: false };
+  }
+
+  const spaceMode = enterprise ? "enterprise" : "personal";
+  const spaceId = enterprise
+    ? bot?.enterpriseId?.trim() || process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() || "enterprise"
+    : "personal";
+  const ownerUserId =
+    bot?.ownerUserId?.trim() || process.env.OUTCOMEGO_OWNER_USER_ID?.trim() || "local-owner";
+  const ownershipEpoch = run?.ownershipEpoch ?? bot?.ownershipEpoch ?? 1;
+  const occurredAt = Number.isNaN(Date.parse(event.occurredAt))
+    ? new Date()
+    : new Date(event.occurredAt);
+
+  await tx.modelUsageRecord.create({
+    data: {
+      invocationId: event.invocationId,
+      spaceMode,
+      spaceId,
+      ownerUserId,
+      botId,
+      ownershipEpoch,
+      runId,
+      capability,
+      runtimeEngine: event.runtimeEngine ?? run?.runtimeEngine ?? bot?.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE,
+      adapterId: event.adapterId ?? run?.runtimeAdapterId ?? bot?.runtimeAdapterId ?? null,
+      providerId,
+      modelId,
+      taskType,
+      usageStatus: effectiveStatus,
+      inputTokens: effectiveStatus === "known" ? inputTokens : null,
+      cachedInputTokens: effectiveStatus === "known" ? cachedInputTokens : null,
+      outputTokens: effectiveStatus === "known" ? outputTokens : null,
+      reasoningTokens: effectiveStatus === "known" ? reasoningTokens : null,
+      mediaUnits: event.mediaUnits ? json(event.mediaUnits) : Prisma.DbNull,
+      costBearer: enterprise ? json({ enterpriseId: spaceId }) : Prisma.DbNull,
+      sideEffectPending: run?.externalSideEffectState === "pending_verify",
+      occurredAt,
+    },
+  });
+  return { created: true, updated: false };
+}
+
+export interface WorkerUsageFlushOptions {
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  limit?: number;
+}
+
+/**
+ * Lightweight Worker-side flush of pending enterprise `ModelUsageRecord` rows to Hub 003
+ * (`POST /api/v1/models/usage-reports`), keyed idempotently by `invocationId`.
+ */
+export async function flushPendingReportsToHub(
+  prisma: Pick<PrismaClient, "modelUsageRecord">,
+  options: WorkerUsageFlushOptions = {}
+): Promise<{ attempted: number; reported: number }> {
+  const env = options.env ?? process.env;
+  const hubUrl = (env.OUTCOMEGO_HUB_URL ?? "").trim().replace(/\/+$/, "");
+  if (!hubUrl || typeof prisma.modelUsageRecord?.findMany !== "function") {
+    return { attempted: 0, reported: 0 };
+  }
+  const limit = options.limit ?? 50;
+  const pending = await prisma.modelUsageRecord.findMany({
+    where: {
+      spaceMode: "enterprise",
+      reportedToHubAt: null,
+    },
+    orderBy: { occurredAt: "asc" },
+    take: limit,
+  });
+  if (pending.length === 0) return { attempted: 0, reported: 0 };
+
+  const enterpriseId =
+    (env.OUTCOMEGO_ENTERPRISE_ID ?? "").trim() || pending[0]?.spaceId || "enterprise";
+  const instanceId = (env.OUTCOMEGO_INSTANCE_ID ?? "").trim() || null;
+  const token = (env.OUTCOMEGO_HUB_INSTANCE_TOKEN ?? "").trim();
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  const events: UsageReportEvent[] = pending.map((row) => ({
+    invocationId: row.invocationId,
+    spaceMode: "enterprise",
+    spaceId: row.spaceId,
+    ownerUserId: row.ownerUserId,
+    botId: row.botId,
+    ownershipEpoch: row.ownershipEpoch,
+    runId: row.runId,
+    capability: row.capability as ModelCapabilitySlot,
+    runtimeEngine: row.runtimeEngine === "acp" ? "acp" : "pi",
+    adapterId: row.adapterId,
+    usageStatus: isUsageStatus(row.usageStatus) ? row.usageStatus : "unknown",
+    inputTokens: row.usageStatus === "known" ? row.inputTokens : null,
+    cachedInputTokens: row.usageStatus === "known" ? row.cachedInputTokens : null,
+    outputTokens: row.usageStatus === "known" ? row.outputTokens : null,
+    reasoningTokens: row.usageStatus === "known" ? row.reasoningTokens : null,
+    mediaUnits: (row.mediaUnits as UsageMediaUnits | null) ?? null,
+    costBearer: (row.costBearer as UsageReportEvent["costBearer"]) ?? null,
+    sideEffectPending: row.sideEffectPending,
+    occurredAt: row.occurredAt.toISOString(),
+  }));
+
+  const response = await fetchImpl(`${hubUrl}/api/v1/models/usage-reports`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(enterpriseId ? { "x-enterprise-id": enterpriseId } : {}),
+      ...(instanceId ? { "x-instance-id": instanceId } : {}),
+    },
+    body: JSON.stringify({
+      enterpriseId,
+      instanceId,
+      events,
+    }),
+    signal: AbortSignal.timeout(options.timeoutMs ?? 10_000),
+  });
+  if (!response.ok) {
+    return { attempted: pending.length, reported: 0 };
+  }
+
+  const reportedAt = new Date();
+  const ids = pending.map((row) => row.invocationId);
+  const result = await prisma.modelUsageRecord.updateMany({
+    where: { invocationId: { in: ids } },
+    data: { reportedToHubAt: reportedAt },
+  });
+  return { attempted: pending.length, reported: result.count };
+}
 
 const itemType = (item: Record<string, unknown>): RunItemKind => {
   switch (item.type) {
@@ -42,24 +336,61 @@ const itemStatus = (item: Record<string, unknown>, completed: boolean): RunItemS
   return "running";
 };
 
+export interface ProjectionOptions {
+  flushPendingReportsToHub?: (limit?: number) => Promise<{ attempted: number; reported: number }>;
+  hubFetch?: typeof fetch;
+  env?: NodeJS.ProcessEnv;
+}
+
 export class Projection {
+  private readonly flushUsage?: (limit?: number) => Promise<{ attempted: number; reported: number }>;
+  private readonly hubFetch?: typeof fetch;
+  private readonly env: NodeJS.ProcessEnv;
+
   constructor(
     private readonly prisma: PrismaClient,
-    private readonly agentData?: AgentDataStore
-  ) {}
+    private readonly agentData?: AgentDataStore,
+    options: ProjectionOptions = {}
+  ) {
+    this.flushUsage = options.flushPendingReportsToHub;
+    this.hubFetch = options.hubFetch;
+    this.env = options.env ?? process.env;
+  }
+
+  private triggerUsageFlush(): void {
+    const flush = this.flushUsage
+      ? () => this.flushUsage!(50)
+      : () =>
+          flushPendingReportsToHub(this.prisma, {
+            env: this.env,
+            fetchImpl: this.hubFetch,
+            limit: 50,
+          });
+    void flush().catch(() => undefined);
+  }
 
   async apply(runId: string, conversationId: string, botId: string, event: ComputerEvent, attempt?: WakeAttempt): Promise<boolean> {
     event = postgresJson(event) as ComputerEvent;
+    let applied: boolean;
     if (!attempt) {
       await this.project(this.prisma, (work) => this.prisma.$transaction(work), runId, conversationId, botId, event);
-      return true;
+      applied = true;
+    } else {
+      applied = await this.prisma.$transaction(async (tx) => {
+        await lockWakeAttempt(tx, attempt);
+        if (!(await ownsWakeAttempt(tx, attempt))) return false;
+        await this.project(tx, (work) => work(tx), runId, conversationId, botId, event);
+        return true;
+      });
     }
-    return this.prisma.$transaction(async (tx) => {
-      await lockWakeAttempt(tx, attempt);
-      if (!(await ownsWakeAttempt(tx, attempt))) return false;
-      await this.project(tx, (work) => work(tx), runId, conversationId, botId, event);
-      return true;
-    });
+    if (
+      applied &&
+      (event.type === "usage.reported" || event.type === "turn.completed") &&
+      (this.flushUsage || isEnterpriseWorkerSpace(undefined, this.env) || Boolean(this.env.OUTCOMEGO_HUB_URL?.trim()))
+    ) {
+      this.triggerUsageFlush();
+    }
+    return applied;
   }
 
   private async project(
@@ -94,20 +425,24 @@ export class Projection {
           ) {
             throw new Error("Runtime attempted to replace an immutable context session ID");
           }
+          const enterprise = isEnterpriseWorkerSpace({
+            spaceType: bot.spaceType,
+            enterpriseId: bot.enterpriseId,
+          });
           await tx.contextSession.update({
             where: { id: contextSession.id },
             data: {
               runtimeSessionId: event.sessionId,
               runtimeSessionPath: event.sessionPath,
-              inferenceProvider: event.inferenceProvider,
-              inferenceModel: event.model,
+              inferenceProvider: enterprise ? null : event.inferenceProvider,
+              inferenceModel: enterprise ? null : event.model,
             },
           });
           await tx.run.update({
             where: { id: runId },
             data: {
-              inferenceProvider: event.inferenceProvider,
-              inferenceModel: event.model,
+              inferenceProvider: enterprise ? null : event.inferenceProvider,
+              inferenceModel: enterprise ? null : event.model,
             },
           });
           if (contextSession.scope === "home") {
@@ -123,8 +458,12 @@ export class Projection {
               where: { id: botId },
               data: {
                 runtimeEngine: event.runtimeEngine,
-                inferenceProvider: event.inferenceProvider,
-                inferenceModel: event.model,
+                ...(enterprise
+                  ? {}
+                  : {
+                      inferenceProvider: event.inferenceProvider,
+                      inferenceModel: event.model,
+                    }),
                 runtimeSessionId: event.sessionId,
                 runtimeSessionPath: event.sessionPath,
               },
@@ -134,7 +473,12 @@ export class Projection {
             where: { id: conversationId },
             data: { continuity: "attached" },
           });
-          await this.event(tx, "bot.session.attached", botId, event);
+          await this.event(
+            tx,
+            "bot.session.attached",
+            botId,
+            enterprise ? sanitizeEnterpriseSessionAttachedEvent(event) : event
+          );
         });
         break;
       case "context.state":
@@ -398,6 +742,49 @@ export class Projection {
           await this.event(tx, "runtime.error", runId, event);
         });
         break;
+      case "usage.reported":
+        await transaction(async (tx) => {
+          await persistUsageReportedEvent(tx, { runId, botId, event });
+        });
+        break;
+      case "side_effect.recorded":
+        await transaction(async (tx) => {
+          await tx.runSideEffectRecord.upsert({
+            where: { actionId: event.actionId },
+            create: {
+              actionId: event.actionId,
+              runId,
+              botId,
+              actionType: event.actionType,
+              classification: event.classification,
+              targetSummary: event.targetSummary ?? "",
+              externalRef: event.externalRef ?? null,
+              status: event.status,
+              initiatedAt: Number.isNaN(Date.parse(event.initiatedAt))
+                ? new Date()
+                : new Date(event.initiatedAt),
+              resolvedAt:
+                event.resolvedAt && !Number.isNaN(Date.parse(event.resolvedAt))
+                  ? new Date(event.resolvedAt)
+                  : null,
+            },
+            update: {
+              status: event.status,
+              externalRef: event.externalRef ?? undefined,
+              resolvedAt:
+                event.resolvedAt && !Number.isNaN(Date.parse(event.resolvedAt))
+                  ? new Date(event.resolvedAt)
+                  : undefined,
+            },
+          });
+          if (event.classification === "external_side_effect" && event.status === "pending") {
+            await tx.run.update({
+              where: { id: runId },
+              data: { externalSideEffectState: "pending_verify" },
+            });
+          }
+        });
+        break;
       case "turn.completed": {
         const status =
           event.status === "completed"
@@ -423,6 +810,13 @@ export class Projection {
               : finalStatus === "cancelled"
                 ? "cancelled"
                 : "failed";
+          const pauseReasonCode =
+            event.pauseReason ??
+            (event.needsVerification
+              ? "paused_needs_verification"
+              : event.budgetAction === "pause"
+                ? "budget_exhausted"
+                : undefined);
           await tx.run.update({
             where: { id: runId },
             data: {
@@ -433,6 +827,18 @@ export class Projection {
                 (finalStatus === "completed" || finalStatus === "cancelled") &&
                 event.backgroundWorkPending === true,
               error: current.status === "cancelled" ? undefined : event.error ? json(event.error) : undefined,
+              ...(pauseReasonCode ? { pauseReasonCode } : {}),
+              ...(event.needsVerification ? { externalSideEffectState: "pending_verify" } : {}),
+              ...(pauseReasonCode || event.needsVerification || event.budgetAction === "pause"
+                ? {
+                    pauseSummary: json({
+                      state: event.needsVerification ? "paused_needs_verification" : "paused_safe",
+                      reasonCode: pauseReasonCode ?? "paused_safe",
+                      needsVerification: event.needsVerification === true,
+                      budgetAction: event.budgetAction ?? null,
+                    }),
+                  }
+                : {}),
             },
           });
           await tx.runItem.updateMany({

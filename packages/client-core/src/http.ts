@@ -1,3 +1,5 @@
+import { normalizeEnterpriseErrorCode } from "@outcomego/contracts/space-access";
+
 /** Minimal cross-platform fetch surface; avoids Bun/browser-specific static properties. */
 export type OutcomeGoFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 export type OutcomeGoUpload = (
@@ -6,12 +8,66 @@ export type OutcomeGoUpload = (
   onProgress: (loadedBytes: number) => void
 ) => Promise<Response>;
 
+export type OutcomeGoClientType =
+  | "desktop"
+  | "web"
+  | "hosted-web"
+  | "ios"
+  | "android"
+  | "cli"
+  | (string & {});
+
+export type OutcomeGoSpaceIntent = "personal" | "enterprise" | "auto";
+
+export const OUTCOMEGO_CLIENT_HEADERS = {
+  clientType: "X-OutcomeGo-Client-Type",
+  clientVersion: "X-OutcomeGo-Client-Version",
+  clientProtocol: "X-OutcomeGo-Client-Protocol",
+  clientCapabilities: "X-OutcomeGo-Client-Capabilities",
+  spaceIntent: "X-OutcomeGo-Space-Intent",
+} as const;
+
+export interface OutcomeGoClientMetadata {
+  clientType?: OutcomeGoClientType;
+  clientVersion?: string;
+  clientProtocol?: number | string;
+  clientCapabilities?: readonly string[];
+  spaceIntent?: OutcomeGoSpaceIntent;
+}
+
+export const buildOutcomeGoClientHeaders = (
+  metadata?: OutcomeGoClientMetadata | null
+): Record<string, string> => {
+  if (!metadata) return {};
+  const headers: Record<string, string> = {};
+  const clientType = metadata.clientType?.trim();
+  if (clientType) headers[OUTCOMEGO_CLIENT_HEADERS.clientType] = clientType;
+  const clientVersion = metadata.clientVersion?.trim();
+  if (clientVersion) headers[OUTCOMEGO_CLIENT_HEADERS.clientVersion] = clientVersion;
+  if (metadata.clientProtocol !== undefined && metadata.clientProtocol !== null) {
+    const protocol = String(metadata.clientProtocol).trim();
+    if (protocol) headers[OUTCOMEGO_CLIENT_HEADERS.clientProtocol] = protocol;
+  }
+  if (metadata.clientCapabilities && metadata.clientCapabilities.length > 0) {
+    const normalized = [
+      ...new Set(metadata.clientCapabilities.map((item) => item.trim()).filter(Boolean)),
+    ];
+    if (normalized.length > 0) {
+      headers[OUTCOMEGO_CLIENT_HEADERS.clientCapabilities] = normalized.join(",");
+    }
+  }
+  const spaceIntent = metadata.spaceIntent?.trim();
+  if (spaceIntent) headers[OUTCOMEGO_CLIENT_HEADERS.spaceIntent] = spaceIntent;
+  return headers;
+};
+
 export interface OutcomeGoTransportOptions {
   baseUrl: string;
   fetch?: OutcomeGoFetch;
   uploadWithProgress?: OutcomeGoUpload;
   getAuthToken?: () => string | null | Promise<string | null>;
   onUnauthorized?: (authToken: string | null) => void;
+  clientMetadata?: OutcomeGoClientMetadata | (() => OutcomeGoClientMetadata | null | undefined);
 }
 
 export class OutcomeGoClientError extends Error {
@@ -90,6 +146,7 @@ export const createJsonTransport = ({
   uploadWithProgress,
   getAuthToken,
   onUnauthorized,
+  clientMetadata,
 }: OutcomeGoTransportOptions) => {
   const origin = normalizeBaseUrl(baseUrl);
   const fetchImpl = fetchOverride ?? globalThis.fetch;
@@ -104,6 +161,15 @@ export const createJsonTransport = ({
     let requestAuthToken: string | null = null;
     try {
       const headers = new Headers(init?.headers);
+      const resolvedMetadata =
+        typeof clientMetadata === "function" ? clientMetadata() : clientMetadata;
+      for (const [headerName, headerValue] of Object.entries(
+        buildOutcomeGoClientHeaders(resolvedMetadata)
+      )) {
+        if (!headers.has(headerName)) {
+          headers.set(headerName, headerValue);
+        }
+      }
       const explicitAuthorization = headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
       const token = explicitAuthorization ? null : await getAuthToken?.();
       requestAuthToken = explicitAuthorization?.trim() || token?.trim() || null;
@@ -152,11 +218,24 @@ export const createJsonTransport = ({
       throw new OutcomeGoClientError("OutcomeGo returned an invalid response", "invalid_response");
     }
     if (!response.ok) {
+      const rawCode = body.error?.code;
+      const detailsRecord =
+        body.error?.details && typeof body.error.details === "object" && !Array.isArray(body.error.details)
+          ? (body.error.details as Record<string, unknown>)
+          : null;
+      const hubErrorCode =
+        typeof detailsRecord?.hubErrorCode === "string" ? detailsRecord.hubErrorCode : undefined;
+      const normalizedCode =
+        normalizeEnterpriseErrorCode(rawCode) ?? normalizeEnterpriseErrorCode(hubErrorCode);
+      const mergedDetails =
+        normalizedCode && rawCode && rawCode !== normalizedCode && !hubErrorCode
+          ? { ...(detailsRecord ?? {}), hubErrorCode: rawCode }
+          : body.error?.details;
       throw new OutcomeGoClientError(
         body.error?.message ?? `Request failed (${response.status})`,
-        body.error?.code,
+        normalizedCode ?? rawCode,
         response.status,
-        body.error?.details
+        mergedDetails
       );
     }
     return body;

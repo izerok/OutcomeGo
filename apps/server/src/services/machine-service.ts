@@ -3,6 +3,14 @@ import { ApiError } from "@outcomego/contracts";
 import { HOST_BRIDGE_PATHS, parseHostMachinesResponse } from "@outcomego/contracts/service-protocol";
 import { Prisma, type PrismaClient } from "@outcomego/db";
 import { MachineRelay } from "../machine-relay";
+import type { HostMachineGrantService } from "./execution-environment";
+
+export interface MachineRouteScopeContext {
+  ownerUserId?: string | null;
+  scopeType?: "task" | "bot" | null;
+  scopeId?: string | null;
+  capability?: string | null;
+}
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 /** Allowed recipients match the exact handle a send names; emails ignore case. */
@@ -17,7 +25,22 @@ const messagesView = (row: { messagesEnabled: boolean; messagesPermissions: unkn
 };
 export class MachineService {
   onNetworkRevoke: (machineId: string) => void = () => {};
+  private grantGuard?: HostMachineGrantService;
   constructor(private readonly db: PrismaClient, private readonly token: string, private readonly fetcher: typeof fetch = fetch, readonly relay = new MachineRelay(), private readonly authDisabled = false) {}
+
+  setGrantGuard(guard: HostMachineGrantService) {
+    this.grantGuard = guard;
+    const prevOnRevoke = guard.onRevoke;
+    guard.onRevoke = (machineId) => {
+      prevOnRevoke(machineId);
+      this.relay.disconnect(machineId);
+      this.onNetworkRevoke(machineId);
+    };
+  }
+
+  isEnterpriseHostMachineEnabled(): boolean {
+    return this.grantGuard ? this.grantGuard.isEnterpriseHostMachineEnabled() : true;
+  }
 
   async list(probe = false) {
     const rows = await this.db.hostMachine.findMany({ orderBy: { createdAt: "asc" } });
@@ -105,8 +128,22 @@ export class MachineService {
   }
 
   /** Runs one desktop capability on a connected Mac through its relay channel. */
-  async callCapability(machineId: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, any>> {
-    await this.assertRoutable(machineId);
+  async callCapability(
+    machineId: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+    scopeContext?: MachineRouteScopeContext
+  ): Promise<Record<string, any>> {
+    const inferredCapability =
+      scopeContext?.capability ??
+      (typeof body.capability === "string"
+        ? body.capability
+        : typeof body.action === "string"
+          ? body.action
+          : typeof body.type === "string"
+            ? body.type
+            : "capability");
+    await this.assertRoutable(machineId, { ...scopeContext, capability: inferredCapability });
     const response = await this.relay.forward(machineId, HOST_BRIDGE_PATHS.capabilities, new Request(`http://desktop${HOST_BRIDGE_PATHS.capabilities}`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), ...(signal ? { signal } : {}),
     }));
@@ -185,7 +222,16 @@ export class MachineService {
     return row;
   }
 
-  async assertRoutable(machineId: string) {
+  async assertRoutable(machineId: string, scopeContext?: MachineRouteScopeContext) {
+    if (this.grantGuard?.isEnterpriseMode()) {
+      await this.grantGuard.assertAuthorized({
+        machineId,
+        ownerUserId: scopeContext?.ownerUserId,
+        scopeType: scopeContext?.scopeType,
+        scopeId: scopeContext?.scopeId,
+        capability: scopeContext?.capability?.trim() || "bridge",
+      });
+    }
     const row = await this.db.hostMachine.findUnique({ where: { machineId } });
     if (!row?.enabled || row.transport !== "relay" || !await this.sessionValid(row.authSessionId)) throw new ApiError(403, "machine_unavailable", "This computer is not available");
   }
@@ -225,7 +271,13 @@ export class MachineService {
 
   async setEnabled(machineId: string, enabled: boolean) {
     await this.db.hostMachine.update({ where: { machineId }, data: { enabled, ...(!enabled ? { credentialHash: null, lastSeenAt: null } : {}) } });
-    if (!enabled) { this.relay.disconnect(machineId); this.onNetworkRevoke(machineId); }
+    if (!enabled) {
+      this.relay.disconnect(machineId);
+      this.onNetworkRevoke(machineId);
+      if (this.grantGuard) {
+        await this.grantGuard.revokeAllForMachine(machineId, "machine_disabled").catch(() => undefined);
+      }
+    }
     return { updated: true };
   }
   /** Forgets a computer. A desktop app that is still signed in there joins again as new. */
@@ -234,10 +286,24 @@ export class MachineService {
     this.relay.disconnect(machineId);
     return { removed: true };
   }
-  async display() { return await this.db.computerDisplaySettings.findUnique({ where: { id: "global" } }) ?? { width: 1280, height: 800 }; }
-  async saveDisplay(raw: unknown) {
+  async display(computerId?: string | null) {
+    if (computerId) {
+      const row = await this.db.computerDisplaySettings.findUnique({ where: { computerId } });
+      if (row) return row;
+    }
+    return await this.db.computerDisplaySettings.findUnique({ where: { id: "global" } }) ?? { width: 1280, height: 800 };
+  }
+  async saveDisplay(raw: unknown, computerId?: string | null) {
     const value = raw as { width: number; height: number };
     if (!value || !Number.isInteger(value.width) || !Number.isInteger(value.height) || value.width < 640 || value.width > 7680 || value.height < 480 || value.height > 4320) throw new ApiError(400, "invalid_display", "Choose a width of 640–7680 and height of 480–4320 pixels");
+    if (computerId) {
+      const id = `computer:${computerId}`;
+      return this.db.computerDisplaySettings.upsert({
+        where: { computerId },
+        create: { id, computerId, width: value.width, height: value.height },
+        update: { width: value.width, height: value.height },
+      });
+    }
     return this.db.computerDisplaySettings.upsert({ where: { id: "global" }, create: { id: "global", width: value.width, height: value.height }, update: { width: value.width, height: value.height } });
   }
 }

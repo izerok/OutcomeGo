@@ -6412,23 +6412,35 @@
     "Subscriptions and sync accounts for calendar apps" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "供日历应用使用的订阅和同步账号" } } }
     },
-    "Read-only subscriptions" : {
-      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "只读订阅" } } }
+    "Calendar connections" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "日历连接" } } }
     },
     "Subscribe from Apple Calendar, Google Calendar or Outlook. Changes made there do not come back." : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "可在 Apple 日历、Google 日历或 Outlook 中订阅。在那里所做的修改不会回到 OutcomeGo。" } } }
     },
-    "New subscription" : {
-      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建订阅" } } }
+    "New connection" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建连接" } } }
     },
-    "Sync accounts (CalDAV)" : {
+    "Connection type" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "连接方式" } } }
+    },
+    "Add a read-only link or a CalDAV account to a calendar app. Google Calendar cannot add CalDAV accounts." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "把只读链接或 CalDAV 账号添加到日历应用。Google 日历无法添加 CalDAV 账号。" } } }
+    },
+    "Subscription link (ICS)" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "订阅链接（ICS）" } } }
+    },
+    "Sync account (CalDAV)" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "同步账号（CalDAV）" } } }
     },
-    "Add OutcomeGo to a calendar app as a CalDAV account. With write-back on, changes made there come back. Google Calendar cannot add CalDAV accounts." : {
-      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "把 OutcomeGo 作为 CalDAV 账号添加到日历应用。开启回写后，在那里所做的修改会回到 OutcomeGo。Google 日历无法添加 CalDAV 账号。" } } }
+    "Read-only. Works with Apple Calendar, Google Calendar and Outlook." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "只读。适用于 Apple 日历、Google 日历和 Outlook。" } } }
     },
-    "New sync account" : {
-      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建同步账号" } } }
+    "Changes can be written back. Works with Apple Calendar, Thunderbird and DAVx5. Google Calendar cannot add it." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "可回写修改。适用于 Apple 日历、Thunderbird 和 DAVx5，Google 日历无法添加。" } } }
+    },
+    "Name, for example iPhone" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "名称，例如 iPhone" } } }
     },
     "Allow changes from the calendar app" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "允许日历应用修改" } } }

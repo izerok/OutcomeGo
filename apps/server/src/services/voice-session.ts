@@ -14,13 +14,18 @@ export interface VoiceConnectionData {
   connection: VoiceSessionConnection;
 }
 
+export const VOICE_MAX_INPUT_QUEUE_FRAMES = 50;
+
 export interface VoiceSessionConnectionOptions {
   sessionId: string;
-  onHello: (echoCancellation: boolean) => Promise<void>;
+  onHello: (echoCancellation: boolean, message: Extract<VoiceControlMessage, { type: "hello" }>) => Promise<void>;
   onControl: (message: VoiceControlMessage) => Promise<void>;
   onInputFrame: (bytes: Uint8Array) => Promise<void>;
   onClose: () => Promise<void>;
+  maxInputQueueFrames?: number;
 }
+
+const FAST_PATH_CONTROLS = new Set<string>(["ping", "playback.ack", "stop", "cancel_turn"]);
 
 export class VoiceSessionConnection {
   private socket: ServerWebSocket<VoiceConnectionData> | null = null;
@@ -28,9 +33,15 @@ export class VoiceSessionConnection {
   private lastClientSequence = -1;
   private closed = false;
   private readonly outputWaiters = new Set<() => void>();
+  private readonly inputQueue: Array<{ kind: "audio" | "control"; run: () => Promise<void>; settle: () => void }> = [];
+  private queuedAudioFrames = 0;
+  private drainingInput = false;
   readonly media = new VoiceMediaQueue();
 
   constructor(private readonly options: VoiceSessionConnectionOptions) {}
+
+  get isClosed() { return this.closed; }
+  get pendingInputFrames() { return this.queuedAudioFrames; }
 
   attach(socket: ServerWebSocket<VoiceConnectionData>) { this.socket = socket; }
 
@@ -47,7 +58,7 @@ export class VoiceSessionConnection {
   }
 
   async queueAudio(packet: Uint8Array, timestampMs: number) {
-    while (!this.closed && this.media.bufferedMs + 20 > 2_000) {
+    while (!this.closed && (this.media.isHeld || this.media.bufferedMs + 20 > 2_000)) {
       await new Promise<void>(resolve => this.outputWaiters.add(resolve));
     }
     if (this.closed) return;
@@ -55,29 +66,49 @@ export class VoiceSessionConnection {
     for (const frame of this.media.takeSendable(this.media.playbackPositionMs)) this.sendAudio(frame);
   }
 
-  acknowledgePlayback(generation: number, sequence: number) {
-    this.media.acknowledge(generation, sequence);
+  holdOutput() {
+    this.media.hold();
+  }
+
+  resumeOutput() {
+    this.media.resume();
     this.wakeOutputWaiters();
     for (const frame of this.media.takeSendable(this.media.playbackPositionMs)) this.sendAudio(frame);
+  }
+
+  acknowledgePlayback(generation: number, sequence: number) {
+    this.media.acknowledge(generation, sequence);
+    if (!this.media.isHeld) {
+      this.wakeOutputWaiters();
+      for (const frame of this.media.takeSendable(this.media.playbackPositionMs)) this.sendAudio(frame);
+    }
   }
 
   /**
    * Resolves true once the client has played the output up to `positionMs`, false if the output
    * generation ended first (the user cut in or the call closed). Gives up after `timeoutMs` and
-   * resolves true, since a silent client must not hide text forever.
+   * resolves true, since a silent client must not hide text forever. Time spent held does not
+   * consume the playback timeout.
    */
   async waitForPlayback(generation: number, positionMs: number, timeoutMs: number): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
+    let remaining = timeoutMs;
     while (!this.closed) {
       if (this.media.currentGeneration !== generation) return false;
       if (this.media.playbackPositionMs >= positionMs) return true;
-      const remaining = deadline - Date.now();
+      if (this.media.isHeld) {
+        await new Promise<void>(resolve => this.outputWaiters.add(resolve));
+        continue;
+      }
       if (remaining <= 0) return true;
+      const startedAt = Date.now();
       await new Promise<void>(resolve => {
         const done = () => { clearTimeout(timer); this.outputWaiters.delete(done); resolve(); };
         const timer = setTimeout(done, remaining);
         this.outputWaiters.add(done);
       });
+      if (!this.media.isHeld) {
+        remaining -= Math.max(0, Date.now() - startedAt);
+      }
     }
     return false;
   }
@@ -99,10 +130,70 @@ export class VoiceSessionConnection {
     this.outputWaiters.clear();
   }
 
+  private enqueueInput(kind: "audio" | "control", run: () => Promise<void>): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    const limit = this.options.maxInputQueueFrames ?? VOICE_MAX_INPUT_QUEUE_FRAMES;
+    if (kind === "audio") {
+      if (this.queuedAudioFrames >= limit) {
+        this.send({
+          type: "error",
+          code: "voice_input_overflow",
+          message: "Voice input queue overflowed",
+          retryable: true,
+        });
+        void this.close(1013, "Voice input queue overflowed");
+        return Promise.resolve();
+      }
+      this.queuedAudioFrames += 1;
+    }
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      this.inputQueue.push({
+        kind,
+        settle,
+        run: async () => {
+          try {
+            if (!this.closed) await run();
+            settle();
+          } catch (error) {
+            if (!settled) {
+              settled = true;
+              reject(error);
+            }
+          }
+        },
+      });
+      if (!this.drainingInput) void this.drainInputQueue();
+    });
+  }
+
+  private async drainInputQueue(): Promise<void> {
+    if (this.drainingInput) return;
+    this.drainingInput = true;
+    try {
+      while (!this.closed && this.inputQueue.length > 0) {
+        const item = this.inputQueue.shift()!;
+        if (item.kind === "audio") this.queuedAudioFrames = Math.max(0, this.queuedAudioFrames - 1);
+        await item.run();
+      }
+    } finally {
+      if (this.closed) {
+        for (const item of this.inputQueue.splice(0)) item.settle();
+        this.queuedAudioFrames = 0;
+      }
+      this.drainingInput = false;
+    }
+  }
+
   async message(message: string | Uint8Array) {
     if (this.closed) return;
     if (typeof message !== "string") {
-      await this.options.onInputFrame(message);
+      await this.enqueueInput("audio", () => this.options.onInputFrame(message));
       return;
     }
     let parsed: VoiceControlMessage;
@@ -111,13 +202,22 @@ export class VoiceSessionConnection {
       this.close(1008, "Invalid voice control sequence"); return;
     }
     this.lastClientSequence = parsed.sequence;
-    if (parsed.type === "hello") await this.options.onHello(parsed.echoCancellation !== false);
-    else await this.options.onControl(parsed);
+    if (FAST_PATH_CONTROLS.has(parsed.type)) {
+      await this.options.onControl(parsed);
+      return;
+    }
+    if (parsed.type === "hello") {
+      await this.enqueueInput("control", () => this.options.onHello(parsed.echoCancellation !== false, parsed));
+      return;
+    }
+    await this.enqueueInput("control", () => this.options.onControl(parsed));
   }
 
   async close(code = 1000, reason = "Voice session closed") {
     if (this.closed) return;
     this.closed = true;
+    for (const item of this.inputQueue.splice(0)) item.settle();
+    this.queuedAudioFrames = 0;
     this.wakeOutputWaiters();
     this.socket?.close(code, reason);
     this.socket = null;

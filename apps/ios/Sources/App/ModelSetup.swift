@@ -48,6 +48,10 @@ import SwiftUI
   /// Loads the settings once. A blip is tried again quietly; anything else is shown
   /// as a sentence, and calling this again retries.
   func start() async {
+    guard !store.hidesModelSettings else {
+      busy = nil
+      return
+    }
     guard data == nil else { return }
     busy = .load
     error = nil

@@ -9,8 +9,24 @@ import {
   ScreenControlIdentity,
 } from "@outcomego/contracts";
 import { corsHeaders, json } from "../http";
+import { assertEnterpriseClientCapabilities } from "../api-auth";
+import {
+  assertBotOwnership,
+  ownershipActorFromRouteContext,
+} from "../services/bot-ownership-guard";
 import { type RouteContext, run } from "./context";
 import { bodyRoute, dispatchRoutes, effectRoute } from "./dispatch";
+
+const guardBotRoute = async (context: RouteContext, botId: string, operation: string) => {
+  assertEnterpriseClientCapabilities(context.request);
+  if (!context.app?.prisma) return;
+  await assertBotOwnership(
+    context.app.prisma,
+    botId,
+    ownershipActorFromRouteContext(context),
+    { operation }
+  );
+};
 
 export async function botRoutes(context: RouteContext): Promise<Response | undefined> {
   const { app, request, path } = context;
@@ -26,6 +42,7 @@ export async function botRoutes(context: RouteContext): Promise<Response | undef
 
   const screenStreamMatch = path.match(/^\/api\/bots\/([^/]+)\/screen\/stream$/);
   if (request.method === "GET" && screenStreamMatch?.[1]) {
+    await guardBotRoute(context, screenStreamMatch[1], "bot.screen.stream");
     const stream = await run(app.screenStream(screenStreamMatch[1], request.signal));
     return new Response(stream, {
       headers: {
@@ -39,6 +56,7 @@ export async function botRoutes(context: RouteContext): Promise<Response | undef
 
   const screenFrameMatch = path.match(/^\/api\/bots\/([^/]+)\/screen\/frame$/);
   if (request.method === "GET" && screenFrameMatch?.[1]) {
+    await guardBotRoute(context, screenFrameMatch[1], "bot.screen.frame");
     const frame = await run(app.screenFrame(screenFrameMatch[1]));
     return new Response(frame.bytes, {
       headers: {
@@ -51,6 +69,7 @@ export async function botRoutes(context: RouteContext): Promise<Response | undef
 
   const avatarMatch = path.match(/^\/api\/bots\/([^/]+)\/avatar$/);
   if (request.method === "GET" && avatarMatch?.[1]) {
+    await guardBotRoute(context, avatarMatch[1], "bot.avatar");
     const avatar = await run(app.botAvatar(avatarMatch[1]));
     return new Response(avatar.bytes, {
       headers: {
@@ -61,6 +80,13 @@ export async function botRoutes(context: RouteContext): Promise<Response | undef
         "content-security-policy": "default-src 'none'; sandbox",
       },
     });
+  }
+
+  const botPathMatch = path.match(/^\/api\/bots\/([^/]+)(?:\/|$)/);
+  if (botPathMatch?.[1]) {
+    await guardBotRoute(context, decodeURIComponent(botPathMatch[1]), `bot.${request.method.toLowerCase()}`);
+  } else if (path === "/api/bots") {
+    assertEnterpriseClientCapabilities(request);
   }
 
   return dispatchRoutes(context, routes);

@@ -1,4 +1,8 @@
-import { APP_SETTINGS_ANCHORS } from "@outcomego/contracts/app-deep-links";
+import {
+  APP_SETTINGS_ANCHORS,
+  parseEnterpriseInviteUrl,
+  type EnterpriseInviteTarget,
+} from "@outcomego/contracts/app-deep-links";
 import { parseDesktopOutcomeLink, type DesktopOutcomeTarget } from "./outcome-target";
 
 export const SETTINGS_ANCHORS = APP_SETTINGS_ANCHORS;
@@ -7,24 +11,31 @@ export type SettingsAnchor = (typeof SETTINGS_ANCHORS)[number];
 export type SettingsView =
   | "general"
   | "keyboard"
-  | "computer"
   | "model"
   | "goals"
   | "voice"
-  | "realtime-voice"
   | "server"
+  | "cloud-computers"
   | "providers"
   | "updates";
 export const OUTCOMEGO_DEEP_LINK_EVENT = "outcomego:deep-link";
 
 const settingsAnchorSet = new Set<string>(SETTINGS_ANCHORS);
+const ENTERPRISE_BLOCKED_SETTINGS_ANCHORS = new Set<SettingsAnchor>([
+  "inference-provider",
+  "inference-model",
+  "inference-reasoning",
+]);
+
+export const isEnterpriseBlockedSettingsAnchor = (anchor: SettingsAnchor): boolean =>
+  ENTERPRISE_BLOCKED_SETTINGS_ANCHORS.has(anchor);
 
 const viewByAnchor: Record<SettingsAnchor, SettingsView> = {
   language: "general",
   theme: "general",
   microphone: "general",
-  computers: "computer",
-  "browser-network": "server",
+  computers: "cloud-computers",
+  "browser-network": "cloud-computers",
   "plugin-webhook-base-url": "server",
   "inference-provider": "model",
   "inference-model": "model",
@@ -49,13 +60,16 @@ const viewByAnchor: Record<SettingsAnchor, SettingsView> = {
 export type OutcomeGoDeepLink =
   | { kind: "settings"; anchor: SettingsAnchor }
   | { kind: "plugin"; pluginId: string }
-  | { kind: "outcome"; target: DesktopOutcomeTarget };
+  | { kind: "outcome"; target: DesktopOutcomeTarget }
+  | { kind: "enterprise-join"; target: EnterpriseInviteTarget };
 
 export const settingsViewForAnchor = (anchor: SettingsAnchor): SettingsView => viewByAnchor[anchor];
 
 export const parseOutcomeGoDeepLink = (value: string): OutcomeGoDeepLink | null => {
   const outcome = parseDesktopOutcomeLink(value);
   if (outcome) return { kind: "outcome", target: outcome };
+  const enterpriseInvite = parseEnterpriseInviteUrl(value);
+  if (enterpriseInvite) return { kind: "enterprise-join", target: enterpriseInvite };
   let url: URL;
   try {
     url = new URL(value);

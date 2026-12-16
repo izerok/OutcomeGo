@@ -29,7 +29,7 @@ enum SavedBotDirectory {
   /// message history, drafts, or attachments for a Bot picker.
   static func entities(for values: [String]) throws -> [TeamBotEntity]? {
     let session = try SystemIntentClient.savedSession()
-    let scope = SystemEntityID.scope(server: session.server, userID: session.userID)
+    let scope = SystemEntityID.scope(for: session)
     let ids = try values.map { value in
       guard let id = SystemEntityID(value), id.matches(scope: scope, kind: .bot) else {
         throw APIError(L10n.text("This item belongs to a different OutcomeGo account. Choose it again."))
@@ -37,7 +37,7 @@ enum SavedBotDirectory {
       return id
     }
     if ids.isEmpty { return [] }
-    guard let directory = directory(scope: scope) else { return nil }
+    guard let directory = directory(partitionHash: session.partitionHash) else { return nil }
     var result: [TeamBotEntity] = []
     for id in ids {
       guard let bot = directory.bots.first(where: {
@@ -55,8 +55,8 @@ enum SavedBotDirectory {
   /// A picker must not require unrelated server history/runtime fields to decode.
   static func entities(matching query: String) throws -> [TeamBotEntity]? {
     let session = try SystemIntentClient.savedSession()
-    let scope = SystemEntityID.scope(server: session.server, userID: session.userID)
-    guard let directory = directory(scope: scope) else { return nil }
+    let scope = SystemEntityID.scope(for: session)
+    guard let directory = directory(partitionHash: session.partitionHash) else { return nil }
     let result = entities(in: directory, scope: scope, matching: query)
     try SystemIntentClient.validateSession(session)
     return result
@@ -64,9 +64,13 @@ enum SavedBotDirectory {
 
   static func liveEntities(matching query: String) async throws -> [TeamBotEntity] {
     let session = try SystemIntentClient.savedSession()
-    let api = try API(server: session.server, token: session.token, timeout: 15)
+    let api = try API(
+      server: session.server,
+      token: session.token,
+      timeout: 15,
+      spaceIntent: session.isEnterprise ? .enterprise : .personal)
     let directory = try await SystemIntentClient.loadBootstrap(session: session, api: api, as: Directory.self)
-    let scope = SystemEntityID.scope(server: session.server, userID: session.userID)
+    let scope = SystemEntityID.scope(for: session)
     return entities(in: directory, scope: scope, matching: query)
   }
 
@@ -83,10 +87,10 @@ enum SavedBotDirectory {
     return result
   }
 
-  private static func directory(scope: String) -> Directory? {
+  private static func directory(partitionHash: String) -> Directory? {
     let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
       .appendingPathComponent("OutcomeGo", isDirectory: true)
-    guard let disk = try? DiskStore(directory: root, scope: scope),
+    guard let disk = try? DiskStore(directory: root, scope: partitionHash),
       let data = try? Data(contentsOf: disk.url, options: .mappedIfSafe),
       let directory = try? JSONDecoder().decode(Cache.self, from: data).bootstrap else { return nil }
     return directory

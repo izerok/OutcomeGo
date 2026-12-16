@@ -15,6 +15,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -58,12 +60,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -83,6 +87,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.outcomego.mobile.core.VOICE_INPUT_MODE_HOLD
+import com.outcomego.mobile.core.VOICE_INPUT_MODE_OPEN
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -120,15 +129,42 @@ fun LiveVoiceView(
     onStop: () -> Unit,
     onMuteMicrophone: (Boolean) -> Unit,
     onMuteSpeaker: (Boolean) -> Unit,
+    onSetInputMode: (String) -> Unit = {},
+    onPttStart: () -> Unit = {},
+    onPttEnd: () -> Unit = {},
+    onPttCancel: () -> Unit = {},
+    onCancelTurn: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var minimized by rememberSaveable { mutableStateOf(false) }
-    var microphoneMuted by remember { mutableStateOf(false) }
+    var microphoneMuted by remember { mutableStateOf(snapshot.microphoneMuted) }
     var speakerMuted by remember { mutableStateOf(false) }
     var startedAt by remember { mutableStateOf<Long?>(null) }
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
     val floatingOffset = rememberSaveable(stateSaver = IntOffsetStateSaver) {
         mutableStateOf(IntOffset.Zero)
+    }
+
+    LaunchedEffect(snapshot.microphoneMuted) {
+        microphoneMuted = snapshot.microphoneMuted
+    }
+    val latestPttPressed by rememberUpdatedState(snapshot.pttPressed)
+    val latestPttCancel by rememberUpdatedState(onPttCancel)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if ((event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) && latestPttPressed) {
+                latestPttCancel()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (latestPttPressed) latestPttCancel()
+        }
+    }
+    LaunchedEffect(minimized) {
+        if (minimized && snapshot.pttPressed) onPttCancel()
     }
 
     LaunchedEffect(snapshot.state) {
@@ -196,6 +232,26 @@ fun LiveVoiceView(
                     speakerMuted = !speakerMuted
                     onMuteSpeaker(speakerMuted)
                 },
+                onSetInputMode = { mode ->
+                    haptics.play(HapticEffect.Selection)
+                    onSetInputMode(mode)
+                },
+                onPttStart = {
+                    haptics.play(HapticEffect.Light)
+                    onPttStart()
+                },
+                onPttEnd = {
+                    haptics.play(HapticEffect.Light)
+                    onPttEnd()
+                },
+                onPttCancel = {
+                    haptics.play(HapticEffect.Medium)
+                    onPttCancel()
+                },
+                onCancelTurn = {
+                    haptics.play(HapticEffect.Medium)
+                    onCancelTurn()
+                },
             )
         }
     }
@@ -219,6 +275,11 @@ private fun VoiceCallCard(
     onStop: () -> Unit,
     onMuteMicrophone: () -> Unit,
     onMuteSpeaker: () -> Unit,
+    onSetInputMode: (String) -> Unit,
+    onPttStart: () -> Unit,
+    onPttEnd: () -> Unit,
+    onPttCancel: () -> Unit,
+    onCancelTurn: () -> Unit,
 ) {
     val activeColor by animateColorAsState(
         targetValue = stateColor(snapshot.state),
@@ -343,10 +404,46 @@ private fun VoiceCallCard(
                     )
                 }
                 Spacer(Modifier.height(14.dp))
-                StateLine(snapshot.state, activeColor)
+                StateLine(snapshot.state, snapshot.outputHeld, activeColor)
+                LiveVoiceDiagnosticsRow(snapshot)
+                if (snapshot.supportsPushToTalk) {
+                    Spacer(Modifier.height(8.dp))
+                    val canSwitchMode = (snapshot.state == AndroidLiveVoiceState.Listening ||
+                        snapshot.state == AndroidLiveVoiceState.Interrupted) &&
+                        !snapshot.userSpeaking &&
+                        !snapshot.pttPressed &&
+                        snapshot.pendingInputMode == null
+                    InputModeTogglePill(
+                        currentMode = snapshot.inputMode,
+                        enabled = canSwitchMode,
+                        onSelect = onSetInputMode,
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
 
                 CaptionList(snapshot, bot, participants, Modifier.weight(1f).fillMaxWidth())
+
+                if (snapshot.state == AndroidLiveVoiceState.Speaking || snapshot.outputHeld) {
+                    Spacer(Modifier.height(8.dp))
+                    StopPlaybackButton(
+                        emphasized = !snapshot.echoCancellation,
+                        onClick = onCancelTurn,
+                    )
+                }
+
+                if (snapshot.supportsPushToTalk && snapshot.inputMode == VOICE_INPUT_MODE_HOLD) {
+                    Spacer(Modifier.height(10.dp))
+                    HoldToTalkButton(
+                        enabled = !microphoneMuted &&
+                            snapshot.state != AndroidLiveVoiceState.Connecting &&
+                            snapshot.state != AndroidLiveVoiceState.Reconnecting &&
+                            snapshot.state != AndroidLiveVoiceState.Error,
+                        pressed = snapshot.pttPressed,
+                        onStart = onPttStart,
+                        onEnd = onPttEnd,
+                        onCancel = onPttCancel,
+                    )
+                }
 
                 Row(
                     Modifier
@@ -781,7 +878,7 @@ private fun ParticipantTile(
 }
 
 @Composable
-private fun StateLine(state: AndroidLiveVoiceState, color: Color) {
+private fun StateLine(state: AndroidLiveVoiceState, outputHeld: Boolean, color: Color) {
     SpatialGlassSurface(
         shape = CircleShape,
         tier = GlassTier.Subtle,
@@ -792,19 +889,253 @@ private fun StateLine(state: AndroidLiveVoiceState, color: Color) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val active = state == AndroidLiveVoiceState.Speaking ||
+            val active = !outputHeld && (state == AndroidLiveVoiceState.Speaking ||
                 state == AndroidLiveVoiceState.Listening ||
-                state == AndroidLiveVoiceState.Processing
+                state == AndroidLiveVoiceState.Processing)
             if (active) {
                 SpatialPulseOrb(color = color, size = 8.dp)
             } else {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(color))
+                Box(Modifier.size(8.dp).clip(CircleShape).background(if (outputHeld) Color(0xFFE0A526) else color))
             }
             Text(
-                statusLabel(state),
+                if (outputHeld) localizedText("Output paused", "播报暂缓") else statusLabel(state),
                 style = MaterialTheme.typography.labelMedium,
                 color = SpatialTheme.colors.textPrimary,
                 fontWeight = FontWeight.Medium,
+            )
+        }
+    }
+}
+
+@Composable
+private fun LiveVoiceDiagnosticsRow(snapshot: AndroidLiveVoiceSnapshot) {
+    val badges = buildList {
+        if (snapshot.modelLoadingStatus?.status == "loading") {
+            add(localizedText("Warming voice model…", "正在加载语音模型…"))
+        } else if (snapshot.modelLoadingStatus?.status == "failed") {
+            add(localizedText("Voice model load failed", "语音模型加载失败"))
+        }
+        if (!snapshot.vadFallbackReason.isNullOrBlank()) {
+            add(localizedText("VAD: energy fallback", "VAD 已回退能量检测"))
+        }
+        when (snapshot.inputModeNotice) {
+            null -> Unit
+            "ptt_unsupported" -> add(
+                localizedText(
+                    "Push-to-Talk unsupported by server; mic muted",
+                    "服务端不支持按住说话，麦克风已静音",
+                ),
+            )
+            "busy", "turn_in_progress" -> add(
+                localizedText("Wait until idle to switch input mode", "请等待当前对话空闲后再切换模式"),
+            )
+            else -> add(snapshot.inputModeNotice)
+        }
+        snapshot.notice?.takeIf { it.isNotBlank() }?.let { add(it) }
+    }
+    if (badges.isEmpty()) return
+    Spacer(Modifier.height(6.dp))
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        badges.forEach { message ->
+            Text(
+                message,
+                style = MaterialTheme.typography.labelSmall,
+                color = SpatialTheme.colors.textSecondary,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun StopPlaybackButton(
+    emphasized: Boolean,
+    onClick: () -> Unit,
+) {
+    val containerColor = if (emphasized) Color(0xFFE0A526) else SpatialTheme.colors.glassFloating
+    val contentColor = if (emphasized) Color.Black else SpatialTheme.colors.textPrimary
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(containerColor)
+            .border(
+                width = 0.75.dp,
+                color = if (emphasized) Color(0xFFE0A526) else SpatialTheme.colors.glassBorderStart,
+                shape = CircleShape,
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 9.dp)
+            .testTag("live-voice-stop-playback"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            Icons.AutoMirrored.Filled.VolumeOff,
+            contentDescription = null,
+            tint = contentColor,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            localizedText("Stop playback", "停止播报"),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = contentColor,
+        )
+    }
+}
+
+@Composable
+private fun InputModeTogglePill(
+    currentMode: String,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    SpatialGlassSurface(
+        shape = CircleShape,
+        tier = GlassTier.Subtle,
+        shadowElevation = 0.dp,
+    ) {
+        Row(
+            Modifier.padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            listOf(
+                VOICE_INPUT_MODE_OPEN to localizedText("Open Mic", "开放麦克风"),
+                VOICE_INPUT_MODE_HOLD to localizedText("Push-to-Talk", "按住说话"),
+            ).forEach { (mode, label) ->
+                val selected = currentMode == mode
+                Box(
+                    Modifier
+                        .clip(CircleShape)
+                        .background(
+                            if (selected) MaterialTheme.colorScheme.primary
+                            else Color.Transparent,
+                        )
+                        .clickable(enabled = enabled && !selected) { onSelect(mode) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("live-voice-mode-$mode"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when {
+                            selected -> MaterialTheme.colorScheme.onPrimary
+                            enabled -> SpatialTheme.colors.textPrimary
+                            else -> SpatialTheme.colors.textTertiary
+                        },
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HoldToTalkButton(
+    enabled: Boolean,
+    pressed: Boolean,
+    onStart: () -> Unit,
+    onEnd: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val density = LocalDensity.current
+    val cancelDragPx = with(density) { 64.dp.toPx() }
+    var localPressed by remember { mutableStateOf(false) }
+    var inCancelZone by remember { mutableStateOf(false) }
+    val active = pressed || localPressed
+    val latestEnabled by rememberUpdatedState(enabled)
+    val latestStart by rememberUpdatedState(onStart)
+    val latestEnd by rememberUpdatedState(onEnd)
+    val latestCancel by rememberUpdatedState(onCancel)
+
+    val containerColor = when {
+        !enabled -> SpatialTheme.colors.glassSubtle
+        inCancelZone -> SpatialTheme.colors.danger
+        active -> MaterialTheme.colorScheme.primary
+        else -> SpatialTheme.colors.glassFloating
+    }
+    val contentColor = when {
+        !enabled -> SpatialTheme.colors.textTertiary
+        inCancelZone -> Color.White
+        active -> MaterialTheme.colorScheme.onPrimary
+        else -> SpatialTheme.colors.textPrimary
+    }
+    val label = when {
+        inCancelZone -> localizedText("Release to cancel", "松开取消")
+        active -> localizedText("Release to send · Slide up to cancel", "松开发送 · 上滑取消")
+        else -> localizedText("Hold to talk", "按住说话")
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .clip(RoundedCornerShape(SpatialRadii.pill))
+            .background(containerColor)
+            .border(
+                width = 1.dp,
+                color = if (inCancelZone) SpatialTheme.colors.danger else SpatialTheme.colors.glassBorderStart,
+                shape = RoundedCornerShape(SpatialRadii.pill),
+            )
+            .pointerInput(cancelDragPx) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (!latestEnabled) return@awaitEachGesture
+                    down.consume()
+                    localPressed = true
+                    inCancelZone = false
+                    latestStart()
+                    var cancelled = false
+                    var finished = false
+                    try {
+                        while (!finished) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                            if (change == null) {
+                                cancelled = true
+                                finished = true
+                            } else if (!change.pressed) {
+                                change.consume()
+                                finished = true
+                            } else {
+                                val deltaY = change.position.y - down.position.y
+                                val outsideX = change.position.x < -cancelDragPx || change.position.x > size.width + cancelDragPx
+                                val outsideY = deltaY < -cancelDragPx || change.position.y > size.height + cancelDragPx
+                                inCancelZone = outsideX || outsideY
+                                change.consume()
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        cancelled = true
+                    } finally {
+                        val shouldCancel = cancelled || inCancelZone
+                        localPressed = false
+                        inCancelZone = false
+                        if (shouldCancel) latestCancel() else latestEnd()
+                    }
+                }
+            }
+            .testTag("live-voice-ptt-button"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(Icons.Default.Mic, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = contentColor,
             )
         }
     }

@@ -2,7 +2,7 @@
 # Build the current Android debug APK and print its reproducible artifact details.
 set -euo pipefail
 
-ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 APK_PATH="$ROOT_DIR/apps/android/app/build/outputs/apk/debug/androidApp-debug.apk"
 
 RUN_TESTS=false
@@ -81,7 +81,7 @@ echo "Gradle JDK: $JAVA_HOME"
 echo "Building :mobile:androidApp:assembleDebug"
 
 (
-  cd "$ROOT_DIR"
+  cd -P "$ROOT_DIR"
   if [[ "$RUN_TESTS" == true ]]; then
     ./gradlew --no-daemon :mobile:shared:testDebugUnitTest :mobile:androidApp:testDebugUnitTest
   fi

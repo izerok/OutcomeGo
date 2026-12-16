@@ -39,10 +39,14 @@ object AndroidNetworkProvider {
     }
 
     fun stop(context: Context) {
-        context.startService(
-            android.content.Intent(context, AndroidNetworkProviderForegroundService::class.java)
-                .setAction(ACTION_STOP),
-        )
+        val stopped = runCatching {
+            context.stopService(
+                android.content.Intent(context, AndroidNetworkProviderForegroundService::class.java),
+            )
+        }.getOrDefault(false)
+        if (!stopped) {
+            publish(ProviderSnapshot())
+        }
     }
 
     internal fun publish(snapshot: ProviderSnapshot) {
@@ -189,20 +193,40 @@ class AndroidNetworkProviderForegroundService : android.app.Service() {
         )
         networkMonitor.start()
         NotificationChannels(this).create()
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification("Connecting"),
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+    }
+
+    private var foregroundStarted = false
+
+    private fun ensureForeground(): Boolean {
+        if (foregroundStarted) return true
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification("Connecting"),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification("Connecting"))
+            }
+            foregroundStarted = true
+            true
+        }.getOrElse {
+            AndroidNetworkProvider.publish(
+                ProviderSnapshot(
+                    state = ProviderState.FAILED,
+                    lastErrorCode = "foreground_unavailable",
+                ),
             )
-        } else {
-            startForeground(NOTIFICATION_ID, notification("Connecting"))
+            stopSelf()
+            false
         }
     }
 
     override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             AndroidNetworkProvider.ACTION_START -> {
+                if (!ensureForeground()) return START_NOT_STICKY
                 val allowSharing = intent.getBooleanExtra(AndroidNetworkProvider.EXTRA_ALLOW_SHARING, false)
                 scope.launch {
                     val saved = AndroidSecureSessionStore(applicationContext).readActive()

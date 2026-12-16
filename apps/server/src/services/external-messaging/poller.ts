@@ -86,7 +86,15 @@ export class ExternalInboundPoller {
   /** Starts a loop for every pollable Binding that has none here. Also prunes old receipts daily. */
   async scan(): Promise<void> {
     const bindings = await this.deps.prisma.externalMessagingBinding.findMany({
-      where: { enabled: true, status: "active", connection: { status: "ready", installation: { status: "installed" } } },
+      where: {
+        enabled: true,
+        status: "active",
+        bot: {
+          status: "active",
+          OR: [{ spaceType: "personal" }, { enterpriseLifecycleStatus: "active" }],
+        },
+        connection: { status: "ready", installation: { status: "installed" } },
+      },
       include: { connection: { include: { installation: true } } },
     });
     for (const binding of bindings) {
@@ -144,12 +152,16 @@ export class ExternalInboundPoller {
     const { prisma } = this.deps;
     const binding = await prisma.externalMessagingBinding.findUnique({
       where: { id: bindingId },
-      include: { connection: { include: { installation: true } } },
+      include: {
+        bot: { select: { status: true, spaceType: true, enterpriseLifecycleStatus: true } },
+        connection: { include: { installation: true } },
+      },
     });
     const messaging = binding ? messagingOf(binding.connection) : undefined;
-    // Stop when disabled, paused, no longer ready, or the connector was restarted or replaced.
+    // Stop when disabled, paused, enterprise bot frozen/transferred, no longer ready, or the connector was restarted or replaced.
     if (
       !binding || !messaging || !binding.enabled || binding.status !== "active" ||
+      (binding.bot.spaceType === "enterprise" && binding.bot.enterpriseLifecycleStatus !== "active") ||
       binding.connection.status !== "ready" || binding.connection.installation.status !== "installed" ||
       binding.connection.runtimeGeneration !== generation
     )

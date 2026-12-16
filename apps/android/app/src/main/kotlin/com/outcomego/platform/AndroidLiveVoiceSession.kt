@@ -2,10 +2,21 @@ package com.outcomego.platform
 
 import com.outcomego.android.data.MobileFeatureApi
 import com.outcomego.mobile.core.HttpMethod
+import com.outcomego.mobile.core.LiveVoiceControlMessage
+import com.outcomego.mobile.core.LiveVoiceServerMessage
+import com.outcomego.mobile.core.PTT_CLEAR_VOICE_ERROR_CODES
+import com.outcomego.mobile.core.VOICE_CLIENT_FEATURES
+import com.outcomego.mobile.core.VOICE_FEATURE_PUSH_TO_TALK
+import com.outcomego.mobile.core.VOICE_INPUT_MODE_HOLD
+import com.outcomego.mobile.core.VOICE_INPUT_MODE_OPEN
 import com.outcomego.mobile.core.VoiceFrame
+import com.outcomego.mobile.core.VoiceModelLoadingStatus
 import com.outcomego.mobile.core.decodeVoiceFrame
 import com.outcomego.mobile.core.encodeVoiceFrame
-import com.outcomego.mobile.core.voiceControl
+import com.outcomego.mobile.core.isGenerationStopped
+import com.outcomego.mobile.core.isRecoverableVoiceError
+import com.outcomego.mobile.core.parseVoiceServerMessage
+import com.outcomego.mobile.core.toJson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,7 +60,23 @@ data class AndroidLiveVoiceSnapshot(
     val speakerBotId: String? = null,
     /** True while the user is mid-utterance. */
     val userSpeaking: Boolean = false,
-)
+    val negotiatedFeatures: Set<String> = emptySet(),
+    val inputMode: String = VOICE_INPUT_MODE_OPEN,
+    val pendingInputMode: String? = null,
+    val inputModeNotice: String? = null,
+    /** Non-fatal recoverable notice that keeps the live call open. */
+    val notice: String? = null,
+    val activePttPressId: String? = null,
+    val outputHeld: Boolean = false,
+    val echoCancellation: Boolean = false,
+    val vadMode: String? = null,
+    val vadFallbackReason: String? = null,
+    val modelLoadingStatus: VoiceModelLoadingStatus? = null,
+    val microphoneMuted: Boolean = false,
+) {
+    val supportsPushToTalk: Boolean get() = VOICE_FEATURE_PUSH_TO_TALK in negotiatedFeatures
+    val pttPressed: Boolean get() = activePttPressId != null
+}
 
 /** Native Android client for the authenticated realtime voice protocol. */
 class AndroidLiveVoiceSession(
@@ -63,28 +90,70 @@ class AndroidLiveVoiceSession(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
-    private var socket: WebSocket? = null
+    private val sendLock = Any()
+    private val transcriptLock = Any()
+    @Volatile private var socket: WebSocket? = null
     private var captureJob: Job? = null
-    private var sessionId: String? = null
+    @Volatile private var sessionId: String? = null
     private var sequence = 0u
     private var inputSequence = 0u
-    private var stoppedGeneration: UInt? = null
-    private var microphoneMuted = false
-    private var speakerMuted = false
-    private var serverReady = false
+    @Volatile private var stoppedGeneration: UInt? = null
+    @Volatile private var currentOutputGeneration: UInt? = null
+    @Volatile private var microphoneMuted = false
+    @Volatile private var speakerMuted = false
+    @Volatile private var serverReady = false
+    @Volatile private var inputMode = VOICE_INPUT_MODE_OPEN
+    @Volatile private var activePttPressId: String? = null
+    @Volatile private var outputHeld = false
+    @Volatile private var echoCancellation = false
+    private var pendingInputMode: String? = null
+    private var inputModeNotice: String? = null
+    private var notice: String? = null
+    private var negotiatedFeatures: Set<String> = emptySet()
+    private var vadMode: String? = null
+    private var vadFallbackReason: String? = null
+    private var modelLoadingStatus: VoiceModelLoadingStatus? = null
+    private var requestedInputMode: String = VOICE_INPUT_MODE_OPEN
+    private var advertiseCapabilities: Boolean = true
+    private var lastState: AndroidLiveVoiceState = AndroidLiveVoiceState.Idle
+    private var lastPartialTranscript: String = ""
     private var speakerBotId: String? = null
     private var userSpeaking = false
     private val transcript = mutableListOf<AndroidLiveVoiceTranscript>()
 
     /** [participantBotIds] is set for a group call: the bots that may answer, the default speaker being [botId]. */
-    fun start(botId: String, channelId: String, participantBotIds: List<String> = emptyList()) {
+    fun start(
+        botId: String,
+        channelId: String,
+        participantBotIds: List<String> = emptyList(),
+        initialInputMode: String = VOICE_INPUT_MODE_OPEN,
+        advertiseCapabilities: Boolean = true,
+    ) {
         if (sessionId != null) return
-        transcript.clear()
+        synchronized(transcriptLock) { transcript.clear() }
+        synchronized(sendLock) { sequence = 0u }
+        inputSequence = 0u
         microphoneMuted = false
         speakerMuted = false
         serverReady = false
+        stoppedGeneration = null
+        currentOutputGeneration = null
         speakerBotId = null
         userSpeaking = false
+        negotiatedFeatures = emptySet()
+        inputMode = VOICE_INPUT_MODE_OPEN
+        pendingInputMode = null
+        inputModeNotice = null
+        notice = null
+        activePttPressId = null
+        outputHeld = false
+        echoCancellation = false
+        vadMode = null
+        vadFallbackReason = null
+        modelLoadingStatus = null
+        lastPartialTranscript = ""
+        this.requestedInputMode = if (initialInputMode == VOICE_INPUT_MODE_HOLD) VOICE_INPUT_MODE_HOLD else VOICE_INPUT_MODE_OPEN
+        this.advertiseCapabilities = advertiseCapabilities
         emit(AndroidLiveVoiceState.Connecting)
         scope.launch {
             runCatching {
@@ -109,6 +178,7 @@ class AndroidLiveVoiceSession(
                 }
                 sessionId = id
                 val capabilities = audio.start()
+                echoCancellation = capabilities.echoCancellation
                 openSocket(path, protocols, capabilities)
             }.onFailure { error -> fail(error.message ?: "Realtime voice is unavailable") }
         }
@@ -118,13 +188,31 @@ class AndroidLiveVoiceSession(
         val id = sessionId
         captureJob?.cancel()
         captureJob = null
-        socket?.send(control("stop"))
+        activePttPressId?.let { pressId ->
+            sendControl(LiveVoiceControlMessage.PttCancel(pressId))
+        }
+        sendControl(LiveVoiceControlMessage.Stop)
         sessionId = null
         serverReady = false
+        stoppedGeneration = null
+        currentOutputGeneration = null
         speakerBotId = null
         userSpeaking = false
-        socket?.close(1000, "Voice session stopped")
-        socket = null
+        activePttPressId = null
+        outputHeld = false
+        echoCancellation = false
+        pendingInputMode = null
+        inputModeNotice = null
+        notice = null
+        negotiatedFeatures = emptySet()
+        vadMode = null
+        vadFallbackReason = null
+        modelLoadingStatus = null
+        lastPartialTranscript = ""
+        synchronized(sendLock) {
+            socket?.close(1000, "Voice session stopped")
+            socket = null
+        }
         audio.close()
         if (id != null) scope.launch { runCatching { api.request(HttpMethod.DELETE, "/api/voice/sessions/$id") } }
         emit(AndroidLiveVoiceState.Idle)
@@ -132,12 +220,76 @@ class AndroidLiveVoiceSession(
 
     fun setMicrophoneMuted(muted: Boolean) {
         microphoneMuted = muted
-        emit(currentState())
+        if (muted && activePttPressId != null) {
+            pttCancel()
+            return
+        }
+        emitCurrent()
     }
 
     fun setSpeakerMuted(muted: Boolean) {
         speakerMuted = muted
-        emit(currentState())
+        emitCurrent()
+    }
+
+    fun cancelTurn() {
+        if (sessionId == null) return
+        val generationToStop = currentOutputGeneration
+        if (generationToStop != null) {
+            stoppedGeneration = maxOf(stoppedGeneration ?: 0u, generationToStop)
+        }
+        audio.stopPlayback(generationToStop)
+        outputHeld = false
+        speakerBotId = null
+        notice = null
+        sendControl(LiveVoiceControlMessage.CancelTurn())
+        emit(AndroidLiveVoiceState.Interrupted)
+    }
+
+    fun setInputMode(mode: String) {
+        val normalized = if (mode == VOICE_INPUT_MODE_HOLD) VOICE_INPUT_MODE_HOLD else VOICE_INPUT_MODE_OPEN
+        if (VOICE_FEATURE_PUSH_TO_TALK !in negotiatedFeatures) {
+            inputModeNotice = "ptt_unsupported"
+            emitCurrent()
+            return
+        }
+        if (normalized == inputMode && pendingInputMode == null) return
+        if (activePttPressId != null) {
+            inputModeNotice = "busy"
+            emitCurrent()
+            return
+        }
+        pendingInputMode = normalized
+        inputModeNotice = null
+        sendControl(LiveVoiceControlMessage.InputMode(normalized))
+        emitCurrent()
+    }
+
+    fun pttStart() {
+        if (VOICE_FEATURE_PUSH_TO_TALK !in negotiatedFeatures || inputMode != VOICE_INPUT_MODE_HOLD) return
+        if (microphoneMuted || activePttPressId != null || !serverReady) return
+        val pressId = UUID.randomUUID().toString()
+        activePttPressId = pressId
+        inputModeNotice = null
+        notice = null
+        sendControl(LiveVoiceControlMessage.PttStart(pressId))
+        emitCurrent()
+    }
+
+    fun pttEnd() {
+        val pressId = activePttPressId ?: return
+        activePttPressId = null
+        sendControl(LiveVoiceControlMessage.PttEnd(pressId))
+        emitCurrent()
+    }
+
+    fun pttCancel() {
+        val pressId = activePttPressId ?: return
+        activePttPressId = null
+        userSpeaking = false
+        lastPartialTranscript = ""
+        sendControl(LiveVoiceControlMessage.PttCancel(pressId))
+        emitCurrent()
     }
 
     private fun openSocket(path: String, protocols: List<String>, capabilities: LiveVoiceAudioCapabilities) {
@@ -149,9 +301,18 @@ class AndroidLiveVoiceSession(
             .url(socketUrl)
             .header("Sec-WebSocket-Protocol", protocols.joinToString(", "))
             .build()
-        socket = http.newWebSocket(request, object : WebSocketListener() {
+        val created = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.send(control("hello", buildJsonObject { put("echoCancellation", capabilities.echoCancellation) }))
+                val hello = if (advertiseCapabilities) {
+                    LiveVoiceControlMessage.Hello(
+                        echoCancellation = capabilities.echoCancellation,
+                        features = VOICE_CLIENT_FEATURES,
+                        inputMode = requestedInputMode,
+                    )
+                } else {
+                    LiveVoiceControlMessage.Hello(echoCancellation = capabilities.echoCancellation)
+                }
+                sendControl(hello, webSocket)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -171,6 +332,9 @@ class AndroidLiveVoiceSession(
                 if (sessionId != null && code != 1000) fail("Voice connection closed ($code)")
             }
         })
+        synchronized(sendLock) {
+            socket = created
+        }
     }
 
     private fun startCapture() {
@@ -181,7 +345,10 @@ class AndroidLiveVoiceSession(
             while (isActive && sessionId != null && serverReady) {
                 val count = audio.read(readBuffer)
                 if (count <= 0) continue
-                if (microphoneMuted) continue
+                if (!LiveVoicePlaybackGate.shouldTransmitInput(microphoneMuted, inputMode, activePttPressId)) {
+                    frameSamples = 0
+                    continue
+                }
                 var offset = 0
                 while (offset < count) {
                     val copied = minOf(count - offset, frame.size - frameSamples)
@@ -207,97 +374,181 @@ class AndroidLiveVoiceSession(
         }
     }
 
-    private fun handleControl(text: String) {
-        val message = com.outcomego.mobile.core.mobileJson.parseToJsonElement(text).jsonObject
-        when (message.string("type")) {
-            "ready" -> {
-                socket?.send(control("client_ready"))
+    internal fun handleControl(text: String) {
+        val raw = runCatching {
+            com.outcomego.mobile.core.mobileJson.parseToJsonElement(text).jsonObject
+        }.getOrNull() ?: return
+        when (val msg = parseVoiceServerMessage(raw)) {
+            is LiveVoiceServerMessage.Ready -> {
+                negotiatedFeatures = msg.features.toSet()
+                echoCancellation = msg.echoCancellation
+                vadMode = msg.vadMode
+                vadFallbackReason = msg.vadFallbackReason
+                val negotiatedPtt = VOICE_FEATURE_PUSH_TO_TALK in negotiatedFeatures
+                if (negotiatedPtt && msg.inputMode == VOICE_INPUT_MODE_HOLD) {
+                    inputMode = VOICE_INPUT_MODE_HOLD
+                } else {
+                    inputMode = VOICE_INPUT_MODE_OPEN
+                    if (requestedInputMode == VOICE_INPUT_MODE_HOLD && !negotiatedPtt) {
+                        // Never silently open a microphone the user configured as hold-only.
+                        microphoneMuted = true
+                        inputModeNotice = "ptt_unsupported"
+                    }
+                }
+                sendControl(LiveVoiceControlMessage.ClientReady)
                 serverReady = true
                 if (captureJob == null && sessionId != null) startCapture()
                 emit(AndroidLiveVoiceState.Listening)
             }
-            "turn.started" -> {
+            is LiveVoiceServerMessage.InputModeAck -> {
+                pendingInputMode = null
+                if (msg.accepted) {
+                    inputMode = if (msg.mode == VOICE_INPUT_MODE_HOLD) VOICE_INPUT_MODE_HOLD else VOICE_INPUT_MODE_OPEN
+                    inputModeNotice = null
+                    if (inputMode == VOICE_INPUT_MODE_OPEN) activePttPressId = null
+                } else {
+                    inputModeNotice = msg.reason ?: "busy"
+                }
+                emitCurrent()
+            }
+            is LiveVoiceServerMessage.TurnStarted -> {
                 userSpeaking = true
+                notice = null
                 emit(AndroidLiveVoiceState.Listening)
             }
-            "transcript.partial" -> {
-                val value = message.string("text")
-                onTranscript(value, false, message.string("turnId"))
+            is LiveVoiceServerMessage.TranscriptPartial -> {
+                onTranscript(msg.text, false, msg.turnId)
                 // An empty partial is how the server withdraws a turn it discarded as noise.
-                userSpeaking = value.isNotEmpty()
-                emit(AndroidLiveVoiceState.Listening, partialTranscript = value)
+                userSpeaking = msg.text.isNotEmpty()
+                lastPartialTranscript = msg.text
+                emit(AndroidLiveVoiceState.Listening, partialTranscript = msg.text)
             }
-            "transcript.final" -> {
-                val value = message.string("text")
-                onTranscript(value, true, message.string("turnId"))
+            is LiveVoiceServerMessage.TranscriptFinal -> {
+                onTranscript(msg.text, true, msg.turnId)
                 userSpeaking = false
-                if (value.isNotBlank()) {
-                    transcript += AndroidLiveVoiceTranscript(
-                        id = "${message.string("turnId")}:user",
-                        role = AndroidLiveVoiceTranscript.Role.User,
-                        text = value,
-                    )
+                lastPartialTranscript = ""
+                if (msg.text.isNotBlank()) {
+                    synchronized(transcriptLock) {
+                        transcript += AndroidLiveVoiceTranscript(
+                            id = "${msg.turnId}:user",
+                            role = AndroidLiveVoiceTranscript.Role.User,
+                            text = msg.text,
+                        )
+                    }
                 }
                 emit(AndroidLiveVoiceState.Processing)
             }
-            "reply.message" -> {
-                val value = message.string("text")
-                if (value.isNotBlank()) {
+            is LiveVoiceServerMessage.ReplyMessage -> {
+                if (isGenerationStopped(stoppedGeneration, msg.generation)) return
+                currentOutputGeneration = maxOf(currentOutputGeneration ?: 0u, msg.generation)
+                if (msg.text.isNotBlank()) {
                     val entry = AndroidLiveVoiceTranscript(
-                        id = message.string("messageId"),
+                        id = msg.messageId,
                         role = AndroidLiveVoiceTranscript.Role.Assistant,
-                        text = value,
-                        speakerBotId = message.string("speakerBotId").ifBlank { null },
+                        text = msg.text,
+                        speakerBotId = msg.speakerBotId,
                     )
                     // A reply spoken while it was still being written shows the sentences so far first;
                     // the saved message replaces that line instead of adding a second one.
-                    val replaced = message.string("replaces")
-                    val at = if (replaced.isBlank()) -1 else transcript.indexOfFirst { it.id == replaced }
-                    if (at >= 0) transcript[at] = entry else transcript += entry
+                    val replaced = msg.replaces.orEmpty()
+                    synchronized(transcriptLock) {
+                        val at = if (replaced.isBlank()) -1 else transcript.indexOfFirst { it.id == replaced }
+                        if (at >= 0) transcript[at] = entry else transcript += entry
+                    }
                 }
                 emit(AndroidLiveVoiceState.Speaking)
             }
-            "audio.started" -> {
-                speakerBotId = message.string("speakerBotId").ifBlank { null }
+            is LiveVoiceServerMessage.AudioStarted -> {
+                if (isGenerationStopped(stoppedGeneration, msg.generation)) return
+                currentOutputGeneration = maxOf(currentOutputGeneration ?: 0u, msg.generation)
+                speakerBotId = msg.speakerBotId
+                outputHeld = false
                 emit(AndroidLiveVoiceState.Speaking)
             }
-            "barge_in", "audio.stopped" -> {
-                val generation = runCatching {
-                    message["generation"]?.jsonPrimitive?.contentOrNull?.toUIntOrNull()
-                }.getOrNull()
-                if (generation != null) stoppedGeneration = maxOf(stoppedGeneration ?: 0u, generation)
-                audio.closePlayback()
+            is LiveVoiceServerMessage.OutputHold -> {
+                if (audio.holdPlayback(msg.generation)) {
+                    outputHeld = true
+                    emitCurrent()
+                }
+            }
+            is LiveVoiceServerMessage.OutputResume -> {
+                if (audio.resumePlayback(msg.generation)) {
+                    outputHeld = false
+                    emit(AndroidLiveVoiceState.Speaking)
+                }
+            }
+            is LiveVoiceServerMessage.BargeIn -> {
+                stoppedGeneration = maxOf(stoppedGeneration ?: 0u, msg.generation)
+                audio.stopPlayback(msg.generation)
+                outputHeld = false
                 speakerBotId = null
                 emit(AndroidLiveVoiceState.Interrupted)
             }
-            "ended" -> stop()
-            "error" -> fail(message.string("message").ifBlank { "Voice session failed" })
+            is LiveVoiceServerMessage.AudioStopped -> {
+                stoppedGeneration = maxOf(stoppedGeneration ?: 0u, msg.generation)
+                audio.stopPlayback(msg.generation)
+                outputHeld = false
+                speakerBotId = null
+                emit(AndroidLiveVoiceState.Interrupted)
+            }
+            is LiveVoiceServerMessage.ModelStatus -> {
+                modelLoadingStatus = VoiceModelLoadingStatus(
+                    stage = msg.stage,
+                    status = msg.status,
+                    modelId = msg.modelId,
+                    message = msg.message,
+                )
+                emitCurrent()
+            }
+            is LiveVoiceServerMessage.Ended -> stop()
+            is LiveVoiceServerMessage.Error -> {
+                if (isRecoverableVoiceError(msg.code, msg.retryable)) {
+                    notice = msg.message.ifBlank { msg.code.ifBlank { "Voice request could not be completed" } }
+                    if (msg.code in PTT_CLEAR_VOICE_ERROR_CODES) {
+                        activePttPressId = null
+                        userSpeaking = false
+                    }
+                    if (msg.code == "voice_stt_failed") {
+                        userSpeaking = false
+                        lastPartialTranscript = ""
+                    }
+                    emitCurrent()
+                } else {
+                    fail(msg.message.ifBlank { "Voice session failed" })
+                }
+            }
+            is LiveVoiceServerMessage.SessionState,
+            is LiveVoiceServerMessage.TurnCompleted,
+            LiveVoiceServerMessage.Pong,
+            is LiveVoiceServerMessage.Unknown,
+            -> Unit
         }
     }
 
     private fun handleOutput(bytes: ByteArray) {
         val frame = decodeVoiceFrame(bytes, VoiceFrame.Kind.Output)
-        if (stoppedGeneration?.let { frame.generation <= it } == true) return
+        if (isGenerationStopped(stoppedGeneration, frame.generation)) return
         if (speakerMuted) {
-            socket?.send(control("playback.ack", buildJsonObject {
-                put("generation", frame.generation.toLong())
-                put("frameSequence", frame.sequence.toLong())
-            }))
+            if (!outputHeld) {
+                sendControl(LiveVoiceControlMessage.PlaybackAck(frame.generation, frame.sequence))
+            }
             return
         }
         audio.playOutputPacket(frame.payload, frame.generation, frame.sequence) { generation, sequence ->
-            socket?.send(control("playback.ack", buildJsonObject {
-                put("generation", generation.toLong())
-                put("frameSequence", sequence.toLong())
-            }))
+            sendControl(LiveVoiceControlMessage.PlaybackAck(generation, sequence))
         }
     }
 
-    private fun control(type: String, fields: JsonObject = JsonObject(emptyMap())): String =
-        com.outcomego.mobile.core.mobileJson.encodeToString(
-            JsonObject.serializer(),
-            voiceControl(type, sessionId.orEmpty(), sequence++, fields),
-        )
+    private fun sendControl(message: LiveVoiceControlMessage, targetSocket: WebSocket? = null) {
+        synchronized(sendLock) {
+            val activeSocket = targetSocket ?: socket ?: return
+            val encoded = com.outcomego.mobile.core.mobileJson.encodeToString(
+                JsonObject.serializer(),
+                message.toJson(sessionId.orEmpty(), sequence++),
+            )
+            activeSocket.send(encoded)
+        }
+    }
 
     private fun fail(message: String) {
         val id = sessionId
@@ -305,8 +556,13 @@ class AndroidLiveVoiceSession(
         serverReady = false
         captureJob?.cancel()
         captureJob = null
-        socket?.close(1011, message.take(120))
-        socket = null
+        activePttPressId = null
+        outputHeld = false
+        pendingInputMode = null
+        synchronized(sendLock) {
+            socket?.close(1011, message.take(120))
+            socket = null
+        }
         audio.close()
         if (id != null) {
             scope.launch { runCatching { api.request(HttpMethod.DELETE, "/api/voice/sessions/$id") } }
@@ -314,33 +570,47 @@ class AndroidLiveVoiceSession(
         emit(AndroidLiveVoiceState.Error, error = message)
     }
 
-    private fun currentState(): AndroidLiveVoiceState =
-        when {
-            sessionId == null -> AndroidLiveVoiceState.Idle
-            socket == null -> AndroidLiveVoiceState.Connecting
-            else -> AndroidLiveVoiceState.Listening
+    private fun emitCurrent() {
+        val state = when {
+            sessionId == null && lastState == AndroidLiveVoiceState.Idle -> AndroidLiveVoiceState.Idle
+            lastState == AndroidLiveVoiceState.Idle -> AndroidLiveVoiceState.Connecting
+            else -> lastState
         }
+        emit(state, partialTranscript = lastPartialTranscript)
+    }
 
     private fun emit(
         state: AndroidLiveVoiceState,
         partialTranscript: String = "",
         error: String? = null,
     ) {
+        lastState = state
+        if (state != AndroidLiveVoiceState.Listening) lastPartialTranscript = partialTranscript
+        val transcriptCopy = synchronized(transcriptLock) { transcript.toList() }
         onSnapshot(
             AndroidLiveVoiceSnapshot(
                 state = state,
                 partialTranscript = partialTranscript,
                 error = error,
-                transcript = transcript.toList(),
+                transcript = transcriptCopy,
                 speakerBotId = speakerBotId,
                 userSpeaking = userSpeaking,
+                negotiatedFeatures = negotiatedFeatures,
+                inputMode = inputMode,
+                pendingInputMode = pendingInputMode,
+                inputModeNotice = inputModeNotice,
+                notice = notice,
+                activePttPressId = activePttPressId,
+                outputHeld = outputHeld,
+                echoCancellation = echoCancellation,
+                vadMode = vadMode,
+                vadFallbackReason = vadFallbackReason,
+                modelLoadingStatus = modelLoadingStatus,
+                microphoneMuted = microphoneMuted,
             ),
         )
     }
 
     private fun JsonObject.string(name: String): String =
         this[name]?.jsonPrimitive?.contentOrNull.orEmpty()
-
-    private fun String.toUIntOrNull(): UInt? =
-        toULongOrNull()?.toUInt()
 }

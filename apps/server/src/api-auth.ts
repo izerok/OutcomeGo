@@ -1,4 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
+import { ApiError, MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES } from "@outcomego/contracts";
+import { getServerSpaceConfig } from "./space-mode";
 
 const tokenMatches = (expected: string, supplied: string): boolean => {
   const expectedBytes = Buffer.from(expected);
@@ -33,4 +35,34 @@ export const authorizedApi = (
   if (trustLoopback && isLoopbackAddress(clientAddress)) return true;
   const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
   return tokenMatches(expectedToken, supplied);
+};
+
+/**
+ * Enforces fail-closed mandatory enterprise client capability gating in enterprise mode.
+ * Personal mode is completely untouched.
+ */
+export const assertEnterpriseClientCapabilities = (
+  request: Request,
+  env: NodeJS.ProcessEnv = process.env
+): void => {
+  const space = getServerSpaceConfig(env);
+  if (space.spaceKind !== "enterprise") return;
+  const header = request.headers.get("x-outcomego-client-capabilities");
+  const declared = new Set(
+    (header ?? "")
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+  );
+  const missingCapabilities = MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES.filter(
+    (capability) => !declared.has(capability)
+  );
+  if (header === null || missingCapabilities.length > 0) {
+    throw new ApiError(
+      426,
+      "enterprise_capability_missing",
+      `Client upgrade required: missing mandatory enterprise capabilities (${missingCapabilities.join(", ")})`,
+      { missingCapabilities: [...missingCapabilities] }
+    );
+  }
 };

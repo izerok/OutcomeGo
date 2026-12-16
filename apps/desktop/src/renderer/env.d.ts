@@ -1,7 +1,7 @@
 interface SavedServerMeta {
   baseUrl: string;
   username?: string;
-  userId?: string;
+  userId?: string | null;
   mode?: "required" | "disabled";
 }
 
@@ -117,35 +117,74 @@ interface Window {
       };
     };
     auth: {
-      connectMachine: (serverUrl: string) => Promise<{ machineId: string }>;
+      connectMachine: (serverUrl: string, partitionKey?: string) => Promise<{ machineId: string }>;
+      disconnectMachine?: () => Promise<{ ok: boolean }>;
       machineStatus: () => Promise<{
         machineId: string;
         connected: boolean;
         configured: boolean;
         error: string | null;
       }>;
-      testConnection?: (serverUrl: string) => Promise<
-        | { ok: true; baseUrl: string; mode: import("@outcomego/client-core").OutcomeGoAuthMode }
+      testConnection?: (
+        serverUrl: string,
+        options?: {
+          expectedSpace?: import("@outcomego/contracts/space-access").SpaceKind;
+          clientMetadata?: import("@outcomego/client-core").OutcomeGoClientMetadata;
+        }
+      ) => Promise<
+        | {
+            ok: true;
+            baseUrl: string;
+            mode: import("@outcomego/client-core").OutcomeGoAuthMode;
+            serverKind?: "personal" | "enterprise_hub";
+            spaceKind?: import("@outcomego/contracts/space-access").SpaceKind;
+            space?: import("@outcomego/contracts/space-access").SpaceDescriptor | null;
+            compatibility?: import("@outcomego/contracts/space-access").EnterpriseCompatibilityRequirement | null;
+            legacyServer?: boolean;
+          }
         | {
             ok: false;
             baseUrl: string;
-            code: "local-network-denied" | "offline" | "timeout" | "error";
+            code:
+              | "local-network-denied"
+              | "offline"
+              | "timeout"
+              | "error"
+              | import("@outcomego/contracts/space-access").EnterpriseErrorCode;
             message: string;
+            actionHint?: string;
+            serverKind?: import("@outcomego/contracts/space-access").ServerKind | null;
+            missingCapabilities?: string[];
           }
       >;
       openLocalNetworkSettings?: () => Promise<void>;
       signIn: (
         serverUrl: string,
         username: string,
-        password: string
+        password: string,
+        clientMetadata?: import("@outcomego/client-core").OutcomeGoClientMetadata
       ) => Promise<import("@outcomego/client-core").OutcomeGoSignInResult>;
       signOut: (serverUrl: string, token: string) => Promise<void>;
-      readToken: () => Promise<OutcomeGoAuthTokenStorageResult>;
+      readToken: (partitionHash?: string) => Promise<OutcomeGoAuthTokenStorageResult>;
       writeToken: (
         token: string,
-        meta?: SavedServerMeta
+        partitionHashOrMeta?:
+          | string
+          | (Partial<SavedServerMeta> & {
+              spaceKind?: "personal" | "enterprise";
+              serverUrl?: string;
+              enterpriseId?: string | null;
+              userId?: string | null;
+            }),
+        meta?: Partial<SavedServerMeta> & {
+          spaceKind?: "personal" | "enterprise";
+          serverUrl?: string;
+          enterpriseId?: string | null;
+          userId?: string | null;
+        }
       ) => Promise<OutcomeGoAuthTokenStorageResult>;
-      clearToken: () => Promise<OutcomeGoAuthTokenStorageResult>;
+      setActivePartition?: (partitionHash: string | null) => Promise<string | null>;
+      clearToken: (partitionHash?: string) => Promise<OutcomeGoAuthTokenStorageResult>;
       listServers: (current?: SavedServerMeta) => Promise<SavedServerView[]>;
       rememberServer: (meta: SavedServerMeta) => Promise<SavedServerView[]>;
       activateServer: (id: string) => Promise<SavedServerView>;
@@ -203,6 +242,7 @@ interface Window {
       ): Promise<import("./lib/local-deploy-contract").BackgroundPreferenceState>;
     };
     onDeepLink?: (callback: (url: string) => void) => () => void;
+    takePendingDeepLink?: () => Promise<string | null>;
     /** Catches a model provider's localhost sign-in redirect on this computer. */
     providerSignIn?: {
       capture(

@@ -12,6 +12,7 @@ import {
   Check,
   ChevronsUpDown,
   CircleAlert,
+  Clock,
   Copy,
   Minus,
   Shuffle,
@@ -19,7 +20,7 @@ import {
 } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../client/outcomego-api";
-import { changeServer } from "../../client/auth";
+import { changeServer, isEnterpriseSpace } from "../../client/auth";
 import { isHostedWebMode } from "../../client/runtime-url";
 import { useModelSetup } from "../../hooks/use-model-setup";
 import { useI18n } from "../../lib/i18n";
@@ -271,6 +272,7 @@ export function Onboarding({
   onOpenBot: (bot: Bot) => Promise<void>;
   onFinish: () => void;
 }) {
+  const enterprise = isEnterpriseSpace();
   const setup = useModelSetup();
   // The bots the server had when setup opened. Whether it had any is decided then: the bot
   // created on the last screen must not switch that screen to "You're all set" while it is
@@ -332,10 +334,10 @@ export function Onboarding({
       setScreen(previous);
     }, "back");
   };
-  const afterSearch = () => go(voiceConfigured ? "bot" : "voice");
+  const afterSearch = () => go(enterprise || voiceConfigured ? "bot" : "voice");
   // A passing test closes the model steps, so Back from here returns to the model choice.
   const afterModel = () =>
-    go(searchConfigured ? (voiceConfigured ? "bot" : "voice") : "search", () =>
+    go(searchConfigured ? (enterprise || voiceConfigured ? "bot" : "voice") : "search", () =>
       setHistory((previous) =>
         previous.filter((entry) => entry !== "key" && entry !== "method" && entry !== "select-model")
       )
@@ -355,7 +357,24 @@ export function Onboarding({
     onBack: history.length ? back : undefined,
   };
   if (screen === "health") {
-    return <HealthScreen frame={frame} onContinue={() => go("model")} />;
+    return (
+      <HealthScreen
+        frame={frame}
+        onContinue={() => (enterprise ? afterModel() : go("model"))}
+      />
+    );
+  }
+  if (enterprise && (screen === "model" || screen === "method" || screen === "connect" || screen === "key" || screen === "select-model" || screen === "test" || screen === "voice")) {
+    return (
+      <BotScreen
+        arrivals={arrivals}
+        frame={frame}
+        hasBots={initialBots.size > 0}
+        onCreateBot={onCreateBot}
+        onFinish={onFinish}
+        onOpenBot={onOpenBot}
+      />
+    );
   }
   if (screen === "model") {
     return (
@@ -462,15 +481,18 @@ export function Onboarding({
  */
 export function ServerCheckPreview({
   problem = null,
+  awaitingEnterpriseInstance = false,
   onRetry,
   retrying = false,
 }: {
   problem?: string | null;
+  awaitingEnterpriseInstance?: boolean;
   onRetry?: () => void;
   retrying?: boolean;
 }) {
   return (
     <HealthScreen
+      awaitingEnterpriseInstance={awaitingEnterpriseInstance}
       frame={{ stage: 0, screenKey: "health", direction: "forward" }}
       onContinue={() => {}}
       onRetry={onRetry}
@@ -486,11 +508,35 @@ const HEALTH_DEADLINE_MS = 10_000;
 const UNREACHABLE =
   "Check that your server is on and that this computer is online. We'll keep trying.";
 
+const ENTERPRISE_PROVISIONING_CHECKS = [
+  {
+    key: "hub",
+    label: "Enterprise Hub",
+    detail: "Connected and signed in",
+  },
+  {
+    key: "instance",
+    label: "Employee instance",
+    detail: "Waiting for your administrator to assign one",
+  },
+  {
+    key: "computer",
+    label: "Bot computer",
+    detail: "Available once your employee instance is assigned",
+  },
+  {
+    key: "models",
+    label: "Enterprise models",
+    detail: "Managed centrally by your administrator",
+  },
+] as const;
+
 function HealthScreen({
   frame,
   onContinue,
   preview = false,
   problem = null,
+  awaitingEnterpriseInstance = false,
   onRetry,
   retrying = false,
 }: {
@@ -500,6 +546,8 @@ function HealthScreen({
   preview?: boolean;
   /** Why the server couldn't be loaded, shown in place of the check. */
   problem?: string | null;
+  /** True when Enterprise Hub is reachable and authenticated, but no employee instance is assigned yet. */
+  awaitingEnterpriseInstance?: boolean;
   onRetry?: () => void;
   retrying?: boolean;
 }) {
@@ -556,20 +604,25 @@ function HealthScreen({
   }, [allReady]);
 
   const failing = Boolean(problem) || (stuck && !allReady);
-  const lost = failing && unreachable;
-  const states = SERVER_CHECKS.map((_, index): CheckState => {
-    // Nothing is known about the parts behind a server that doesn't answer.
-    if (lost) return index === 0 ? "failed" : "blocked";
-    if (index >= revealed) return "pending";
-    return ready[index] ? "ready" : failing ? "failed" : "pending";
-  });
+  const lost = !awaitingEnterpriseInstance && failing && unreachable;
+  const checkItems = awaitingEnterpriseInstance ? ENTERPRISE_PROVISIONING_CHECKS : SERVER_CHECKS;
+  const states: CheckState[] = awaitingEnterpriseInstance
+    ? ["ready", "waiting", "blocked", "blocked"]
+    : SERVER_CHECKS.map((_, index): CheckState => {
+        // Nothing is known about the parts behind a server that doesn't answer.
+        if (lost) return index === 0 ? "failed" : "blocked";
+        if (index >= revealed) return "pending";
+        return ready[index] ? "ready" : failing ? "failed" : "pending";
+      });
   // The title already says the server can't be reached; the body says what to check.
   const lostBody = problem && problem !== offlineMessage() ? problem : t(UNREACHABLE);
   return (
     <SetupLayout
       {...frame}
       body={
-        lost ? (
+        awaitingEnterpriseInstance ? (
+          lostBody
+        ) : lost ? (
           lostBody
         ) : failing ? (
           <>
@@ -585,10 +638,10 @@ function HealthScreen({
         failing ? (
           <>
             <SetupPrimary busy={retrying}>{t("Check again")}</SetupPrimary>
-            {lost || preview ? null : (
+            {lost || awaitingEnterpriseInstance || preview ? null : (
               <SetupLink onClick={onContinue}>{t("Continue anyway")}</SetupLink>
             )}
-            {lost && !isHostedWebMode() ? (
+            {(lost || awaitingEnterpriseInstance) && !isHostedWebMode() ? (
               <SetupLink onClick={() => void changeServer()}>
                 {t("Use a different server")}
               </SetupLink>
@@ -611,23 +664,33 @@ function HealthScreen({
                 }
       }
       title={
-        done
-          ? t("All systems go")
-          : lost
-            ? t("Can't reach your server")
-            : failing
-              ? t("Something isn't running yet")
-              : t("Checking your server")
+        awaitingEnterpriseInstance
+          ? t("Waiting for your employee instance")
+          : done
+            ? t("All systems go")
+            : lost
+              ? t("Can't reach your server")
+              : failing
+                ? t("Something isn't running yet")
+                : t("Checking your server")
       }
-      tone={failing ? "error" : undefined}
-      visual={<TopologyVisual states={states} unreachable={lost} />}
+      tone={failing && !awaitingEnterpriseInstance ? "error" : undefined}
+      visual={
+        <TopologyVisual
+          enterpriseUnassigned={awaitingEnterpriseInstance}
+          states={states}
+          unreachable={lost}
+        />
+      }
     >
       <ul className="setup-check-list">
-        {SERVER_CHECKS.map((check, index) => (
+        {checkItems.map((check, index) => (
           <li data-state={states[index]} key={check.key}>
             <span className="setup-check-icon">
               {states[index] === "ready" ? (
                 <Check aria-hidden="true" className="size-3.5" strokeWidth={3} />
+              ) : states[index] === "waiting" ? (
+                <Clock aria-hidden="true" className="size-3.5" />
               ) : states[index] === "failed" ? (
                 <CircleAlert aria-hidden="true" className="size-3.5" />
               ) : states[index] === "blocked" ? (

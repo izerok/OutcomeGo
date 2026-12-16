@@ -16,7 +16,7 @@ import SwiftUI
   var startedAt: Date?
   var observedAt: Date?
   var channelSaving = false
-  private var cacheServer: String?
+  private var cachePartition: String?
   private var busyCheckFailed = true
   var policy: ServerUpdatePolicy {
     ServerUpdatePolicy(clientVersion: clientVersion, release: release)
@@ -28,9 +28,9 @@ import SwiftUI
   }
   var updateChannel: String { release?.updateChannel ?? "stable" }
 
-  private func restore(_ server: String) {
-    guard cacheServer != server else { return }
-    cacheServer = server
+  private func restore(_ partitionHash: String) {
+    guard cachePartition != partitionHash else { return }
+    cachePartition = partitionHash
     release = nil
     update = nil
     startedAt = nil
@@ -40,7 +40,7 @@ import SwiftUI
     actionFailure = nil
     reconnecting = false
     loading = true
-    if let cached = ServerUpdateCache.load(server: server) {
+    if let cached = ServerUpdateCache.load(partitionHash: partitionHash) {
       release = cached.release
       update = cached.update
       startedAt = cached.startedAt
@@ -49,24 +49,24 @@ import SwiftUI
       loading = false
     }
   }
-  private func persist(_ server: String) {
+  private func persist(_ partitionHash: String) {
     let snapshot = update.flatMap { status in
       observedAt.map {
         ServerUpdateSnapshot(release: release, update: status, observedAt: $0, startedAt: startedAt)
       }
     }
-    ServerUpdateCache.save(snapshot, server: server)
+    ServerUpdateCache.save(snapshot, partitionHash: partitionHash)
   }
 
   func refresh(_ store: AppStore) async {
-    let server = store.server
-    restore(server)
+    let partitionHash = store.activePartitionHash
+    restore(partitionHash)
     guard !checking && !starting else { return }
     checking = true
     defer {
       checking = false
       loading = false
-      if store.server == server { persist(server) }
+      if store.activePartitionHash == partitionHash { persist(partitionHash) }
     }
     var releaseRead = false
     do {
@@ -121,13 +121,14 @@ import SwiftUI
   }
 
   func start(_ store: AppStore) async {
+    guard !store.isEnterpriseSpace else { return }
     guard !starting, update?.updating != true else { return }
-    let server = store.server
+    let partitionHash = store.activePartitionHash
     starting = true
     actionFailure = nil
     defer {
       starting = false
-      if store.server == server { persist(server) }
+      if store.activePartitionHash == partitionHash { persist(partitionHash) }
     }
     do {
       // Let an in-flight poll finish before using its version and updater state.
@@ -135,7 +136,7 @@ import SwiftUI
       guard let target = policy.targetVersion, update?.updaterAvailable == true else { return }
       // Work can begin while the confirmation is open. The host checks again too.
       try await checkBusy(store)
-      guard busyNames.isEmpty, store.server == server else { return }
+      guard busyNames.isEmpty, store.activePartitionHash == partitionHash else { return }
       startedAt = Date()
       update = try await store.request(
         "/api/v0/system/update", method: "POST",
@@ -262,7 +263,7 @@ struct UpdatesSettingsView: View {
           }
         }.accessibilityIdentifier("ios-app-update")
 
-        if !model.updating && !model.loading {
+        if !store.isEnterpriseSpace && !model.updating && !model.loading {
           Picker("Update channel", selection: Binding(
             get: { model.updateChannel },
             set: { ch in Task { await model.setChannel(ch, store: store) } }
@@ -337,30 +338,36 @@ struct UpdatesSettingsView: View {
   }
 
   @ViewBuilder private var serverActions: some View {
-    if healthy {
-      Label("You're up to date", systemImage: "checkmark.circle.fill")
-        .foregroundStyle(.green)
-    }
-    if let target = model.policy.targetVersion {
-      if !model.busyNames.isEmpty {
-        Label(
-          "Waiting for " + model.busyNames.joined(separator: ", ")
-            + ". The update is available when every bot is done.", systemImage: "clock"
-        ).foregroundStyle(.secondary)
+    if store.isEnterpriseSpace {
+      Text("企业员工实例与 Hub 版本由企业管理员统一维护。")
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+    } else {
+      if healthy {
+        Label("You're up to date", systemImage: "checkmark.circle.fill")
+          .foregroundStyle(.green)
       }
-      if model.update?.updaterAvailable == true {
-        Button("Update to \(target)") { confirming = true }
-          .buttonStyle(.borderedProminent)
-          .foregroundStyle(.white)
-          .disabled(!model.canUpdate)
-          .accessibilityIdentifier("server-update-start")
-          .frame(maxWidth: .infinity)
-      } else {
-        VStack(alignment: .leading, spacing: 6) {
-          Text("Enable updates on your server").font(.headline)
-          Text("Run this once on the server computer:").foregroundStyle(.secondary)
-          Text("outcomego update --version \(target)").font(.callout.monospaced())
-            .textSelection(.enabled)
+      if let target = model.policy.targetVersion {
+        if !model.busyNames.isEmpty {
+          Label(
+            "Waiting for " + model.busyNames.joined(separator: ", ")
+              + ". The update is available when every bot is done.", systemImage: "clock"
+          ).foregroundStyle(.secondary)
+        }
+        if model.update?.updaterAvailable == true {
+          Button("Update to \(target)") { confirming = true }
+            .buttonStyle(.borderedProminent)
+            .foregroundStyle(.white)
+            .disabled(!model.canUpdate)
+            .accessibilityIdentifier("server-update-start")
+            .frame(maxWidth: .infinity)
+        } else {
+          VStack(alignment: .leading, spacing: 6) {
+            Text("Enable updates on your server").font(.headline)
+            Text("Run this once on the server computer:").foregroundStyle(.secondary)
+            Text("outcomego update --version \(target)").font(.callout.monospaced())
+              .textSelection(.enabled)
+          }
         }
       }
     }

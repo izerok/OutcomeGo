@@ -1,12 +1,16 @@
 import type { BotView } from "@outcomego/contracts";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
+  Hand,
+  Loader2,
   Mic,
   MicOff,
   Minimize2,
   PhoneCall,
   PhoneOff,
+  Square,
   Users,
   Volume2,
   VolumeX,
@@ -21,6 +25,8 @@ import { BotAvatar } from "../avatar";
 import { Button } from "../../ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../ui/tooltip";
 import "./live-voice.css";
+
+const PTT_SLIDE_CANCEL_PX = 48;
 
 export function LiveVoiceLayer({
   bot,
@@ -55,6 +61,8 @@ export function LiveVoiceLayer({
   const participants = bots.filter((member) => participantBotIds.includes(member.id));
   const captions = useRef<HTMLDivElement>(null);
   const followCaptions = useRef(true);
+  const pttPointerOriginY = useRef<number | null>(null);
+  const pttSpaceHeld = useRef(false);
 
   useEffect(() => {
     if (!group || voice.state !== "idle") return;
@@ -70,16 +78,65 @@ export function LiveVoiceLayer({
   }, [open, minimized, voice.partialText, voice.transcript]);
 
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open || minimized) return undefined;
+    const isInteractiveInput = (target: EventTarget | null) =>
+      target instanceof HTMLElement &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable);
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !minimized) {
+      if (event.key === "Escape") {
         event.preventDefault();
+        if (voice.pttActive) {
+          pttSpaceHeld.current = false;
+          voice.cancelPtt();
+          return;
+        }
         void voice.stop().finally(() => setOpen(false));
+        return;
+      }
+      if (
+        event.code === "Space" &&
+        !event.repeat &&
+        voice.pttSupported &&
+        voice.inputMode === "hold" &&
+        active &&
+        !isInteractiveInput(event.target)
+      ) {
+        event.preventDefault();
+        pttSpaceHeld.current = true;
+        voice.startPtt();
       }
     };
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === "Space" && pttSpaceHeld.current) {
+        event.preventDefault();
+        pttSpaceHeld.current = false;
+        voice.endPtt();
+      }
+    };
+
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [minimized, open, voice.stop]);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [
+    active,
+    minimized,
+    open,
+    voice.cancelPtt,
+    voice.endPtt,
+    voice.inputMode,
+    voice.pttActive,
+    voice.pttSupported,
+    voice.startPtt,
+    voice.stop,
+  ]);
 
   const start = () => {
     setOpen(true);
@@ -104,6 +161,7 @@ export function LiveVoiceLayer({
   };
 
   const close = () => {
+    pttSpaceHeld.current = false;
     void voice.stop().finally(() => {
       setOpen(false);
       setMinimized(false);
@@ -114,6 +172,38 @@ export function LiveVoiceLayer({
   const launcherLabel = voice.available
     ? t("Start realtime voice conversation")
     : t("Realtime voice is disabled or not configured");
+
+  const inHoldMode = voice.pttSupported && voice.inputMode === "hold";
+
+  const statusBadges = (
+    <div className="live-voice-badges">
+      {voice.outputHeld ? (
+        <span className="live-voice-badge live-voice-badge-muted">
+          {t("Output paused")}
+        </span>
+      ) : null}
+      {voice.modelStatus?.status === "loading" ? (
+        <span className="live-voice-badge live-voice-badge-loading" role="status">
+          <Loader2 className="size-3 animate-spin" />
+          {voice.modelStatus.stage === "stt"
+            ? t("Warming local speech recognition…")
+            : t("Warming local voice synthesis…")}
+        </span>
+      ) : null}
+      {voice.modelStatus?.status === "failed" ? (
+        <span className="live-voice-badge live-voice-badge-warn" role="alert">
+          <AlertTriangle className="size-3" />
+          {voice.modelStatus.message || t("Local voice model failed to load")}
+        </span>
+      ) : null}
+      {voice.vadFallbackReason ? (
+        <span className="live-voice-badge live-voice-badge-warn" title={voice.vadFallbackReason}>
+          <AlertTriangle className="size-3" />
+          {t("Using energy VAD (neural VAD unavailable)")}
+        </span>
+      ) : null}
+    </div>
+  );
 
   return (
     <div
@@ -167,7 +257,7 @@ export function LiveVoiceLayer({
           <span className="live-voice-mini-copy">
             <strong>{activeSpeaker.name}</strong>
             <span>
-              {statusLabel(voice.state)} · {elapsed}
+              {statusLabel(voice.state, voice.outputHeld)} · {elapsed}
             </span>
           </span>
           <Button
@@ -212,11 +302,40 @@ export function LiveVoiceLayer({
               <div className="live-voice-heading">
                 <span className="live-voice-eyebrow">{t("Realtime conversation")}</span>
                 <h2 id="live-voice-title">{group ? t("Group voice conversation") : bot.name}</h2>
-                <p>{group ? t("Choose who can answer and who speaks by default.") : bot.title || t("Talk with your assistant")}</p>
+                <p>
+                  {group
+                    ? t("Choose who can answer and who speaks by default.")
+                    : bot.title || t("Talk with your assistant")}
+                </p>
               </div>
-              <span aria-label={t("Call duration {elapsed}", { elapsed })} className="live-voice-duration">
+              <span
+                aria-label={t("Call duration {elapsed}", { elapsed })}
+                className="live-voice-duration"
+              >
                 {elapsed}
               </span>
+              {voice.pttSupported && active ? (
+                <div className="live-voice-mode-toggle" role="group" aria-label={t("Voice input mode")}>
+                  <button
+                    aria-pressed={voice.inputMode === "open"}
+                    className="live-voice-mode-option"
+                    data-active={voice.inputMode === "open"}
+                    onClick={() => voice.switchInputMode("open")}
+                    type="button"
+                  >
+                    {t("Open mic")}
+                  </button>
+                  <button
+                    aria-pressed={voice.inputMode === "hold"}
+                    className="live-voice-mode-option"
+                    data-active={voice.inputMode === "hold"}
+                    onClick={() => voice.switchInputMode("hold")}
+                    type="button"
+                  >
+                    {t("Push to talk")}
+                  </button>
+                </div>
+              ) : null}
             </header>
 
             <div className="live-voice-main">
@@ -269,9 +388,9 @@ export function LiveVoiceLayer({
                 <div className="live-voice-stage-column">
                   <div aria-label={t("Participants")} className="live-voice-stage" role="group">
                     <VoiceTile
-                      muted={voice.microphoneMuted}
+                      muted={voice.microphoneMuted || (inHoldMode && !voice.pttActive)}
                       name={t("You")}
-                      speaking={voice.userSpeaking}
+                      speaking={voice.userSpeaking || voice.pttActive}
                     >
                       <span className="live-voice-tile-initials">{account.initials}</span>
                     </VoiceTile>
@@ -280,98 +399,116 @@ export function LiveVoiceLayer({
                         badge={member.id === speakerId ? t("Host") : undefined}
                         key={member.id}
                         name={member.name}
-                        speaking={voice.speakerBotId === member.id}
+                        speaking={voice.speakerBotId === member.id && !voice.outputHeld}
                       >
                         <BotAvatar bot={member} size="lg" className="!size-full" />
                       </VoiceTile>
                     ))}
                   </div>
                   <div className="live-voice-state" role="status">
-                    <span className="live-voice-state-dot" data-live-voice-state-dot={voice.state} />
-                    {statusLabel(voice.state)}
+                    <span
+                      className="live-voice-state-dot"
+                      data-live-voice-state-dot={voice.state}
+                    />
+                    {statusLabel(voice.state, voice.outputHeld)}
                   </div>
+                  {statusBadges}
                 </div>
               ) : (
-              <div className="live-voice-avatar-column">
-                <div
-                  className="live-voice-avatar-halo"
-                  data-live-voice-speaking={voice.state === "speaking"}
-                >
-                  <div className="live-voice-avatar">
-                    <BotAvatar bot={activeSpeaker} size="lg" className="!size-full" />
+                <div className="live-voice-avatar-column">
+                  <div
+                    className="live-voice-avatar-halo"
+                    data-live-voice-speaking={voice.state === "speaking" && !voice.outputHeld}
+                  >
+                    <div className="live-voice-avatar">
+                      <BotAvatar bot={activeSpeaker} size="lg" className="!size-full" />
+                    </div>
                   </div>
+                  <div className="live-voice-state" role="status">
+                    <span
+                      className="live-voice-state-dot"
+                      data-live-voice-state-dot={voice.state}
+                    />
+                    {statusLabel(voice.state, voice.outputHeld)}
+                  </div>
+                  {statusBadges}
                 </div>
-                <div className="live-voice-state" role="status">
-                  <span
-                    className="live-voice-state-dot"
-                    data-live-voice-state-dot={voice.state}
-                  />
-                  {statusLabel(voice.state)}
-                </div>
-              </div>
               )}
 
-              {!(group && voice.state === "idle") ? <div
-                aria-label={t("Live captions")}
-                className="live-voice-captions"
-                onScroll={(event) => {
-                  const element = event.currentTarget;
-                  followCaptions.current =
-                    element.scrollHeight - element.scrollTop - element.clientHeight < 28;
-                }}
-                ref={captions}
-                tabIndex={0}
-              >
-                {voice.transcript.length === 0 && !voice.partialText && !voice.error ? (
-                  <div className="live-voice-empty">
-                    <Mic className="size-5" />
-                    <span>{t("Start speaking when you are ready.")}</span>
-                  </div>
-                ) : null}
-                {voice.transcript.map((entry) => {
-                  const speaker =
-                    entry.role === "assistant"
-                      ? bots.find((member) => member.id === entry.speakerBotId) ?? bot
-                      : null;
-                  const label = speaker ? speaker.name : t("You");
-                  return (
+              {!(group && voice.state === "idle") ? (
+                <div
+                  aria-label={t("Live captions")}
+                  className="live-voice-captions"
+                  onScroll={(event) => {
+                    const element = event.currentTarget;
+                    followCaptions.current =
+                      element.scrollHeight - element.scrollTop - element.clientHeight < 28;
+                  }}
+                  ref={captions}
+                  tabIndex={0}
+                >
+                  {voice.transcript.length === 0 && !voice.partialText && !voice.error ? (
+                    <div className="live-voice-empty">
+                      {inHoldMode ? <Hand className="size-5" /> : <Mic className="size-5" />}
+                      <span>
+                        {inHoldMode
+                          ? t("Hold the button or Spacebar to speak.")
+                          : t("Start speaking when you are ready.")}
+                      </span>
+                    </div>
+                  ) : null}
+                  {voice.transcript.map((entry) => {
+                    const speaker =
+                      entry.role === "assistant"
+                        ? bots.find((member) => member.id === entry.speakerBotId) ?? bot
+                        : null;
+                    const label = speaker ? speaker.name : t("You");
+                    return (
+                      <article
+                        className={`live-voice-caption live-voice-caption-${entry.role}${group ? " live-voice-caption-row" : ""}`}
+                        key={entry.id}
+                      >
+                        {group ? (
+                          <span className="live-voice-caption-chip">
+                            {speaker ? (
+                              <BotAvatar bot={speaker} size="lg" className="!size-full" />
+                            ) : (
+                              account.initials
+                            )}
+                          </span>
+                        ) : null}
+                        <div className="live-voice-caption-body">
+                          <span className="live-voice-caption-label">{label}</span>
+                          <p>{entry.text}</p>
+                        </div>
+                      </article>
+                    );
+                  })}
+                  {voice.partialText ? (
                     <article
-                      className={`live-voice-caption live-voice-caption-${entry.role}${group ? " live-voice-caption-row" : ""}`}
-                      key={entry.id}
+                      className={`live-voice-caption live-voice-caption-user live-voice-caption-partial${group ? " live-voice-caption-row" : ""}`}
                     >
                       {group ? (
-                        <span className="live-voice-caption-chip">
-                          {speaker ? (
-                            <BotAvatar bot={speaker} size="lg" className="!size-full" />
-                          ) : (
-                            account.initials
-                          )}
-                        </span>
+                        <span className="live-voice-caption-chip">{account.initials}</span>
                       ) : null}
                       <div className="live-voice-caption-body">
-                        <span className="live-voice-caption-label">{label}</span>
-                        <p>{entry.text}</p>
+                        <span className="live-voice-caption-label">{t("You · listening")}</span>
+                        <p>{voice.partialText}</p>
                       </div>
                     </article>
-                  );
-                })}
-                {voice.partialText ? (
-                  <article
-                    className={`live-voice-caption live-voice-caption-user live-voice-caption-partial${group ? " live-voice-caption-row" : ""}`}
-                  >
-                    {group ? <span className="live-voice-caption-chip">{account.initials}</span> : null}
-                    <div className="live-voice-caption-body">
-                      <span className="live-voice-caption-label">{t("You · listening")}</span>
-                      <p>{voice.partialText}</p>
-                    </div>
-                  </article>
-                ) : null}
-                {voice.error ? (
-                  <p className="live-voice-error" role="alert">
-                    {voice.error}
-                  </p>
-                ) : null}
-              </div> : null}
+                  ) : null}
+                  {voice.notice ? (
+                    <p className="live-voice-notice" role="status">
+                      {voice.notice}
+                    </p>
+                  ) : null}
+                  {voice.error ? (
+                    <p className="live-voice-error" role="alert">
+                      {voice.error}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
 
             {group && voice.state === "idle" ? (
@@ -386,50 +523,141 @@ export function LiveVoiceLayer({
                   {t("Start group call")}
                 </Button>
               </footer>
-            ) : <footer className="live-voice-controls">
-              <div className="live-voice-control-group">
-                <Button
-                  aria-label={voice.microphoneMuted ? t("Unmute microphone") : t("Mute microphone")}
-                  aria-pressed={voice.microphoneMuted}
-                  className="live-voice-control"
-                  onClick={() => voice.setMicrophoneMuted(!voice.microphoneMuted)}
-                  size="icon"
-                  variant="ghost"
-                >
-                  {voice.microphoneMuted ? <MicOff className="size-5" /> : <Mic className="size-5" />}
-                </Button>
-                <span>{voice.microphoneMuted ? t("Unmute") : t("Mute")}</span>
-              </div>
-              <div className="live-voice-control-group live-voice-control-stop">
-                <Button
-                  aria-label={t("End realtime voice")}
-                  className="live-voice-control live-voice-control-hangup"
-                  onClick={close}
-                  size="icon"
-                  variant="ghost"
-                >
-                  <PhoneOff className="size-5" />
-                </Button>
-                <span>{t("End call")}</span>
-              </div>
-              <div className="live-voice-control-group">
-                <Button
-                  aria-label={voice.speakerMuted ? t("Unmute speaker") : t("Mute speaker")}
-                  aria-pressed={voice.speakerMuted}
-                  className="live-voice-control"
-                  onClick={() => voice.setSpeakerMuted(!voice.speakerMuted)}
-                  size="icon"
-                  variant="ghost"
-                >
-                  {voice.speakerMuted ? <VolumeX className="size-5" /> : <Volume2 className="size-5" />}
-                </Button>
-                <span>{voice.speakerMuted ? t("Unmute") : t("Speaker")}</span>
-              </div>
-            </footer>}
+            ) : (
+              <footer className="live-voice-footer">
+                {inHoldMode ? (
+                  <div className="live-voice-ptt-row">
+                    <button
+                      aria-label={t("Hold to speak")}
+                      aria-pressed={voice.pttActive}
+                      className="live-voice-ptt-button"
+                      data-cancelling={voice.pttCancelling}
+                      data-pressing={voice.pttActive}
+                      onLostPointerCapture={() => {
+                        if (pttPointerOriginY.current !== null) {
+                          pttPointerOriginY.current = null;
+                          voice.cancelPtt();
+                        }
+                      }}
+                      onPointerCancel={() => {
+                        pttPointerOriginY.current = null;
+                        voice.cancelPtt();
+                      }}
+                      onPointerDown={(event) => {
+                        event.preventDefault();
+                        pttPointerOriginY.current = event.clientY;
+                        try {
+                          event.currentTarget.setPointerCapture(event.pointerId);
+                        } catch {
+                          /* Pointer capture may be unavailable in synthetic events. */
+                        }
+                        voice.startPtt();
+                      }}
+                      onPointerMove={(event) => {
+                        if (pttPointerOriginY.current === null || !voice.pttActive) return;
+                        const deltaY = pttPointerOriginY.current - event.clientY;
+                        voice.setPttCancelling(deltaY >= PTT_SLIDE_CANCEL_PX);
+                      }}
+                      onPointerUp={(event) => {
+                        event.preventDefault();
+                        const shouldCancel = voice.pttCancelling;
+                        pttPointerOriginY.current = null;
+                        if (shouldCancel) voice.cancelPtt();
+                        else voice.endPtt();
+                      }}
+                      type="button"
+                    >
+                      <Mic className="size-4" />
+                      <span>
+                        {voice.pttActive
+                          ? voice.pttCancelling
+                            ? t("Release to cancel")
+                            : t("Listening… Release to send")
+                          : t("Hold to speak")}
+                      </span>
+                    </button>
+                    <span className="live-voice-ptt-hint">
+                      {voice.pttActive
+                        ? t("Slide up or press Esc to cancel")
+                        : t("Or hold Spacebar")}
+                    </span>
+                  </div>
+                ) : null}
+
+                <div className="live-voice-controls">
+                  <div className="live-voice-control-group">
+                    <Button
+                      aria-label={
+                        voice.microphoneMuted ? t("Unmute microphone") : t("Mute microphone")
+                      }
+                      aria-pressed={voice.microphoneMuted}
+                      className="live-voice-control"
+                      onClick={() => voice.setMicrophoneMuted(!voice.microphoneMuted)}
+                      size="icon"
+                      variant="ghost"
+                    >
+                      {voice.microphoneMuted ? (
+                        <MicOff className="size-5" />
+                      ) : (
+                        <Mic className="size-5" />
+                      )}
+                    </Button>
+                    <span>{voice.microphoneMuted ? t("Unmute") : t("Mute")}</span>
+                  </div>
+                  {voice.state === "speaking" ? (
+                    <div className="live-voice-control-group">
+                      <Button
+                        aria-label={t("Stop playback")}
+                        className="live-voice-control"
+                        onClick={voice.stopPlaybackNow}
+                        size="icon"
+                        variant="ghost"
+                      >
+                        <Square className="size-4" />
+                      </Button>
+                      <span>{t("Stop")}</span>
+                    </div>
+                  ) : null}
+                  <div className="live-voice-control-group live-voice-control-stop">
+                    <Button
+                      aria-label={t("End realtime voice")}
+                      className="live-voice-control live-voice-control-hangup"
+                      onClick={close}
+                      size="icon"
+                      variant="ghost"
+                    >
+                      <PhoneOff className="size-5" />
+                    </Button>
+                    <span>{t("End call")}</span>
+                  </div>
+                  <div className="live-voice-control-group">
+                    <Button
+                      aria-label={voice.speakerMuted ? t("Unmute speaker") : t("Mute speaker")}
+                      aria-pressed={voice.speakerMuted}
+                      className="live-voice-control"
+                      onClick={() => voice.setSpeakerMuted(!voice.speakerMuted)}
+                      size="icon"
+                      variant="ghost"
+                    >
+                      {voice.speakerMuted ? (
+                        <VolumeX className="size-5" />
+                      ) : (
+                        <Volume2 className="size-5" />
+                      )}
+                    </Button>
+                    <span>{voice.speakerMuted ? t("Unmute") : t("Speaker")}</span>
+                  </div>
+                </div>
+              </footer>
+            )}
 
             {voice.state === "error" ? (
               <div className="live-voice-error-actions">
-                <Button className="rounded-full" onClick={() => void voice.restart()} variant="secondary">
+                <Button
+                  className="rounded-full"
+                  onClick={() => void voice.restart()}
+                  variant="secondary"
+                >
                   {t("Try again")}
                 </Button>
                 <Button className="rounded-full" onClick={close} variant="ghost">
@@ -477,7 +705,10 @@ function VoiceTile({
 }
 
 /** The pill's caption. Translated here so both render sites share one catalog key. */
-function statusLabel(state: string): string {
+function statusLabel(state: string, outputHeld = false): string {
+  if (outputHeld && state === "speaking") {
+    return translateCurrent("Paused");
+  }
   switch (state) {
     case "connecting":
       return translateCurrent("Connecting");

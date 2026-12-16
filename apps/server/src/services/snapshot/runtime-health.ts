@@ -1,5 +1,6 @@
 import { formatPiModelRef, type ServerInferenceSettings, type Snapshot } from "@outcomego/contracts";
 import type { PrismaClient } from "@outcomego/db";
+import type { ComputerRegistry } from "../execution-environment";
 
 export const COMPUTER_ID = "00000000-0000-0000-0000-000000000001";
 
@@ -10,7 +11,8 @@ export class RuntimeHealth {
     private readonly isQueueReady: () => boolean | Promise<boolean>,
     private readonly runtimeProbeTimeoutMs: number,
     private readonly inferenceSettings?: () => Promise<ServerInferenceSettings>,
-    private readonly transcriptionStatus?: () => Promise<"configured" | "missing" | "invalid">
+    private readonly transcriptionStatus?: () => Promise<"configured" | "missing" | "invalid">,
+    private readonly computerRegistry?: ComputerRegistry
   ) {}
   private runtimeCache: { expiresAt: number; value: Snapshot["runtime"] } | null = null;
 
@@ -100,6 +102,23 @@ export class RuntimeHealth {
     computer: Snapshot["runtime"]["computer"];
     inference: Snapshot["runtime"]["inference"];
   }> {
+    if (this.computerRegistry?.isEnterprise()) {
+      const results = await this.computerRegistry.probeAllActive({
+        timeoutMs: this.runtimeProbeTimeoutMs,
+        checkPolicy: true,
+      });
+      if (results.length === 0) {
+        return { computer: "unavailable", inference: "unavailable" };
+      }
+      const anyHealthy = results.some((r) => r.healthy);
+      const anyInferenceReady = results.some((r) => r.healthy && r.inferenceReady);
+      const anyInferenceAuth = results.some((r) => r.healthy && r.inferenceAuthenticated);
+      return {
+        computer: anyHealthy ? "ready" : "unavailable",
+        inference: anyInferenceReady ? (anyInferenceAuth ? "ready" : "missing") : "unavailable",
+      };
+    }
+
     const configuredInference = await this.inferenceSettings?.();
     const healthUrl = new URL("/health/authenticated", this.computerUrl);
     if (configuredInference?.modelId) {

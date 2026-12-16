@@ -13,6 +13,17 @@ struct VoiceNotesSettingsView: View {
   private enum Field { case baseUrl, model, apiKey, language }
 
   var body: some View {
+    if store.hidesModelSettings {
+      EnterpriseManagedNoticeView(
+        title: "语音笔记",
+        detail: "企业空间的语音笔记转写服务由企业 Hub 统一管理，员工端不提供转写供应商、模型或密钥配置。")
+    } else {
+      voiceNotesForm
+    }
+  }
+
+  @ViewBuilder
+  private var voiceNotesForm: some View {
     let savedView = saved
     let changed = draft.changed(from: savedView)
     let hasSavedKey = draft.hasSavedKey(savedView)

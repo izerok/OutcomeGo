@@ -28,7 +28,9 @@ export * from "./user-forms";
 export { formatUserFormReceipt } from "./user-form-receipts";
 import nativeToolsDocument from "./native-tools.json";
 import { CLIENT_CAPABILITIES, type ClientCapabilities } from "./capabilities";
-import { PI_REASONING_LEVELS, type InferenceFallbackRecord, type InferenceModelSelection, type RuntimeEngine, type ServerInferenceSettings } from "./inference";
+import { PI_REASONING_LEVELS, RUNTIME_ENGINES, type InferenceFallbackRecord, type InferenceModelSelection, type RuntimeEngine, type ServerInferenceSettings } from "./inference";
+import type { EnterpriseCapability, ServerKind, SpaceContextView } from "./space-access";
+import type { SideEffectClassification, UsageStatus } from "./model-governance";
 import type {
   AgentNotificationKind,
   ChannelNotificationState,
@@ -134,7 +136,7 @@ export type RunStatus = typeof RunStatus.Type;
 export const MessageRole = Schema.Literal("user", "assistant", "system");
 export type MessageRole = typeof MessageRole.Type;
 
-export const ChannelKind = Schema.Literal("bot_dm", "agent_dm", "group", "external_dm");
+export const ChannelKind = Schema.Literal("bot_dm", "agent_dm", "group", "external_dm", "enterprise_channel");
 export type ChannelKind = typeof ChannelKind.Type;
 
 /** specs/021-统筹群模式: relay is the existing baton group; coordinated adds a coordinator. */
@@ -232,6 +234,7 @@ export const CreateBotInput = Schema.Struct({
   icon: Schema.optional(Schema.String.pipe(Schema.maxLength(16))),
   color: Schema.optional(Schema.String.pipe(Schema.pattern(/^#[0-9a-fA-F]{6}$/))),
   notificationsEnabled: Schema.optional(Schema.Boolean),
+  assignedComputerId: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type CreateBotInput = typeof CreateBotInput.Type;
 
@@ -267,6 +270,7 @@ export const UpdateBotInput = Schema.Struct({
     ).pipe(Schema.maxItems(500))
   ),
   model: Schema.optional(Schema.NullOr(InferenceModelSelectionSchema)),
+  assignedComputerId: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type UpdateBotInput = typeof UpdateBotInput.Type;
 
@@ -1713,6 +1717,10 @@ export const ComputerTurnRequest = Schema.Struct({
   voiceSpeech: Schema.optional(Schema.Literal(true)),
   directTextReply: Schema.optional(Schema.Literal(true)),
   replyPreviewAttempt: Schema.optional(Schema.Number),
+  runtimeEngine: Schema.optional(Schema.Literal(...RUNTIME_ENGINES)),
+  enterprisePolicy: Schema.optional(Schema.Unknown),
+  targetComputerContext: Schema.optional(Schema.Unknown),
+  retryBudget: Schema.optional(Schema.Unknown),
 });
 export type ComputerTurnRequest = typeof ComputerTurnRequest.Type;
 
@@ -1803,12 +1811,44 @@ export type ComputerEvent =
       retrying: boolean;
     }
   | {
+      type: "usage.reported";
+      turnId?: string;
+      invocationId: string;
+      runtimeEngine?: RuntimeEngine;
+      adapterId?: string | null;
+      providerId?: string | null;
+      modelId?: string | null;
+      usedCloudComputerTool?: boolean;
+      usageStatus: UsageStatus;
+      inputTokens?: number | null;
+      cachedInputTokens?: number | null;
+      outputTokens?: number | null;
+      reasoningTokens?: number | null;
+      mediaUnits?: Record<string, number | undefined> | null;
+      occurredAt: string;
+    }
+  | {
+      type: "side_effect.recorded";
+      turnId?: string;
+      actionId: string;
+      actionType: string;
+      classification: SideEffectClassification;
+      targetSummary?: string;
+      externalRef?: string | null;
+      status: "pending" | "confirmed" | "failed_no_effect";
+      initiatedAt: string;
+      resolvedAt?: string | null;
+    }
+  | {
       type: "turn.completed";
       turnId: string;
       status: string;
       error?: unknown;
       /** Background commands started by this turn are still owed; their completion wakes a later turn. */
       backgroundWorkPending?: boolean;
+      pauseReason?: string;
+      needsVerification?: boolean;
+      budgetAction?: "allow" | "pause";
     };
 
 export interface BotView {
@@ -1845,6 +1885,8 @@ export interface BotView {
   effectiveModel?: ServerInferenceSettings | null;
   /** Latest fallback annotation if the configured bot model failed to resolve. */
   inferenceFallback?: InferenceFallbackRecord | null;
+  /** Bound execution environment (computer) ID; null/undefined means follow default computer. */
+  assignedComputerId?: string | null;
 }
 
 export interface TranscriptEventView {
@@ -2146,6 +2188,7 @@ export interface ClientBootstrapView {
   subagents: ClientSnapshot["subagents"];
   runtime: ClientSnapshot["runtime"];
   capabilities: ClientCapabilities;
+  spaceContext?: SpaceContextView;
 }
 
 export interface ChannelHistoryPage {
@@ -2236,6 +2279,8 @@ export interface SystemVersionView {
   maximumClientVersionExclusive: string;
   recommendedClientVersion: string;
   updateChannel: "stable" | "beta";
+  serverKind?: ServerKind;
+  instanceCapabilities?: EnterpriseCapability[];
 }
 
 export interface ProductEvent {
@@ -2339,3 +2384,9 @@ export * from "./silent-reply";
 export * from "./outcome-inbox";
 export * from "./knowledge";
 export * from "./human-work";
+export * from "./space-access";
+export * from "./model-governance";
+export * from "./bot-ownership";
+export * from "./execution-environment";
+export * from "./enterprise-collaboration";
+export * from "./workflow-template";

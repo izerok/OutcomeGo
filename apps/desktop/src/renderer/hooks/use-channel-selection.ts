@@ -1,19 +1,36 @@
 import type { ChannelView, ClientSnapshot } from "@outcomego/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getActivePartitionHash, isEnterpriseSpace } from "../client/auth";
 import { API_BASE } from "../client/http";
 import { api } from "../client/outcomego-api";
 import { activeAgentIdForChannel, restoredActiveChannelId } from "../lib/channel-selection";
 import { measureUntilNextPaint } from "../lib/performance";
+import {
+  readPartitionedStorageItem,
+  removePartitionedStorageItem,
+  writePartitionedStorageItem,
+} from "../lib/space-partition";
 
-const SELECTED_CHANNEL_KEY = `outcomego:selected-channel:${API_BASE}`;
+const LEGACY_SELECTED_CHANNEL_KEY = `outcomego:selected-channel:${API_BASE}`;
+const readSelectedChannel = (): string | null =>
+  readPartitionedStorageItem(
+    globalThis.localStorage,
+    getActivePartitionHash(),
+    "selected-channel",
+    LEGACY_SELECTED_CHANNEL_KEY,
+    !isEnterpriseSpace()
+  );
+const writeSelectedChannel = (id: string | null): void => {
+  const partitionHash = getActivePartitionHash();
+  if (id) writePartitionedStorageItem(globalThis.localStorage, partitionHash, "selected-channel", id);
+  else removePartitionedStorageItem(globalThis.localStorage, partitionHash, "selected-channel");
+};
 
 export function useChannelSelection(
   snapshot: ClientSnapshot | null,
   channelById: ReadonlyMap<string, ChannelView>
 ) {
-  const [selectedId, setSelectedIdState] = useState<string | null>(() =>
-    localStorage.getItem(SELECTED_CHANNEL_KEY)
-  );
+  const [selectedId, setSelectedIdState] = useState<string | null>(readSelectedChannel);
   const selectedIdRef = useRef(selectedId);
   const selectionRevision = useRef(0);
   const restoredActiveAgent = useRef(false);
@@ -26,8 +43,7 @@ export function useChannelSelection(
       }
       selectedIdRef.current = id;
       setSelectedIdState(id);
-      if (id) localStorage.setItem(SELECTED_CHANNEL_KEY, id);
-      else localStorage.removeItem(SELECTED_CHANNEL_KEY);
+      writeSelectedChannel(id);
       const activeAgentId = activeAgentIdForChannel(id ? channelById.get(id) : undefined);
       if (syncActiveAgent && activeAgentId) {
         void api.setActiveAgent(activeAgentId).catch(() => undefined);

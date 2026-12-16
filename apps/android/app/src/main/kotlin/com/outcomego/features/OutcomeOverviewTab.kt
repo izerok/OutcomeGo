@@ -131,8 +131,8 @@ internal fun OutcomeOverviewTab(
     gateway: FeatureGateway,
     bots: List<OutcomeBotOption>,
     refreshVersion: Int,
-    selectedSection: Int,
-    onSectionChange: (Int) -> Unit,
+    selectedSection: OverviewSection,
+    onSectionChange: (OverviewSection) -> Unit,
     onOpenOutcome: (String) -> Unit,
     onOpenStep: (OutcomeInboxItem) -> Unit,
     onOpenConversation: (String) -> Unit,
@@ -319,17 +319,16 @@ internal fun OutcomeOverviewTab(
                     }
                 }
             } else {
-                val sections = remember(data.activity != null) { overviewSections(data.activity != null) }
-                val pagerState = rememberPagerState(
-                    initialPage = selectedSection.coerceIn(0, sections.lastIndex),
-                    pageCount = { sections.size },
-                )
+                val sections = remember(data.activity != null, queue.isNotEmpty()) {
+                    overviewSections(hasActivity = data.activity != null, hasNeedsMe = queue.isNotEmpty())
+                }
+                val resolvedSection = resolveOverviewSection(selectedSection, sections)
+                val initialPage = sections.indexOf(resolvedSection).coerceIn(0, sections.lastIndex)
                 val currentOnSectionChange by rememberUpdatedState(onSectionChange)
                 val haptic = LocalAppHaptics.current
-                LaunchedEffect(pagerState) {
-                    snapshotFlow { pagerState.settledPage }.drop(1).collect {
-                        currentOnSectionChange(it)
-                        haptic.play(HapticEffect.Selection)
+                LaunchedEffect(resolvedSection, selectedSection) {
+                    if (resolvedSection != selectedSection) {
+                        currentOnSectionChange(resolvedSection)
                     }
                 }
                 val labels = sections.map { sectionLabel(it) }
@@ -344,85 +343,100 @@ internal fun OutcomeOverviewTab(
                 // Something waiting on the owner is the one count that keeps its warm color on every tab.
                 val alerts = sections.map { it == OverviewSection.NeedsMe && queue.isNotEmpty() }
 
-                OverviewTabs(
-                    labels = labels,
-                    counts = counts,
-                    alerts = alerts,
-                    pagerState = pagerState,
-                    onSelect = { index -> scope.launch { pagerState.animateScrollToPage(index) } },
-                    modifier = Modifier.padding(horizontal = SpatialSpacing.md, vertical = SpatialSpacing.xs),
-                )
-                PullToRefreshBox(
-                    isRefreshing = pullRefreshing,
-                    onRefresh = ::triggerPullRefresh,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                ) {
-                    HorizontalPager(
-                        state = pagerState,
-                        modifier = Modifier.fillMaxSize().nestedScroll(metricsScroll.nestedScrollConnection),
-                        key = { sections[it].ordinal },
-                    ) { index ->
-                    SectionPage {
-                        when (sections[index]) {
-                            OverviewSection.NeedsMe -> NeedsMePage(
-                                queue = queue,
-                                notices = notices,
-                                botNames = botNames,
-                                message = message,
-                                expanded = needsMeExpanded,
-                                onToggle = { needsMeExpanded = !needsMeExpanded },
-                                now = now,
-                                zone = zone,
-                                chinese = chinese,
-                                busy = actingOn != null,
-                                onOpenOutcome = onOpenOutcome,
-                                onOpenStep = onOpenStep,
-                                onOpenConversation = onOpenConversation,
-                                onAct = ::act,
-                                onAcknowledge = ::acknowledge,
-                            )
-                            OverviewSection.InProgress -> InProgressPage(
-                                rows = progress,
-                                groups = activeGroups,
-                                botNames = botNames,
-                                expanded = progressExpanded,
-                                onToggle = { progressExpanded = !progressExpanded },
-                                now = now,
-                                zone = zone,
-                                chinese = chinese,
-                                includeHistory = includeHistory,
-                                loadSessions = loadSessions,
-                                onOpenOutcome = onOpenOutcome,
-                                onOpenConversation = onOpenConversation,
-                            )
-                            OverviewSection.Upcoming -> UpcomingPage(
-                                items = upcoming,
-                                expanded = upcomingExpanded,
-                                onToggle = { upcomingExpanded = !upcomingExpanded },
-                                now = now,
-                                zone = zone,
-                                chinese = chinese,
-                                onOpenOutcome = onOpenOutcome,
-                            )
-                            OverviewSection.Completed -> CompletedPage(
-                                rows = completed,
-                                groups = finishedGroups,
-                                botNames = botNames,
-                                expanded = completedExpanded,
-                                onToggle = { completedExpanded = !completedExpanded },
-                                includeHistory = includeHistory,
-                                onToggleHistory = { includeHistory = !includeHistory },
-                                busy = loading,
-                                now = now,
-                                zone = zone,
-                                chinese = chinese,
-                                loadSessions = loadSessions,
-                                onOpenOutcome = onOpenOutcome,
-                                onOpenConversation = onOpenConversation,
-                            )
+                key(sections) {
+                    val pagerState = rememberPagerState(
+                        initialPage = initialPage,
+                        pageCount = { sections.size },
+                    )
+                    LaunchedEffect(pagerState, sections) {
+                        snapshotFlow { pagerState.settledPage }.drop(1).collect { page ->
+                            sections.getOrNull(page)?.let { section ->
+                                currentOnSectionChange(section)
+                                haptic.play(HapticEffect.Selection)
+                            }
                         }
                     }
-                }
+
+                    OverviewTabs(
+                        labels = labels,
+                        counts = counts,
+                        alerts = alerts,
+                        pagerState = pagerState,
+                        onSelect = { index -> scope.launch { pagerState.animateScrollToPage(index) } },
+                        modifier = Modifier.padding(horizontal = SpatialSpacing.md, vertical = SpatialSpacing.xs),
+                    )
+                    PullToRefreshBox(
+                        isRefreshing = pullRefreshing,
+                        onRefresh = ::triggerPullRefresh,
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                    ) {
+                        HorizontalPager(
+                            state = pagerState,
+                            modifier = Modifier.fillMaxSize().nestedScroll(metricsScroll.nestedScrollConnection),
+                            key = { sections[it].ordinal },
+                        ) { index ->
+                            SectionPage {
+                                when (sections[index]) {
+                                    OverviewSection.NeedsMe -> NeedsMePage(
+                                        queue = queue,
+                                        notices = notices,
+                                        botNames = botNames,
+                                        message = message,
+                                        expanded = needsMeExpanded,
+                                        onToggle = { needsMeExpanded = !needsMeExpanded },
+                                        now = now,
+                                        zone = zone,
+                                        chinese = chinese,
+                                        busy = actingOn != null,
+                                        onOpenOutcome = onOpenOutcome,
+                                        onOpenStep = onOpenStep,
+                                        onOpenConversation = onOpenConversation,
+                                        onAct = ::act,
+                                        onAcknowledge = ::acknowledge,
+                                    )
+                                    OverviewSection.InProgress -> InProgressPage(
+                                        rows = progress,
+                                        groups = activeGroups,
+                                        botNames = botNames,
+                                        expanded = progressExpanded,
+                                        onToggle = { progressExpanded = !progressExpanded },
+                                        now = now,
+                                        zone = zone,
+                                        chinese = chinese,
+                                        includeHistory = includeHistory,
+                                        loadSessions = loadSessions,
+                                        onOpenOutcome = onOpenOutcome,
+                                        onOpenConversation = onOpenConversation,
+                                    )
+                                    OverviewSection.Upcoming -> UpcomingPage(
+                                        items = upcoming,
+                                        expanded = upcomingExpanded,
+                                        onToggle = { upcomingExpanded = !upcomingExpanded },
+                                        now = now,
+                                        zone = zone,
+                                        chinese = chinese,
+                                        onOpenOutcome = onOpenOutcome,
+                                    )
+                                    OverviewSection.Completed -> CompletedPage(
+                                        rows = completed,
+                                        groups = finishedGroups,
+                                        botNames = botNames,
+                                        expanded = completedExpanded,
+                                        onToggle = { completedExpanded = !completedExpanded },
+                                        includeHistory = includeHistory,
+                                        onToggleHistory = { includeHistory = !includeHistory },
+                                        busy = loading,
+                                        now = now,
+                                        zone = zone,
+                                        chinese = chinese,
+                                        loadSessions = loadSessions,
+                                        onOpenOutcome = onOpenOutcome,
+                                        onOpenConversation = onOpenConversation,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -504,7 +518,7 @@ private fun OverviewTabs(
     val colors = SpatialTheme.colors
     val pill = RoundedCornerShape(SpatialRadii.pill)
     val scroll = rememberScrollState()
-    val bounds = remember { mutableStateMapOf<Int, TabBounds>() }
+    val bounds = remember(labels.size) { mutableStateMapOf<Int, TabBounds>() }
     val lastIndex = (labels.size - 1).coerceAtLeast(0)
 
     SpatialGlassSurface(modifier.fillMaxWidth(), tier = GlassTier.Subtle, shape = pill) {

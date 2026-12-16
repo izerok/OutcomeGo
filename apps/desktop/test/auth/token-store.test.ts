@@ -23,6 +23,14 @@ describe("desktop file session storage", () => {
     const { path, store } = fixture();
     await store.write("session-token");
     expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ version: 2, legacyToken: "session-token" });
+    const saved = JSON.parse(readFileSync(path, "utf8")) as {
+      version: number;
+      activePartitionKey: string;
+      partitions: Record<string, { token: string }>;
+    };
+    expect(saved.version).toBe(2);
+    expect(saved.activePartitionKey).toBe("personal");
+    expect(saved.partitions.personal?.token).toBe("session-token");
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect((await new DesktopAuthTokenStore(path).read()).token).toBe("session-token");
     expect(readdirSync(join(path, ".."))).toEqual(["auth-session.json"]);
@@ -65,5 +73,38 @@ describe("desktop file session storage", () => {
     await expect(store.write("unsaved-token")).rejects.toThrow();
     rmSync(parent);
     expect((await store.read()).token).toBeNull();
+  });
+  test("saved servers and space partitions share one store without leaking tokens", async () => {
+    const { path, store } = fixture();
+    await store.write("token-a", "partition-a", {
+      spaceKind: "personal",
+      serverUrl: "https://a.example.test",
+      userId: "user-a",
+      baseUrl: "https://a.example.test",
+      username: "alice",
+      mode: "required",
+    });
+    await store.write("token-b", {
+      baseUrl: "https://b.example.test",
+      username: "bob",
+      userId: "user-b",
+      mode: "required",
+    });
+    const reopened = new DesktopAuthTokenStore(path);
+    // The active saved server is B; A's partition token stays A's.
+    expect((await reopened.read()).token).toBe("token-b");
+    expect((await reopened.read("partition-a")).token).toBe("token-a");
+    const servers = await reopened.listServers();
+    expect(servers.map((server) => server.baseUrl).sort()).toEqual([
+      "https://a.example.test",
+      "https://b.example.test",
+    ]);
+    // Clearing one partition leaves the other sign-in intact.
+    await reopened.clear("partition-a");
+    expect((await reopened.read("partition-a")).token).toBeNull();
+    expect((await reopened.read()).token).toBe("token-b");
+    const after = await reopened.listServers();
+    expect(after.find((server) => server.baseUrl === "https://a.example.test")?.hasToken).toBe(false);
+    expect(after.find((server) => server.baseUrl === "https://b.example.test")?.hasToken).toBe(true);
   });
 });

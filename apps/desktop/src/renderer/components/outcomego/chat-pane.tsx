@@ -70,6 +70,12 @@ import {
 } from "lucide-react";
 import { ExternalDeliveryStatus, externalDeliveryOf, externalPlatformLabel, externalSourceOf } from "./external-delivery-status";
 import {
+  extractRunSideEffectSummaries,
+  findPausedVerificationRun,
+  PausedVerificationCard,
+  type PausedVerificationRunCandidate,
+} from "./paused-verification-card";
+import {
   Fragment,
   lazy,
   memo,
@@ -1717,6 +1723,32 @@ export const ChatPane = memo(function ChatPane({
     [channel.id, messagesById, sendController]
   );
   const botCanQueue = selectedBot && ["provisioning", "active"].includes(selectedBot.status);
+  const pausedVerificationRun = useMemo(
+    () =>
+      findPausedVerificationRun(
+        activeRun as PausedVerificationRunCandidate | undefined,
+        runs as readonly PausedVerificationRunCandidate[],
+        channel.id
+      ),
+    [activeRun, channel.id, runs]
+  );
+  const pausedVerificationSummaries = useMemo(
+    () =>
+      pausedVerificationRun
+        ? extractRunSideEffectSummaries(pausedVerificationRun.pauseSummary)
+        : [],
+    [pausedVerificationRun]
+  );
+  const pausedVerificationClient = useMemo(
+    () => ({
+      resolvePausedRunVerification: (
+        runId: string,
+        decision: Parameters<typeof api.resolvePausedRunVerification>[1],
+        options?: Parameters<typeof api.resolvePausedRunVerification>[2]
+      ) => mutate(() => api.resolvePausedRunVerification(runId, decision, options)),
+    }),
+    [mutate]
+  );
   const onboardingInProgress = Boolean(
     selectedBot && ["pending", "queued", "running"].includes(selectedBot.onboardingStatus)
   );
@@ -2289,6 +2321,15 @@ export const ChatPane = memo(function ChatPane({
           />
         </Conversation>
       )}
+      {pausedVerificationRun ? (
+        <div className="mx-auto w-full max-w-[1040px] shrink-0 px-5 pb-3">
+          <PausedVerificationCard
+            client={pausedVerificationClient}
+            runId={pausedVerificationRun.id}
+            summaries={pausedVerificationSummaries}
+          />
+        </div>
+      ) : null}
       {channel.kind === "agent_dm" ? (
         <div className="a2a-exchange-footer mx-auto w-full max-w-[1040px] px-5 pb-4">
           <div className="flex items-center justify-center gap-2 text-xs text-muted-foreground">

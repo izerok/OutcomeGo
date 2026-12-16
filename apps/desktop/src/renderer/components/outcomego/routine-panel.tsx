@@ -67,6 +67,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
+import { isEnterpriseSpace } from "../../client/auth";
 import { ModelOverrideSelect } from "./settings/model-override-select";
 
 const fieldClass =
@@ -1137,12 +1138,14 @@ export function RoutineEditor({
     try {
       const presentation = routinePresentationValue(schedules, value.webhook);
       const current = context.routine;
+      const enterprise = isEnterpriseSpace();
+      const effectiveModel = enterprise ? null : value.model;
       const update = (base: RoutineView) =>
         api.updateRoutine(
           base.id,
           routineUpdateInput(
             base,
-            { name: value.name, prompt: value.prompt, schedules, model: value.model },
+            { name: value.name, prompt: value.prompt, schedules, model: effectiveModel },
             context.draft.enabled
           )
         );
@@ -1154,7 +1157,7 @@ export function RoutineEditor({
           trigger,
           presentation,
           enabled: value.enabled,
-          ...(value.model ? { model: value.model } : {}),
+          ...(effectiveModel ? { model: effectiveModel } : {}),
         };
         context.createAttempt ??= { clientId: crypto.randomUUID(), input };
         saved = await recoverRoutineCreation(
@@ -1633,21 +1636,23 @@ export function RoutineEditor({
           </div>
         ) : null}
 
-        <div className="grid gap-1.5">
-          <Label className="pl-2 text-[12px] font-normal text-muted-foreground">
-            {t("Execution model")}
-          </Label>
-          <div className="rounded-[10px] border border-[#dedede] px-3 py-2.5 dark:border-[#343434]">
-            <ModelOverrideSelect
-              ariaLabel={t("Execution model")}
-              defaultLabel={t("Use default routine or bot model")}
-              onChange={async (model) => {
-                queue({ ...draft, model }, true);
-              }}
-              value={draft.model}
-            />
+        {!isEnterpriseSpace() && (
+          <div className="grid gap-1.5">
+            <Label className="pl-2 text-[12px] font-normal text-muted-foreground">
+              {t("Execution model")}
+            </Label>
+            <div className="rounded-[10px] border border-[#dedede] px-3 py-2.5 dark:border-[#343434]">
+              <ModelOverrideSelect
+                ariaLabel={t("Execution model")}
+                defaultLabel={t("Use default routine or bot model")}
+                onChange={async (model) => {
+                  queue({ ...draft, model }, true);
+                }}
+                value={draft.model}
+              />
+            </div>
           </div>
-        </div>
+        )}
 
         <div className="grid gap-1">
           <Label className="pl-2 text-[12px] font-normal text-muted-foreground">

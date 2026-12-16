@@ -13,20 +13,27 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -62,6 +69,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.outcomego.android.AppViewModel
+import com.outcomego.android.EnterpriseInvitePromptState
+import com.outcomego.android.EnterprisePausedNotice
+import com.outcomego.android.EnterpriseUpgradeBlock
 import com.outcomego.android.R
 import com.outcomego.android.data.ChatMessage
 import com.outcomego.android.ui.designsystem.GlassTier
@@ -78,7 +88,10 @@ import com.outcomego.android.ui.designsystem.SpatialMotion.spatialPopEnter
 import com.outcomego.android.ui.designsystem.SpatialMotion.spatialPopExit
 import com.outcomego.android.ui.designsystem.SpatialMotion.spatialPushEnter
 import com.outcomego.android.ui.designsystem.SpatialMotion.spatialPushExit
+import com.outcomego.android.ui.designsystem.SpatialPrimaryButton
 import com.outcomego.android.ui.designsystem.SpatialRadii
+import com.outcomego.android.ui.designsystem.SpatialSecondaryButton
+import com.outcomego.android.ui.designsystem.SpatialSpacing
 import com.outcomego.android.ui.designsystem.SpatialTheme
 import com.outcomego.android.ui.screens.auth.SignInScreen
 import com.outcomego.android.ui.screens.chat.ChatScreen
@@ -95,9 +108,12 @@ import com.outcomego.android.ui.screens.directory.MessageSearchScreen
 import com.outcomego.android.ui.screens.directory.SidebarManagementScreen
 import com.outcomego.android.ui.screens.system.OutboxScreen
 import com.outcomego.android.ui.screens.system.ShareTargetScreen
-import com.outcomego.features.AccountMemoryScreen
+import com.outcomego.features.AccountScreen
+import com.outcomego.features.AccountSpaceOption
 import com.outcomego.features.AndroidHaptics
 import com.outcomego.features.AppSettings
+import com.outcomego.features.EnterpriseTokenUsageScreen
+import com.outcomego.features.PersonalTokenUsageDetailScreen
 import com.outcomego.features.FeatureLoadState
 import com.outcomego.features.FeatureOperationState
 import com.outcomego.features.HapticEffect
@@ -148,6 +164,8 @@ private const val SETTINGS = "settings"
 private const val UPDATES = "updates"
 private const val NETWORK_SHARING_DETAILS = "network-sharing-details"
 private const val PROVIDERS = "providers"
+private const val TOKEN_USAGE = "token-usage"
+private const val PERSONAL_TOKEN_USAGE_DETAILS = "personal-token-usage-details"
 private const val WEB_PROVIDERS = "web-providers"
 private const val IMAGE_GENERATION = "image-generation"
 private const val CALENDAR_SETTINGS = "calendar-settings"
@@ -288,8 +306,26 @@ fun OutcomeGoApp(
         }
     }
 
-    LaunchedEffect(state.pendingLink, state.pendingVoiceShortcut, state.session) {
-        if (state.session == null) return@LaunchedEffect
+    LaunchedEffect(state.session, state.enterprisePausedOffline, state.enterpriseBlockedUpgrade) {
+        if (state.session == null && !state.restoringSession && navController.currentDestination?.route != LOGIN) {
+            navController.navigate(LOGIN) { popUpTo(navController.graph.id) { inclusive = true } }
+        }
+    }
+    var activePartitionHash by remember { mutableStateOf(state.session?.partitionHash) }
+    LaunchedEffect(state.session?.partitionHash, state.restoringSession) {
+        val nextHash = state.session?.partitionHash
+        if (!state.restoringSession && activePartitionHash != null && nextHash != null && activePartitionHash != nextHash) {
+            navController.navigate(DIRECTORY) { popUpTo(navController.graph.id) { inclusive = true } }
+        }
+        if (!state.restoringSession) {
+            activePartitionHash = nextHash
+        }
+    }
+
+    LaunchedEffect(state.pendingLink, state.pendingVoiceShortcut, state.session, state.enterprisePausedOffline, state.enterpriseBlockedUpgrade) {
+        if (state.session == null || state.enterprisePausedOffline != null || state.enterpriseBlockedUpgrade != null) {
+            return@LaunchedEffect
+        }
         val target = state.pendingLink
         if (target != null) {
             navController.navigate("chat/${target.conversationId}") { launchSingleTop = true }
@@ -396,17 +432,55 @@ fun OutcomeGoApp(
     val liveVoiceBackdrop = rememberSpatialGlassBackdrop()
 
     CompositionLocalProvider(LocalAppLanguage provides state.features.settings.language, LocalAppHaptics provides haptics) {
+        val globalEnterprisePolicyBanner = if (
+            state.session?.isEnterprise == true &&
+            state.enterprisePausedOffline == null &&
+            state.enterpriseBlockedUpgrade == null
+        ) {
+            when (state.session?.policyState) {
+                "restricted_expired" -> localizedText(
+                    "This enterprise workspace is in a restricted state. Only approved operations are available. Contact your administrator to renew.",
+                    "当前企业空间已进入到期受限状态，仅开放获准操作，请联系企业管理员续期。",
+                )
+                "exiting" -> localizedText(
+                    "This enterprise workspace is in an exit window. Contact your administrator for data export or bot handover details.",
+                    "当前企业空间正处于退出窗口期，请联系企业管理员了解数据导出或机器人交接安排。",
+                )
+                else -> null
+            }
+        } else {
+            null
+        }
         Box(
             Modifier
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.systemBars)
                 .consumeWindowInsets(WindowInsets.systemBars),
         ) {
-            Box(
+            Column(
                 Modifier
                     .fillMaxSize()
                     .then(if (liveVoiceActive) Modifier.spatialGlassBackdropSource(liveVoiceBackdrop) else Modifier),
             ) {
+                if (!globalEnterprisePolicyBanner.isNullOrBlank()) {
+                    val colors = SpatialTheme.colors
+                    SpatialGlassSurface(
+                        tier = GlassTier.Subtle,
+                        shape = RoundedCornerShape(0.dp),
+                        containerColor = colors.danger.copy(alpha = 0.14f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("enterprise-policy-banner"),
+                    ) {
+                        Text(
+                            text = globalEnterprisePolicyBanner,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.danger,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+                Box(Modifier.weight(1f).fillMaxWidth()) {
                 NavHost(
                 navController = navController,
                 startDestination = if (state.session != null) DIRECTORY else LOGIN,
@@ -416,14 +490,36 @@ fun OutcomeGoApp(
                 popExitTransition = { if (isSettingsClosing()) spatialDrawerExit() else spatialPopExit() },
             ) {
                 spatialComposable(LOGIN) {
+                    LaunchedEffect(Unit) { appViewModel.refreshSavedSpaces() }
+                    val loginSavedSpaces = remember(state.savedSpaces) {
+                        state.savedSpaces.map { saved ->
+                            AccountSpaceOption(
+                                partitionHash = saved.partitionHash,
+                                server = saved.server,
+                                userId = saved.userId,
+                                isEnterprise = saved.isEnterprise,
+                                enterpriseName = saved.enterpriseName,
+                                isActive = false,
+                            )
+                        }
+                    }
                     SignInScreen(
                         loading = state.loading,
                         checkingServer = state.authChecking,
                         validatedServer = state.validatedServer,
+                        validatedConnectToEnterprise = state.validatedConnectToEnterprise,
+                        validatedEnterpriseName = state.validatedEnterpriseName,
+                        prefillServer = state.signInPrefillServer,
+                        prefillEnterprise = state.signInPrefillEnterprise,
                         error = state.error,
+                        savedSpaces = loginSavedSpaces,
+                        switchingSpace = state.switchingSpace,
+                        onSwitchToSavedSpace = appViewModel::switchToSavedSpace,
                         onCheckServer = appViewModel::checkServer,
                         onClearValidation = appViewModel::clearServerValidation,
-                        onContinue = appViewModel::signIn,
+                        onContinue = { srv, user, cred, isEnterprise ->
+                            appViewModel.signIn(srv, user, cred, isEnterprise)
+                        },
                         onPreview = appViewModel::signInPreview,
                         initialServer = state.prefillServer,
                         initialUsername = state.prefillUsername,
@@ -457,6 +553,7 @@ fun OutcomeGoApp(
                     }
                     DirectoryScreen(
                         accountName = state.session?.accountName.orEmpty(),
+                        enterprisePolicyBanner = null,
                         rows = state.conversations,
                         searchResults = state.searchResults,
                         searchLoading = state.searchLoading,
@@ -502,8 +599,9 @@ fun OutcomeGoApp(
                     val botId = conversation?.botId
                     val imageGenerationEnabled = conversation?.imageGenerationEnabled
                     var imageGenerationConfigured by remember(botId) { mutableStateOf<Boolean?>(null) }
-                    LaunchedEffect(botId, imageGenerationEnabled) {
-                        imageGenerationConfigured = if (imageGenerationEnabled == true) {
+                    val isEnterpriseSpace = state.session?.isEnterprise == true
+                    LaunchedEffect(botId, imageGenerationEnabled, isEnterpriseSpace) {
+                        imageGenerationConfigured = if (!isEnterpriseSpace && imageGenerationEnabled == true) {
                             appViewModel.loadImageGeneration(false).getOrNull()?.let { it.model != null }
                         } else null
                     }
@@ -520,6 +618,7 @@ fun OutcomeGoApp(
                         conversation = conversation,
                         routinesState = routinesState,
                         libraryState = libraryState,
+                        isEnterpriseSpace = isEnterpriseSpace,
                         onBack = { navController.popBackStack() },
                         onOpenChat = {
                             appViewModel.openConversation(id)
@@ -569,12 +668,36 @@ fun OutcomeGoApp(
                     LaunchedEffect(id) { appViewModel.refreshDirectory() }
                     val conversation = state.conversations.firstOrNull { it.id == id }
                         ?: state.hiddenConversations.firstOrNull { it.id == id }
-                    val voiceProvider = (state.features.voiceSettings as? FeatureLoadState.Ready)?.value?.defaultProvider ?: "volcengine"
+                    val voiceSettings = (state.features.voiceSettings as? FeatureLoadState.Ready)?.value
+                    val effectiveTtsKind = voiceSettings?.effectiveRoute?.tts?.kind
+                        ?: voiceSettings?.routing?.tts?.kind
+                        ?: voiceSettings?.defaultProvider
+                        ?: "volcengine"
+                    val effectiveDefaultVoice = voiceSettings?.effectiveRoute?.tts?.voice?.takeIf { it.isNotBlank() }
+                        ?: voiceSettings?.routing?.tts?.voice?.takeIf { it.isNotBlank() }
+                        ?: voiceSettings?.voice?.takeIf { it.isNotBlank() }
+                    val localModels = (state.features.voiceLocalModels as? FeatureLoadState.Ready)?.value
+                    val effectiveTtsModel = voiceSettings?.effectiveRoute?.tts?.model
+                        ?: voiceSettings?.routing?.tts?.model
+                        ?: voiceSettings?.ttsModel
+                    val managedVoiceOptions = localModels?.models
+                        ?.firstOrNull { it.task == "tts" && (effectiveTtsModel.isNullOrBlank() || it.id == effectiveTtsModel) }
+                        ?.voices
+                        ?.map { it.id to "${it.name} (${it.id})" }
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: listOf(
+                            "zf_001" to "zf_001", "zf_002" to "zf_002", "zf_003" to "zf_003", "zf_004" to "zf_004",
+                            "zm_001" to "zm_001", "zm_002" to "zm_002", "zm_003" to "zm_003", "zm_004" to "zm_004",
+                            "af_heart" to "af_heart", "af_bella" to "af_bella", "am_adam" to "am_adam",
+                        )
                     ConversationProfileScreen(
                         conversation = conversation,
                         bots = state.conversations.filter { it.isBot },
                         accountName = state.session?.accountName.orEmpty(),
-                        voiceProvider = voiceProvider,
+                        voiceProvider = effectiveTtsKind,
+                        defaultVoiceLabel = effectiveDefaultVoice,
+                        managedVoiceOptions = managedVoiceOptions,
+                        hideBotVoice = state.session?.isEnterprise == true || voiceSettings?.workspaceScope == "enterprise",
                         onSaveBot = { current, name, botTitle, description, instructions, voice, icon, color, resetAvatar ->
                             appViewModel.updateBot(current, name, botTitle, description, instructions, voice, icon, color, resetAvatar)
                             navController.popBackStack()
@@ -813,6 +936,7 @@ fun OutcomeGoApp(
                             bots = outcomeBots,
                             initialTarget = outcomeOpening,
                             accountName = state.session?.accountName.orEmpty(),
+                            isEnterpriseSpace = state.session?.isEnterprise == true,
                             onAuthenticationRequired = { target ->
                                 if (appViewModel.requireOutcomeAuthentication(target, state.session, outcomeGateway)) {
                                     navController.navigate(LOGIN) { popUpTo(navController.graph.id) { inclusive = true } }
@@ -836,11 +960,14 @@ fun OutcomeGoApp(
                     }
                 }
                 spatialComposable(SETTINGS) {
+                    val isEnterpriseSpace = state.session?.isEnterprise == true
                     SettingsScreen(
                         settings = state.features.settings,
                         streamBotReplies = appViewModel::streamBotReplies,
                         accountName = state.session?.accountName.orEmpty(),
                         server = state.session?.server.orEmpty(),
+                        isEnterpriseSpace = isEnterpriseSpace,
+                        enterpriseName = state.session?.enterpriseName,
                         networkSharing = networkSharing,
                         onToggleNetworkSharing = { enabled ->
                             if (enabled) AndroidNetworkProvider.start(context, allowSharing = true)
@@ -857,10 +984,14 @@ fun OutcomeGoApp(
                             navController.navigate(LOGIN) { popUpTo(navController.graph.id) { inclusive = true } }
                         },
                         onBack = { navController.popBackStack() },
-                        onProviders = { navController.navigate(PROVIDERS) },
+                        onProviders = { if (!isEnterpriseSpace) navController.navigate(PROVIDERS) },
+                        onTokenUsage = {
+                            appViewModel.loadEnterpriseTokenUsage()
+                            navController.navigate(TOKEN_USAGE) { launchSingleTop = true }
+                        },
                         onRealtimeVoice = { navController.navigate(REALTIME_VOICE) },
                         onWebProviders = { navController.navigate(WEB_PROVIDERS) },
-                        onImageGeneration = { navController.navigate(IMAGE_GENERATION) },
+                        onImageGeneration = { if (!isEnterpriseSpace) navController.navigate(IMAGE_GENERATION) },
                         onOutbox = { navController.navigate(OUTBOX) },
                         onAccount = { navController.navigate(ACCOUNT) },
                         onPlugins = openPlugins,
@@ -931,11 +1062,49 @@ fun OutcomeGoApp(
                     )
                 }
                 spatialComposable(ACCOUNT) {
-                    AccountMemoryScreen(
-                        state = state.features.account,
-                        onRetry = appViewModel::loadFeatureData,
-                        onEditMemory = {},
-                        onClearMemory = appViewModel::clearMemory,
+                    LaunchedEffect(Unit) { appViewModel.refreshSavedSpaces() }
+                    val session = state.session
+                    val accountProfile = (state.features.account as? FeatureLoadState.Ready)?.value?.profile
+                    val currentPartitionHash = session?.partitionHash.orEmpty()
+                    val spaceOptions = remember(state.savedSpaces, currentPartitionHash, session?.accountName) {
+                        state.savedSpaces.map { saved ->
+                            val isActive = saved.partitionHash == currentPartitionHash
+                            AccountSpaceOption(
+                                partitionHash = saved.partitionHash,
+                                server = saved.server,
+                                userId = saved.userId,
+                                displayName = if (isActive) session?.accountName else null,
+                                isEnterprise = saved.isEnterprise,
+                                enterpriseName = saved.enterpriseName,
+                                isActive = isActive,
+                            )
+                        }
+                    }
+                    AccountScreen(
+                        accountName = session?.accountName?.takeIf(String::isNotBlank)
+                            ?: accountProfile?.displayName.orEmpty(),
+                        userId = session?.userId.orEmpty(),
+                        server = session?.server?.takeIf(String::isNotBlank)
+                            ?: accountProfile?.server.orEmpty(),
+                        isEnterpriseSpace = session?.isEnterprise == true,
+                        enterpriseName = session?.enterpriseName,
+                        connected = state.enterprisePausedOffline == null && (accountProfile?.connected ?: (session != null)),
+                        pausedOffline = state.enterprisePausedOffline != null,
+                        androidVersion = appViewModel.androidVersionName,
+                        serverVersion = serverUpdateState.release?.releaseVersion ?: accountProfile?.version,
+                        activePartitionHash = currentPartitionHash,
+                        savedSpaces = spaceOptions,
+                        switchingSpace = state.switchingSpace,
+                        onSwitchToSavedSpace = { partitionHash ->
+                            appViewModel.switchToSavedSpace(partitionHash)
+                        },
+                        onConnectOtherSpace = { connectToEnterprise ->
+                            appViewModel.switchSpaceToSignIn(
+                                prefillServer = "",
+                                prefillEnterprise = connectToEnterprise,
+                            )
+                            navController.navigate(LOGIN) { popUpTo(navController.graph.id) { inclusive = true } }
+                        },
                         onReset = appViewModel::resetLocalData,
                         onSignOut = {
                             appViewModel.signOut()
@@ -973,18 +1142,63 @@ fun OutcomeGoApp(
                     )
                 }
                 spatialComposable(PROVIDERS) {
-                    ProviderSettingsScreen(
-                        state = state.features.providers,
-                        onRetry = appViewModel::loadFeatureData,
-                        onBack = { navController.popBackStack() },
+                    if (state.session?.isEnterprise == true) {
+                        LaunchedEffect(Unit) { navController.popBackStack() }
+                    } else {
+                        ProviderSettingsScreen(
+                            state = state.features.providers,
+                            onRetry = appViewModel::loadFeatureData,
+                            onBack = { navController.popBackStack() },
+                            language = state.features.settings.language,
+                            loadCatalog = appViewModel::loadServerInferenceCatalog,
+                            onConnectProvider = appViewModel::connectProviderDirect,
+                            onApplySelection = appViewModel::applyInferenceSelection,
+                            onDisconnectProvider = appViewModel::disconnectProviderDirect,
+                            onRemoveProvider = appViewModel::removeProviderDirect,
+                            onTestModel = appViewModel::testInferenceModel,
+                            loadPresets = appViewModel::loadProviderPresets,
+                            onAdd = appViewModel::addProvider,
+                            usagePeriod = state.features.personalTokenUsagePeriod,
+                            usageState = state.features.personalTokenUsageDetails,
+                            usageUnsupported = state.features.personalTokenUsageUnsupported,
+                            onUsagePeriodChange = appViewModel::loadPersonalTokenUsageDetails,
+                            onUsageRefresh = { appViewModel.loadPersonalTokenUsageDetails() },
+                            onOpenUsageDetails = { navController.navigate(PERSONAL_TOKEN_USAGE_DETAILS) },
+                        )
+                    }
+                }
+                spatialComposable(PERSONAL_TOKEN_USAGE_DETAILS) {
+                    if (state.session?.isEnterprise == true) {
+                        LaunchedEffect(Unit) { navController.popBackStack() }
+                    } else {
+                        LaunchedEffect(state.session?.partitionHash) {
+                            if (state.features.personalTokenUsageDetails !is FeatureLoadState.Ready) {
+                                appViewModel.loadPersonalTokenUsageDetails()
+                            }
+                        }
+                        val loadedProviders = (state.features.providers as? FeatureLoadState.Ready)?.value.orEmpty()
+                        PersonalTokenUsageDetailScreen(
+                            period = state.features.personalTokenUsagePeriod,
+                            state = state.features.personalTokenUsageDetails,
+                            providers = loadedProviders,
+                            conversations = state.conversations,
+                            language = state.features.settings.language,
+                            onPeriodChange = appViewModel::loadPersonalTokenUsageDetails,
+                            onRefresh = { appViewModel.loadPersonalTokenUsageDetails() },
+                            onBack = { navController.popBackStack() },
+                        )
+                    }
+                }
+                spatialComposable(TOKEN_USAGE) {
+                    LaunchedEffect(state.session?.partitionHash) {
+                        appViewModel.loadEnterpriseTokenUsage()
+                    }
+                    EnterpriseTokenUsageScreen(
+                        state = state.features.enterpriseTokenUsage,
+                        enterpriseName = state.session?.enterpriseName,
                         language = state.features.settings.language,
-                        onConnect = appViewModel::connectProvider,
-                        onDisconnect = appViewModel::disconnectProvider,
-                        onRemove = appViewModel::removeProvider,
-                        loadPresets = appViewModel::loadProviderPresets,
-                        onAdd = appViewModel::addProvider,
-                        onModelChange = { provider, model -> appViewModel.connectProvider(provider.copy(selectedModel = model)) },
-                        onReasoningChange = { provider, reasoning -> appViewModel.connectProvider(provider.copy(selectedReasoning = reasoning)) },
+                        onRefresh = appViewModel::loadEnterpriseTokenUsage,
+                        onBack = { navController.popBackStack() },
                     )
                 }
                 spatialComposable(WEB_PROVIDERS) {
@@ -1000,33 +1214,53 @@ fun OutcomeGoApp(
                     )
                 }
                 spatialComposable(IMAGE_GENERATION) {
-                    val supportedBots = state.conversations.filter { it.isBot && it.imageGenerationEnabled != null }
-                    ImageGenerationSettingsScreen(
-                        load = appViewModel::loadImageGeneration,
-                        save = appViewModel::saveImageGeneration,
-                        test = appViewModel::testImageGeneration,
-                        bots = supportedBots.map { bot ->
-                            BotImageGenerationEntry(
-                                id = bot.id,
-                                name = bot.title,
-                                enabled = bot.imageGenerationEnabled == true,
-                            )
-                        },
-                        onToggleBot = { conversationId, enabled ->
-                            supportedBots.firstOrNull { it.id == conversationId }?.let { bot ->
-                                appViewModel.setBotImageGeneration(bot, enabled)
-                            }
-                        },
-                        onBack = { navController.popBackStack() },
-                    )
+                    if (state.session?.isEnterprise == true) {
+                        LaunchedEffect(Unit) { navController.popBackStack() }
+                    } else {
+                        val supportedBots = state.conversations.filter { it.isBot && it.imageGenerationEnabled != null }
+                        ImageGenerationSettingsScreen(
+                            load = appViewModel::loadImageGeneration,
+                            save = appViewModel::saveImageGeneration,
+                            test = appViewModel::testImageGeneration,
+                            bots = supportedBots.map { bot ->
+                                BotImageGenerationEntry(
+                                    id = bot.id,
+                                    name = bot.title,
+                                    enabled = bot.imageGenerationEnabled == true,
+                                )
+                            },
+                            onToggleBot = { conversationId, enabled ->
+                                supportedBots.firstOrNull { it.id == conversationId }?.let { bot ->
+                                    appViewModel.setBotImageGeneration(bot, enabled)
+                                }
+                            },
+                            onBack = { navController.popBackStack() },
+                        )
+                    }
                 }
                 spatialComposable(REALTIME_VOICE) {
                     VoiceSettingsScreen(
                         state = state.features.voiceSettings,
                         language = state.features.settings.language,
+                        isEnterpriseSpace = state.session?.isEnterprise == true,
                         onRetry = appViewModel::loadFeatureData,
                         onSave = appViewModel::saveVoiceSettings,
                         onBack = { navController.popBackStack() },
+                        checkBusy = state.features.voiceCheckBusy,
+                        sttCheck = state.features.voiceSttCheck,
+                        ttsCheck = state.features.voiceTtsCheck,
+                        previewPlaying = state.features.voicePreviewPlaying,
+                        previewError = state.features.voicePreviewError,
+                        onCheckVoice = appViewModel::checkVoice,
+                        onStopPreview = appViewModel::stopVoicePreview,
+                        onClearCheckResults = appViewModel::clearVoiceCheckResults,
+                        localModelsState = state.features.voiceLocalModels,
+                        localModelBusyId = state.features.voiceLocalModelBusyId,
+                        localModelError = state.features.voiceLocalModelError,
+                        onRefreshLocalModels = { appViewModel.loadVoiceLocalModels(showLoading = true) },
+                        onLocalModelAction = appViewModel::runVoiceLocalModelAction,
+                        inputModePreference = state.features.voiceInputModePreference,
+                        onInputModePreferenceChange = appViewModel::setVoiceInputModePreference,
                     )
                 }
                 spatialComposable(SHARE) {
@@ -1062,6 +1296,42 @@ fun OutcomeGoApp(
                 }
             }
             }
+            }
+            state.enterprisePausedOffline?.let { paused ->
+                EnterprisePausedOfflineGate(
+                    notice = paused,
+                    retrying = state.loading,
+                    onRetry = appViewModel::retryEnterpriseSession,
+                    onSwitchSpace = {
+                        appViewModel.switchSpaceToSignIn()
+                        navController.navigate(LOGIN) { popUpTo(navController.graph.id) { inclusive = true } }
+                    },
+                    onSignOut = {
+                        appViewModel.signOut()
+                        navController.navigate(LOGIN) { popUpTo(navController.graph.id) { inclusive = true } }
+                    },
+                )
+            }
+            state.enterpriseBlockedUpgrade?.let { blocked ->
+                EnterpriseUpgradeBlockingGate(
+                    block = blocked,
+                    onCheckForUpdate = onCheckForAndroidUpdate,
+                    onSwitchToPersonal = {
+                        appViewModel.switchSpaceToSignIn()
+                        navController.navigate(LOGIN) { popUpTo(navController.graph.id) { inclusive = true } }
+                    },
+                )
+            }
+            state.enterpriseInvitePrompt?.let { prompt ->
+                EnterpriseInviteConfirmationDialog(
+                    prompt = prompt,
+                    onConfirm = {
+                        appViewModel.confirmEnterpriseInvite()
+                        navController.navigate(LOGIN) { popUpTo(navController.graph.id) { inclusive = true } }
+                    },
+                    onDismiss = appViewModel::dismissEnterpriseInvite,
+                )
+            }
             if (liveVoiceActive) {
                 val callConversation = state.conversations.firstOrNull { it.id == state.liveVoiceConversationId }
                 SpatialGlassBackdropProvider(liveVoiceBackdrop) {
@@ -1078,6 +1348,11 @@ fun OutcomeGoApp(
                         onStop = appViewModel::stopLiveVoice,
                         onMuteMicrophone = appViewModel::setLiveVoiceMicrophoneMuted,
                         onMuteSpeaker = appViewModel::setLiveVoiceSpeakerMuted,
+                        onSetInputMode = appViewModel::setLiveVoiceInputMode,
+                        onPttStart = appViewModel::pttStartLiveVoice,
+                        onPttEnd = appViewModel::pttEndLiveVoice,
+                        onPttCancel = appViewModel::pttCancelLiveVoice,
+                        onCancelTurn = appViewModel::cancelLiveVoiceTurn,
                         modifier = Modifier
                             .fillMaxSize()
                             .zIndex(20f),
@@ -1143,6 +1418,258 @@ fun ChatContextSummary(messages: List<ChatMessage>, truncated: Boolean) {
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun EnterprisePausedOfflineGate(
+    notice: EnterprisePausedNotice,
+    retrying: Boolean,
+    onRetry: () -> Unit,
+    onSwitchSpace: () -> Unit,
+    onSignOut: () -> Unit,
+) {
+    val colors = SpatialTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(30f)
+            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.96f))
+            .padding(SpatialSpacing.lg),
+        contentAlignment = Alignment.Center,
+    ) {
+        SpatialGlassSurface(
+            tier = GlassTier.Overlay,
+            shape = RoundedCornerShape(SpatialRadii.xl),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("enterprise-paused-offline-gate"),
+        ) {
+            Column(
+                modifier = Modifier.padding(SpatialSpacing.lg),
+                verticalArrangement = Arrangement.spacedBy(SpatialSpacing.md),
+            ) {
+                Text(
+                    text = localizedText("Enterprise workspace paused", "企业空间已暂停（离线保护）"),
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                )
+                notice.enterpriseName?.takeIf(String::isNotBlank)?.let { org ->
+                    Text(
+                        text = "$org · ${notice.server.removePrefix("https://").removePrefix("http://")}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.accent,
+                    )
+                }
+                Text(
+                    text = notice.message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textSecondary,
+                )
+                Text(
+                    text = localizedText(
+                        "Enterprise operations are paused until Hub policy verification succeeds. The app will never fall back to a personal server automatically.",
+                        "在重新验证企业 Hub 策略前，所有企业写操作均已暂停，应用绝不会自动回退至个人服务器。",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textTertiary,
+                )
+                SpatialPrimaryButton(
+                    label = localizedText("Retry connection", "重试连接"),
+                    onClick = onRetry,
+                    enabled = !retrying,
+                    loading = retrying,
+                )
+                SpatialSecondaryButton(
+                    label = localizedText("Switch space / personal server", "切换空间 / 个人服务器"),
+                    onClick = onSwitchSpace,
+                    enabled = !retrying,
+                )
+                TextButton(
+                    onClick = onSignOut,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !retrying,
+                ) {
+                    Text(
+                        localizedText("Sign out of this enterprise", "退出当前企业登录"),
+                        color = colors.danger,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Non-dismissible full-screen blocking gate shown whenever mandatory enterprise capabilities
+ * or minimum client version requirements are not satisfied.
+ */
+@Composable
+private fun EnterpriseUpgradeBlockingGate(
+    block: EnterpriseUpgradeBlock,
+    onCheckForUpdate: () -> Unit,
+    onSwitchToPersonal: () -> Unit,
+) {
+    val colors = SpatialTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(40f)
+            .background(MaterialTheme.colorScheme.background)
+            .padding(SpatialSpacing.lg),
+        contentAlignment = Alignment.Center,
+    ) {
+        SpatialGlassSurface(
+            tier = GlassTier.Overlay,
+            shape = RoundedCornerShape(SpatialRadii.xl),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("enterprise-upgrade-blocking-gate"),
+        ) {
+            Column(
+                modifier = Modifier.padding(SpatialSpacing.lg),
+                verticalArrangement = Arrangement.spacedBy(SpatialSpacing.md),
+            ) {
+                Text(
+                    text = localizedText("Upgrade required for enterprise workspace", "需升级应用后方可进入企业空间"),
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.danger,
+                )
+                block.enterpriseName?.takeIf(String::isNotBlank)?.let { org ->
+                    Text(
+                        text = "$org · ${block.server.removePrefix("https://").removePrefix("http://")}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textSecondary,
+                    )
+                }
+                Text(
+                    text = block.message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textPrimary,
+                )
+                if (block.compatibility.missingClientCapabilities.isNotEmpty()) {
+                    Text(
+                        text = localizedText(
+                            "Missing capabilities: ${block.compatibility.missingClientCapabilities.joinToString(", ")}",
+                            "缺失强制能力：${block.compatibility.missingClientCapabilities.joinToString("、")}",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                    )
+                }
+                block.compatibility.recommendedClientVersion?.let { recommended ->
+                    Text(
+                        text = localizedText(
+                            "Recommended client version: v$recommended",
+                            "推荐客户端版本：v$recommended",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.accent,
+                    )
+                }
+                SpatialPrimaryButton(
+                    label = localizedText("Check for app update", "检查并升级应用"),
+                    onClick = onCheckForUpdate,
+                )
+                SpatialSecondaryButton(
+                    label = localizedText("Return to sign-in (Personal server unaffected)", "返回登录页（个人服务器不受影响）"),
+                    onClick = onSwitchToPersonal,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EnterpriseInviteConfirmationDialog(
+    prompt: EnterpriseInvitePromptState,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = SpatialTheme.colors
+    when (prompt) {
+        is EnterpriseInvitePromptState.Probing -> {
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = colors.glassOverlay,
+                title = { Text(localizedText("Verifying enterprise invite", "正在验证企业邀请")) },
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Text(prompt.target.hubUrl, style = MaterialTheme.typography.bodyMedium)
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = onDismiss) {
+                        Text(localizedText("Cancel", "取消"))
+                    }
+                },
+            )
+        }
+        is EnterpriseInvitePromptState.Confirm -> {
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = colors.glassOverlay,
+                title = { Text(localizedText("Join enterprise workspace?", "确认加入企业空间？")) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            localizedText(
+                                "Verified enterprise: ${prompt.verifiedEnterpriseName}",
+                                "已验证目标企业：${prompt.verifiedEnterpriseName}",
+                            ),
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        )
+                        Text(
+                            localizedText(
+                                "Hub address: ${prompt.verifiedHubUrl}",
+                                "企业 Hub 地址：${prompt.verifiedHubUrl}",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                        )
+                        Text(
+                            localizedText(
+                                "You will sign in independently to this enterprise workspace. No credentials from any other space will be sent.",
+                                "确认后将进入该企业独立认证流程，绝不会携带其他空间的登录凭据。",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textTertiary,
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = onConfirm) {
+                        Text(localizedText("Continue to sign in", "确认并前往登录"), color = colors.accent)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismiss) {
+                        Text(localizedText("Cancel", "取消"))
+                    }
+                },
+            )
+        }
+        is EnterpriseInvitePromptState.Error -> {
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = colors.glassOverlay,
+                title = { Text(localizedText("Enterprise invite rejected", "企业邀请链接不可用")) },
+                text = { Text(prompt.message) },
+                confirmButton = {
+                    TextButton(onClick = onDismiss) {
+                        Text(localizedText("OK", "知道了"))
+                    }
+                },
+            )
         }
     }
 }

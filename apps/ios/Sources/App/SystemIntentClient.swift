@@ -13,7 +13,7 @@ struct SystemIntentClient {
   let session: SessionRecord
   let api: API
   let bootstrap: Bootstrap
-  var scope: String { SystemEntityID.scope(server: session.server, userID: session.userID) }
+  var scope: String { SystemEntityID.scope(for: session) }
 
   static func savedSession() throws -> SessionRecord {
     guard !UserDefaults.standard.bool(forKey: LocalDataReset.pendingKey),
@@ -25,7 +25,16 @@ struct SystemIntentClient {
 
   static func connect() async throws -> Self {
     let session = try savedSession()
-    let api = try API(server: session.server, token: session.token, timeout: 15)
+    if session.isEnterprise,
+      session.policyState == .pausedUnverified || session.policyState == .revoked
+    {
+      throw APIError("企业空间连接已安全暂停，请打开 OutcomeGo 重新验证连接。", status: 403)
+    }
+    let api = try API(
+      server: session.server,
+      token: session.token,
+      timeout: 15,
+      spaceIntent: session.isEnterprise ? .enterprise : .personal)
     let bootstrap = try await loadBootstrap(session: session, api: api, as: Bootstrap.self)
     LocationSharing.shared.useSession(session)
     return Self(session: session, api: api, bootstrap: bootstrap)
@@ -42,8 +51,8 @@ struct SystemIntentClient {
       // An account changed while the request was in flight must be preserved.
       if let current = try SecureSession.read(), current.sameCredentials(as: session) {
         LocationSharing.shared.bind(nil)
-        SystemDiscovery.shared.clear(removeTransfers: true)
-        try SecureSession.clear()
+        SystemDiscovery.shared.clear(removeTransfers: true, transferScope: session.partitionHash)
+        try SecureSession.clear(partitionHash: session.partitionHash)
       }
       throw failure
     } catch let failure as APIError {

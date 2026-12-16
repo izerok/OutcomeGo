@@ -1,11 +1,17 @@
 import type { PrismaClient } from "@outcomego/db";
 import { type AgentMessaging, renderSubagentRevivalPrompt, subagentRevivalBlock, recoverTaskInterruption, TASK_RECOVERY_LOCK, automationRetryDelay, requeueAutomationWake, lockAgentLifecycle, continueRequest } from "@outcomego/messaging";
 import { COMPUTER_API_PATHS } from "@outcomego/contracts/service-protocol";
-import type { AssetRef } from "@outcomego/contracts";
+import type {
+  AssetRef,
+  BotOwnershipReconcileRequest,
+  BotOwnershipReconcileResponse,
+} from "@outcomego/contracts";
 import { subagentTitle } from "@outcomego/contracts/subagent-dispatch";
 import type { PgBoss } from "pg-boss";
+import { getServerSpaceConfig } from "../space-mode";
+import { BotRevocationService } from "./bot-revocation-service";
 import type { ComputerFetch } from "./service-utils";
-import { appendEvent } from "./service-utils";
+import { appendEvent, appendSegmentedAuditEvent } from "./service-utils";
 import { SUBAGENT_RECOVERY_RUN_STATUSES, subagentRestartError } from "./subagent/recovery";
 import { recoverOutcomeWorkItems } from "@outcomego/messaging";
 import { PLUGIN_RESTART_UNKNOWN_OUTCOME } from "./plugin/invocation-outcomes";
@@ -16,12 +22,329 @@ export const RESTART_INTERRUPTED_NOTICE =
 /** Turns a person is waiting on. Background work (routines, Tasks, events) reports through its own paths. */
 const NOTICE_ORIGINS = ["user", "handoff_resume"] as const;
 
+export interface OwnershipReconcileHubClient {
+  reconcileOwnership(request: BotOwnershipReconcileRequest): Promise<BotOwnershipReconcileResponse>;
+}
+
+export interface OwnershipReconcileResult {
+  verified: boolean;
+  checkedBotCount: number;
+  transferredBotIds: string[];
+  frozenBotIds: string[];
+  unfrozenBotIds: string[];
+  pausedUnverifiedBotIds: string[];
+  errorCode?: "authority_unverified";
+}
+
+export const createHttpOwnershipReconcileHubClient = (
+  options: { hubUrl?: string | null; hubInstanceToken?: string | null; fetchImpl?: typeof fetch } = {}
+): OwnershipReconcileHubClient | null => {
+  const space = getServerSpaceConfig();
+  const baseUrl = (options.hubUrl ?? space.hubUrl)?.replace(/\/+$/, "") ?? null;
+  if (!baseUrl) return null;
+  const token = options.hubInstanceToken ?? space.hubInstanceToken;
+  const fetchFn = options.fetchImpl ?? fetch;
+  return {
+    async reconcileOwnership(request: BotOwnershipReconcileRequest): Promise<BotOwnershipReconcileResponse> {
+      const hubPayload = {
+        enterpriseId: request.enterpriseId,
+        instanceId: request.instanceId,
+        source: "STARTUP" as const,
+        bots: request.bots.map((bot) => ({
+          botId: bot.botId,
+          claimedOwnerUserId: bot.localOwnerUserId ?? "",
+          claimedOwnershipEpoch: bot.localEpoch,
+          localOwnerUserId: bot.localOwnerUserId,
+          localEpoch: bot.localEpoch,
+          localLifecycleStatus: bot.localLifecycleStatus,
+        })),
+      };
+      const response = await fetchFn(`${baseUrl}/api/v1/internal/handovers/reconcile-ownership`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          ...(token
+            ? {
+                authorization: `Bearer ${token}`,
+                "x-hub-internal-token": token,
+              }
+            : {}),
+          "x-outcomego-enterprise-id": request.enterpriseId,
+          "x-outcomego-instance-id": request.instanceId,
+        },
+        body: JSON.stringify(hubPayload),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        throw new Error(`Hub ownership reconcile failed with HTTP ${response.status}`);
+      }
+      const raw = (await response.json()) as Record<string, unknown>;
+      if (Array.isArray(raw.authoritative)) {
+        return raw as unknown as BotOwnershipReconcileResponse;
+      }
+      const results = Array.isArray(raw.results) ? (raw.results as Array<Record<string, unknown>>) : [];
+      const authoritative: BotOwnershipReconcileResponse["authoritative"] = results.map((entry) => {
+        const decision = typeof entry.decision === "string" ? entry.decision : "";
+        const authoritativeState =
+          typeof entry.authoritativeState === "string"
+            ? entry.authoritativeState.toUpperCase()
+            : typeof entry.lifecycleStatus === "string"
+              ? entry.lifecycleStatus.toUpperCase()
+              : "";
+        let lifecycleStatus: "active" | "frozen" | "handover_pending" | "transferred" = "frozen";
+        if (decision === "REJECT_AND_WIPE_LOCAL_CONTROL" || authoritativeState === "TRANSFERRED") {
+          lifecycleStatus = "transferred";
+        } else if (decision === "ALLOW" || authoritativeState === "ACTIVE") {
+          lifecycleStatus = "active";
+        } else if (authoritativeState === "HANDOVER_PENDING" || authoritativeState === "PENDING") {
+          lifecycleStatus = "handover_pending";
+        }
+        return {
+          botId: String(entry.botId ?? ""),
+          ownerUserId:
+            typeof entry.authoritativeOwnerUserId === "string"
+              ? entry.authoritativeOwnerUserId
+              : typeof entry.ownerUserId === "string"
+                ? entry.ownerUserId
+                : "",
+          ownershipEpoch:
+            typeof entry.authoritativeEpoch === "number"
+              ? entry.authoritativeEpoch
+              : typeof entry.authoritativeOwnershipEpoch === "number"
+                ? entry.authoritativeOwnershipEpoch
+                : typeof entry.ownershipEpoch === "number"
+                  ? entry.ownershipEpoch
+                  : 1,
+          lifecycleStatus,
+          revocationRequired:
+            decision === "REJECT_AND_WIPE_LOCAL_CONTROL" ||
+            decision === "PAUSE_BOT_UNVERIFIED" ||
+            decision === "PAUSE_INSTANCE_INCOMPATIBLE" ||
+            decision === "REJECT_CLIENT_INCOMPATIBLE",
+          reasonCode: typeof entry.reason === "string" ? entry.reason : undefined,
+        };
+      });
+      return {
+        authoritative,
+        serverTime: new Date().toISOString(),
+      };
+    },
+  };
+};
+
+/**
+ * Reconciles all local enterprise bots against Hub 008 authoritative ownership state before
+ * startup recovery or on demand. Implements Fail-Closed offline protection and anti-resurrection
+ * cleanup for restored source backups whose epoch or owner lags behind Hub authority.
+ */
+export async function reconcileEnterpriseBotOwnership(
+  prisma: PrismaClient,
+  revocation: BotRevocationService,
+  options: {
+    hubClient?: OwnershipReconcileHubClient | null;
+    env?: NodeJS.ProcessEnv;
+    triggerCleanup?: boolean;
+  } = {}
+): Promise<OwnershipReconcileResult> {
+  const localBots = await prisma.bot.findMany({
+    where: {
+      spaceType: "enterprise",
+      subagentIdentity: { is: null },
+      enterpriseLifecycleStatus: { not: "transferred" },
+    },
+    select: {
+      id: true,
+      enterpriseId: true,
+      ownerUserId: true,
+      ownershipEpoch: true,
+      enterpriseLifecycleStatus: true,
+      frozenReason: true,
+      activeHandoverId: true,
+      status: true,
+    },
+  });
+
+  if (localBots.length === 0) {
+    return {
+      verified: true,
+      checkedBotCount: 0,
+      transferredBotIds: [],
+      frozenBotIds: [],
+      unfrozenBotIds: [],
+      pausedUnverifiedBotIds: [],
+    };
+  }
+
+  const space = getServerSpaceConfig(options.env);
+  const enterpriseId =
+    space.enterpriseId ?? localBots.find((bot) => bot.enterpriseId)?.enterpriseId ?? "";
+  const instanceId = space.instanceId ?? `instance-${process.pid}`;
+  const hubClient =
+    options.hubClient !== undefined
+      ? options.hubClient
+      : createHttpOwnershipReconcileHubClient({
+          hubUrl: space.hubUrl,
+          hubInstanceToken: space.hubInstanceToken,
+        });
+
+  const pauseAllUnverified = async (reason: string): Promise<OwnershipReconcileResult> => {
+    const pausedUnverifiedBotIds: string[] = [];
+    for (const bot of localBots) {
+      if (bot.enterpriseLifecycleStatus === "active") {
+        await revocation.freezeBot(bot.id, "authority_unverified", {
+          actorUserId: "system:ownership-reconciler",
+          abortRuntime: false,
+        });
+      }
+      pausedUnverifiedBotIds.push(bot.id);
+    }
+    await prisma.$transaction((tx) =>
+      appendSegmentedAuditEvent(
+        tx,
+        "ownership.reconcile.unverified",
+        null,
+        {
+          enterpriseId,
+          instanceId,
+          reason,
+          pausedBotCount: pausedUnverifiedBotIds.length,
+        },
+        { actorUserId: "system:ownership-reconciler" }
+      )
+    );
+    return {
+      verified: false,
+      checkedBotCount: localBots.length,
+      transferredBotIds: [],
+      frozenBotIds: [],
+      unfrozenBotIds: [],
+      pausedUnverifiedBotIds,
+      errorCode: "authority_unverified",
+    };
+  };
+
+  if (!hubClient || !enterpriseId) {
+    return pauseAllUnverified("hub_client_unconfigured");
+  }
+
+  let response: BotOwnershipReconcileResponse;
+  try {
+    response = await hubClient.reconcileOwnership({
+      enterpriseId,
+      instanceId,
+      bots: localBots.map((bot) => ({
+        botId: bot.id,
+        localOwnerUserId: bot.ownerUserId,
+        localEpoch: bot.ownershipEpoch,
+        localLifecycleStatus: bot.enterpriseLifecycleStatus,
+      })),
+    });
+  } catch (error) {
+    return pauseAllUnverified(error instanceof Error ? error.message : "hub_unreachable");
+  }
+
+  const authoritativeByBotId = new Map(
+    (response.authoritative ?? []).map((entry) => [entry.botId, entry] as const)
+  );
+  const transferredBotIds: string[] = [];
+  const frozenBotIds: string[] = [];
+  const unfrozenBotIds: string[] = [];
+
+  for (const bot of localBots) {
+    const auth = authoritativeByBotId.get(bot.id);
+    if (!auth) {
+      // Fail-closed: Hub did not confirm ownership for this local enterprise bot.
+      if (bot.enterpriseLifecycleStatus === "active") {
+        await revocation.freezeBot(bot.id, "authority_unverified", {
+          actorUserId: "system:ownership-reconciler",
+          abortRuntime: false,
+        });
+        frozenBotIds.push(bot.id);
+      }
+      continue;
+    }
+
+    const epochLagging = auth.ownershipEpoch > bot.ownershipEpoch;
+    const ownerChanged = Boolean(auth.ownerUserId && bot.ownerUserId && auth.ownerUserId !== bot.ownerUserId);
+
+    // Restored source backup or stale source instance: Hub confirms ownership moved to another
+    // owner or newer epoch -> permanently transition local copy to `transferred` and clean up.
+    if (epochLagging || ownerChanged || auth.lifecycleStatus === "transferred") {
+      const handoverId = bot.activeHandoverId ?? crypto.randomUUID();
+      await revocation.finalizeSourceTransfer(bot.id, handoverId, Math.max(auth.ownershipEpoch, bot.ownershipEpoch + 1), {
+        actorUserId: "system:ownership-reconciler",
+        triggerCleanup: options.triggerCleanup,
+      });
+      transferredBotIds.push(bot.id);
+      continue;
+    }
+
+    // Current owner matches authoritative owner & epoch.
+    if (auth.revocationRequired || auth.lifecycleStatus === "frozen") {
+      if (bot.enterpriseLifecycleStatus !== "frozen") {
+        await revocation.freezeBot(bot.id, auth.reasonCode ?? "hub_reconcile_frozen", {
+          actorUserId: "system:ownership-reconciler",
+          abortRuntime: false,
+        });
+        frozenBotIds.push(bot.id);
+      }
+      continue;
+    }
+
+    // If previously paused purely because Hub was offline at startup, unfreeze now that Hub verified it.
+    if (
+      auth.lifecycleStatus === "active" &&
+      bot.enterpriseLifecycleStatus === "frozen" &&
+      bot.frozenReason === "authority_unverified"
+    ) {
+      await revocation.unfreezeBot(bot.id, {
+        actorUserId: "system:ownership-reconciler",
+        reason: "authority_verified",
+      });
+      unfrozenBotIds.push(bot.id);
+    }
+  }
+
+  return {
+    verified: true,
+    checkedBotCount: localBots.length,
+    transferredBotIds,
+    frozenBotIds,
+    unfrozenBotIds,
+    pausedUnverifiedBotIds: [],
+  };
+}
+
+export class OwnershipReconciler {
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly revocation: BotRevocationService,
+    private readonly hubClient?: OwnershipReconcileHubClient | null
+  ) {}
+
+  reconcile(options: { env?: NodeJS.ProcessEnv; triggerCleanup?: boolean } = {}) {
+    return reconcileEnterpriseBotOwnership(this.prisma, this.revocation, {
+      hubClient: this.hubClient,
+      ...options,
+    });
+  }
+}
+
 export async function recover(
   prisma: PrismaClient,
   boss: PgBoss,
   messaging: AgentMessaging,
-  computerFetch: ComputerFetch
+  computerFetch: ComputerFetch,
+  options: {
+    revocation?: BotRevocationService;
+    hubOwnershipClient?: OwnershipReconcileHubClient | null;
+  } = {}
 ): Promise<void> {
+  const revocation = options.revocation ?? new BotRevocationService(prisma, computerFetch);
+  await reconcileEnterpriseBotOwnership(prisma, revocation, {
+    hubClient: options.hubOwnershipClient,
+  });
   const now = new Date();
   const archivedParentChildren = await prisma.subagent.findMany({
     where: { parentBot: { status: "archived" } },
@@ -37,7 +360,10 @@ export async function recover(
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${TASK_RECOVERY_LOCK}))`;
     const activeRuns = await tx.run.findMany({
       where: { status: { in: [...SUBAGENT_RECOVERY_RUN_STATUSES] } },
-      include: { bot: { select: { status: true } }, inboxEvents: { take: 1, select: { id: true, type: true, attempts: true, payload: true } } },
+      include: {
+        bot: { select: { status: true, spaceType: true, enterpriseLifecycleStatus: true } },
+        inboxEvents: { take: 1, select: { id: true, type: true, attempts: true, payload: true } },
+      },
     });
     // On a server-only restart the computer may still be executing. Settle its
     // old turn before scheduling reconciliation; a database status alone does
@@ -275,7 +601,7 @@ export async function recover(
     // context and bounded host-redrive identity; never replay it as a new user
     // action or spin an unbounded restart loop.
     const reconciledRunIds = new Set<string>();
-    for (const run of activeRuns.filter(run => run.status === "running" && ["user", "handoff_resume"].includes(run.origin) && run.bot.status === "active" && run.channelId)) {
+    for (const run of activeRuns.filter(run => run.status === "running" && ["user", "handoff_resume"].includes(run.origin) && run.bot.status === "active" && (run.bot.spaceType !== "enterprise" || run.bot.enterpriseLifecycleStatus === "active") && run.channelId)) {
       const current = await tx.run.findUnique({ where: { id: run.id }, select: { status: true } });
       if (current?.status !== "interrupted") continue;
       const payload = run.inboxEvents[0]?.payload as { content?: string; taskContextRunId?: string; attachments?: AssetRef[] } | undefined;
@@ -321,7 +647,10 @@ export async function recover(
     )
   );
   const provisioningBots = await prisma.bot.findMany({
-    where: { status: "provisioning" },
+    where: {
+      status: "provisioning",
+      OR: [{ spaceType: "personal" }, { enterpriseLifecycleStatus: "active" }],
+    },
     select: { id: true },
   });
   for (const { id: botId } of provisioningBots) {
@@ -337,7 +666,11 @@ export async function recover(
     );
   }
   const pendingBootstraps = await prisma.bot.findMany({
-    where: { status: "active", onboardingStatus: "pending" },
+    where: {
+      status: "active",
+      onboardingStatus: "pending",
+      OR: [{ spaceType: "personal" }, { enterpriseLifecycleStatus: "active" }],
+    },
     select: {
       id: true,
       channelMemberships: {
@@ -356,7 +689,10 @@ export async function recover(
     where: {
       status: "pending",
       availableAt: { lte: now },
-      bot: { status: "active" },
+      bot: {
+        status: "active",
+        OR: [{ spaceType: "personal" }, { enterpriseLifecycleStatus: "active" }],
+      },
     },
     distinct: ["botId"],
     select: { botId: true },

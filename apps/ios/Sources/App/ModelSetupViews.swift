@@ -383,17 +383,21 @@ struct ModelSettingsView: View {
   @Environment(AppStore.self) private var store
   @State private var setup: ModelSetup?
   var body: some View {
-    Group {
-      if let setup {
-        ModelSettingsForm(setup: setup)
-      } else {
-        NativeForm { LoadingOrbLabel(title: L10n.text("Loading…")) }
+    if store.hidesModelSettings {
+      EnterpriseTokenUsageView()
+    } else {
+      Group {
+        if let setup {
+          ModelSettingsForm(setup: setup)
+        } else {
+          NativeForm { LoadingOrbLabel(title: L10n.text("Loading…")) }
+        }
       }
-    }
-    .navigationTitle("Model").navigationBarTitleDisplayMode(.inline)
-    .task {
-      if setup == nil { setup = ModelSetup(store: store) }
-      await setup?.start()
+      .navigationTitle("Model").navigationBarTitleDisplayMode(.inline)
+      .task {
+        if setup == nil { setup = ModelSetup(store: store) }
+        await setup?.start()
+      }
     }
   }
 }
@@ -410,6 +414,10 @@ private struct ModelSettingsForm: View {
     let provider = setup.provider
     let busy = setup.busy != nil || setup.test == .running
     NativeForm {
+      PersonalTokenUsageCardSection(
+        providers: data?.providers ?? [],
+        models: data?.models ?? []
+      )
       Section {
         // The list of providers ends with the way to add one.
         Menu {

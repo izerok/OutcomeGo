@@ -5,6 +5,15 @@ import type { MachineService } from "./services/machine-service";
 export async function machineChannelResponse(
   machines: MachineService, request: Request, path: string,
 ) {
+  if (!machines.isEnterpriseHostMachineEnabled()) {
+    const machineId = request.headers.get("x-outcomego-machine-id");
+    if (machineId) machines.relay.disconnect(machineId);
+    throw new ApiError(
+      403,
+      "env_host_machine_unauthorized",
+      "Enterprise policy disables controlled host machine access"
+    );
+  }
   const machine = await machines.authenticate(request);
   const prefix = "/api/machines/channel";
   const connectionId = request.headers.get("x-outcomego-connection-id") ?? "";

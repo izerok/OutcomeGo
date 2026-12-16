@@ -4,6 +4,10 @@ import { extname, join, relative, sep } from "node:path";
 import { ApiError, type ScreenActionInput, type ScreenClipboardInput, type ScreenClipboardView, type ScreenStatusView } from "@outcomego/contracts";
 import type { PrismaClient } from "@outcomego/db";
 import { Effect } from "effect";
+import type {
+  ComputerClientPool,
+  ExecutionEnvironmentRouter,
+} from "./execution-environment";
 
 interface ComputerScreenStatus {
   botId: string;
@@ -52,12 +56,72 @@ export class ScreenService {
     private readonly agentDataRoot: string,
     private readonly screenViewerHost: string,
     private readonly computerFetch: ComputerFetch,
-    private readonly computerUrl = "http://127.0.0.1:8790"
+    private readonly computerUrl = "http://127.0.0.1:8790",
+    private readonly executionRouter?: ExecutionEnvironmentRouter,
+    private readonly clientPool?: ComputerClientPool
   ) {}
+
+  private async resolveScreenTarget(bot: {
+    id: string;
+    spaceType: "personal" | "enterprise";
+    enterpriseId: string | null;
+    ownerUserId: string | null;
+    ownershipEpoch: number;
+    enterpriseLifecycleStatus: "active" | "frozen" | "handover_pending" | "transferred";
+    assignedComputerId: string | null;
+    requiredIsolationTier: string | null;
+    requiredIsolationRank: number;
+    environmentMode: "default_shared" | "dedicated_isolated" | "ephemeral_per_task" | "headless_only";
+    directoryScope: string | null;
+    defaultDirectory: string;
+  }): Promise<{
+    fetch: ComputerFetch;
+    computerUrl: string;
+    viewerHost: string;
+  }> {
+    if (!this.executionRouter || !this.clientPool) {
+      return {
+        fetch: this.computerFetch,
+        computerUrl: this.computerUrl,
+        viewerHost: this.screenViewerHost,
+      };
+    }
+    const decision = await this.executionRouter.resolve({
+      bot,
+      desktopRequired: bot.environmentMode !== "headless_only",
+      requiresTools: true,
+    });
+    if (!decision.allowed) {
+      throw new ApiError(decision.httpStatus, decision.errorCode, decision.message, {
+        pause: true,
+        computerId: decision.computerId,
+        isolationTier: decision.isolationTier,
+        requiredIsolationRank: decision.requiredIsolationRank,
+        remediationOptions: decision.remediationOptions,
+      });
+    }
+    if (decision.mode === "headless") {
+      throw new ApiError(
+        409,
+        "screen_not_required",
+        "This bot runs in headless mode and does not use a graphical desktop"
+      );
+    }
+    return {
+      fetch: (path, init) =>
+        this.clientPool!.fetchForComputer(decision.computer.id, path, init, {
+          browserProfileMode: decision.browserProfileMode,
+          directoryScope: decision.directoryScope,
+        }),
+      computerUrl: decision.endpointUrl,
+      viewerHost: decision.viewerHost,
+    };
+  }
 
   async vncEndpoint(botId: string): Promise<{ url: string; password: string }> {
     const bot = await this.requireActiveBot(botId);
-    const response = await this.computerFetch(
+    const target = await this.resolveScreenTarget(bot);
+    const response = await target.fetch(
       `/v1/screens/${bot.id}?cwd=${encodeURIComponent(bot.defaultDirectory)}`, { method: "GET" }
     );
     if (!response.ok) throw new ApiError(503, "screen_unavailable", "Computer is unavailable");
@@ -65,7 +129,7 @@ export class ScreenService {
     if (status.state !== "ready" || !Number.isInteger(status.viewerPort) ||
       status.viewerPort < 6200 || status.viewerPort > 6299 || !status.viewerPassword)
       throw new ApiError(503, "screen_unavailable", "Computer is not ready");
-    const url = new URL(this.computerUrl);
+    const url = new URL(target.computerUrl);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     url.port = String(status.viewerPort);
     url.pathname = "/websockify";
@@ -80,8 +144,9 @@ export class ScreenService {
     action: "prepare" | "prefill" | "submit" | "dismiss",
     input: unknown
   ) {
-    await this.requireActiveBot(botId);
-    const response = await this.computerFetch(
+    const bot = await this.requireActiveBot(botId);
+    const target = await this.resolveScreenTarget(bot);
+    const response = await target.fetch(
       `/v1/user-forms/${encodeURIComponent(botId)}/${encodeURIComponent(formId)}/${action}`,
       {
         method: "POST",
@@ -114,12 +179,13 @@ export class ScreenService {
         if (bot.status !== "active") {
           return this.pendingView(bot.id, bot.status === "failed" ? "failed" : "starting");
         }
-        const response = await this.computerFetch(
+        const target = await this.resolveScreenTarget(bot);
+        const response = await target.fetch(
           `/v1/screens/${bot.id}?cwd=${encodeURIComponent(bot.defaultDirectory)}`,
           { method: "GET" }
         );
         if (!response.ok) throw new ApiError(503, "screen_unavailable", await response.text());
-        return this.toView(bot.id, (await response.json()) as ComputerScreenStatus);
+        return this.toView(bot.id, (await response.json()) as ComputerScreenStatus, target.viewerHost);
       },
       catch: ScreenService.toError,
     });
@@ -128,7 +194,8 @@ export class ScreenService {
     Effect.tryPromise({
       try: async () => {
         const bot = await this.requireActiveBot(botId);
-        const response = await this.computerFetch(
+        const target = await this.resolveScreenTarget(bot);
+        const response = await target.fetch(
           `/v1/screens/${bot.id}/frame?cwd=${encodeURIComponent(bot.defaultDirectory)}`,
           { method: "GET", signal: AbortSignal.timeout(15_000) }
         );
@@ -197,10 +264,11 @@ export class ScreenService {
     Effect.tryPromise({
       try: async () => {
         const bot = await this.requireActiveBot(botId);
+        const target = await this.resolveScreenTarget(bot);
         const startup = new AbortController();
         const deadline = setTimeout(() => startup.abort(), 20_000);
         try {
-          const response = await this.computerFetch(
+          const response = await target.fetch(
             `/v1/screens/${bot.id}/stream?cwd=${encodeURIComponent(bot.defaultDirectory)}`,
             { method: "GET", signal: AbortSignal.any([signal, startup.signal]) }
           );
@@ -224,7 +292,8 @@ export class ScreenService {
     Effect.tryPromise({
       try: async () => {
         const bot = await this.requireActiveBot(botId);
-        const response = await this.computerFetch(`/v1/screens/${bot.id}/actions`, {
+        const target = await this.resolveScreenTarget(bot);
+        const response = await target.fetch(`/v1/screens/${bot.id}/actions`, {
           method: "POST",
           body: JSON.stringify({ cwd: bot.defaultDirectory, input, ...(control?.controlId ? { control } : {}) }),
           signal: AbortSignal.timeout(20_000),
@@ -232,7 +301,7 @@ export class ScreenService {
         if (!response.ok) {
           throw new ApiError(409, "screen_action_rejected", await response.text());
         }
-        return this.toView(bot.id, (await response.json()) as ComputerScreenStatus);
+        return this.toView(bot.id, (await response.json()) as ComputerScreenStatus, target.viewerHost);
       },
       catch: ScreenService.toError,
     });
@@ -241,7 +310,8 @@ export class ScreenService {
     Effect.tryPromise({
       try: async () => {
         const bot = await this.requireActiveBot(botId);
-        const response = await this.computerFetch(`/v1/screens/${bot.id}/clipboard`, {
+        const target = await this.resolveScreenTarget(bot);
+        const response = await target.fetch(`/v1/screens/${bot.id}/clipboard`, {
           method: "POST",
           body: JSON.stringify({ cwd: bot.defaultDirectory, input, ...(control?.controlId ? { control } : {}) }),
           signal: AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]),
@@ -257,9 +327,13 @@ export class ScreenService {
 
   /** Called for input packets, not frames; avoid DB queries and desktop health probes per mouse move. */
   async viewerMayInput(botId: string, control: { controlId?: string; generation?: number }): Promise<boolean> {
-    const response = await this.computerFetch(`/v1/screens/${botId}/control`, {
-      method: "POST", body: JSON.stringify(control), signal: AbortSignal.timeout(5_000),
-    });
+    const response = this.clientPool
+      ? await this.clientPool.fetchForBot(botId, `/v1/screens/${botId}/control`, {
+          method: "POST", body: JSON.stringify(control), signal: AbortSignal.timeout(5_000),
+        })
+      : await this.computerFetch(`/v1/screens/${botId}/control`, {
+          method: "POST", body: JSON.stringify(control), signal: AbortSignal.timeout(5_000),
+        });
     if (!response.ok) return false;
     return ((await response.json()) as { allowed?: boolean }).allowed === true;
   }
@@ -313,14 +387,14 @@ export class ScreenService {
     };
   }
 
-  private toView(botId: string, status: ComputerScreenStatus): ScreenStatusView {
+  private toView(botId: string, status: ComputerScreenStatus, viewerHost = this.screenViewerHost): ScreenStatusView {
     return {
       botId,
       state: status.state,
       width: status.width,
       height: status.height,
       display: status.display,
-      viewerUrl: screenViewerUrl(this.screenViewerHost, status.viewerPort, status.viewerPassword),
+      viewerUrl: screenViewerUrl(viewerHost, status.viewerPort, status.viewerPassword),
       humanTakeover: status.humanTakeover,
       controlSession: status.controlSession ?? null,
       controlPending: status.controlPending ?? false,
@@ -342,14 +416,15 @@ export class ScreenService {
     return Effect.tryPromise({
       try: async () => {
         const bot = await this.requireActiveBot(botId);
-        const response = await this.computerFetch(`/v1/screens/${bot.id}/${endpoint}`, {
+        const target = await this.resolveScreenTarget(bot);
+        const response = await target.fetch(`/v1/screens/${bot.id}/${endpoint}`, {
           method: "POST",
           body: JSON.stringify({ cwd: bot.defaultDirectory, ...input }),
         });
         if (!response.ok) {
           throw new ApiError(409, "screen_control_rejected", await response.text());
         }
-        return this.toView(bot.id, (await response.json()) as ComputerScreenStatus);
+        return this.toView(bot.id, (await response.json()) as ComputerScreenStatus, target.viewerHost);
       },
       catch: ScreenService.toError,
     });

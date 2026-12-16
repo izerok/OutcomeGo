@@ -15,6 +15,14 @@ struct SystemEntityID: Equatable, Sendable {
       .map { String(format: "%02x", $0) }.joined()
   }
 
+  static func scope(partitionHash: String) -> String {
+    partitionHash
+  }
+
+  static func scope(for session: SessionRecord) -> String {
+    session.partitionHash
+  }
+
   init(scope: String, kind: Kind, channelID: String, localID: String) {
     self.scope = scope
     self.kind = kind

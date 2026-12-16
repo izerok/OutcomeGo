@@ -4,7 +4,7 @@ import { ComputerDisplaySettings } from "./display-settings";
 import { FORM_PREPARATION_FAILURE_MESSAGES } from "@outcomego/contracts";
 import { timingSafeEqual } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import {
   type BotTranscriptView,
   ComputerTurnRequest,
@@ -31,8 +31,21 @@ import { BotAgentStore } from "./bot-agent-store";
 import { StdioMcpManager } from "./mcp-manager";
 import { EXCHANGE_MAX_BYTES, ExchangeError, McpExchange } from "./mcp-exchange";
 import { McpRuntimeRouter } from "./mcp-runtime-router";
-import { resolveWorkspacePath } from "./paths";
+import { resolveScopedWorkspacePath } from "./paths";
 import { ComputerRuntime } from "./runtime";
+import { formatComputerNetworkPolicyStatus } from "./computer-network-policy";
+import { createComputerTelemetryReader } from "./system-telemetry";
+import {
+  EnvironmentLifecycleManager,
+  extractRequestIsolationContext,
+  mergeTargetComputerContext,
+} from "./environment-lifecycle";
+import {
+  enforceEnvironmentRequestGate,
+  handleRuntimeDrain,
+  handleRuntimeWipeUserState,
+} from "./environment-control-routes";
+import { ACP_ENTERPRISE_ADMISSION_CAPABILITIES } from "./runtime/acp-adapter";
 import { checkWebProvider, parseWebProviderCheck } from "./web-provider-check";
 import {
   BITWARDEN_REQUIRED_FIELDS,
@@ -40,10 +53,13 @@ import {
   runBitwardenWrapper,
 } from "./runtime/bitwarden-wrapper";
 import { inferenceFailure } from "./inference-error";
+import { checkEnterpriseModelRouteGuard, isEnterpriseComputerMode } from "./model-execution-gateway";
 import { boundToolImage } from "./runtime/image-input";
 import { checkAgentWorkspace, checkDesktopAvailable, ComputerReadiness } from "./readiness";
 import { ScreenBroker } from "./screen-broker";
 import { TranscriptMirror } from "./transcript-mirror";
+import { BrowserBroker } from "./browser/broker";
+import { BrowserProfileAuthority } from "./browser/profile-authority";
 import { DingTalkRuntime } from "./dingtalk";
 import type { DingTalkActionInput } from "@outcomego/contracts";
 
@@ -68,6 +84,12 @@ const boxStore = new BoxStoreSync({
 });
 await boxStore.start();
 const transcripts = new TranscriptMirror();
+const browserAuthority = new BrowserProfileAuthority(process.env.HOME ?? "/home/box");
+const browserStateCleaner = new BrowserBroker(process.env.HOME ?? "/home/box");
+const lifecycle = new EnvironmentLifecycleManager({
+  statePath: join(process.env.HOME ?? "/home/box", ".outcomego", "control-epoch.json"),
+});
+await lifecycle.load();
 const dingtalk = new DingTalkRuntime();
 const runtime = new ComputerRuntime(screens, agentStores, ({ botId, screenBotId }) => {
   // Only the browser this turn used; other running profiles keep the periodic interval.
@@ -98,7 +120,21 @@ const authorized = (request: Request): boolean => {
   );
 };
 
-const safePath = (input: string): string => resolveWorkspacePath(input, workspaceRoot);
+const safePath = (input: string, directoryScope?: string): string =>
+  resolveScopedWorkspacePath(input, workspaceRoot, directoryScope);
+
+const controlDeps = {
+  lifecycle,
+  workspaceRoot,
+  runtime,
+  screens,
+  agentStores,
+  transcripts,
+  browserAuthority,
+  browserBroker: browserStateCleaner,
+  boxStore,
+  stdioMcp,
+};
 
 const transcriptEventFromStore = (
   botId: string,
@@ -184,6 +220,8 @@ const conversationEnvelopeFromEvent = (event: TranscriptEventView) => ({
   channel: event.channel,
 });
 
+const readSystemTelemetry = createComputerTelemetryReader(workspaceRoot);
+
 const server = Bun.serve({
   hostname: "0.0.0.0",
   port,
@@ -209,6 +247,8 @@ const server = Bun.serve({
             status: agentReady ? "ready" : "degraded",
             inference,
             agentExecution: agentReady ? "ready" : "unavailable",
+            lifecycleMode: lifecycle.lifecycleMode,
+            controlTokenEpoch: lifecycle.currentControlEpoch,
           },
           agentReady ? 200 : 503
         );
@@ -224,14 +264,24 @@ const server = Bun.serve({
       }
     }
     if (!authorized(request)) return json({ error: "unauthorized" }, 401);
+    const environmentGate = enforceEnvironmentRequestGate(request, url.pathname, lifecycle);
+    if (environmentGate) return environmentGate;
+
+    if (url.pathname === "/v1/runtime/lifecycle" && request.method === "GET") {
+      return json(lifecycle.status());
+    }
+    if (url.pathname === "/v1/system/telemetry" && request.method === "GET") {
+      return json(await readSystemTelemetry());
+    }
+    if (url.pathname === COMPUTER_API_PATHS.runtimeDrain && request.method === "POST") {
+      return handleRuntimeDrain(request, controlDeps);
+    }
+    if (url.pathname === COMPUTER_API_PATHS.runtimeWipeUserState && request.method === "POST") {
+      return handleRuntimeWipeUserState(request, controlDeps);
+    }
     if (url.pathname === "/v1/browser-network" && request.method === "GET") return json(browserNetwork.status());
     if (url.pathname === "/v1/computer-network-policy" && request.method === "GET")
-      return json(browserNetwork.status().policy ?? {
-        state: "pending",
-        appliedRevision: null,
-        modelEndpointCount: 0,
-        error: null,
-      });
+      return json(formatComputerNetworkPolicyStatus(browserNetwork.status().policy));
 
     try {
       if (request.method === "POST" && url.pathname === "/v1/dingtalk") {
@@ -250,29 +300,47 @@ const server = Bun.serve({
         return json({
           boxAvailable: await readiness.check(),
           desktopAvailable: checkDesktopAvailable(),
+          defaultRuntimeEngine: runtime.runtimeRegistry.defaultEngine,
+          registeredEngines: runtime.runtimeRegistry.registeredEngines(),
+          capabilities: [...ACP_ENTERPRISE_ADMISSION_CAPABILITIES],
         });
+      }
+      if (request.method === "GET" && url.pathname === "/v1/runtime/acp/health") {
+        return json(runtime.acpHealth());
       }
       if (request.method === "PUT" && url.pathname === "/v1/directories") {
         const body = (await request.json()) as { paths?: unknown };
         if (!Array.isArray(body.paths) || body.paths.some((path) => typeof path !== "string")) {
           return json({ error: "paths must be an array of strings" }, 400);
         }
+        const isolation = extractRequestIsolationContext(request, body, url.searchParams);
         const directories = [];
         for (const requested of body.paths as string[]) {
-          const path = safePath(requested);
+          const path = safePath(requested, isolation.directoryScope);
           await mkdir(path, { recursive: true });
           const actual = await realpath(path);
-          safePath(actual);
+          safePath(actual, isolation.directoryScope);
           directories.push(actual);
         }
         return json({ directories });
       }
 
+      const enterpriseGuard = checkEnterpriseModelRouteGuard(request.method, url.pathname);
+      if (enterpriseGuard) {
+        return json(enterpriseGuard.body, enterpriseGuard.status);
+      }
+
       if (request.method === "GET" && url.pathname === COMPUTER_API_PATHS.inferenceProviders) {
+        if (isEnterpriseComputerMode()) {
+          return json({ providers: [], models: [] });
+        }
         return json(await runtime.providerCatalog(url.searchParams.get("provider") ?? undefined));
       }
 
       if (request.method === "GET" && url.pathname === COMPUTER_API_PATHS.imageGenerationProviders) {
+        if (isEnterpriseComputerMode()) {
+          return json({ providers: [] });
+        }
         return json(await runtime.imageGenerationProviders(request.signal));
       }
       if (request.method === "POST" && url.pathname === COMPUTER_API_PATHS.imageGenerationVerify) {
@@ -444,10 +512,11 @@ const server = Bun.serve({
         if (!botId) return json({ error: "bot id is required" }, 400);
         const body = (await request.json()) as { path?: string };
         if (!body.path) return json({ error: "path is required" }, 400);
-        const path = safePath(body.path);
+        const isolation = extractRequestIsolationContext(request, body, url.searchParams);
+        const path = safePath(body.path, isolation.directoryScope);
         await mkdir(path, { recursive: true });
         const actual = await realpath(path);
-        safePath(actual);
+        safePath(actual, isolation.directoryScope);
         // Provision files only. The viewer and graphical tools ensure their actual
         // screen owner on first use; a graphical child's owner is its parent.
         boxStore.scheduleSnapshot(5_000, { workspace: true });
@@ -495,6 +564,30 @@ const server = Bun.serve({
       }
 
       const transcriptMatch = url.pathname.match(/^\/v1\/transcripts\/([^/]+)$/);
+      if (request.method === "DELETE" && transcriptMatch?.[1]) {
+        const removed = await transcripts.delete(transcriptMatch[1]);
+        return json({ ok: true, removed });
+      }
+      const boxStoreAgentMatch = url.pathname.match(/^\/v1\/box-store\/agents\/([^/]+)$/);
+      if (request.method === "DELETE" && boxStoreAgentMatch?.[1]) {
+        const result = await boxStore.purgeAgentPrefix(boxStoreAgentMatch[1]);
+        return json({ ok: true, ...result });
+      }
+      const browserStateMatch = url.pathname.match(/^\/v1\/browser\/state\/([^/]+)$/);
+      if (request.method === "DELETE" && browserStateMatch?.[1]) {
+        const botId = browserStateMatch[1];
+        await screens.destroy(botId).catch(() => undefined);
+        await browserStateCleaner.clearBotState(botId, { wipeAuthority: true });
+        await browserAuthority.clear({ clearClientCertificates: false });
+        boxStore.scheduleSnapshot(5_000, { chrome: true, agentIds: [botId] });
+        return json({ ok: true, botId });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/browser/clear-state") {
+        await browserStateCleaner.clearBotState(undefined, { wipeAuthority: true });
+        await browserAuthority.clear({ clearClientCertificates: true });
+        boxStore.scheduleSnapshot(5_000, { chrome: true });
+        return json({ ok: true });
+      }
       if (request.method === "GET" && transcriptMatch?.[1]) {
         const botId = transcriptMatch[1];
         const rows = await agentStores.readTranscriptEntries(botId, {
@@ -612,8 +705,13 @@ const server = Bun.serve({
 
       const screenMatch = url.pathname.match(/^\/v1\/screens\/([^/]+)$/);
       if (request.method === "GET" && screenMatch?.[1]) {
-        const cwd = safePath(url.searchParams.get("cwd") ?? workspaceRoot);
-        return json(await screens.status(screenMatch[1], cwd));
+        const isolation = extractRequestIsolationContext(request, undefined, url.searchParams);
+        const cwd = safePath(url.searchParams.get("cwd") ?? workspaceRoot, isolation.directoryScope);
+        return json(
+          await screens.status(screenMatch[1], cwd, {
+            browserProfileMode: isolation.browserProfileMode,
+          })
+        );
       }
       if (request.method === "DELETE" && screenMatch?.[1]) {
         await screens.destroy(screenMatch[1]);
@@ -624,20 +722,29 @@ const server = Bun.serve({
 
       const streamMatch = url.pathname.match(/^\/v1\/screens\/([^/]+)\/stream$/);
       if (request.method === "GET" && streamMatch?.[1]) {
-        const cwd = safePath(url.searchParams.get("cwd") ?? workspaceRoot);
-        return new Response(await screens.stream(streamMatch[1], cwd, request.signal), {
-          headers: {
-            "content-type": "multipart/x-mixed-replace; boundary=outcomego-frame",
-            "cache-control": "no-store",
-            "x-accel-buffering": "no",
-          },
-        });
+        const isolation = extractRequestIsolationContext(request, undefined, url.searchParams);
+        const cwd = safePath(url.searchParams.get("cwd") ?? workspaceRoot, isolation.directoryScope);
+        return new Response(
+          await screens.stream(streamMatch[1], cwd, request.signal, {
+            browserProfileMode: isolation.browserProfileMode,
+          }),
+          {
+            headers: {
+              "content-type": "multipart/x-mixed-replace; boundary=outcomego-frame",
+              "cache-control": "no-store",
+              "x-accel-buffering": "no",
+            },
+          }
+        );
       }
 
       const frameMatch = url.pathname.match(/^\/v1\/screens\/([^/]+)\/frame$/);
       if (request.method === "GET" && frameMatch?.[1]) {
-        const cwd = safePath(url.searchParams.get("cwd") ?? workspaceRoot);
-        const frame = await screens.screenshot(frameMatch[1], cwd, request.signal);
+        const isolation = extractRequestIsolationContext(request, undefined, url.searchParams);
+        const cwd = safePath(url.searchParams.get("cwd") ?? workspaceRoot, isolation.directoryScope);
+        const frame = await screens.screenshot(frameMatch[1], cwd, request.signal, {
+          browserProfileMode: isolation.browserProfileMode,
+        });
         return new Response(new Uint8Array(frame), {
           headers: {
             "content-type": "image/png",
@@ -649,18 +756,38 @@ const server = Bun.serve({
       const clipboardMatch = url.pathname.match(/^\/v1\/screens\/([^/]+)\/clipboard$/);
       if (request.method === "POST" && clipboardMatch?.[1]) {
         const body = await request.json() as { cwd?: string; input?: unknown; control?: { controlId?: string; generation?: number } };
-        const cwd = safePath(body.cwd ?? workspaceRoot);
+        const isolation = extractRequestIsolationContext(request, body, url.searchParams);
+        const cwd = safePath(body.cwd ?? workspaceRoot, isolation.directoryScope);
         const input = Schema.decodeUnknownSync(ScreenClipboardInput)(body.input);
-        return json(await screens.clipboard(clipboardMatch[1], cwd, input, request.signal, { id: body.control?.controlId, generation: body.control?.generation }));
+        return json(
+          await screens.clipboard(
+            clipboardMatch[1],
+            cwd,
+            input,
+            request.signal,
+            { id: body.control?.controlId, generation: body.control?.generation },
+            { browserProfileMode: isolation.browserProfileMode }
+          )
+        );
       }
 
       const actionMatch = url.pathname.match(/^\/v1\/screens\/([^/]+)\/actions$/);
       if (request.method === "POST" && actionMatch?.[1]) {
         const body = (await request.json()) as { cwd?: string; input?: unknown; control?: { controlId?: string; generation?: number } };
         if (!body.cwd) return json({ error: "cwd is required" }, 400);
-        const cwd = safePath(body.cwd);
+        const isolation = extractRequestIsolationContext(request, body, url.searchParams);
+        const cwd = safePath(body.cwd, isolation.directoryScope);
         const input = Schema.decodeUnknownSync(ScreenActionInput)(body.input);
-        return json(await screens.act(actionMatch[1], cwd, input, "human", { id: body.control?.controlId, generation: body.control?.generation }));
+        return json(
+          await screens.act(
+            actionMatch[1],
+            cwd,
+            input,
+            "human",
+            { id: body.control?.controlId, generation: body.control?.generation },
+            { browserProfileMode: isolation.browserProfileMode }
+          )
+        );
       }
 
       const controlMatch = url.pathname.match(/^\/v1\/screens\/([^/]+)\/control$/);
@@ -673,13 +800,15 @@ const server = Bun.serve({
       if (request.method === "POST" && takeoverMatch?.[1]) {
         const body = (await request.json()) as { cwd?: string; active?: unknown };
         if (!body.cwd) return json({ error: "cwd is required" }, 400);
-        const cwd = safePath(body.cwd);
+        const isolation = extractRequestIsolationContext(request, body, url.searchParams);
+        const cwd = safePath(body.cwd, isolation.directoryScope);
         const raw = body as { renew?: unknown; activity?: unknown };
         const input = Schema.decodeUnknownSync(ScreenTakeoverInput)(body);
         // `activity` is reported only by the server's VNC proxy, never by end-user clients.
         return json(await screens.takeover(takeoverMatch[1], cwd, input.active, {
           ...input,
           activity: raw.activity === true,
+          browserProfileMode: isolation.browserProfileMode,
         }));
       }
 
@@ -687,9 +816,14 @@ const server = Bun.serve({
       if (request.method === "POST" && pauseMatch?.[1]) {
         const body = (await request.json()) as { cwd?: string; paused?: unknown };
         if (!body.cwd) return json({ error: "cwd is required" }, 400);
-        const cwd = safePath(body.cwd);
+        const isolation = extractRequestIsolationContext(request, body, url.searchParams);
+        const cwd = safePath(body.cwd, isolation.directoryScope);
         const input = Schema.decodeUnknownSync(ScreenPauseInput)({ paused: body.paused });
-        return json(await screens.pauseAgent(pauseMatch[1], cwd, input.paused));
+        return json(
+          await screens.pauseAgent(pauseMatch[1], cwd, input.paused, {
+            browserProfileMode: isolation.browserProfileMode,
+          })
+        );
       }
 
       const mcpDiscoverMatch = url.pathname.match(/^\/v1\/mcp\/connections\/([^/]+)\/discover$/);
@@ -773,10 +907,35 @@ const server = Bun.serve({
       }
 
       if (request.method === "POST" && url.pathname === COMPUTER_API_PATHS.turns) {
-        const input = Schema.decodeUnknownSync(ComputerTurnRequest)(await request.json());
-        safePath(input.cwd);
+        const rawBody = await request.json();
+        const isolation = extractRequestIsolationContext(request, rawBody, url.searchParams);
+        if (isolation.controlTokenEpoch !== undefined) {
+          const bodyEpochCheck = lifecycle.validateAndAdvanceEpochs(isolation.controlTokenEpoch);
+          if (!bodyEpochCheck.ok) {
+            return json(
+              {
+                error: bodyEpochCheck.error,
+                currentControlEpoch: bodyEpochCheck.currentControlEpoch,
+              },
+              bodyEpochCheck.status
+            );
+          }
+        }
+        const decoded = Schema.decodeUnknownSync(ComputerTurnRequest)(rawBody);
+        safePath(decoded.cwd, isolation.directoryScope);
+        const mergedTargetContext = mergeTargetComputerContext(
+          decoded.targetComputerContext,
+          isolation
+        );
+        const input = mergedTargetContext
+          ? { ...decoded, targetComputerContext: mergedTargetContext }
+          : decoded;
         await setBoxClock(input.timeZone);
-        const events = await runtime.run(input, request.signal);
+        const events = await runtime.run(input, request.signal, {
+          desktopRequired: isolation.desktopRequired,
+          browserProfileMode: isolation.browserProfileMode,
+          directoryScope: isolation.directoryScope,
+        });
         return computerEventResponse(request, requestServer, events, {
           onCancel: async () => {
             // A disconnected worker must not leave tools or child tasks
@@ -820,27 +979,62 @@ const server = Bun.serve({
       }
 
       if (request.method === "POST" && url.pathname === COMPUTER_API_PATHS.inference) {
-        const body = parseComputerInferenceRequest(await request.json());
-        const cwd = safePath(typeof body.cwd === "string" ? body.cwd : workspaceRoot);
+        const rawBody = await request.json();
+        const isolation = extractRequestIsolationContext(request, rawBody, url.searchParams);
+        if (isolation.controlTokenEpoch !== undefined) {
+          const bodyEpochCheck = lifecycle.validateAndAdvanceEpochs(isolation.controlTokenEpoch);
+          if (!bodyEpochCheck.ok) {
+            return json(
+              {
+                error: bodyEpochCheck.error,
+                currentControlEpoch: bodyEpochCheck.currentControlEpoch,
+              },
+              bodyEpochCheck.status
+            );
+          }
+        }
+        const body = parseComputerInferenceRequest(rawBody);
+        const cwd = safePath(
+          typeof body.cwd === "string" ? body.cwd : workspaceRoot,
+          isolation.directoryScope
+        );
+        if (isolation.desktopRequired === false && body.screenBotId) {
+          return json(
+            { error: "Desktop screen observation is disabled when desktopRequired is false" },
+            400
+          );
+        }
         try {
           request.signal.throwIfAborted();
           const observation = body.screenBotId
-            ? await boundToolImage(await screens.actComputerUse(body.screenBotId, cwd, [{ action: "screenshot" }], request.signal), "image/png", true)
+            ? await boundToolImage(
+                await screens.actComputerUse(
+                  body.screenBotId,
+                  cwd,
+                  [{ action: "screenshot" }],
+                  request.signal,
+                  { browserProfileMode: isolation.browserProfileMode }
+                ),
+                "image/png",
+                true
+              )
             : undefined;
           request.signal.throwIfAborted();
           if (observation && observation.type !== "image") throw new Error("Review screen observation could not be processed");
-          const text = await runtime.infer({
-          kind: body.kind,
-          instructions: body.instructions,
-          prompt: body.prompt,
-          ...(observation?.type === "image" ? { images: [observation] } : {}),
-          cwd,
-          timeoutMs: Math.max(1_000, Math.min(body.timeoutMs, 90_000)),
-          model: body.model,
-          reasoning: body.reasoning,
-          signal: request.signal,
-        });
-          return json({ text });
+          const inferred = await runtime.inferWithMetrics({
+            kind: body.kind,
+            instructions: body.instructions,
+            prompt: body.prompt,
+            ...(observation?.type === "image" ? { images: [observation] } : {}),
+            cwd,
+            timeoutMs: Math.max(1_000, Math.min(body.timeoutMs, 90_000)),
+            model: body.model,
+            reasoning: body.reasoning,
+            ...(body.enterprisePolicy ? { enterprisePolicy: body.enterprisePolicy } : {}),
+            ...(body.retryBudget ? { retryBudget: body.retryBudget } : {}),
+            signal: request.signal,
+          });
+          return json(inferred);
         } catch (error) {
           const failure = inferenceFailure(error);
           return json({ error: failure.error }, failure.status);
@@ -862,15 +1056,18 @@ const shutdown = (): Promise<void> => {
   runtime.closeIdleProviderConnections();
   shutdownPromise = Promise.all([
     browserNetwork.close(),
+    runtime.disposeAllAcpSessions("shutdown").catch((error) => console.warn(`ACP session shutdown failed: ${String(error)}`)),
     runtime.recordLeftRunningProcesses().catch((error) => console.warn(`Left-running process record failed: ${String(error)}`)),
     stdioMcp.closeAll(),
     // A source a bot removed without running apt since must not come back at the next start.
     keepSources().catch((error) => console.error(`outcomego installs: keeping apt sources failed: ${String(error)}`)),
     (async () => {
-      await Promise.all([agentStores.closeAll(), screens.shutdown()]);
-      // Include browser profiles: periodic snapshots defer a running browser's profile.
-      boxStore.scheduleSnapshot(0, { sand: true, chrome: true });
-      await boxStore.flushScheduledSnapshots();
+      await Promise.all([agentStores.closeAll(), screens.shutdown(), lifecycle.flushPersistence()]);
+      if (lifecycle.lifecycleMode !== "wiped") {
+        // Include browser profiles: periodic snapshots defer a running browser's profile.
+        boxStore.scheduleSnapshot(0, { sand: true, chrome: true });
+        await boxStore.flushScheduledSnapshots();
+      }
     })(),
   ]).then(() => undefined);
   return shutdownPromise;

@@ -71,6 +71,16 @@ struct BotModelSettingsView: View {
   }
 
   var body: some View {
+    if store.hidesModelSettings {
+      EnterpriseManagedNoticeView(
+        title: "模型",
+        detail: "企业空间的 Bot 模型由企业 Hub 统一路由管理，不提供单 Bot 模型覆盖或底层模型信息。")
+    } else {
+      botModelForm
+    }
+  }
+
+  private var botModelForm: some View {
     NativeForm {
       if let loadError, settings == nil {
         Section {

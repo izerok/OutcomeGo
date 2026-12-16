@@ -196,6 +196,46 @@ BEGIN
     ALTER TABLE "outcomego_outcome_work_item" ADD COLUMN "planKey" TEXT;
     ALTER TABLE "outcomego_outcome_work_item" ADD CONSTRAINT "outcomego_outcome_work_item_revision_id_plan_key_key" UNIQUE ("contractRevisionId", "planKey");
   END IF;
+  IF to_regclass('"outcomego_outcome"') IS NOT NULL THEN
+    IF EXISTS (
+      SELECT 1
+      FROM pg_constraint c
+      WHERE c.conrelid = to_regclass('"outcomego_outcome"')
+        AND c.conname = 'outcomego_outcome_botId_fkey'
+        AND c.confdeltype <> 'n'
+    ) THEN
+      ALTER TABLE "outcomego_outcome" ALTER COLUMN "botId" DROP NOT NULL;
+      ALTER TABLE "outcomego_outcome" DROP CONSTRAINT "outcomego_outcome_botId_fkey";
+      ALTER TABLE "outcomego_outcome"
+        ADD CONSTRAINT "outcomego_outcome_botId_fkey"
+        FOREIGN KEY ("botId") REFERENCES "outcomego_bot"("id")
+        ON DELETE SET NULL ON UPDATE CASCADE;
+    END IF;
+  END IF;
+  -- Prisma db push (without --accept-data-loss) refuses to add new UNIQUE indexes on
+  -- pre-existing non-empty tables even when the newly added column is all NULL.
+  -- Pre-create the nullable columns and unique indexes idempotently here so upgrades
+  -- on existing personal databases succeed losslessly without --accept-data-loss.
+  IF to_regclass('"outcomego_computer"') IS NOT NULL THEN
+    ALTER TABLE "outcomego_computer" ADD COLUMN IF NOT EXISTS "hubAllocationId" TEXT;
+    CREATE UNIQUE INDEX IF NOT EXISTS "outcomego_computer_hubAllocationId_key"
+      ON "outcomego_computer"("hubAllocationId");
+  END IF;
+  IF to_regclass('"outcomego_computer_display_settings"') IS NOT NULL THEN
+    ALTER TABLE "outcomego_computer_display_settings" ADD COLUMN IF NOT EXISTS "computerId" UUID;
+    CREATE UNIQUE INDEX IF NOT EXISTS "outcomego_computer_display_settings_computerId_key"
+      ON "outcomego_computer_display_settings"("computerId");
+  END IF;
+  IF to_regclass('"outcomego_browser_network_settings"') IS NOT NULL THEN
+    ALTER TABLE "outcomego_browser_network_settings" ADD COLUMN IF NOT EXISTS "computerId" UUID;
+    CREATE UNIQUE INDEX IF NOT EXISTS "outcomego_browser_network_settings_computerId_key"
+      ON "outcomego_browser_network_settings"("computerId");
+  END IF;
+  IF to_regclass('"outcomego_computer_network_policy"') IS NOT NULL THEN
+    ALTER TABLE "outcomego_computer_network_policy" ADD COLUMN IF NOT EXISTS "computerId" UUID;
+    CREATE UNIQUE INDEX IF NOT EXISTS "outcomego_computer_network_policy_computerId_key"
+      ON "outcomego_computer_network_policy"("computerId");
+  END IF;
 END $$;
 ALTER TABLE IF EXISTS "outcomego_memory_fact" DROP COLUMN IF EXISTS "memoryConversationId",
   DROP COLUMN IF EXISTS "sourcePath", DROP COLUMN IF EXISTS "sourceLine", DROP COLUMN IF EXISTS "projectSlug";

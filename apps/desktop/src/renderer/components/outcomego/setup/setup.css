@@ -563,6 +563,138 @@
   box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
   color: var(--setup-ink);
 }
+/* The personal / enterprise switch: a segmented control whose thumb slides between sides. */
+.setup-switch {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin-bottom: 4px;
+  border-radius: 12px;
+  background: var(--setup-field);
+  padding: 4px;
+}
+.setup-switch > i {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc(50% - 4px);
+  border-radius: 9px;
+  background: var(--setup-panel);
+  box-shadow:
+    0 1px 2px rgb(17 17 19 / 10%),
+    0 0 0 1px var(--setup-line);
+  transition: transform var(--spring-snappy-duration, 260ms) var(--spring-snappy, ease-out);
+}
+.setup-switch[data-value="enterprise"] > i {
+  transform: translateX(100%);
+}
+.setup-switch button {
+  position: relative;
+  display: inline-flex;
+  height: 36px;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-radius: 9px;
+  color: var(--setup-muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  transition: color 200ms ease-out;
+}
+.setup-switch button[aria-checked="true"] {
+  color: var(--setup-ink);
+}
+.setup-switch button:disabled {
+  opacity: 0.6;
+}
+.setup-switch button:focus-visible {
+  outline: 2px solid var(--setup-accent);
+  outline-offset: 1px;
+}
+/* The spaces this app is already connected to, one tap to switch. */
+.setup-spaces {
+  margin-top: 22px;
+}
+.setup-spaces h2 {
+  margin: 0 0 8px;
+  color: var(--setup-muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+}
+.setup-spaces ul {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.setup-space {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 12px;
+  border: 1px solid var(--setup-line);
+  border-radius: 12px;
+  background: var(--setup-panel);
+  padding: 10px 12px;
+  text-align: left;
+  transition:
+    background 160ms ease-out,
+    border-color 160ms ease-out,
+    transform var(--spring-snappy-duration, 260ms) var(--spring-snappy, ease-out);
+}
+.setup-space:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--setup-ink) 22%, transparent);
+  background: var(--setup-field);
+}
+.setup-space:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.setup-space:focus-visible {
+  outline: 2px solid var(--setup-accent);
+  outline-offset: 1px;
+}
+.setup-space-icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--setup-field);
+  color: var(--setup-ink);
+}
+.setup-space[data-kind="enterprise"] .setup-space-icon {
+  background: color-mix(in srgb, var(--setup-accent) 14%, transparent);
+  color: var(--setup-accent);
+}
+.setup-space-text {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+}
+.setup-space-text strong,
+.setup-space-text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.setup-space-text strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+.setup-space-text small {
+  color: var(--setup-muted);
+  font-size: 12px;
+}
+.setup-space > svg:last-child {
+  flex-shrink: 0;
+  color: var(--setup-faint);
+}
 .setup-chips {
   display: flex;
   flex-wrap: wrap;
@@ -654,6 +786,10 @@
 .setup-check-list li[data-state="failed"] .setup-check-icon {
   background: color-mix(in srgb, var(--setup-danger) 14%, transparent);
   color: var(--setup-danger);
+}
+.setup-check-list li[data-state="waiting"] .setup-check-icon {
+  background: rgb(245 158 11 / 16%);
+  color: #f59e0b;
 }
 /* Behind a server that didn't answer: not known, so neither passed nor failed. */
 .setup-check-list li[data-state="blocked"] {
@@ -797,6 +933,7 @@
 }
 .setup-robots {
   position: relative;
+  flex-wrap: wrap;
   padding-top: 76px;
 }
 .setup-robots > span {
@@ -818,7 +955,7 @@
 .setup-hello {
   position: absolute;
   top: 0;
-  left: 50%;
+  left: 10%;
   border-radius: 18px 18px 18px 6px;
   background: var(--setup-card);
   box-shadow: var(--setup-card-shadow);
@@ -835,6 +972,45 @@
 .setup-robots svg {
   width: 100%;
   height: 100%;
+}
+/* The model logos under the robots: which AI the bots can run on (logos only). */
+.setup-models {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin: 44px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.setup-models li {
+  display: grid;
+  width: 40px;
+  height: 40px;
+  place-items: center;
+  border: 1px solid var(--setup-line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--setup-card) 82%, transparent);
+  color: var(--setup-ink);
+  backdrop-filter: blur(8px);
+}
+/* The assurance under the steps on the welcome screen. */
+.setup-assurance {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 22px 0 0;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--setup-success) 9%, transparent);
+  padding: 10px 12px;
+  color: var(--setup-ink);
+  font-size: 13px;
+}
+.setup-assurance svg {
+  flex-shrink: 0;
+  color: var(--setup-success);
 }
 @keyframes setup-float {
   50% {
@@ -2078,6 +2254,9 @@
     opacity: 0;
     transform: scale(0.25);
   }
+}
+.setup-models {
+  animation: setup-fade-in 420ms ease-out calc(700ms + var(--i, 0) * 150ms) both;
 }
 .setup-hello {
   transform-origin: 8% 100%;

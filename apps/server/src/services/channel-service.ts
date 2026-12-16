@@ -479,6 +479,14 @@ export class ChannelService {
         // External conversations mirror an outside chat; the app never writes into them (specs/009 D12).
         if (channel?.kind === "external_dm")
           throw new ApiError(409, "external_channel_read_only", "This conversation is read-only in the app");
+        // Enterprise cross-employee channels never create local ChannelRounds or wake remote bots (specs/017.3).
+        if (channel?.kind === "enterprise_channel") {
+          throw new ApiError(
+            409,
+            "enterprise_channel_round_forbidden",
+            "Enterprise channels cannot create local bot rounds or trigger remote bots; use enterprise channel messaging"
+          );
+        }
         if (!channel || channel.kind !== "group" || channel.archivedAt) {
           throw new ApiError(404, "group_not_found", "Active group not found");
         }
@@ -633,6 +641,7 @@ export class ChannelService {
         let runId: string | null = null;
         if (
           !removed &&
+          message.channel.kind !== "enterprise_channel" &&
           message.sender === "agent" &&
           message.senderBot &&
           message.channel.members.some(member => member.botId === message.senderBot!.id) &&

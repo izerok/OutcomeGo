@@ -88,7 +88,7 @@ export const AGENT_WORK_ITEM_ACTIVE_STATUSES: readonly AgentWorkItemStatus[] = [
   "needs_review",
 ];
 
-export const WORK_ITEM_EXECUTOR_TYPES = ["agent", "human"] as const;
+export const WORK_ITEM_EXECUTOR_TYPES = ["agent", "human", "remote_delegation"] as const;
 export type WorkItemExecutorType = (typeof WORK_ITEM_EXECUTOR_TYPES)[number];
 
 export const WORK_ITEM_KINDS = ["initial", "rework", "supplement", "human_action"] as const;

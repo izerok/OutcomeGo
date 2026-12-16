@@ -280,7 +280,7 @@ describe("shared authentication protocol", () => {
       baseUrl: "https://outcomego.test",
       fetch: async () => Response.json({ mode: "required", setupRequired: true }),
     });
-    expect(await fresh.discoverConfig()).toEqual({ mode: "required", setupRequired: true });
+    expect(await fresh.discoverConfig()).toMatchObject({ mode: "required", setupRequired: true });
     expect(await fresh.validateServerConfig()).toEqual({
       mode: "required",
       setupRequired: true,
@@ -291,7 +291,7 @@ describe("shared authentication protocol", () => {
       baseUrl: "https://outcomego.test",
       fetch: async () => Response.json({ mode: "required" }),
     });
-    expect(await legacy.discoverConfig()).toEqual({ mode: "required", setupRequired: false });
+    expect(await legacy.discoverConfig()).toMatchObject({ mode: "required", setupRequired: false });
     expect(await legacy.discoverMode()).toBe("required");
   });
 
@@ -334,6 +334,307 @@ describe("shared authentication protocol", () => {
     await expect(client.setupOwner("owner", "long-enough", "ABCD-EFGH")).rejects.toMatchObject({
       code: "setup_already_completed",
       status: 409,
+    });
+  });
+
+  test("returns spaceContext and policyState on enterprise sign-in and normalizes Hub login errors", async () => {
+    const client = createOutcomeGoAuthClient({
+      baseUrl: "https://hub.corp.test",
+      fetch: async () =>
+        Response.json(
+          {
+            user: { id: "emp-1", name: "Alice", email: "alice@corp.test", username: "alice" },
+            spaceContext: {
+              spaceKind: "enterprise",
+              enterpriseId: "ent-1",
+              enterpriseName: "Corp A",
+              serverDisplayUrl: "https://hub.corp.test",
+              userDisplayName: "Alice",
+              policyState: "active",
+              grantedCapabilities: ["space_isolation_v1", "hide_model_settings_v1"],
+            },
+            policyState: "active",
+          },
+          { headers: { "set-auth-token": "ent-token" } }
+        ),
+    });
+
+    const signedIn = await client.signIn("alice", "secret");
+    expect(signedIn.token).toBe("ent-token");
+    expect(signedIn.policyState).toBe("active");
+    expect(signedIn.spaceContext).toMatchObject({
+      spaceKind: "enterprise",
+      enterpriseId: "ent-1",
+      enterpriseName: "Corp A",
+      policyState: "active",
+    });
+
+    const blockedClient = createOutcomeGoAuthClient({
+      baseUrl: "https://hub.corp.test",
+      fetch: async () =>
+        Response.json(
+          {
+            error: {
+              code: "MEMBER_ACCESS_BLOCKED",
+              message: "Your enterprise account is suspended.",
+              details: { actionHint: "contact_admin" },
+            },
+          },
+          { status: 403 }
+        ),
+    });
+    await expect(blockedClient.signIn("alice", "secret")).rejects.toMatchObject({
+      code: "enterprise_member_blocked",
+      status: 403,
+      message: "Your enterprise account is suspended.",
+    });
+  });
+
+  test("fails closed to enterprise_paused_offline on network errors, timeouts, and 5xx in enterprise space", async () => {
+    const hubConfigResponse = () =>
+      Response.json({
+        mode: "required",
+        serverKind: "enterprise_hub",
+        space: { spaceKind: "enterprise", enterpriseId: "ent-1", enterpriseName: "Corp A" },
+        compatibility: {
+          mandatoryClientCapabilities: [
+            "space_isolation_v1",
+            "hide_model_settings_v1",
+            "enterprise_disconnect_fail_closed_v1",
+            "bot_ownership_guard_v1",
+          ],
+        },
+      });
+
+    // 1. Network outage during /api/auth/config
+    const offlineConfigClient = createOutcomeGoAuthClient({
+      baseUrl: "https://hub.corp.test",
+      fetch: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    const offlineConfigAssessment = await assessOutcomeGoAuthSession({
+      client: offlineConfigClient,
+      spaceKind: "enterprise",
+      loadToken: async () => "ent-token",
+    });
+    expect(offlineConfigAssessment).toMatchObject({
+      status: "enterprise_paused_offline",
+      connection: "offline",
+      clearCredentials: false,
+      errorCode: "enterprise_policy_unverified",
+      policyState: "paused_unverified",
+    });
+
+    // 2. 5xx error during /api/auth/get-session
+    for (const status of [500, 502, 503, 504]) {
+      const serverErrClient = createOutcomeGoAuthClient({
+        baseUrl: "https://hub.corp.test",
+        fetch: async (input) =>
+          String(input).endsWith("/api/auth/config")
+            ? hubConfigResponse()
+            : new Response("Service unavailable", { status }),
+      });
+      const assessment = await assessOutcomeGoAuthSession({
+        client: serverErrClient,
+        spaceKind: "enterprise",
+        loadToken: async () => "ent-token",
+      });
+      expect(assessment.status).toBe("enterprise_paused_offline");
+      expect(assessment.clearCredentials).toBe(false);
+    }
+
+    // 3. Timeout during /api/auth/get-session
+    const timeoutClient = createOutcomeGoAuthClient({
+      baseUrl: "https://hub.corp.test",
+      timeoutMs: 15,
+      fetch: async (input) =>
+        String(input).endsWith("/api/auth/config")
+          ? hubConfigResponse()
+          : new Promise<Response>(() => {}),
+    });
+    const timeoutAssessment = await assessOutcomeGoAuthSession({
+      client: timeoutClient,
+      spaceKind: "enterprise",
+      loadToken: async () => "ent-token",
+    });
+    expect(timeoutAssessment).toMatchObject({
+      status: "enterprise_paused_offline",
+      connection: "offline",
+      clearCredentials: false,
+    });
+  });
+
+  test("returns revoked and triggers credential cleanup on 401/403 enterprise revocation", async () => {
+    const hubConfigResponse = () =>
+      Response.json({
+        mode: "required",
+        serverKind: "enterprise_hub",
+        space: { spaceKind: "enterprise", enterpriseId: "ent-1", enterpriseName: "Corp A" },
+      });
+
+    const cases = [
+      {
+        name: "canonical enterprise_session_revoked (401)",
+        response: () =>
+          Response.json(
+            { error: { code: "enterprise_session_revoked", message: "Session revoked" } },
+            { status: 401 }
+          ),
+        expectedCode: "enterprise_session_revoked",
+      },
+      {
+        name: "Hub uppercase MEMBER_ACCESS_BLOCKED (403)",
+        response: () =>
+          Response.json(
+            { error: { code: "MEMBER_ACCESS_BLOCKED", message: "Member suspended" } },
+            { status: 403 }
+          ),
+        expectedCode: "enterprise_member_blocked",
+      },
+      {
+        name: "plain 401 unauthorized",
+        response: () => new Response("Unauthorized", { status: 401 }),
+        expectedCode: "enterprise_session_revoked",
+      },
+    ];
+
+    for (const scenario of cases) {
+      let cleared = 0;
+      const client = createOutcomeGoAuthClient({
+        baseUrl: "https://hub.corp.test",
+        fetch: async (input) =>
+          String(input).endsWith("/api/auth/config") ? hubConfigResponse() : scenario.response(),
+      });
+      const assessment = await assessOutcomeGoAuthSession({
+        client,
+        spaceKind: "enterprise",
+        loadToken: async () => "ent-token",
+        onClearCredentials: () => {
+          cleared += 1;
+        },
+      });
+      expect(assessment).toMatchObject({
+        status: "revoked",
+        clearCredentials: true,
+        errorCode: scenario.expectedCode,
+        policyState: "revoked",
+      });
+      expect(cleared).toBe(1);
+    }
+  });
+
+  test("returns capability_blocked with missingCapabilities on 426/403 capability rejection", async () => {
+    const hubConfigResponse = () =>
+      Response.json({
+        mode: "required",
+        serverKind: "enterprise_hub",
+        space: { spaceKind: "enterprise", enterpriseId: "ent-1", enterpriseName: "Corp A" },
+      });
+
+    const scenarios = [
+      Response.json(
+        {
+          error: {
+            code: "enterprise_capability_missing",
+            message: "Upgrade required",
+            details: { missingCapabilities: ["hide_model_settings_v1"] },
+          },
+        },
+        { status: 426 }
+      ),
+      Response.json(
+        {
+          error: {
+            code: "CLIENT_INCOMPATIBLE_MANDATORY",
+            message: "Missing mandatory client capabilities",
+            details: { missingCapabilities: ["space_isolation_v1", "hide_model_settings_v1"] },
+          },
+        },
+        { status: 403 }
+      ),
+    ];
+
+    for (const rejection of scenarios) {
+      let cleared = 0;
+      const client = createOutcomeGoAuthClient({
+        baseUrl: "https://hub.corp.test",
+        fetch: async (input) =>
+          String(input).endsWith("/api/auth/config") ? hubConfigResponse() : rejection.clone(),
+      });
+      const assessment = await assessOutcomeGoAuthSession({
+        client,
+        spaceKind: "enterprise",
+        loadToken: async () => "ent-token",
+        onClearCredentials: () => {
+          cleared += 1;
+        },
+      });
+      expect(assessment.status).toBe("capability_blocked");
+      expect(assessment.clearCredentials).toBe(false);
+      expect(assessment.errorCode).toBe("enterprise_capability_missing");
+      expect(assessment.missingCapabilities).toContain("hide_model_settings_v1");
+      expect(cleared).toBe(0);
+    }
+  });
+
+  test("enforces enterprise_exit_notice_v1 during exiting policy state when clientInfo is supplied", async () => {
+    const client = createOutcomeGoAuthClient({
+      baseUrl: "https://hub.corp.test",
+      fetch: async (input) =>
+        String(input).endsWith("/api/auth/config")
+          ? Response.json({
+              mode: "required",
+              serverKind: "enterprise_hub",
+              space: { spaceKind: "enterprise", enterpriseId: "ent-1", enterpriseName: "Corp A" },
+            })
+          : Response.json({
+              session: { id: "s-1" },
+              user: { id: "emp-1", name: "Alice", email: "alice@corp.test" },
+              policyState: "exiting",
+            }),
+    });
+
+    const blocked = await assessOutcomeGoAuthSession({
+      client,
+      spaceKind: "enterprise",
+      loadToken: async () => "ent-token",
+      clientInfo: {
+        version: "0.2.0",
+        capabilities: [
+          "space_isolation_v1",
+          "hide_model_settings_v1",
+          "enterprise_disconnect_fail_closed_v1",
+          "bot_ownership_guard_v1",
+        ],
+      },
+    });
+    expect(blocked).toMatchObject({
+      status: "capability_blocked",
+      errorCode: "enterprise_capability_missing",
+      missingCapabilities: ["enterprise_exit_notice_v1"],
+      policyState: "exiting",
+    });
+
+    const allowed = await assessOutcomeGoAuthSession({
+      client,
+      spaceKind: "enterprise",
+      loadToken: async () => "ent-token",
+      clientInfo: {
+        version: "0.2.0",
+        capabilities: [
+          "space_isolation_v1",
+          "hide_model_settings_v1",
+          "enterprise_disconnect_fail_closed_v1",
+          "bot_ownership_guard_v1",
+          "enterprise_exit_notice_v1",
+        ],
+      },
+    });
+    expect(allowed).toMatchObject({
+      status: "authenticated",
+      policyState: "exiting",
+      spaceKind: "enterprise",
     });
   });
 });

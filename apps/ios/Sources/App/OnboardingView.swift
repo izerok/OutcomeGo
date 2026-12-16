@@ -115,7 +115,10 @@ private struct OnboardingWizard: View {
     WebProviderCatalog.info(.search, searchProvider) ?? WebProviderCatalog.search[0]
   }
   private var afterModel: WizardStep {
-    .afterModel(searchConfigured: searchConfigured, voiceConfigured: voiceConfigured)
+    if store.hidesModelSettings {
+      return searchConfigured ? .bot : .search
+    }
+    return .afterModel(searchConfigured: searchConfigured, voiceConfigured: voiceConfigured)
   }
   private var testPassed: Bool {
     if case .passed = setup.test { return true }
@@ -142,11 +145,13 @@ private struct OnboardingWizard: View {
     }
     .task {
       if botsAtStart == nil { botsAtStart = Set(store.bots.map(\.id)) }
-      await setup.start()
+      if !store.hidesModelSettings {
+        await setup.start()
+      }
       if web == nil {
         web = (try? await store.request(WebProvidersRequest.path)).map(WebProvidersView.init)
       }
-      if voice == nil {
+      if voice == nil && !store.hidesModelSettings {
         voice = try? await store.request(TranscriptionRequest.path)
           .decode(TranscriptionSettingsView.self)
       }
@@ -221,7 +226,9 @@ private struct OnboardingWizard: View {
         skip: step == .voice && !voiceOn
           ? { go(.bot) }
           : step == .search && !searchOn
-            ? { go(.afterSearch(voiceConfigured: voiceConfigured)) } : nil,
+            ? {
+              go(store.hidesModelSettings ? .bot : .afterSearch(voiceConfigured: voiceConfigured))
+            } : nil,
         focusAnchor: focus.map { _ in "fields-" + step.rawValue },
         motion: motion(step)
       ) {
@@ -276,7 +283,12 @@ private struct OnboardingWizard: View {
   private func enter(_ step: WizardStep) async {
     switch step {
     case .health: await runHealth()
-    case .choose: await loadAndCheck()
+    case .choose:
+      if store.hidesModelSettings {
+        go(afterModel)
+      } else {
+        await loadAndCheck()
+      }
     case .method: break
     case .signIn: await advanceWhenConnected()
     case .test: await testModel()
@@ -288,12 +300,12 @@ private struct OnboardingWizard: View {
         // Already set up: nothing to ask.
         var next = path
         next.removeLast()
-        next.append(.afterSearch(voiceConfigured: voiceConfigured))
+        next.append(store.hidesModelSettings ? .bot : .afterSearch(voiceConfigured: voiceConfigured))
         path = next
       }
     case .voice:
-      if voiceConfigured, !voiceOn, path.last == .voice {
-        // Already set up: nothing to ask.
+      if (store.hidesModelSettings || voiceConfigured), !voiceOn, path.last == .voice {
+        // Already set up or enterprise-managed: nothing to ask.
         var next = path
         next.removeLast()
         next.append(.bot)
@@ -425,7 +437,7 @@ private struct OnboardingWizard: View {
         UIAccessibility.post(notification: .announcement, argument: "All systems go")
         try? await Task.sleep(for: .milliseconds(900))
         guard !Task.isCancelled, step == .health else { return }
-        go(.choose)
+        go(store.hidesModelSettings ? afterModel : .choose)
         return
       }
       if !stalled, ContinuousClock.now - started > .seconds(15) {
@@ -1250,7 +1262,7 @@ private struct OnboardingWizard: View {
       withAnimation(.bouncy) { searchOn = true }
       try? await Task.sleep(for: .milliseconds(1000))
       guard step == .search else { return }
-      go(.afterSearch(voiceConfigured: voiceConfigured))
+      go(store.hidesModelSettings ? .bot : .afterSearch(voiceConfigured: voiceConfigured))
     } catch {
       if saved,
         let value = try? await store.request(

@@ -52,6 +52,7 @@ import {
 import { spawnAgentProcess as spawn, agentProcessIdentity, agentProcessGroupSignaler, AGENT_SEARCH_PATHS, sanitizedAgentEnvironment, withAgentSearchPaths } from "./agent-process";
 import { agentFileIO } from "./agent-file-io";
 import { protectedAgentDataPath } from "@outcomego/contracts/agent-file-access";
+import { resolveWorkspacePath } from "./paths";
 
 const DEFAULT_BLOCK_MS = 30_000;
 // How long a stopped command may keep its output open after the group kill (SIGKILL follows at 500 ms).
@@ -164,6 +165,16 @@ export class NativeToolExecutor {
     return running.length;
   }
 
+  /** Stops all running shells (foreground and background) during environment drain/wipe. */
+  stopAllBackgroundShells(botIds?: readonly string[]): number {
+    const filter = botIds && botIds.length > 0 ? new Set(botIds) : null;
+    const running = [...this.liveShells.values()].filter(
+      (shell) => !filter || filter.has(shell.scope) || (shell.channelId ? filter.has(shell.channelId) : false)
+    );
+    for (const shell of running) shell.stop();
+    return running.length;
+  }
+
   /** A routine run that handed off to its parent stops the background commands it started. */
   stopAutomationShells(automationRunIds: readonly string[]): number {
     const running = this.shellJobs.runningForAutomation(new Set(automationRunIds));
@@ -184,11 +195,29 @@ export class NativeToolExecutor {
     return completion;
   }
 
-  async shellWorkingDirectory(input: Pick<ShellToolInput, "working_directory">, cwd: string, scope = "") {
-    if (input.working_directory != null) return localPath(input.working_directory, cwd);
+  async shellWorkingDirectory(
+    input: Pick<ShellToolInput, "working_directory">,
+    cwd: string,
+    scope = "",
+    allowedRoot?: string
+  ) {
+    const resolved =
+      input.working_directory != null
+        ? localPath(input.working_directory, cwd)
+        : (() => undefined)();
+    if (resolved !== undefined) {
+      return allowedRoot ? resolveWorkspacePath(resolved, allowedRoot) : resolved;
+    }
     const saved = await loadShellEnvironment(this.terminalDir, scope, {});
     const persisted = saved.environment.PWD;
-    return persisted && isAbsolute(persisted) ? persisted : cwd;
+    const candidate = persisted && isAbsolute(persisted) ? persisted : cwd;
+    if (!allowedRoot) return candidate;
+    try {
+      return resolveWorkspacePath(candidate, allowedRoot);
+    } catch {
+      // Never inherit a remembered directory outside the active isolated directory scope.
+      return resolveWorkspacePath(cwd, allowedRoot);
+    }
   }
 
   async shell(
@@ -197,11 +226,22 @@ export class NativeToolExecutor {
     signal?: AbortSignal,
     environment?: NodeJS.ProcessEnv,
     scope = "",
-    routing: { channelId?: string; automationRunId?: string; secrets?: string[]; secretEnvironment?: Record<string, string> } = {}
+    routing: {
+      channelId?: string;
+      automationRunId?: string;
+      secrets?: string[];
+      secretEnvironment?: Record<string, string>;
+      allowedRoot?: string;
+    } = {}
   ): Promise<AgentToolResult<Record<string, unknown>>> {
     signal?.throwIfAborted();
     const startedAt = Date.now();
-    const workingDirectory = await this.shellWorkingDirectory(input, cwd, scope);
+    const workingDirectory = await this.shellWorkingDirectory(
+      input,
+      cwd,
+      scope,
+      routing.allowedRoot
+    );
     if (!(await stat(workingDirectory).catch(() => undefined))?.isDirectory()) {
       if (input.working_directory != null)
         throw new Error(`Error: Command failed to spawn: working directory does not exist: ${workingDirectory}; the command did not run`);
@@ -211,6 +251,11 @@ export class NativeToolExecutor {
         elapsedMs: Date.now() - startedAt,
         output: truncateShellOutput(`The shell's working directory no longer exists: ${workingDirectory}. The command did not run. Re-run it with working_directory set to an existing directory.\n`),
       }), { status: "completed", exitCode: 1 });
+    }
+    if (routing.allowedRoot) {
+      const canonicalWorkingDirectory = await realpath(workingDirectory);
+      const canonicalAllowedRoot = await realpath(routing.allowedRoot).catch(() => resolve(routing.allowedRoot!));
+      resolveWorkspacePath(canonicalWorkingDirectory, canonicalAllowedRoot);
     }
     await mkdir(this.terminalDir, { recursive: true });
     const savedEnvironment = await loadShellEnvironment(this.terminalDir, scope, environment ?? { ...process.env, ...AGENT_SEARCH_PATHS }, environment);
@@ -424,12 +469,17 @@ export class NativeToolExecutor {
     return textResult(renderShellAwaitResult(result), { ...result });
   }
 
-  async read(input: ReadToolInput, cwd: string): Promise<AgentToolResult<Record<string, unknown>>> {
+  async read(
+    input: ReadToolInput,
+    cwd: string,
+    allowedRoot?: string
+  ): Promise<AgentToolResult<Record<string, unknown>>> {
     if (!input.path.trim()) throw new Error("Error: path is empty or only whitespace");
-    const path = localPath(input.path, cwd);
+    const rawPath = localPath(input.path, cwd);
+    const path = allowedRoot ? resolveWorkspacePath(rawPath, allowedRoot) : rawPath;
     const binary = UNSUPPORTED_BINARY_EXTENSIONS.exec(path)?.[1];
     if (binary) throw new Error(`Error: Cannot read binary files of type ${binary.toLowerCase()}`);
-    try { return await this.readLocal(path, input.offset, input.limit); }
+    try { return await this.readLocal(path, input.offset, input.limit, allowedRoot); }
     catch (error) {
       if (error instanceof ReadResultError) throw error;
       const code = (error as NodeJS.ErrnoException).code;
@@ -514,12 +564,26 @@ export class NativeToolExecutor {
     });
   }
 
-  async copyFile(direction: "toBox" | "fromBox", input: CopyFileInput, cwd: string, signal?: AbortSignal) {
+  async copyFile(
+    direction: "toBox" | "fromBox",
+    input: CopyFileInput,
+    cwd: string,
+    signal?: AbortSignal,
+    allowedRoot?: string
+  ) {
     const toBox = direction === "toBox";
-    const boxPath = localPath(input.box_path ?? `uploads/${basename(input.computer_path!)}`, cwd);
+    const rawBoxPath = localPath(input.box_path ?? `uploads/${basename(input.computer_path!)}`, cwd);
+    const boxPath = allowedRoot ? resolveWorkspacePath(rawBoxPath, allowedRoot) : rawBoxPath;
     const computerPath = input.computer_path ?? basename(boxPath);
     // Use the agent UID for actual I/O and retain the extra protected-data fence.
-    if (!toBox) await this.assertProtectedReadPath(await realpath(boxPath));
+    if (!toBox) {
+      const canonicalBoxPath = await realpath(boxPath);
+      if (allowedRoot) {
+        const canonicalAllowedRoot = await realpath(allowedRoot).catch(() => resolve(allowedRoot));
+        resolveWorkspacePath(canonicalBoxPath, canonicalAllowedRoot);
+      }
+      await this.assertProtectedReadPath(canonicalBoxPath);
+    }
     const sourceSize = toBox ? undefined : (await stat(boxPath)).size;
     const permit = await this.hostFetch<{ transferId: string; path: string }>(HOST_BRIDGE_PATHS.transfer, {
       direction: toBox ? "read" : "write", path: computerPath, machineId: input.machineId,
@@ -558,10 +622,15 @@ export class NativeToolExecutor {
   private async readLocal(
     path: string,
     offset?: number,
-    limit?: number
+    limit?: number,
+    allowedRoot?: string
   ): Promise<AgentToolResult<Record<string, unknown>>> {
     await access(path);
     const canonical = await realpath(path);
+    if (allowedRoot) {
+      const canonicalAllowedRoot = await realpath(allowedRoot).catch(() => resolve(allowedRoot));
+      resolveWorkspacePath(canonical, canonicalAllowedRoot);
+    }
     await this.assertProtectedReadPath(canonical);
     // The supervisor keeps terminal logs beside its private Pi credentials. Only
     // expose canonical numeric log paths, never adjacent files or symlink escapes.

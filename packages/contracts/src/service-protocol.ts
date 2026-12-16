@@ -1,5 +1,7 @@
 import type { ComputerEvent } from "./index";
-import { isRuntimeEngine, normalizePiReasoningLevel, type PiReasoningLevel } from "./inference";
+import { isRuntimeEngine, normalizePiReasoningLevel, type PiReasoningLevel, type RuntimeEngine } from "./inference";
+import type { TargetComputerContext } from "./execution-environment";
+import type { CostBearerRef, RetryBudget } from "./model-governance";
 
 export const COMPUTER_API_PATHS = {
   turns: "/v1/turns",
@@ -26,7 +28,56 @@ export const COMPUTER_API_PATHS = {
   backgroundShellsStop: (botId: string) => `/v1/bots/${encodeURIComponent(botId)}/background-shells/stop`,
   backgroundShellRunsStop: (botId: string) => `/v1/bots/${encodeURIComponent(botId)}/background-shells/stop-runs`,
   agentStore: (ownerId: string) => `/v1/agent-stores/${encodeURIComponent(ownerId)}`,
+  runtimeDrain: "/v1/runtime/drain",
+  runtimeWipeUserState: "/v1/runtime/wipe-user-state",
 } as const;
+
+export interface ComputerEnterprisePolicyEnvelope {
+  spaceMode: "personal" | "enterprise";
+  spaceId: string;
+  enterpriseId?: string | null;
+  ownerUserId?: string | null;
+  ownershipEpoch?: number;
+  modelSourceMode: "personal" | "hub_managed";
+  hubGatewayUrl?: string | null;
+  hubRouteHandle?: string | null;
+  runtimeEngine?: RuntimeEngine;
+  acpAdapterId?: string | null;
+  hardBudgetGuard?: boolean;
+  costBearer?: CostBearerRef | null;
+}
+
+export interface ComputerRuntimeDrainRequest {
+  controlTokenEpoch: number;
+  botIds?: string[];
+  mode: "drain" | "freeze";
+  reason?: string;
+  timeoutMs?: number;
+}
+
+export interface ComputerRuntimeDrainResponse {
+  status: "drained" | "timed_out_paused" | "failed";
+  controlTokenEpoch: number;
+  cancelledRunIds: string[];
+  pendingVerificationRunIds: string[];
+  releasedScreenSessions: number;
+  error?: string | null;
+}
+
+export interface ComputerRuntimeWipeRequest {
+  controlTokenEpoch: number;
+  botIds?: string[];
+  mode: "wipe_bot" | "wipe_all";
+  reason?: string;
+}
+
+export interface ComputerRuntimeWipeResponse {
+  wiped: boolean;
+  controlTokenEpoch: number;
+  clearedBotIds: string[];
+  clearedBrowserProfiles: boolean;
+  error?: string | null;
+}
 
 export const HOST_BRIDGE_PATHS = {
   health: "/health",
@@ -151,6 +202,43 @@ export const parseComputerEvent = (value: unknown): ComputerEvent => {
       requiredString(value.status, "status");
       if (value.backgroundWorkPending !== undefined && typeof value.backgroundWorkPending !== "boolean")
         throw new Error("backgroundWorkPending must be a boolean");
+      if (value.needsVerification !== undefined && typeof value.needsVerification !== "boolean")
+        throw new Error("needsVerification must be a boolean");
+      if (value.pauseReason !== undefined && typeof value.pauseReason !== "string")
+        throw new Error("pauseReason must be a string");
+      if (value.budgetAction !== undefined && value.budgetAction !== "allow" && value.budgetAction !== "pause")
+        throw new Error("budgetAction must be allow or pause");
+      break;
+    case "usage.reported":
+      for (const field of ["invocationId", "usageStatus", "occurredAt"] as const) {
+        requiredString(value[field], field);
+      }
+      if (!["known", "unknown", "not_applicable"].includes(String(value.usageStatus))) {
+        throw new Error("Usage status is invalid");
+      }
+      if (value.runtimeEngine !== undefined && !isRuntimeEngine(value.runtimeEngine)) {
+        throw new Error("Usage runtimeEngine is invalid");
+      }
+      if (value.providerId !== undefined && value.providerId !== null && typeof value.providerId !== "string") {
+        throw new Error("Usage providerId is invalid");
+      }
+      if (value.modelId !== undefined && value.modelId !== null && typeof value.modelId !== "string") {
+        throw new Error("Usage modelId is invalid");
+      }
+      if (value.usedCloudComputerTool !== undefined && typeof value.usedCloudComputerTool !== "boolean") {
+        throw new Error("Usage usedCloudComputerTool is invalid");
+      }
+      break;
+    case "side_effect.recorded":
+      for (const field of ["actionId", "actionType", "classification", "status", "initiatedAt"] as const) {
+        requiredString(value[field], field);
+      }
+      if (!["read_only", "local_write", "external_side_effect"].includes(String(value.classification))) {
+        throw new Error("Side effect classification is invalid");
+      }
+      if (!["pending", "confirmed", "failed_no_effect"].includes(String(value.status))) {
+        throw new Error("Side effect status is invalid");
+      }
       break;
     default:
       throw new Error(`Unsupported computer event: ${type}`);
@@ -187,10 +275,24 @@ export interface ComputerInferenceRequest {
   cwd?: string;
   model: string;
   reasoning: PiReasoningLevel;
+  enterprisePolicy?: ComputerEnterprisePolicyEnvelope;
+  targetComputerContext?: TargetComputerContext;
+  retryBudget?: RetryBudget;
+}
+
+export interface ComputerInferenceUsage {
+  status: "known" | "unknown" | "not_applicable";
+  inputTokens?: number | null;
+  cachedInputTokens?: number | null;
+  outputTokens?: number | null;
+  reasoningTokens?: number | null;
 }
 
 export interface ComputerInferenceResponse {
   text: string;
+  providerId?: string | null;
+  modelId?: string | null;
+  usage?: ComputerInferenceUsage;
 }
 
 export const parseComputerInferenceRequest = (value: unknown): ComputerInferenceRequest => {
@@ -220,6 +322,15 @@ export const parseComputerInferenceRequest = (value: unknown): ComputerInference
     typeof input.screenBotId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.screenBotId))) {
     throw new Error("Inference screen observation is invalid");
   }
+  if (input.enterprisePolicy !== undefined && !isRecord(input.enterprisePolicy)) {
+    throw new Error("Inference enterprisePolicy is invalid");
+  }
+  if (input.targetComputerContext !== undefined && !isRecord(input.targetComputerContext)) {
+    throw new Error("Inference targetComputerContext is invalid");
+  }
+  if (input.retryBudget !== undefined && !isRecord(input.retryBudget)) {
+    throw new Error("Inference retryBudget is invalid");
+  }
   return {
     kind: input.kind as ComputerInferenceRequest["kind"],
     ...(typeof input.screenBotId === "string" ? { screenBotId: input.screenBotId } : {}),
@@ -229,6 +340,15 @@ export const parseComputerInferenceRequest = (value: unknown): ComputerInference
     ...(typeof input.cwd === "string" ? { cwd: input.cwd } : {}),
     model: input.model,
     reasoning,
+    ...(isRecord(input.enterprisePolicy)
+      ? { enterprisePolicy: input.enterprisePolicy as unknown as ComputerEnterprisePolicyEnvelope }
+      : {}),
+    ...(isRecord(input.targetComputerContext)
+      ? { targetComputerContext: input.targetComputerContext as unknown as TargetComputerContext }
+      : {}),
+    ...(isRecord(input.retryBudget)
+      ? { retryBudget: input.retryBudget as unknown as RetryBudget }
+      : {}),
   };
 };
 

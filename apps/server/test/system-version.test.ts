@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { MANDATORY_ENTERPRISE_INSTANCE_CAPABILITIES } from "@outcomego/contracts";
 import { OUTCOMEGO_API_PROTOCOL_VERSION, systemVersion } from "../src/system-version";
 
 describe("system version metadata", () => {
@@ -10,7 +11,18 @@ describe("system version metadata", () => {
       maximumClientVersionExclusive: "1.5.0-0",
       recommendedClientVersion: "1.4.2",
       updateChannel: "stable",
+      serverKind: "personal",
+      instanceCapabilities: [],
     });
+  });
+
+  test("declares enterprise employee instance kind and mandatory instance capabilities", () => {
+    const view = systemVersion({
+      OUTCOMEGO_VERSION: "1.4.2",
+      OUTCOMEGO_SERVER_KIND: "enterprise_employee_instance",
+    });
+    expect(view.serverKind).toBe("enterprise_employee_instance");
+    expect(view.instanceCapabilities).toEqual([...MANDATORY_ENTERPRISE_INSTANCE_CAPABILITIES]);
   });
 
   test("a prerelease server accepts clients of its own prerelease line", () => {
@@ -34,6 +46,7 @@ describe("system version metadata", () => {
       maximumClientVersionExclusive: "2.1.0",
       recommendedClientVersion: "2.0.0",
       updateChannel: "beta",
+      serverKind: "personal",
     });
     expect(systemVersion({ OUTCOMEGO_VERSION: "latest" }).releaseVersion).toBe("0.0.0");
   });

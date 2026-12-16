@@ -44,13 +44,21 @@ export interface NetworkStore {
     sourceOrder?: string[]
   ): Promise<NetworkSettings | null>;
 }
-export function networkStore(db: PrismaClient): NetworkStore {
+export function networkStore(db: PrismaClient, computerId?: string | null): NetworkStore {
+  const rowId = computerId ? `computer:${computerId}` : "global";
   const read = async (): Promise<NetworkSettings> => {
-    let row = await db.browserNetworkSettings.upsert({
-      where: { id: "global" },
-      create: { id: "global" },
-      update: {},
-    });
+    let row = computerId
+      ? (await db.browserNetworkSettings.findUnique({ where: { computerId } })) ??
+        (await db.browserNetworkSettings.upsert({
+          where: { id: rowId },
+          create: { id: rowId, computerId },
+          update: {},
+        }))
+      : await db.browserNetworkSettings.upsert({
+          where: { id: "global" },
+          create: { id: "global" },
+          update: {},
+        });
     if (
       !["server", "device", "ranked"].includes(row.mode) ||
       (row.mode === "device" && !row.machineId) ||
@@ -66,10 +74,10 @@ export function networkStore(db: PrismaClient): NetworkStore {
       const sourceOrder = [first, ...row.sourceOrder.filter((id) => id !== first)];
       if (!sourceOrder.includes("server")) sourceOrder.push("server");
       await db.browserNetworkSettings.updateMany({
-        where: { id: "global", revision: row.revision },
+        where: { id: row.id, revision: row.revision },
         data: { mode: "ranked", machineId: null, sourceOrder, revision: { increment: 1 } },
       });
-      row = await db.browserNetworkSettings.findUniqueOrThrow({ where: { id: "global" } });
+      row = await db.browserNetworkSettings.findUniqueOrThrow({ where: { id: row.id } });
     }
     return {
       deploymentId: row.deploymentId,
@@ -82,8 +90,12 @@ export function networkStore(db: PrismaClient): NetworkStore {
   return {
     read,
     change: async (revision, mode, machineId, sourceOrder) => {
+      const current = computerId
+        ? await db.browserNetworkSettings.findUnique({ where: { computerId } })
+        : await db.browserNetworkSettings.findUnique({ where: { id: "global" } });
+      const targetId = current?.id ?? rowId;
       const result = await db.browserNetworkSettings.updateMany({
-        where: { id: "global", revision },
+        where: { id: targetId, revision },
         data: {
           mode,
           machineId,
@@ -144,7 +156,12 @@ export class BrowserNetworkService {
     private readonly store: NetworkStore,
     private readonly machines: MachineService,
     private readonly internalAuthorized: (request: Request) => boolean,
-    private readonly options: { failbackMs?: number; diagnostic?: NetworkDiagnosticSink } = {}
+    private readonly options: {
+      failbackMs?: number;
+      diagnostic?: NetworkDiagnosticSink;
+      computerId?: string | null;
+      canUseMachineAsEgress?: (machineId: string, computerId?: string | null) => Promise<boolean>;
+    } = {}
   ) {
     this.diagnostic = options.diagnostic ?? createNetworkDiagnostics("server");
     machines.onNetworkRevoke = (machineId) => this.revoke(machineId);
@@ -254,9 +271,22 @@ export class BrowserNetworkService {
       this.diagnostic({ ...transition, epoch: this.epoch });
     }
   }
-  /** Local consent opens this authenticated channel; no owner UI call is required. */
+  /** Local consent opens this authenticated channel; no owner UI call is required.
+   * In enterprise mode, anti-diffusion checks prevent controlled host machines from automatically
+   * becoming high-isolation or default browser egress unless explicitly granted `allowBrowserEgress`. */
   private registerProvider(peer: NetworkConnection) {
     const result = this.mutation.then(async () => {
+      if (this.options.canUseMachineAsEgress) {
+        const targetComputerId =
+          this.options.computerId ??
+          this.computer?.request.headers.get("x-outcomego-computer-id") ??
+          null;
+        const allowed = await this.options.canUseMachineAsEgress(
+          peer.machineId!,
+          targetComputerId
+        );
+        if (!allowed) return;
+      }
       for (let attempt = 0; attempt < 4; attempt++) {
         if (this.devices.get(peer.machineId!) !== peer) return;
         const settings = await this.load(true);
@@ -692,6 +722,23 @@ export class BrowserNetworkService {
           "network_order_invalid",
           "Rank connections with the server included once"
         );
+      if (this.options.canUseMachineAsEgress) {
+        const targetComputerId =
+          this.options.computerId ??
+          this.computer?.request.headers.get("x-outcomego-computer-id") ??
+          null;
+        for (const id of order) {
+          if (id === "server") continue;
+          const allowed = await this.options.canUseMachineAsEgress(id, targetComputerId);
+          if (!allowed) {
+            throw new ApiError(
+              403,
+              "env_host_machine_unauthorized",
+              `Host machine ${id} is not authorized as browser network egress for this environment`
+            );
+          }
+        }
+      }
       if (
         (input.mode === "device" ||
           (input.mode === "ranked" && order.some((id) => id !== "server"))) &&
@@ -742,6 +789,111 @@ export class BrowserNetworkService {
     });
     this.mutation = result.catch(() => {});
     return result;
+  }
+  async viewForStore(store: NetworkStore): Promise<BrowserNetworkView> {
+    const [settings, roster] = await Promise.all([store.read(), this.machines.list()]);
+    const primary = settings.sourceOrder[0] ?? "server";
+    const activeMachineId =
+      primary !== "server" && this.eligible(primary) ? primary : null;
+    const state =
+      primary === "server"
+        ? "server"
+        : activeMachineId
+          ? "ready"
+          : "waiting_for_device";
+    return {
+      settings,
+      runtime: {
+        routeEpoch: `${settings.deploymentId}:${settings.revision}`,
+        state,
+        appliedRevision: settings.revision,
+        activeMachineId,
+        activeConnections: 0,
+        bytesSent: 0,
+        bytesReceived: 0,
+        blockedConnections: 0,
+      },
+      devices: roster.map((machine) => ({
+        machineId: machine.machineId,
+        label: machine.label,
+        enabled: machine.enabled,
+        connected: machine.connected,
+        sharingAllowed: this.devices.has(machine.machineId),
+        supported: this.devices.has(machine.machineId),
+        working: machine.enabled && this.eligible(machine.machineId),
+      })),
+    };
+  }
+  async updateForStore(
+    store: NetworkStore,
+    raw: unknown,
+    targetComputerId: string
+  ): Promise<BrowserNetworkView> {
+    const input = raw as Record<string, unknown>;
+    if (
+      !input ||
+      Object.keys(input).some(
+        (k) => !["expectedRevision", "mode", "machineId", "sourceOrder"].includes(k)
+      ) ||
+      !Number.isSafeInteger(input.expectedRevision) ||
+      !["server", "device", "ranked"].includes(String(input.mode)) ||
+      (input.mode !== "device"
+        ? input.machineId !== null
+        : typeof input.machineId !== "string") ||
+      (input.sourceOrder !== undefined &&
+        !validSourceOrder(input.sourceOrder, input.mode === "ranked"))
+    ) {
+      throw new ApiError(400, "network_input_invalid", "Choose a network source");
+    }
+    const settings = await store.read();
+    if (settings.revision !== input.expectedRevision) {
+      throw new ApiError(
+        409,
+        "network_revision_conflict",
+        "The browser connection changed. Refresh settings and try again."
+      );
+    }
+    let order = (input.sourceOrder ?? settings.sourceOrder) as string[];
+    if (input.mode !== "ranked") {
+      const first = input.mode === "server" ? "server" : (input.machineId as string);
+      order = [first, ...order.filter((id) => id !== first)];
+      if (!order.includes("server")) order.push("server");
+    }
+    if (!validSourceOrder(order, true)) {
+      throw new ApiError(
+        400,
+        "network_order_invalid",
+        "Rank connections with the server included once"
+      );
+    }
+    if (this.options.canUseMachineAsEgress) {
+      for (const id of order) {
+        if (id === "server") continue;
+        const allowed = await this.options.canUseMachineAsEgress(id, targetComputerId);
+        if (!allowed) {
+          throw new ApiError(
+            403,
+            "env_host_machine_unauthorized",
+            `Host machine ${id} is not authorized as browser network egress for this environment`
+          );
+        }
+      }
+    }
+    if (
+      settings.mode !== "ranked" ||
+      settings.machineId !== null ||
+      JSON.stringify(order) !== JSON.stringify(settings.sourceOrder)
+    ) {
+      const next = await store.change(settings.revision, "ranked", null, order);
+      if (!next) {
+        throw new ApiError(
+          409,
+          "network_revision_conflict",
+          "The browser connection changed. Refresh settings."
+        );
+      }
+    }
+    return this.viewForStore(store);
   }
   async retry() {
     if (performance.now() - this.lastRetry < 5000)

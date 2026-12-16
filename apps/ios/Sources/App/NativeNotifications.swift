@@ -80,9 +80,7 @@ final class NativeNotifications {
     return true
   }
   static func scope(_ record: SessionRecord) -> String {
-    SHA256.hash(data: Data((record.server + "\n" + record.userID).utf8)).map {
-      String(format: "%02x", $0)
-    }.joined()
+    record.partitionHash
   }
   private var ledgerKey: String { "native-push-reads:" + reads.scope }
   private func installation(_ scope: String) -> String {
@@ -106,7 +104,7 @@ final class NativeNotifications {
         center.removeAllDeliveredNotifications()
       }
     #endif
-    if retiring || session?.server != record.server || session?.userID != record.userID
+    if retiring || session?.partitionHash != record.partitionHash
       || session?.token != record.token
     {
       presence?.setActive(false)
@@ -127,7 +125,11 @@ final class NativeNotifications {
         defaults.set(data, forKey: "qa-native-push-cold-session")
       }
     #endif
-    api = try? API(server: record.server, token: record.token, timeout: 10)
+    api = try? API(
+      server: record.server,
+      token: record.token,
+      timeout: 10,
+      spaceIntent: record.isEnterprise ? .enterprise : .personal)
     if reads.scope != scope {
       reads =
         (defaults.data(forKey: "native-push-reads:" + scope).flatMap {

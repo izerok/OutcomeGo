@@ -25,6 +25,7 @@ Object.defineProperty(globalThis, "document", {
 Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
 mock.module("../../src/renderer/client/auth", () => ({
   AUTH_CREDENTIALS_CHANGED_EVENT: "owned-credentials",
+  getActivePartitionHash: () => "personal",
   getAuthCredentialGeneration: () => generation,
   getAuthSnapshot: () => ({ mode: "required", user: { id: "same-owner" } }),
   subscribeAuthSnapshot: () => () => {},

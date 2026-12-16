@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { GENERATE_IMAGE_TOOL, IMAGE_TOOL_TIMEOUT_MS, parseGenerateImageInput } from "@outcomego/contracts/image-generation";
 import { subagentUsesParentConnectors } from "@outcomego/contracts/task-configuration";
 import { agentFileIO } from "../agent-file-io";
+import { isEnterpriseComputerMode } from "../model-execution-gateway";
 import type { ActiveTurn, RuntimeDynamicTool } from "../runtime/types";
 import { loadInputImages } from "./input-images";
 import type { ImageMimeType } from "./response";
@@ -44,7 +45,10 @@ function deliveryHint(active: ActiveTurn, path: string): string {
   return `Call ${sendTool} to attach the image at ${pathToFileURL(path).href}.`;
 }
 
-export function generateImageTool(service: Pick<ImageGenerationService, "prepare" | "request">, workspaceRoot: string): RuntimeDynamicTool {
+export function generateImageTool(
+  service: Pick<ImageGenerationService, "prepare" | "request"> & Partial<Pick<ImageGenerationService, "execute">>,
+  workspaceRoot: string
+): RuntimeDynamicTool {
   return {
     ...GENERATE_IMAGE_TOOL,
     source: "first-party",
@@ -60,6 +64,7 @@ export function generateImageTool(service: Pick<ImageGenerationService, "prepare
         mode = input.input_images ? "edit" : "generate";
         const configuration = active.imageGeneration;
         if (!configuration || !imageGenerationAvailable(active)) throw new Error("Image generation is unavailable in this turn.");
+        const enterprise = isEnterpriseComputerMode(active.enterprisePolicy);
         const { providerId, modelId } = mode === "edit" ? configuration.editModel : configuration.generateModel;
         const images = input.input_images ? await loadInputImages({
           paths: input.input_images,
@@ -68,21 +73,60 @@ export function generateImageTool(service: Pick<ImageGenerationService, "prepare
           ownerBotId: active.attachmentOwnerBotId ?? active.botId,
           signal: combined,
         }) : [];
-        const provider = await service.prepare(providerId, combined);
-        combined.throwIfAborted();
-        const limit = configuration.maxCallsPerTurn;
-        if (limit !== null && active.imageGenerationCalls >= limit) {
-          throw new Error(`This turn has reached its image generation and editing limit of ${limit}.`);
+        let result;
+        if (enterprise) {
+          if (!service.execute) {
+            throw new Error("hub_unreachable: Enterprise image generation requires ModelExecutionGateway.");
+          }
+          const limit = configuration.maxCallsPerTurn;
+          if (limit !== null && active.imageGenerationCalls >= limit) {
+            throw new Error(`This turn has reached its image generation and editing limit of ${limit}.`);
+          }
+          active.imageGenerationCalls += 1;
+          result = await service.execute({
+            mode,
+            prompt: input.prompt,
+            size: input.size,
+            images,
+            enterprisePolicy: active.enterprisePolicy,
+            retryBudget: active.retryBudget,
+            signal: combined,
+          });
+        } else if (service.execute) {
+          const limit = configuration.maxCallsPerTurn;
+          if (limit !== null && active.imageGenerationCalls >= limit) {
+            throw new Error(`This turn has reached its image generation and editing limit of ${limit}.`);
+          }
+          active.imageGenerationCalls += 1;
+          result = await service.execute({
+            mode,
+            providerId,
+            modelId,
+            prompt: input.prompt,
+            size: input.size,
+            images,
+            retryBudget: active.retryBudget,
+            signal: combined,
+          });
+        } else {
+          const provider = await service.prepare(providerId, combined);
+          combined.throwIfAborted();
+          const limit = configuration.maxCallsPerTurn;
+          if (limit !== null && active.imageGenerationCalls >= limit) {
+            throw new Error(`This turn has reached its image generation and editing limit of ${limit}.`);
+          }
+          active.imageGenerationCalls += 1;
+          result = await service.request(provider, { modelId, prompt: input.prompt, size: input.size, images }, combined);
         }
-        active.imageGenerationCalls += 1;
-        const result = await service.request(provider, { modelId, prompt: input.prompt, size: input.size, images }, combined);
         combined.throwIfAborted();
         const path = join(workspaceRoot, "generated-images", outputFileName(input.filename, result.mimeType));
         await agentFileIO("write", path, combined, result.bytes, { exclusiveRoot: workspaceRoot });
         return {
           content: [{ type: "text", text: `${path} (${result.mimeType}, ${result.bytes.byteLength} bytes)\n${deliveryHint(active, path)}` }],
           details: {
-            providerId, modelId, mode, inputImageCount: images.length, path,
+            providerId: enterprise ? "hub-managed" : providerId,
+            modelId: enterprise ? (mode === "edit" ? "image_edit" : "image_generate") : modelId,
+            mode, inputImageCount: images.length, path,
             mimeType: result.mimeType, bytes: result.bytes.byteLength, durationMs: Math.round(performance.now() - started),
           },
         };

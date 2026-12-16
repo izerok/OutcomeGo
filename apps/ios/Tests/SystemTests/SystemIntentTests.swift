@@ -12,7 +12,7 @@ class SystemIntentFixture: XCTestCase {
   var session: SessionRecord {
     SessionRecord(server: server, token: nil, userID: "auth-disabled", userName: "Fixture", mode: "disabled")
   }
-  var scope: String { SystemEntityID.scope(server: server, userID: session.userID) }
+  var scope: String { SystemEntityID.scope(for: session) }
 
   override func setUp() async throws {
     continueAfterFailure = true

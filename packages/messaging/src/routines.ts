@@ -1006,12 +1006,40 @@ const refoldRoomTurn = async (
   }
 };
 
+export interface EnterpriseRoutinePreflightContext {
+  routineId: string;
+  botId: string | null;
+  channelId: string | null;
+  scheduledFor: Date;
+  now: Date;
+}
+
+export interface EnterpriseSchedulePreflightDecision {
+  allowed: boolean;
+  policyStatus?: "active" | "review_required" | "paused_by_policy" | "paused_by_auth";
+  reason?: string;
+  blockingReasons?: string[];
+}
+
+export type EnterpriseRoutinePreflightGuard = (
+  context: EnterpriseRoutinePreflightContext
+) => Promise<EnterpriseSchedulePreflightDecision>;
+
+export interface RoutineServiceOptions {
+  enterprisePreflightGuard?: EnterpriseRoutinePreflightGuard;
+}
+
 export class RoutineService {
+  private readonly enterprisePreflightGuard?: EnterpriseRoutinePreflightGuard;
+
   constructor(
     private readonly prisma: PrismaClient,
     private readonly host: RoutineWakeHost,
-    private readonly files?: RoutineFileStore
-  ) {}
+    private readonly files?: RoutineFileStore,
+    options?: RoutineServiceOptions
+  ) {
+    this.enterprisePreflightGuard = options?.enterprisePreflightGuard;
+  }
 
   private createGroupRound(
     tx: Prisma.TransactionClient,
@@ -1161,7 +1189,20 @@ export class RoutineService {
   private async runMatching(event: AutomationEvent, ownerWhere: { botId?: string; channelId?: string }) {
     // Not filtered by scheduleKind: a group trigger that also has a schedule is stored as cron.
     const routines = await this.prisma.routine.findMany({
-      where: { ...ownerWhere, enabled: true, deletedAt: null },
+      where: {
+        ...ownerWhere,
+        enabled: true,
+        deletedAt: null,
+        OR: [
+          { botId: null },
+          {
+            bot: {
+              status: "active",
+              OR: [{ spaceType: "personal" }, { enterpriseLifecycleStatus: "active" }],
+            },
+          },
+        ],
+      },
       select: { id: true, botId: true, channelId: true, trigger: true },
     });
     const results: RoutineExecutionView[] = [];
@@ -1216,6 +1257,26 @@ export class RoutineService {
         throw new ApiError(409, "routine_already_running", "This routine is already running");
       }
       const routineOwner = routineOwnerFrom(routine);
+      if (routineOwner.kind === "bot") {
+        const botState = await tx.bot.findUnique({
+          where: { id: routineOwner.id },
+          select: { status: true, spaceType: true, enterpriseLifecycleStatus: true },
+        });
+        if (
+          !botState ||
+          botState.status !== "active" ||
+          (botState.spaceType === "enterprise" && botState.enterpriseLifecycleStatus !== "active")
+        ) {
+          if (event) {
+            throw new ApiError(409, "routine_event_inactive", "Routine owner bot is not active");
+          }
+          throw new ApiError(
+            403,
+            botState?.enterpriseLifecycleStatus === "transferred" ? "bot_transferred" : "bot_frozen",
+            "Routine cannot run while its enterprise bot is inactive"
+          );
+        }
+      }
       if (active > 0 && event) return this.coalesceEvent(tx, routine, routineOwner, event, dedupeKey, firedAt);
       const channel =
         routineOwner.kind === "bot"
@@ -1956,15 +2017,87 @@ export class RoutineService {
     return this.startEventFollowUp(tx, settled.routineId);
   }
 
-  async dispatchDue(now = new Date()): Promise<number> {
+  async dispatchDue(
+    now = new Date(),
+    options?: { enterprisePreflightGuard?: EnterpriseRoutinePreflightGuard }
+  ): Promise<number> {
+    const preflightGuard = options?.enterprisePreflightGuard ?? this.enterprisePreflightGuard;
     const due = await this.prisma.routine.findMany({
-      where: { enabled: true, deletedAt: null, nextRunAt: { lte: now } },
+      where: {
+        enabled: true,
+        deletedAt: null,
+        nextRunAt: { lte: now },
+        OR: [
+          { botId: null },
+          {
+            bot: {
+              status: "active",
+              OR: [{ spaceType: "personal" }, { enterpriseLifecycleStatus: "active" }],
+            },
+          },
+        ],
+      },
       orderBy: { nextRunAt: "asc" },
       take: 50,
-      select: { id: true, botId: true, channelId: true },
+      select: { id: true, botId: true, channelId: true, nextRunAt: true },
     });
     let dispatched = 0;
     for (const candidate of due) {
+      if (preflightGuard) {
+        let decision: EnterpriseSchedulePreflightDecision;
+        try {
+          decision = await preflightGuard({
+            routineId: candidate.id,
+            botId: candidate.botId,
+            channelId: candidate.channelId,
+            scheduledFor: candidate.nextRunAt ?? now,
+            now,
+          });
+        } catch (error) {
+          decision = {
+            allowed: false,
+            policyStatus: "paused_by_policy",
+            reason:
+              error instanceof Error && error.message
+                ? `preflight_guard_error: ${error.message}`
+                : "preflight_guard_error",
+            blockingReasons: ["preflight_guard_error"],
+          };
+        }
+        if (!decision.allowed) {
+          const pausedStatus = decision.policyStatus ?? "paused_by_policy";
+          const reason =
+            decision.reason ??
+            (decision.blockingReasons?.length
+              ? decision.blockingReasons.join(",")
+              : pausedStatus);
+          try {
+            await this.prisma.$transaction(async (tx) => {
+              await lockRoutineOwner(tx, routineOwnerFrom(candidate));
+              await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`routine:${candidate.id}`}))`;
+              await tx.routine.updateMany({
+                where: { id: candidate.id, deletedAt: null },
+                data: {
+                  enabled: false,
+                  pausedAt: now,
+                  nextRunAt: null,
+                  validationError: reason,
+                },
+              });
+              await tx.templateProvenance.updateMany({
+                where: { entityType: "routine", entityId: candidate.id },
+                data: {
+                  policyStatus: pausedStatus,
+                  lastCheckedAt: now,
+                },
+              });
+            });
+          } catch (pauseError) {
+            console.warn("Routine preflight pause persistence failed", candidate.id, pauseError);
+          }
+          continue;
+        }
+      }
       let outcome: { didDispatch: boolean; roundId: string | null };
       try {
         outcome = await this.prisma.$transaction(async (tx) => {
@@ -1983,6 +2116,19 @@ export class RoutineService {
           },
         });
         const owner = routineOwnerFrom(routine);
+        if (owner.kind === "bot") {
+          const botState = await tx.bot.findUnique({
+            where: { id: owner.id },
+            select: { status: true, spaceType: true, enterpriseLifecycleStatus: true },
+          });
+          if (
+            !botState ||
+            botState.status !== "active" ||
+            (botState.spaceType === "enterprise" && botState.enterpriseLifecycleStatus !== "active")
+          ) {
+            return { didDispatch: false, roundId: null as string | null };
+          }
+        }
         // Stable anchors preserve every listener's independent relative cadence.
         // Jump directly past downtime instead of iterating missed occurrences.
         const zone = await readUserTimeZone(tx);

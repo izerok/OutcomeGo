@@ -39,7 +39,8 @@ export function defaultReplaceReason(source: SnapshotSource): string {
   }
 }
 
-export const visibleMemorySnapshot = (): Prisma.BotMemorySnapshotWhereInput => ({
+export const visibleMemorySnapshot = (ownershipEpoch?: number): Prisma.BotMemorySnapshotWhereInput => ({
+  ...(ownershipEpoch !== undefined ? { ownershipEpoch } : {}),
   OR: [{ kind: "rolling" }, { kind: "pre_curation", createdAt: { gt: new Date(Date.now() - MEMORY_PRE_CURATION_RETENTION_MS) } }],
 });
 

@@ -33,7 +33,7 @@
   ],
   "key": "discord-notify",
   "name": "Discord Notifications",
-  "publisher": "OutcomeGo",
+  "publisher": "izerok",
   "schemaVersion": 1,
   "setup": {
     "connectionKey": "discord",

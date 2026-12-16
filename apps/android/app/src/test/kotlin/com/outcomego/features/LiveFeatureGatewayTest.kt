@@ -1,7 +1,15 @@
 package com.outcomego.features
 
 import com.outcomego.mobile.core.HttpMethod
+import com.outcomego.mobile.core.VoiceCapabilitiesView
+import com.outcomego.mobile.core.VoiceInteractionSettings
+import com.outcomego.mobile.core.VoiceRoutingView
+import com.outcomego.mobile.core.VoiceStageRouteView
+import com.outcomego.android.data.MobileBinaryResponse
 import com.outcomego.android.data.MobileFeatureApi
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
@@ -681,9 +689,189 @@ class LiveFeatureGatewayTest {
         assertEquals(false, stopped.stale)
     }
 
+    @Test
+    fun voiceSettingsParsesExtendedFieldsAndPreservesLegacyPayloadWhenCapabilitiesAbsent() = runBlocking {
+        val legacyResponse = buildJsonObject {
+            put("enabled", true)
+            put("defaultProvider", "volcengine")
+            put("providers", buildJsonObject {
+                put("volcengine", buildJsonObject {
+                    put("configured", true)
+                    put("stt", true)
+                    put("tts", true)
+                    put("baseUrl", "https://openspeech.bytedance.com")
+                    put("apiKeySuffix", "9999")
+                })
+                put("deepgram", buildJsonObject {
+                    put("configured", false)
+                    put("stt", false)
+                    put("tts", false)
+                })
+            })
+            put("sttModel", "bigmodel")
+            put("ttsModel", "")
+            put("voice", "zh_female_vv_uranus_bigtts")
+            put("language", "zh-CN")
+            put("narrationModel", "")
+        }
+        val legacyClient = RecordingFeatureClient(legacyResponse)
+        val legacyGateway = LiveFeatureGateway(legacyClient)
+
+        val legacy = legacyGateway.loadVoiceSettings().getOrThrow()
+        assertTrue(legacy.volcengine.configured)
+        assertEquals("9999", legacy.volcengine.apiKeySuffix)
+        assertNull(legacy.capabilities)
+        assertNull(legacy.routing)
+
+        legacyGateway.saveVoiceSettings(legacy.copy(language = "en-US")).getOrThrow()
+        assertNull(legacyClient.lastBody?.get("interaction"))
+        assertNull(legacyClient.lastBody?.get("routing"))
+
+        val modernResponse = buildJsonObject {
+            put("enabled", true)
+            put("defaultProvider", "volcengine")
+            put("providers", buildJsonObject {
+                put("volcengine", buildJsonObject { put("configured", true); put("stt", true); put("tts", true) })
+                put("gemini", buildJsonObject { put("configured", false); put("stt", false); put("tts", false) })
+                put("deepgram", buildJsonObject { put("configured", false); put("stt", false); put("tts", false) })
+            })
+            put("capabilities", buildJsonObject {
+                put("splitSpeech", true)
+                put("pauseOutput", true)
+                put("pushToTalk", true)
+                put("managedModels", true)
+            })
+            put("interaction", buildJsonObject {
+                put("endSilenceMs", 900)
+                put("vad", "silero")
+                put("allowInterrupt", true)
+                put("recoverNoise", false)
+            })
+            put("routing", buildJsonObject {
+                put("localOnly", false)
+                put("retention", "balanced")
+                put("stt", buildJsonObject {
+                    put("kind", "compatible")
+                    put("baseUrl", "http://asr:8000/v1")
+                    put("model", "whisper")
+                    put("language", "zh-CN")
+                    put("apiKeyConfigured", true)
+                    put("apiKeySuffix", "1234")
+                })
+                put("tts", buildJsonObject {
+                    put("kind", "managed")
+                    put("model", "kokoro-multi-lang-v1_1")
+                    put("voice", "zf_001")
+                    put("language", "zh-CN")
+                })
+            })
+            put("workspaceScope", "personal")
+        }
+        val modernClient = RecordingFeatureClient(modernResponse)
+        val modernGateway = LiveFeatureGateway(modernClient)
+
+        val modern = modernGateway.loadVoiceSettings().getOrThrow()
+        assertEquals("personal", modern.workspaceScope)
+        assertTrue(modern.capabilities?.pushToTalk == true)
+        assertEquals(900, modern.interaction?.endSilenceMs)
+        assertEquals("silero", modern.interaction?.vad)
+        assertEquals("compatible", modern.routing?.stt?.kind)
+        assertEquals("1234", modern.routing?.stt?.apiKeySuffix)
+
+        modernGateway.saveVoiceSettings(
+            settings = modern.copy(
+                capabilities = VoiceCapabilitiesView(true, true, true, true),
+                interaction = VoiceInteractionSettings(1500, "energy", allowInterrupt = true, recoverNoise = true),
+                routing = VoiceRoutingView(
+                    localOnly = false,
+                    retention = "resident",
+                    stt = VoiceStageRouteView(kind = "compatible", baseUrl = "http://asr:8000/v1", model = "whisper", language = "zh"),
+                    tts = VoiceStageRouteView(kind = "managed", model = "kokoro-multi-lang-v1_1", voice = "zf_001", language = "zh-CN"),
+                ),
+            ),
+            compatibleSttApiKey = "secret-stt-key",
+        ).getOrThrow()
+
+        val savedBody = modernClient.lastBody!!
+        assertEquals(1500, savedBody["interaction"]?.jsonObject?.get("endSilenceMs")?.jsonPrimitive?.int)
+        val savedRouting = savedBody["routing"]?.jsonObject!!
+        assertEquals("resident", savedRouting["retention"]?.jsonPrimitive?.content)
+        assertEquals("secret-stt-key", savedRouting["stt"]?.jsonObject?.get("apiKey")?.jsonPrimitive?.content)
+        assertNull(savedRouting["tts"]?.jsonObject?.get("baseUrl"))
+
+        modernGateway.saveVoiceSettings(
+            modern.copy(routing = VoiceRoutingView(
+                stt = VoiceStageRouteView(kind = "gemini"),
+                tts = VoiceStageRouteView(kind = "gemini", voice = "Kore"),
+            )),
+            geminiApiKey = " example-key ",
+        ).getOrThrow()
+        val geminiBody = modernClient.lastBody!!
+        assertEquals("example-key", geminiBody["geminiApiKey"]?.jsonPrimitive?.content)
+        assertEquals("gemini", geminiBody["routing"]?.jsonObject?.get("stt")?.jsonObject?.get("kind")?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun voiceCheckPreviewAndLocalModelsUseSpecRoutes() = runBlocking {
+        val wavBytes = byteArrayOf(0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00)
+        val client = RecordingFeatureClient(
+            responsesByPath = mapOf(
+                "/api/v0/server-settings/voice/check" to buildJsonObject {
+                    put("stage", "stt")
+                    put("ok", true)
+                    put("latencyMs", 42)
+                    put("code", "ok")
+                },
+                "/api/v0/server-settings/voice/models" to buildJsonObject {
+                    put("available", true)
+                    put("health", "ready")
+                    put("catalogVersion", "1")
+                    put("retention", "balanced")
+                    put("models", buildJsonArray {
+                        add(buildJsonObject {
+                            put("id", "sensevoice-small-int8")
+                            put("task", "stt")
+                            put("name", "SenseVoice Small")
+                            put("version", "1.0")
+                            put("sizeBytes", 240_000_000)
+                            put("downloadedBytes", 240_000_000)
+                            put("diskStatus", "installed")
+                            put("memoryStatus", "ready")
+                            put("activeLeases", 0)
+                        })
+                    })
+                },
+                "/api/v0/server-settings/voice/models/actions" to buildJsonObject {
+                    put("accepted", true)
+                },
+            ),
+            binaryResponse = MobileBinaryResponse(200, "audio/wav", wavBytes),
+        )
+        val gateway = LiveFeatureGateway(client)
+
+        val check = gateway.checkVoice("stt", preview = false).getOrThrow() as VoiceCheckOutcome.Status
+        assertTrue(check.result.ok)
+        assertEquals(42L, check.result.latencyMs)
+
+        val preview = gateway.checkVoice("tts", preview = true).getOrThrow() as VoiceCheckOutcome.PreviewAudio
+        assertArrayEquals(wavBytes, preview.wavBytes)
+        assertTrue(preview.result.ok)
+
+        val models = gateway.getVoiceLocalModels().getOrThrow()!!
+        assertEquals("ready", models.health)
+        assertEquals(1, models.models.size)
+        assertEquals("sensevoice-small-int8", models.models.single().id)
+
+        gateway.voiceLocalModelAction("sensevoice-small-int8", "warm").getOrThrow()
+        assertEquals("/api/v0/server-settings/voice/models/actions", client.lastPath)
+        assertEquals("warm", client.lastBody?.get("action")?.jsonPrimitive?.content)
+        assertFalse(models.models.single().diskStatus == "failed")
+    }
+
     private class RecordingFeatureClient(
         private val response: JsonObject = JsonObject(emptyMap()),
         private val responsesByPath: Map<String, JsonObject> = emptyMap(),
+        private val binaryResponse: MobileBinaryResponse = MobileBinaryResponse(200, "application/json", "{}".toByteArray()),
     ) : MobileFeatureApi {
         var lastMethod: HttpMethod? = null
         var lastPath: String? = null
@@ -699,6 +887,20 @@ class LiveFeatureGatewayTest {
             lastPath = path
             lastBody = body
             return responsesByPath[path] ?: response
+        }
+
+        override suspend fun requestBinary(
+            method: HttpMethod,
+            path: String,
+            body: JsonObject?,
+            headers: Map<String, String>,
+        ): MobileBinaryResponse {
+            requests += method to path
+            bodiesByPath[path] = body
+            lastMethod = method
+            lastPath = path
+            lastBody = body
+            return binaryResponse
         }
 
         override suspend fun upload(path: String, localUri: String): JsonObject = response

@@ -422,11 +422,17 @@ data class ProviderConnection(
     /** External runtime supplying this provider (e.g. "pi"), not OutcomeGo itself. */
     val poweredBy: String? = null,
     val authNotices: List<ProviderAuthNotice> = emptyList(),
+    val authSource: String? = null,
     val modelStatus: String? = null,
     val modelMessage: String? = null,
 ) {
     val isPoweredByPi: Boolean
         get() = poweredBy == "pi" || id == "google-ai-ultra"
+}
+
+sealed interface InferenceTestResult {
+    data class Passed(val latencyMs: Double) : InferenceTestResult
+    data class Failed(val error: String) : InferenceTestResult
 }
 
 enum class AuthMode { None, OAuth, ApiKey }
@@ -546,7 +552,7 @@ data class CreatedCalendarSyncAccount(
 
 data class NewCalendarSubscription(val name: String, val kinds: List<String>, val includeLinks: Boolean)
 
-data class NewCalendarSyncAccount(val name: String, val kinds: List<String>, val includeTasks: Boolean, val writable: Boolean)
+data class NewCalendarSyncAccount(val name: String, val kinds: List<String>, val includeTasks: Boolean, val writable: Boolean, val includeLinks: Boolean)
 
 data class VoiceProviderSettings(
     val configured: Boolean = false,
@@ -570,7 +576,21 @@ data class VoiceSettings(
     val voice: String = "alloy",
     val language: String = "en-US",
     val narrationModel: String = "",
+    val capabilities: com.outcomego.mobile.core.VoiceCapabilitiesView? = null,
+    val interaction: com.outcomego.mobile.core.VoiceInteractionSettings? = null,
+    val routing: com.outcomego.mobile.core.VoiceRoutingView? = null,
+    val effectiveRoute: com.outcomego.mobile.core.VoiceEffectiveRouteView? = null,
+    val gemini: VoiceProviderSettings? = null,
+    val workspaceScope: String? = null,
 )
+
+sealed interface VoiceCheckOutcome {
+    data class Status(val result: com.outcomego.mobile.core.VoiceCheckResult) : VoiceCheckOutcome
+    data class PreviewAudio(
+        val wavBytes: ByteArray,
+        val result: com.outcomego.mobile.core.VoiceCheckResult,
+    ) : VoiceCheckOutcome
+}
 
 data class Plugin(
     val id: String,
@@ -768,6 +788,8 @@ interface FeatureGateway {
     /** Adds an endpoint and proves its key; a key the provider turns down leaves nothing behind. Resolves to the new provider's id. */
     suspend fun addProvider(preset: ProviderPreset?, name: String, baseUrl: String, protocol: ProviderProtocol, apiKey: String?): Result<String>
     suspend fun removeProvider(providerId: String): Result<Unit>
+    suspend fun testInferenceModel(): Result<InferenceTestResult> =
+        Result.failure(UnsupportedOperationException("Model test is not available for this session."))
     suspend fun loadWebProviders(): Result<WebProvidersState>
     suspend fun saveWebProvider(tool: String, providerId: String, apiKey: String?, selected: Boolean): Result<WebProvidersState>
     suspend fun checkWebProvider(tool: String, providerId: String): Result<WebProviderCheck>
@@ -775,7 +797,26 @@ interface FeatureGateway {
     suspend fun saveImageGeneration(settings: ImageGenerationSettings): Result<ImageGenerationSettings>
     suspend fun testImageGeneration(model: ImageModelRef, mode: ImageTestMode): Result<ImageTestResult>
     suspend fun loadVoiceSettings(): Result<VoiceSettings>
-    suspend fun saveVoiceSettings(settings: VoiceSettings, volcengineApiKey: String? = null, deepgramApiKey: String? = null, removeVolcengineKey: Boolean = false, removeDeepgramKey: Boolean = false): Result<VoiceSettings>
+    suspend fun saveVoiceSettings(
+        settings: VoiceSettings,
+        volcengineApiKey: String? = null,
+        deepgramApiKey: String? = null,
+        removeVolcengineKey: Boolean = false,
+        removeDeepgramKey: Boolean = false,
+        compatibleSttApiKey: String? = null,
+        compatibleTtsApiKey: String? = null,
+        removeCompatibleSttKey: Boolean = false,
+        removeCompatibleTtsKey: Boolean = false,
+        clearRouting: Boolean = false,
+        geminiApiKey: String? = null,
+        removeGeminiKey: Boolean = false,
+    ): Result<VoiceSettings>
+    suspend fun checkVoice(stage: String, preview: Boolean = false): Result<VoiceCheckOutcome> =
+        Result.failure(UnsupportedOperationException("Voice endpoint check is not available for this session."))
+    suspend fun getVoiceLocalModels(): Result<com.outcomego.mobile.core.VoiceLocalModelsView?> =
+        Result.success(null)
+    suspend fun voiceLocalModelAction(modelId: String, action: String): Result<JsonObject> =
+        Result.failure(UnsupportedOperationException("Local voice model actions are not available for this session."))
     suspend fun listPlugins(): Result<List<Plugin>>
     suspend fun installPlugin(pluginId: String): Result<Plugin>
     suspend fun updatePlugin(pluginId: String): Result<Plugin>
@@ -826,4 +867,61 @@ interface FeatureGateway {
      */
     suspend fun stopChannelRound(channelId: String, expectedRunIds: List<String>): Result<StopOutcome> =
         Result.failure(UnsupportedOperationException("Stopping replies is not available for this session."))
+    suspend fun loadEnterpriseTokenUsage(fallbackSpaceId: String = ""): Result<com.outcomego.mobile.core.PersonalEnterpriseTokenUsageView> =
+        Result.failure(UnsupportedOperationException("Enterprise token usage is not available for this session."))
+    suspend fun loadPersonalTokenUsageDetails(
+        period: com.outcomego.mobile.core.PersonalUsagePeriod = com.outcomego.mobile.core.PersonalUsagePeriod.LAST_30_DAYS,
+        tzOffsetMinutes: Int = 0,
+    ): Result<com.outcomego.mobile.core.PersonalTokenUsageDetailsView> =
+        Result.failure(UnsupportedOperationException("Personal token usage details are not available for this session."))
+    suspend fun loadEnterpriseDirectory(query: String? = null): Result<List<com.outcomego.mobile.core.EnterpriseDirectoryEntry>> =
+        Result.failure(UnsupportedOperationException("Enterprise directory is not available for this session."))
+    suspend fun loadEnterpriseDelegations(): Result<List<com.outcomego.mobile.core.EnterpriseDelegationSummary>> =
+        Result.failure(UnsupportedOperationException("Enterprise delegations are not available for this session."))
+    suspend fun decideEnterpriseDelegation(
+        delegationId: String,
+        decision: com.outcomego.mobile.core.EnterpriseDelegationDecisionKind,
+        narrowedResources: List<String> = emptyList(),
+        reason: String = "",
+    ): Result<com.outcomego.mobile.core.EnterpriseDelegationSummary> =
+        Result.failure(UnsupportedOperationException("Enterprise delegation decisions are not available for this session."))
+    suspend fun forwardEnterpriseDelegation(
+        parent: com.outcomego.mobile.core.EnterpriseDelegationSummary,
+        assigneeUserId: String,
+        purpose: String,
+        resources: List<String>,
+    ): Result<com.outcomego.mobile.core.EnterpriseDelegationSummary> =
+        Result.failure(UnsupportedOperationException("Enterprise delegation forwarding is not available for this session."))
+    suspend fun decideEnterpriseDelegationAcceptance(
+        delegationId: String,
+        decision: String,
+        expectedAcceptanceLockVersion: Int,
+        reworkInstructions: String = "",
+    ): Result<com.outcomego.mobile.core.EnterpriseDelegationSummary> =
+        Result.failure(UnsupportedOperationException("Enterprise delegation acceptance is not available for this session."))
+    suspend fun loadEnterpriseTemplateCatalog(): Result<List<com.outcomego.mobile.core.EnterpriseTemplateCatalogItem>> =
+        Result.failure(UnsupportedOperationException("Enterprise templates are not available for this session."))
+    suspend fun importEnterpriseBotTemplate(
+        templateId: String,
+        templateVersion: String,
+    ): Result<String> =
+        Result.failure(UnsupportedOperationException("Enterprise Bot template import is not available for this session."))
+    suspend fun instantiateEnterpriseOutcomeTemplate(
+        templateId: String,
+        templateVersion: String,
+        draft: com.outcomego.mobile.core.EnterpriseWorkflowReauthDraft,
+    ): Result<String> =
+        Result.failure(UnsupportedOperationException("Enterprise workflow instantiation is not available for this session."))
+    suspend fun previewEnterpriseTemplateExport(
+        sourceType: String,
+        sourceId: String,
+    ): Result<EnterpriseTemplateExportPreviewSummary> =
+        Result.failure(UnsupportedOperationException("Enterprise template export is not available for this session."))
 }
+
+data class EnterpriseTemplateExportPreviewSummary(
+    val canSubmit: Boolean,
+    val strippedFields: List<String> = emptyList(),
+    val blockers: List<String> = emptyList(),
+    val warnings: List<String> = emptyList(),
+)

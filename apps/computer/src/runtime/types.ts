@@ -4,8 +4,12 @@ import type {
   PiModelRef,
   PiReasoningLevel,
   PluginDynamicNamespace,
+  RetryBudget,
+  RuntimeEngine,
   SubagentType,
 } from "@outcomego/contracts";
+import type { BrowserProfileMode, TargetComputerContext } from "@outcomego/contracts/execution-environment";
+import type { ComputerEnterprisePolicyEnvelope } from "@outcomego/contracts/service-protocol";
 import type { BotArchiveBlob, BotMessage } from "../bot-compaction";
 import type { ComputerEventQueue } from "../computer-event-queue";
 import type { DynamicToolDefinition } from "../dynamic-tool-gateway";
@@ -157,6 +161,20 @@ export interface ActiveTurn {
   cancelSource?: import("./turn-end").CancelSource;
   /** Epoch milliseconds when the turn was accepted. */
   turnStartedAt?: number;
+  /** Runtime engine executing this turn ("pi" default, "acp" reserved). */
+  runtimeEngine?: RuntimeEngine;
+  /** Enterprise model/space governance policy when running in an enterprise space. */
+  enterprisePolicy?: ComputerEnterprisePolicyEnvelope | null;
+  /** Single-layer retry budget coordinating Pi, stream deadlines, and Hub 003. */
+  retryBudget?: RetryBudget | null;
+  /** Reserved target-computer context for 017.5 multi-computer routing. */
+  targetComputerContext?: TargetComputerContext | null;
+  /** Effective browser profile isolation mode ("shared" default, "isolated" for dedicated/sensitive bots). */
+  browserProfileMode?: BrowserProfileMode;
+  /** Canonical directory scope root enforcing workspace containment for isolated bots. */
+  directoryScope?: string;
+  /** Explicit headless marker: when false, screen/browser initialization and tools are strictly forbidden. */
+  desktopRequired?: boolean;
 }
 
 export interface RuntimeDynamicTool extends DynamicToolDefinition {

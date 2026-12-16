@@ -264,6 +264,8 @@ public struct Bootstrap: Codable, Sendable {
   // Older disk snapshots predate background task activity.
   public var subagents: [SubagentActivity]?
   public var runtime: JSON
+  // Authoritative space context returned by 017.1+ servers; nil on older personal servers.
+  public var spaceContext: SpaceContext? = nil
 }
 public struct History: Codable, Sendable {
   public var channelId: String

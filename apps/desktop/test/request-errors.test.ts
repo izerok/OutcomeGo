@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { OutcomeGoClientError } from "@outcomego/client-core";
+import { setCurrentLocale } from "../src/renderer/lib/i18n-catalog";
 import {
+  isEmployeeInstanceUnassignedError,
   keyCheckMessage,
   keyRejected,
   modelTestErrorMessage,
@@ -170,5 +172,69 @@ describe("checking a just-connected key", () => {
     expect(keyCheckMessage("", "OpenAI")).toBe(
       "OpenAI didn't accept that key. Check it and try again."
     );
+  });
+});
+
+describe("enterprise error localization in Chinese", () => {
+  test("translates structured and stringified Hub enterprise errors under zh-CN", () => {
+    setCurrentLocale("zh-CN");
+    try {
+      expect(
+        requestErrorMessage(
+          new OutcomeGoClientError(
+            "No enterprise employee instance is currently assigned to your account. Stay in the enterprise space and contact your administrator.",
+            "instance_unassigned",
+            409
+          ),
+          "无法加载服务器"
+        )
+      ).toBe("当前账号尚未分配企业员工实例。请保持在企业空间，并联系企业管理员为您开通。");
+
+      expect(
+        requestErrorMessage(
+          "No enterprise employee instance is currently assigned to your account. Stay in the enterprise space and contact your administrator.",
+          "无法加载服务器"
+        )
+      ).toBe("当前账号尚未分配企业员工实例。请保持在企业空间，并联系企业管理员为您开通。");
+
+      expect(
+        requestErrorMessage(
+          new OutcomeGoClientError(
+            "Your assigned enterprise employee instance is temporarily unavailable or restricted. Enterprise operations remain paused.",
+            "instance_unavailable",
+            503
+          ),
+          "无法加载服务器"
+        )
+      ).toBe("为您分配的企业员工实例暂时不可用或受限，企业操作已暂停，请稍后重试或联系管理员。");
+
+      expect(
+        requestErrorMessage(
+          new OutcomeGoClientError(
+            "This address is a personal server.",
+            "space_kind_mismatch",
+            409,
+            { actionHint: "disable_enterprise_mode_or_check_url" }
+          ),
+          "无法连接"
+        )
+      ).toBe("该地址是个人服务器。请核对企业 Hub 地址，或取消勾选“连接到企业”。");
+
+      expect(
+        isEmployeeInstanceUnassignedError(
+          new OutcomeGoClientError("unassigned", "instance_unassigned", 409)
+        )
+      ).toBe(true);
+      expect(
+        isEmployeeInstanceUnassignedError(
+          "当前账号尚未分配企业员工实例。请保持在企业空间，并联系企业管理员为您开通。"
+        )
+      ).toBe(true);
+      expect(isEmployeeInstanceUnassignedError(new OutcomeGoClientError("Failed to fetch", "offline"))).toBe(
+        false
+      );
+    } finally {
+      setCurrentLocale("en");
+    }
   });
 });

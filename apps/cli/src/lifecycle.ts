@@ -38,6 +38,7 @@ import { hasImageSources, imageSourcesPath } from "./engine/image-sources";
 import { type ComposeProject, DOCKER_OUTPUT_HINT, requireComposeProject } from "./docker";
 import { printDoctor, runDoctor } from "./doctor";
 import { dockerMissing, renderDockerRequired, startDockerDesktop } from "./docker-preflight";
+import { detectInstallationSpaceMode } from "./enterprise-guard";
 import { doctorNextSteps } from "./doctor-ui";
 import { CliError } from "./errors";
 import { checkHealth, type HealthResult, withExpectedVersion } from "./health";
@@ -153,18 +154,23 @@ const printStartupReady = (
           ? [
               {
                 text:
-                  health.inference === "missing"
+                  detectInstallationSpaceMode(paths) === "enterprise"
                     ? cliTranslate(
-                        "No model is connected yet. Connect one in the OutcomeGo app under Settings → Server, or run {command} on this server.",
-                        { command: installationCommand(paths, "model") }
+                        "Enterprise workspace models are managed centrally by OutcomeGo Hub. Run {command} to view your personal read-only token usage.",
+                        { command: installationCommand(paths, "model usage") }
                       )
-                    : cliTranslate(
-                        "AI is not ready ({status}). Check the model connection in the OutcomeGo app under Settings → Server, or run {command}.",
-                        {
-                          status: health.inference,
-                          command: installationCommand(paths, "doctor"),
-                        }
-                      ),
+                    : health.inference === "missing"
+                      ? cliTranslate(
+                          "No model is connected yet. Connect one in the OutcomeGo app under Settings → Server, or run {command} on this server.",
+                          { command: installationCommand(paths, "model") }
+                        )
+                      : cliTranslate(
+                          "AI is not ready ({status}). Check the model connection in the OutcomeGo app under Settings → Server, or run {command}.",
+                          {
+                            status: health.inference,
+                            command: installationCommand(paths, "doctor"),
+                          }
+                        ),
                 tone: "warning" as const,
               },
             ]

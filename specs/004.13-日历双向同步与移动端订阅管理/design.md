@@ -299,27 +299,30 @@
 
 覆盖需求：9
 
-- 位置：`apps/desktop/src/renderer/components/outcomego/settings/calendar-settings.tsx`，在现有 ICS 订阅组之后新增“同步账号”组；`apps/desktop/src/renderer/client/outcomego-api.ts` 增加 `calendarSyncAccounts` 与 `calendarCapabilities`。
-- 内容：账号列表（名称、类型、可写状态、最近使用）、创建表单（名称、条目类型、待办集合、允许回写、含应用链接）、创建结果（服务地址、用户名、密码，各带复制）、轮换与撤销（二次确认）、可写开关。
-- 开启回写时显示说明：哪些改动会写回、哪些会被忽略（取自 §3.3.3）。
-- 创建结果只放组件状态，不写 `localStorage`；现有组件已用 `localStorage` 保存外部日历选择，本规格不改这部分。
+- 位置：`apps/desktop/src/renderer/components/outcomego/settings/calendar-connections.tsx`（订阅与同步账号合并后的表单和列表），由 `calendar-settings.tsx` 与外部日历叠加一起渲染；纯逻辑（条目类型、列表行合并、地址提示）在 `calendar-sync-model.ts`；`apps/desktop/src/renderer/client/outcomego-api.ts` 的 `calendarSync` 与 `calendarFeeds` 保持两组独立接口。
+- 合并原则：订阅链接与同步账号在“给日历应用看什么”上相同，只在“日历应用怎么连”上不同，所以界面合并，接口和数据表不合并（原因见下）。
+- 表单：名称与“创建”按钮一行；服务端支持同步账号时显示“连接方式”单选（订阅链接 ICS、同步账号 CalDAV），各带一句适用客户端说明（Google 日历只能用订阅链接）；条目类型（7 种，两种方式相同）；“包含 OutcomeGo 链接”（两种方式都有）；仅选同步账号时再出现“同时发布任务列表”“允许日历应用修改”，勾选回写时显示说明（取自 §3.3.3）。
+- 列表：订阅链接在前、同步账号在后，每条带类型标记（ICS、CalDAV）、轮换、撤销；同步账号另有回写开关。轮换与撤销按类型使用各自的二次确认文案。
+- 创建结果：订阅链接显示一条地址；同步账号显示服务地址、用户名、密码，各带复制，并保留 http 与本机地址提示。结果只放组件状态，不写 `localStorage`；现有组件已用 `localStorage` 保存外部日历选择，本规格不改这部分。
+- 降级：服务端没有同步账号能力时，不显示“连接方式”，表单只创建订阅链接，行为与合并前相同。
+- 为什么不合并接口和数据表：Google 日历、Outlook 只接受一条订阅链接，不能添加 CalDAV 账号，所以订阅链接必须保留；回写和任务集合只有 CalDAV 能提供，所以同步账号也必须保留。两者的凭据（令牌 URL 与用户名密码）、轮换语义（订阅轮换换新记录，同步账号轮换保留账号和客户端附属属性）、撤销范围都不同，合成一张表只会让撤销其中一个时误伤另一个。
 
 ### 3.5 Android
 
 覆盖需求：10
 
 - 位置：`apps/android/app/src/main/kotlin/com/outcomego/features/SettingsScreens.kt` 新增 `CalendarSettingsScreen`，从设置首页进入；网关接口扩展 `FeatureContracts.kt`，实现放 `LiveFeatureGateway.kt`，解析放现有 `FeatureResponseParser.kt` 一类的位置。
-- 布局：上区“只读订阅”，下区“同步账号”；创建走底部弹层；结果页显示地址、用户名、密码，各一个复制按钮，另有系统分享。
+- 布局：一个列表，订阅链接在前、同步账号在后，每条带类型标记，列表末尾是“新建连接”；同步账号条目带回写开关；创建走底部弹层，弹层里先选连接方式（服务端支持同步账号时才显示），再填名称、条目类型、应用链接，选同步账号时再出现待办集合与回写开关；结果页显示地址、用户名、密码，各一个复制按钮，另有系统分享。网关接口仍是订阅、同步账号两组，只有界面合并（见 §3.4）。
 - 状态：结果页的明文只放 `remember` 的内存状态；使用 `FLAG_SECURE`（或等效手段）避免截屏缓存，离开页面即清空。
 - 降级：先请求 `GET /api/calendar/capabilities`；404 视为旧服务端，再探测 `GET /api/calendar/feeds`；两者都不可用则隐藏入口。
-- 测试：沿用 `OutcomeCalendarTest.kt` 同目录的 JVM 单元测试，覆盖响应解析与降级判定；UI 走真机验收。
+- 测试：沿用 `OutcomeCalendarTest.kt` 同目录的 JVM 单元测试，覆盖响应解析、降级判定、合并后的列表顺序和统一的条目类型；UI 走真机验收。
 
 ### 3.6 iOS
 
 覆盖需求：11
 
 - 位置：`apps/ios/Sources/App/` 新增 `CalendarSettingsView.swift`，在 `SettingsView.swift` 增加入口（新增 `SettingsRoute` 取值）；网络与模型放 `Sources/Core`，沿用现有 `AppStore` 的请求封装。
-- 布局与需求 10 对齐；订阅创建后提供“添加到日历”，把 `https://` 地址换成 `webcal://` 交给系统打开；同步账号结果页给出系统添加 CalDAV 账户的步骤。
+- 布局与需求 10 对齐：一个列表加“新建连接”，新建弹层里用单选列表选择连接方式（服务端支持同步账号时才显示）；订阅创建后提供“添加到日历”，把 `https://` 地址换成 `webcal://` 交给系统打开；同步账号结果页给出系统添加 CalDAV 账户的步骤。`Sources/Core/CalendarSettings.swift` 的 `CalendarConnection` 与 `CalendarSettingsState.connections` 提供合并后的列表。
 - 状态：结果明文只放 `@State`，离开页面清空；不写 `@AppStorage`、不写日志。
 - 文案：更新 `Sources/Localizable.xcstrings`（中英文）；关键控件设置 `accessibilityIdentifier`，并新增 UI 测试，风格参照 `Tests/UITests/` 下现有用例。
 - 降级：与 Android 同一判定顺序。

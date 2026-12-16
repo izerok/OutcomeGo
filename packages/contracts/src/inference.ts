@@ -1,5 +1,7 @@
 export const PI_RUNTIME_ENGINE = "pi" as const;
-export const RUNTIME_ENGINES = [PI_RUNTIME_ENGINE] as const;
+export const ACP_RUNTIME_ENGINE = "acp" as const;
+export const DEFAULT_RUNTIME_ENGINE = PI_RUNTIME_ENGINE;
+export const RUNTIME_ENGINES = [PI_RUNTIME_ENGINE, ACP_RUNTIME_ENGINE] as const;
 export type RuntimeEngine = (typeof RUNTIME_ENGINES)[number];
 
 export const isRuntimeEngine = (value: unknown): value is RuntimeEngine =>

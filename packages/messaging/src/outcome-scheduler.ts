@@ -205,14 +205,114 @@ export async function dispatchDueOutcomeAdvice(prisma: PrismaClient, messaging: 
   return count;
 }
 
-export async function dispatchDueScheduledOutcomes(prisma: PrismaClient, messaging: AgentMessaging, now = new Date()): Promise<number> {
+export interface EnterpriseOutcomePreflightContext {
+  outcomeId: string;
+  botId: string | null;
+  ownerId: string;
+  ownerUserId: string | null;
+  enterpriseId: string | null;
+  scheduledAt: Date | null;
+  now: Date;
+}
+
+export interface EnterpriseOutcomePreflightDecision {
+  allowed: boolean;
+  policyStatus?: "active" | "review_required" | "paused_by_policy" | "paused_by_auth";
+  reason?: string;
+  blockingReasons?: string[];
+}
+
+export type EnterpriseOutcomePreflightGuard = (
+  context: EnterpriseOutcomePreflightContext
+) => Promise<EnterpriseOutcomePreflightDecision>;
+
+export async function dispatchDueScheduledOutcomes(
+  prisma: PrismaClient,
+  messaging: AgentMessaging,
+  now = new Date(),
+  options?: { enterprisePreflightGuard?: EnterpriseOutcomePreflightGuard }
+): Promise<number> {
   if (!outcomeDispatchEnabled() || !(await readFeatureSettings(prisma)).outcomesEnabled) return 0;
+  const preflightGuard = options?.enterprisePreflightGuard;
   const candidates = await prisma.outcome.findMany({
     where: { kind: "scheduled_once", status: { in: ["scheduled", "preparing"] }, scheduledAt: { lte: now } },
-    orderBy: [{ scheduledAt: "asc" }, { id: "asc" }], select: { id: true }, take: BATCH_SIZE,
+    orderBy: [{ scheduledAt: "asc" }, { id: "asc" }],
+    select: {
+      id: true,
+      botId: true,
+      ownerId: true,
+      ownerUserId: true,
+      enterpriseId: true,
+      scheduledAt: true,
+    },
+    take: BATCH_SIZE,
   });
   let count = 0;
-  for (const { id } of candidates) {
+  for (const candidate of candidates) {
+    const { id } = candidate;
+    if (preflightGuard) {
+      let decision: EnterpriseOutcomePreflightDecision;
+      try {
+        decision = await preflightGuard({
+          outcomeId: candidate.id,
+          botId: candidate.botId,
+          ownerId: candidate.ownerId,
+          ownerUserId: candidate.ownerUserId,
+          enterpriseId: candidate.enterpriseId,
+          scheduledAt: candidate.scheduledAt,
+          now,
+        });
+      } catch (error) {
+        decision = {
+          allowed: false,
+          policyStatus: "paused_by_policy",
+          reason:
+            error instanceof Error && error.message
+              ? `preflight_guard_error: ${error.message}`
+              : "preflight_guard_error",
+          blockingReasons: ["preflight_guard_error"],
+        };
+      }
+      if (!decision.allowed) {
+        const pausedStatus = decision.policyStatus ?? "paused_by_policy";
+        const reason =
+          decision.reason ??
+          (decision.blockingReasons?.length
+            ? decision.blockingReasons.join(",")
+            : pausedStatus);
+        try {
+          await prisma.$transaction(async (tx) => {
+            await lockOutcome(tx, id);
+            const current = await tx.outcome.findUnique({ where: { id } });
+            if (!current || !["scheduled", "preparing"].includes(current.status)) return;
+            await tx.outcome.update({
+              where: { id },
+              data: {
+                status: "paused",
+                resumeStatus: current.status,
+                kindMeta: {
+                  ...metadata(current.kindMeta),
+                  policyStatus: pausedStatus,
+                  policyPauseReason: reason,
+                  policyPausedAt: now.toISOString(),
+                },
+              },
+            });
+            await tx.templateProvenance.updateMany({
+              where: { entityType: "outcome", entityId: id },
+              data: {
+                policyStatus: pausedStatus,
+                lastCheckedAt: now,
+              },
+            });
+            await publishGoalScheduleChanged(tx, id);
+          });
+        } catch (pauseError) {
+          console.warn("Scheduled Outcome preflight pause persistence failed", id, pauseError);
+        }
+        continue;
+      }
+    }
     try {
       if (await prisma.$transaction(async (tx) => {
         await lockOutcome(tx, id);

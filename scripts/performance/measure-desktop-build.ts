@@ -528,6 +528,7 @@ const readLazyClosures = async () => {
       voiceSelect: ["src/renderer/components/outcomego/settings/volcengine-voice-select.tsx"],
       settingsGeneral: ["src/renderer/components/outcomego/settings/general.tsx"],
       settingsNetwork: ["src/renderer/components/outcomego/settings/browser-network.tsx"],
+      settingsCloudComputers: ["src/renderer/components/outcomego/settings/cloud-computers.tsx"],
       settingsComputer: ["src/renderer/components/outcomego/settings/computer.tsx"],
       settingsModel: ["src/renderer/components/outcomego/settings/model.tsx"],
       settingsImageGeneration: ["src/renderer/components/outcomego/settings/image-generation.tsx"],
@@ -535,7 +536,12 @@ const readLazyClosures = async () => {
         "src/renderer/components/outcomego/settings/server.tsx",
         "src/renderer/components/outcomego/settings/computer-network-policy.tsx",
       ],
-      settingsTranscription: ["src/renderer/components/outcomego/settings/transcription.tsx"],
+      enterpriseCollabHub: [
+        "src/renderer/components/outcomego/enterprise/EnterpriseCollabHub.tsx",
+      ],
+      enterpriseTemplateCenter: [
+        "src/renderer/components/outcomego/enterprise/EnterpriseTemplateCenter.tsx",
+      ],
       settingsProviders: ["src/renderer/components/outcomego/settings/providers.tsx"],
       settingsUpdates: ["src/renderer/components/outcomego/settings/updates.tsx"],
       releaseNotesMarkdown: ["src/renderer/components/outcomego/settings/release-notes-markdown.tsx"],

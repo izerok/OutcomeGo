@@ -16,6 +16,11 @@ import type { EngineKind } from "./engine/types";
 import { engineStatus } from "./engine/status";
 import { commandDiagnostic, dockerFailureCheck } from "./docker-diagnostics";
 import { boundedDoctorRunner } from "./doctor-probes";
+import {
+  detectCliSpaceMode,
+  detectInstallationSpaceMode,
+  spaceModeLabel,
+} from "./enterprise-guard";
 import { CliError } from "./errors";
 import { checkHealth, withExpectedVersion } from "./health";
 import { cliTranslate } from "./localization";
@@ -39,6 +44,7 @@ export const collectStatus = async (
     directory: paths.directory,
     connection: cliTranslate("Not checked"),
     server: cliTranslate("Not checked"),
+    spaceMode: detectInstallationSpaceMode(paths),
     expected: [],
     services: null,
     health: null,
@@ -93,6 +99,11 @@ export const collectStatus = async (
     engineKind = manifest.engine.kind;
     report.username = owner?.trim() || undefined;
     environment = parseEnvironment(readFileSync(paths.environment, "utf8"));
+    report.spaceMode =
+      detectCliSpaceMode(environment) === "enterprise" ||
+      detectCliSpaceMode(process.env) === "enterprise"
+        ? "enterprise"
+        : "personal";
     const access = environment.get("OUTCOMEGO_ACCESS_MODE") || "local";
     report.connection = ACCESS_MODES.includes(access as AccessMode)
       ? accessLabel(access as AccessMode)
@@ -257,12 +268,22 @@ export const collectStatus = async (
       report.next = command("logs server");
     }
   } else if (report.health.inference !== "ready") {
-    report.nextDetail = cliTranslate(
-      "Containers and server are ready. Connect a model in the OutcomeGo app under Settings → Server before starting AI tasks. On a server without the app, run:"
-    );
-    report.next = command("model");
+    if (report.spaceMode === "enterprise") {
+      report.nextDetail = cliTranslate(
+        "Enterprise workspace models are managed centrally by OutcomeGo Hub. View your personal read-only token usage with:"
+      );
+      report.next = command("model usage");
+    } else {
+      report.nextDetail = cliTranslate(
+        "Containers and server are ready. Connect a model in the OutcomeGo app under Settings → Server before starting AI tasks. On a server without the app, run:"
+      );
+      report.next = command("model");
+    }
   } else {
-    report.nextDetail = cliTranslate("For deeper database, queue, storage, and model checks:");
+    report.nextDetail =
+      report.spaceMode === "enterprise"
+        ? cliTranslate("For deeper database, queue, and storage checks:")
+        : cliTranslate("For deeper database, queue, storage, and model checks:");
   }
   return report;
 };
@@ -282,12 +303,15 @@ export const statusJson = async (paths: InstallationPaths, suppliedRunner: Comma
     "NOT INSTALLED": "not-installed", "STATUS UNKNOWN": "unhealthy", "NEEDS ATTENTION": "unhealthy",
     STOPPED: "stopped", STARTING: "starting", RUNNING: "running",
   } as const;
+  const spaceMode = report.spaceMode ?? detectInstallationSpaceMode(paths);
   return {
     engine,
     stack: { state: updating ? "updating" : states[statusState(report)], services: report.services ?? [] },
     version: manifest?.version ?? null,
     apiPort: environment ? Number(environment.get("OUTCOMEGO_API_PORT") || API_PORT) : null,
     ownerUsername: manifest?.ownerUsername ?? null,
+    spaceMode,
+    spaceModeLabel: spaceModeLabel(spaceMode),
   };
 };
 

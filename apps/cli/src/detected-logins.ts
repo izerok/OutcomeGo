@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { InstallationPaths } from "./config";
+import { detectInstallationSpaceMode } from "./enterprise-guard";
 import type { CommandRunner } from "./process";
 
 /** Providers whose Pi OAuth client matches the vendor CLI, so its tokens can be reused. */
@@ -36,6 +38,8 @@ export interface LoginDetectionOptions {
   platform?: NodeJS.Platform;
   /** Used to query the macOS Keychain, where Claude Code stores its credentials. */
   runner?: CommandRunner;
+  /** Optional target installation paths whose `.env` is also checked for enterprise mode. */
+  paths?: InstallationPaths;
 }
 
 const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
@@ -73,7 +77,13 @@ const settings = (options: LoginDetectionOptions) => ({
   home: options.home ?? homedir(),
   platform: options.platform ?? process.platform,
   runner: options.runner,
+  paths: options.paths,
 });
+
+const hostLoginScanBlocked = (options: LoginDetectionOptions): boolean => {
+  const { env, paths } = settings(options);
+  return detectInstallationSpaceMode(paths, env) === "enterprise";
+};
 
 export const codexAuthPath = (options: LoginDetectionOptions = {}): string => {
   const { env, home } = settings(options);
@@ -94,6 +104,7 @@ export const piAgentAuthPath = (options: LoginDetectionOptions = {}): string => 
 export const readCodexCredential = (
   options: LoginDetectionOptions = {}
 ): { credential: ReusableCredential; source: string } | null => {
+  if (hostLoginScanBlocked(options)) return null;
   const { home } = settings(options);
   const path = codexAuthPath(options);
   const tokens = asObject(readJson(path)?.tokens);
@@ -137,6 +148,7 @@ const claudeCredentialFrom = (
 export const readClaudeCredential = (
   options: LoginDetectionOptions = {}
 ): { credential: ReusableCredential; source: string } | null => {
+  if (hostLoginScanBlocked(options)) return null;
   const { env, home, platform, runner } = settings(options);
   const path = claudeCredentialsPath(options);
   const fromFile = claudeCredentialFrom(readJson(path), `Claude Code (${displayPath(path, home)})`);
@@ -165,6 +177,7 @@ export const readClaudeCredential = (
 export const readGoogleAiUltraCredential = (
   options: LoginDetectionOptions = {}
 ): { credential: ReusableCredential; source: string } | null => {
+  if (hostLoginScanBlocked(options)) return null;
   const { home } = settings(options);
   const path = piAgentAuthPath(options);
   const entry = asObject(readJson(path)?.["google-ai-ultra"]);
@@ -197,15 +210,18 @@ export const readGoogleAiUltraCredential = (
 export const readReusableCredential = (
   provider: ReusableProvider,
   options: LoginDetectionOptions = {}
-): { credential: ReusableCredential; source: string } | null =>
-  provider === "openai-codex"
+): { credential: ReusableCredential; source: string } | null => {
+  if (hostLoginScanBlocked(options)) return null;
+  return provider === "openai-codex"
     ? readCodexCredential(options)
     : provider === "claude-code"
       ? readClaudeCredential(options)
       : readGoogleAiUltraCredential(options);
+};
 
 /** Sign-ins on this machine that setup can reuse, without keeping their secrets around. */
 export const detectReusableLogins = (options: LoginDetectionOptions = {}): DetectedLogin[] => {
+  if (hostLoginScanBlocked(options)) return [];
   const found: DetectedLogin[] = [];
   const codex = readCodexCredential(options);
   if (codex) found.push({ provider: "openai-codex", source: codex.source });

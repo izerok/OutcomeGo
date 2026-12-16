@@ -5,7 +5,16 @@ import {
   type TranscriptionCheck,
   type TranscriptionResult,
   type TranscriptionSettings,
+  type TranscriptionSettingsView,
 } from "@outcomego/contracts/transcription";
+import { getServerSpaceConfig } from "../space-mode";
+import {
+  assertModelConfigWritable,
+  createHubModelClientIfEnterprise,
+  isEnterpriseModelManaged,
+  type WorkspaceModelGovernanceService,
+} from "../services/model-governance";
+import type { VoiceService } from "../services/voice-service";
 import type { TranscriptionStore } from "./store";
 
 const AUDIO_FORMATS: Record<string, string> = {
@@ -108,24 +117,106 @@ const providerFailure = (status: number) =>
     status === 429 ? 429 : 502,
     "transcription_provider_error",
     status === 401 || status === 403
-      ? "The transcription provider rejected the API key. Check Voice notes settings."
+      ? "The transcription provider rejected the API key. Check Voice settings."
       : status === 404
-        ? "The transcription endpoint or model was not found. Check the base URL and model in Voice notes settings."
+        ? "The transcription endpoint or model was not found. Check the base URL and model in Voice settings."
         : status === 429
           ? "The transcription provider is busy or its quota has been reached. Try again later."
           : status === 400 || status === 415 || status === 422
-            ? "The transcription provider rejected this recording or model. Check its supported audio formats and Voice notes settings."
+            ? "The transcription provider rejected this recording or model. Check its supported audio formats and Voice settings."
             : `The transcription provider failed (HTTP ${status}). Try again later.`
   );
+
+const estimateAudioSeconds = (bytes: Uint8Array, mimeType: string): number => {
+  if (
+    (mimeType === "audio/wav" || mimeType === "audio/x-wav" || mimeType === "audio/wave") &&
+    bytes.byteLength >= 44 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46
+  ) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const byteRate = view.getUint32(28, true);
+    if (byteRate > 0) {
+      return Math.max(0.1, Number(((bytes.byteLength - 44) / byteRate).toFixed(2)));
+    }
+  }
+  // Conservative fallback estimate (~16 KB/s for compressed speech audio).
+  return Math.max(1, Math.round(bytes.byteLength / 16_000));
+};
 
 export class TranscriptionService {
   private active = 0;
   constructor(
     readonly store: TranscriptionStore,
-    private readonly fetchImpl: typeof fetch = fetch
+    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly governance?: Pick<
+      WorkspaceModelGovernanceService,
+      | "isEnterprise"
+      | "getWorkspaceModelPolicy"
+      | "authorizeEnterpriseCapability"
+      | "hubClient"
+      | "usageMeter"
+      | "spaceConfig"
+    >,
+    private readonly voice?: () => Pick<VoiceService, "noteTranscriptionEnabled" | "transcribeNote" | "check">
   ) {}
 
+  async status(): Promise<"configured" | "missing" | "invalid"> {
+    if (this.governance?.isEnterprise() || isEnterpriseModelManaged()) {
+      return (await this.view()).configured ? "configured" : "missing";
+    }
+    const enabled = this.voice?.().noteTranscriptionEnabled;
+    if (enabled === undefined) return this.store.status();
+    return enabled ? "configured" : "missing";
+  }
+
+  async save(input: unknown): Promise<TranscriptionSettingsView> {
+    assertModelConfigWritable("transcription_settings");
+    if (this.voice?.().noteTranscriptionEnabled !== undefined) {
+      throw new ApiError(409, "voice_transcription_managed", "Manage voice transcription in Voice settings.");
+    }
+    return this.store.save(input);
+  }
+
+  async view(): Promise<TranscriptionSettingsView> {
+    if (this.governance?.isEnterprise() || isEnterpriseModelManaged()) {
+      const policy = this.governance
+        ? await this.governance.getWorkspaceModelPolicy().catch(() => null)
+        : null;
+      const enabled = Boolean(
+        policy?.policyConfirmed && policy.enabledCapabilities.includes("transcription")
+      );
+      return {
+        enabled,
+        provider: "openai-compatible",
+        baseUrl: "",
+        model: "",
+        language: "",
+        hasApiKey: false,
+        apiKeySuffix: null,
+        configured: enabled,
+      };
+    }
+    const enabled = this.voice?.().noteTranscriptionEnabled;
+    if (enabled === undefined) return this.store.view();
+    // Older clients only understand the existing provider enum. Do not expose
+    // the shared endpoint, internal token or any stale independent credential.
+    return {
+      enabled,
+      configured: enabled,
+      provider: "openai-compatible",
+      baseUrl: "",
+      model: "",
+      language: "",
+      hasApiKey: false,
+      apiKeySuffix: null,
+    };
+  }
+
   async models(input: unknown): Promise<{ models: string[] }> {
+    assertModelConfigWritable("transcription_models");
     const settings = await this.store.discoveryCredentials(input);
     try {
       const response = await this.fetchImpl(`${settings.baseUrl}/models`, {
@@ -167,20 +258,29 @@ export class TranscriptionService {
   }
 
   async check(): Promise<TranscriptionCheck> {
-    const status = await this.store.status();
+    assertModelConfigWritable("transcription_check");
+    const voice = this.voice?.();
+    if (voice?.noteTranscriptionEnabled) {
+      const result = await voice.check({ stage: "stt" });
+      if (!(result instanceof Response) && result.ok) {
+        return { level: "pass", status: "ready", detail: "Voice recognition is ready." };
+      }
+      return { level: "fail", status: "unavailable", detail: "Check the recognition provider in Voice settings." };
+    }
+    const status = await this.status();
     if (status === "missing")
       return {
         level: "warn",
         status: "missing",
         detail:
-          "Not configured; voice notes are disabled. Set up transcription in Voice notes settings.",
+          "Not configured; voice notes are disabled. Set up transcription in Voice settings.",
       };
     if (status === "invalid")
       return {
         level: "fail",
         status: "invalid",
         detail:
-          "Saved transcription settings or credentials are invalid. Save them again in Voice notes settings.",
+          "Saved transcription settings or credentials are invalid. Save them again in Voice settings.",
       };
     try {
       const settings = await this.store.credentials();
@@ -261,7 +361,13 @@ export class TranscriptionService {
   }
 
   async transcribe(request: Request): Promise<TranscriptionResult> {
-    const settings = await this.store.credentials();
+    const enterprise = Boolean(this.governance?.isEnterprise() || isEnterpriseModelManaged());
+    const voice = enterprise ? undefined : this.voice?.();
+    const shared = voice?.noteTranscriptionEnabled;
+    if (shared === false) {
+      throw new ApiError(503, "transcription_not_configured", "Enable transcription in Voice settings.");
+    }
+    const settings = enterprise || shared ? null : await this.store.credentials();
     if (this.active >= 2)
       throw new ApiError(
         429,
@@ -290,14 +396,102 @@ export class TranscriptionService {
           "The recording is empty or too short. Try speaking for longer."
         );
       request.signal.throwIfAborted();
-      let url = `${settings.baseUrl}/audio/transcriptions`;
+      if (enterprise) {
+        // Enterprise mode routes strictly through Hub 003 and records audio-duration metering;
+        // never reads local personal TranscriptionStore credentials.
+        const config = this.governance?.spaceConfig() ?? getServerSpaceConfig();
+        const hubClient =
+          this.governance?.hubClient() ??
+          createHubModelClientIfEnterprise({ fetchImpl: this.fetchImpl });
+        if (!hubClient || !config.enterpriseId) {
+          throw new ApiError(
+            503,
+            "policy_unconfirmed",
+            "Enterprise Hub transcription is unconfigured; refusing to fall back to personal settings."
+          );
+        }
+        const invocationId = crypto.randomUUID();
+        const ownerUserId = config.enterpriseOwnerUserId ?? "enterprise_owner";
+        const auth = this.governance
+          ? await this.governance.authorizeEnterpriseCapability({
+              capability: "transcription",
+              invocationId,
+              ownerUserId,
+              signal,
+            })
+          : await hubClient.authorizeInvocation(
+              {
+                invocationId,
+                spaceMode: "enterprise",
+                spaceId: config.enterpriseId,
+                ownerUserId,
+                botId: null,
+                ownershipEpoch: 0,
+                runId: null,
+                capability: "transcription",
+                runtimeEngine: "pi",
+                costBearer: { enterpriseId: config.enterpriseId },
+                sideEffectPending: false,
+                retryBudget: {
+                  retryOwner: "hub",
+                  attemptNo: 1,
+                  maxAttempts: 1,
+                  allowPiInternalRetries: false,
+                  allowQueueReplay: false,
+                },
+                modelSourceMode: "hub_managed",
+              },
+              { signal }
+            );
+        const result = await hubClient.executeAuthorizedTranscription(
+          auth,
+          { audioBytes: bytes, mimeType, extension },
+          signal
+        );
+        const audioSeconds = result.audioSeconds ?? estimateAudioSeconds(bytes, mimeType);
+        if (this.governance?.usageMeter) {
+          await this.governance.usageMeter
+            .recordUsage({
+              invocationId: auth.invocationId,
+              spaceMode: "enterprise",
+              spaceId: config.enterpriseId,
+              ownerUserId,
+              botId: null,
+              ownershipEpoch: 0,
+              runId: null,
+              capability: "transcription",
+              runtimeEngine: "pi",
+              usageStatus: "not_applicable",
+              inputTokens: null,
+              cachedInputTokens: null,
+              outputTokens: null,
+              reasoningTokens: null,
+              mediaUnits: { audioSeconds },
+              costBearer: { enterpriseId: config.enterpriseId },
+              sideEffectPending: false,
+              occurredAt: new Date().toISOString(),
+            })
+            .catch(() => undefined);
+          await this.governance.usageMeter.flushPendingReportsToHub(20).catch(() => undefined);
+        }
+        request.signal.throwIfAborted();
+        return { text: result.text };
+      }
+      if (shared && voice) {
+        return { text: await voice.transcribeNote(bytes, signal) };
+      }
+      if (voice?.noteTranscriptionEnabled !== undefined) {
+        throw new ApiError(409, "voice_settings_changed", "Voice settings changed. Retry the recording.");
+      }
+      const personalSettings = settings!;
+      let url = `${personalSettings.baseUrl}/audio/transcriptions`;
       let body: BodyInit;
-      const headers = new Headers(providerHeaders(settings));
-      if (settings.provider === "deepgram") {
-        const endpoint = new URL(`${settings.baseUrl}/listen`);
-        endpoint.searchParams.set("model", settings.model);
+      const headers = new Headers(providerHeaders(personalSettings));
+      if (personalSettings.provider === "deepgram") {
+        const endpoint = new URL(`${personalSettings.baseUrl}/listen`);
+        endpoint.searchParams.set("model", personalSettings.model);
         endpoint.searchParams.set("smart_format", "true");
-        if (settings.language) endpoint.searchParams.set("language", settings.language);
+        if (personalSettings.language) endpoint.searchParams.set("language", personalSettings.language);
         else endpoint.searchParams.set("detect_language", "true");
         url = endpoint.toString();
         body = new Blob([bytes as BlobPart], { type: mimeType });
@@ -309,13 +503,13 @@ export class TranscriptionService {
           new Blob([bytes as BlobPart], { type: mimeType }),
           `voice-note.${extension}`
         );
-        form.append("model", settings.model);
+        form.append("model", personalSettings.model);
         const gptTranscribe =
-          settings.provider === "openai" && /^gpt-transcribe(?:-|$)/.test(settings.model);
+          personalSettings.provider === "openai" && /^gpt-transcribe(?:-|$)/.test(personalSettings.model);
         // GPT Transcribe returns JSON by default and accepts plural language hints.
         if (!gptTranscribe) form.append("response_format", "json");
-        if (settings.language)
-          form.append(gptTranscribe ? "languages[]" : "language", settings.language);
+        if (personalSettings.language)
+          form.append(gptTranscribe ? "languages[]" : "language", personalSettings.language);
         body = form;
       }
       const response = await this.fetchImpl(url, {
@@ -333,7 +527,7 @@ export class TranscriptionService {
         new TextDecoder().decode(await boundedBytes(response, 1024 * 1024, signal))
       );
       const transcript =
-        settings.provider === "deepgram"
+        personalSettings.provider === "deepgram"
           ? result?.results?.channels?.[0]?.alternatives?.[0]?.transcript
           : result?.text;
       if (typeof transcript !== "string" || transcript.length > 100_000)
@@ -360,7 +554,7 @@ export class TranscriptionService {
       throw new ApiError(
         502,
         "transcription_unavailable",
-        "Transcription failed. Check the provider connection in Voice notes settings and try again."
+        "Transcription failed. Check the provider connection in Voice settings and try again."
       );
     } finally {
       this.active--;

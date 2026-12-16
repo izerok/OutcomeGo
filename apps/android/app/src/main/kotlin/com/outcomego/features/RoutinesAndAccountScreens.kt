@@ -21,10 +21,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.outlined.Business
+import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -39,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -442,123 +449,214 @@ fun RoutineEditorScreen(
     }
 }
 
+data class AccountSpaceOption(
+    val partitionHash: String,
+    val server: String,
+    val userId: String,
+    val displayName: String? = null,
+    val isEnterprise: Boolean = false,
+    val enterpriseName: String? = null,
+    val isActive: Boolean = false,
+)
+
+private fun formatSpaceHost(server: String): String =
+    server.removePrefix("https://").removePrefix("http://").trimEnd('/')
+
 @Composable
-fun AccountMemoryScreen(
-    state: FeatureLoadState<AccountMemoryState>,
-    onRetry: () -> Unit,
-    onEditMemory: (MemoryItem) -> Unit,
-    onClearMemory: () -> Unit,
+fun AccountScreen(
+    accountName: String,
+    userId: String,
+    server: String,
+    isEnterpriseSpace: Boolean,
+    enterpriseName: String?,
+    connected: Boolean,
+    pausedOffline: Boolean,
+    androidVersion: String,
+    serverVersion: String?,
+    activePartitionHash: String,
+    savedSpaces: List<AccountSpaceOption>,
+    switchingSpace: Boolean,
+    onSwitchToSavedSpace: (String) -> Unit,
+    onConnectOtherSpace: (connectToEnterprise: Boolean) -> Unit,
     onReset: () -> Unit,
     onSignOut: () -> Unit,
     onBack: () -> Unit,
 ) {
     var pendingAction by remember { mutableStateOf<String?>(null) }
-    FeaturePage(localizedText("Account and memory", "账户与记忆"), onBack = onBack) {
-        LoadStateContent(state, onRetry) { account ->
-            LazyColumn(
-                Modifier.fillMaxSize().padding(horizontal = SpatialSpacing.md),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
-            ) {
-                item {
-                    SpatialGroupedSection {
-                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(account.profile.displayName, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, color = SpatialTheme.colors.textPrimary)
-                            Text(account.profile.server, color = SpatialTheme.colors.textSecondary)
-                            Text(
-                                if (account.profile.connected) localizedText("Connected", "已连接") else localizedText("Offline", "离线"),
-                                color = if (account.profile.connected) MaterialTheme.colorScheme.tertiary else SpatialTheme.colors.textSecondary,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                            Text(
-                                localizedText("Version ${account.profile.version}", "版本 ${account.profile.version}"),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SpatialTheme.colors.textTertiary,
-                            )
-                        }
-                    }
+    val colors = SpatialTheme.colors
+    val resolvedName = accountName.ifBlank { userId.takeIf { it.isNotBlank() && it != "auth-disabled" } ?: "OutcomeGo" }
+    val spaceLabel = if (isEnterpriseSpace) {
+        val org = enterpriseName?.takeIf(String::isNotBlank)
+        if (org != null) localizedText("Enterprise · $org", "企业空间 · $org")
+        else localizedText("Enterprise space", "企业空间")
+    } else {
+        localizedText("Personal space", "个人空间")
+    }
+    val connectionStatusText = when {
+        pausedOffline -> localizedText("Paused safely", "已安全暂停")
+        connected -> localizedText("Connected", "已连接")
+        else -> localizedText("Offline", "离线")
+    }
+    val connectionStatusColor = when {
+        pausedOffline -> colors.warning
+        connected -> MaterialTheme.colorScheme.tertiary
+        else -> colors.textSecondary
+    }
+    val displayedSpaces = remember(savedSpaces, activePartitionHash, server, userId, resolvedName, isEnterpriseSpace, enterpriseName) {
+        if (savedSpaces.any { it.isActive || it.partitionHash == activePartitionHash }) {
+            savedSpaces.map { option ->
+                if (option.isActive || option.partitionHash == activePartitionHash) {
+                    option.copy(
+                        isActive = true,
+                        displayName = option.displayName?.takeIf(String::isNotBlank) ?: resolvedName,
+                    )
+                } else {
+                    option
                 }
-                item { SettingsSectionTitle(localizedText("Memory", "记忆")) }
-                if (account.memories.isEmpty()) {
-                    item {
-                        SpatialGlassSurface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(SpatialRadii.lg),
-                            tier = GlassTier.Subtle,
-                            shadowElevation = 0.dp,
-                        ) {
-                            Text(
-                                localizedText("No saved memories yet.", "还没有保存的记忆。"),
-                                color = SpatialTheme.colors.textSecondary,
-                                modifier = Modifier.padding(16.dp),
-                            )
-                        }
-                    }
-                }
-                items(account.memories, key = { it.id }) { memory ->
-                    SpatialGlassSurface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(SpatialRadii.lg),
-                        tier = GlassTier.Card,
-                        onClick = { onEditMemory(memory) },
+            }
+        } else {
+            listOf(
+                AccountSpaceOption(
+                    partitionHash = activePartitionHash,
+                    server = server,
+                    userId = userId,
+                    displayName = resolvedName,
+                    isEnterprise = isEnterpriseSpace,
+                    enterpriseName = enterpriseName,
+                    isActive = true,
+                ),
+            ) + savedSpaces
+        }
+    }
+
+    FeaturePage(localizedText("Account", "用户信息"), onBack = onBack) {
+        LazyColumn(
+            Modifier.fillMaxSize().padding(horizontal = SpatialSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
+        ) {
+            item {
+                SpatialGroupedSection {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(memory.title, fontWeight = FontWeight.SemiBold, color = SpatialTheme.colors.textPrimary)
-                            Text(memory.content, maxLines = 3, overflow = TextOverflow.Ellipsis, color = SpatialTheme.colors.textSecondary)
-                            Text(memory.updatedAt, style = MaterialTheme.typography.labelSmall, color = SpatialTheme.colors.textTertiary)
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = resolvedName.take(1).uppercase().ifBlank { "O" },
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = resolvedName,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = spaceLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = if (isEnterpriseSpace) colors.accent else MaterialTheme.colorScheme.tertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
+                    SpatialHairlineDivider()
+                    AccountInfoDetailRow(
+                        label = localizedText("Server", "服务器"),
+                        value = server.ifBlank { localizedText("Unavailable", "不可用") },
+                    )
+                    SpatialHairlineDivider()
+                    AccountInfoDetailRow(
+                        label = localizedText("Connection", "连接状态"),
+                        value = connectionStatusText,
+                        valueColor = connectionStatusColor,
+                    )
+                    if (androidVersion.isNotBlank()) {
+                        SpatialHairlineDivider()
+                        AccountInfoDetailRow(
+                            label = localizedText("App version", "客户端版本"),
+                            value = androidVersion,
+                        )
+                    }
+                    val resolvedServerVersion = serverVersion?.takeIf { it.isNotBlank() && it != "Unavailable" }
+                    if (resolvedServerVersion != null) {
+                        SpatialHairlineDivider()
+                        AccountInfoDetailRow(
+                            label = localizedText("Server version", "服务端版本"),
+                            value = resolvedServerVersion,
+                        )
+                    }
                 }
-                item {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            SpatialSecondaryButton(
-                                label = localizedText("Clear memory", "清除记忆"),
-                                onClick = { pendingAction = "clear" },
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = { pendingAction = "reset" },
-                                modifier = Modifier.weight(1f).heightIn(min = 50.dp),
-                            ) {
-                                Text(localizedText("Reset local data", "重置本地数据"), color = SpatialTheme.colors.danger)
-                            }
-                        }
-                        Button(
-                            onClick = { pendingAction = "sign-out" },
-                            shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = SpatialTheme.colors.danger,
-                                contentColor = Color.White,
-                            ),
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
-                        ) {
-                            Text(localizedText("Sign out", "退出登录"), fontWeight = FontWeight.SemiBold)
-                        }
+            }
+
+            item { SettingsSectionTitle(localizedText("Space switcher", "空间切换")) }
+            item {
+                SpaceSwitcherSection(
+                    spaces = displayedSpaces,
+                    isEnterpriseSpace = isEnterpriseSpace,
+                    switchingSpace = switchingSpace,
+                    onSelectSpace = onSwitchToSavedSpace,
+                    onConnectOtherSpace = onConnectOtherSpace,
+                )
+            }
+
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SpatialSecondaryButton(
+                        label = localizedText("Reset local data", "重置本地数据"),
+                        onClick = { pendingAction = "reset" },
+                        enabled = !switchingSpace,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = { pendingAction = "sign-out" },
+                        enabled = !switchingSpace,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.danger,
+                            contentColor = Color.White,
+                        ),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                    ) {
+                        Text(localizedText("Sign out", "退出登录"), fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
         }
         pendingAction?.let { action ->
             val title = when (action) {
-                "clear" -> localizedText("Clear memory?", "清除记忆？")
                 "reset" -> localizedText("Reset local data?", "重置本地数据？")
                 else -> localizedText("Sign out?", "退出登录？")
             }
             val detail = when (action) {
-                "clear" -> localizedText("Saved memories will be removed from the server.", "服务器将删除已保存的记忆。")
                 "reset" -> localizedText("Local drafts and feature state will be cleared.", "本地草稿和功能状态将被清除。")
                 else -> localizedText("You will need to sign in again to use this server.", "你需要重新登录才能使用此服务器。")
             }
             AlertDialog(
                 onDismissRequest = { pendingAction = null },
-                containerColor = SpatialTheme.colors.glassOverlay,
+                containerColor = colors.glassOverlay,
                 title = { Text(title) },
                 text = { Text(detail) },
                 confirmButton = {
                     TextButton(onClick = {
                         when (action) {
-                            "clear" -> onClearMemory()
                             "reset" -> onReset()
                             else -> onSignOut()
                         }
@@ -566,7 +664,7 @@ fun AccountMemoryScreen(
                     }) {
                         Text(
                             localizedText("Continue", "继续"),
-                            color = if (action == "sign-out") SpatialTheme.colors.danger else MaterialTheme.colorScheme.primary,
+                            color = if (action == "sign-out") colors.danger else MaterialTheme.colorScheme.primary,
                         )
                     }
                 },
@@ -575,6 +673,212 @@ fun AccountMemoryScreen(
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun AccountInfoDetailRow(
+    label: String,
+    value: String,
+    valueColor: Color = SpatialTheme.colors.textPrimary,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = SpatialTheme.colors.textSecondary,
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun SpaceSwitcherSection(
+    spaces: List<AccountSpaceOption>,
+    isEnterpriseSpace: Boolean,
+    switchingSpace: Boolean,
+    onSelectSpace: (String) -> Unit,
+    onConnectOtherSpace: (connectToEnterprise: Boolean) -> Unit,
+) {
+    val colors = SpatialTheme.colors
+    SpatialGroupedSection {
+        spaces.forEachIndexed { index, space ->
+            if (index > 0) SpatialHairlineDivider()
+            val host = formatSpaceHost(space.server)
+            val title = if (space.isEnterprise) {
+                val org = space.enterpriseName?.takeIf(String::isNotBlank) ?: host
+                localizedText("Enterprise · $org", "企业空间 · $org")
+            } else {
+                localizedText("Personal space", "个人空间")
+            }
+            val subtitle = listOfNotNull(
+                space.displayName?.takeIf(String::isNotBlank),
+                host.takeIf(String::isNotBlank),
+            ).joinToString(" · ")
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !space.isActive && !switchingSpace) {
+                        onSelectSpace(space.partitionHash)
+                    }
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .testTag("space-switcher-item-${space.partitionHash}"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (space.isEnterprise) colors.accent.copy(alpha = 0.14f)
+                            else colors.glassCard,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (space.isEnterprise) Icons.Outlined.Business else Icons.Outlined.Person,
+                        contentDescription = null,
+                        tint = if (space.isEnterprise) colors.accent else colors.textPrimary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = if (space.isActive) FontWeight.SemiBold else FontWeight.Medium,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (subtitle.isNotBlank()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                when {
+                    space.isActive -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CheckCircle,
+                                contentDescription = localizedText("Current space", "当前空间"),
+                                tint = if (space.isEnterprise) colors.accent else MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = localizedText("Current", "当前"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (space.isEnterprise) colors.accent else MaterialTheme.colorScheme.tertiary,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                    switchingSpace -> {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    }
+                    else -> {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = colors.textTertiary,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (spaces.isNotEmpty()) SpatialHairlineDivider()
+        SpaceSwitcherActionRow(
+            title = if (isEnterpriseSpace) {
+                localizedText("Connect to personal space", "连接到个人空间")
+            } else {
+                localizedText("Connect to enterprise space", "连接到企业空间")
+            },
+            subtitle = if (isEnterpriseSpace) {
+                localizedText("Sign in to a personal OutcomeGo server", "登录个人 OutcomeGo 服务器")
+            } else {
+                localizedText("Sign in to an enterprise Hub workspace", "登录企业 Hub 空间")
+            },
+            enabled = !switchingSpace,
+            accent = !isEnterpriseSpace,
+            onClick = { onConnectOtherSpace(!isEnterpriseSpace) },
+            modifier = Modifier.testTag("space-switcher-connect-opposite"),
+        )
+        SpatialHairlineDivider()
+        SpaceSwitcherActionRow(
+            title = if (isEnterpriseSpace) {
+                localizedText("Connect another enterprise space", "连接其他企业空间")
+            } else {
+                localizedText("Connect another personal server", "连接其他个人服务器")
+            },
+            subtitle = localizedText("Keep current space saved on this device", "保留当前空间的本地登录状态"),
+            enabled = !switchingSpace,
+            accent = false,
+            onClick = { onConnectOtherSpace(isEnterpriseSpace) },
+            modifier = Modifier.testTag("space-switcher-connect-another"),
+        )
+    }
+}
+
+@Composable
+private fun SpaceSwitcherActionRow(
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    accent: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = SpatialTheme.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = if (accent) colors.accent else colors.textPrimary,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+            )
+        }
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = colors.textTertiary,
+        )
     }
 }
 

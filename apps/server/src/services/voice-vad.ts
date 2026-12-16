@@ -38,6 +38,10 @@ export class PcmPreroll {
     this.ms = 0;
     return frames;
   }
+  clear(): void {
+    this.frames = [];
+    this.ms = 0;
+  }
 }
 
 export class VoiceVad {
@@ -46,7 +50,12 @@ export class VoiceVad {
   private silenceMs = 0;
   private gapMs = 0;
   private turnMs = 0;
+  private bargeInEmitted = false;
   constructor(private readonly options: VoiceVadOptions = defaults) {}
+
+  get isSpeaking(): boolean {
+    return this.speaking;
+  }
 
   reset(): void {
     this.speaking = false;
@@ -54,6 +63,7 @@ export class VoiceVad {
     this.silenceMs = 0;
     this.gapMs = 0;
     this.turnMs = 0;
+    this.bargeInEmitted = false;
   }
 
   observe(pcm: Int16Array, playbackActive: boolean, echoCancellation: boolean): VoiceVadEvent[] {
@@ -70,9 +80,13 @@ export class VoiceVad {
       if (!this.speaking && this.speechMs >= this.options.startMs) {
         this.speaking = true;
         this.turnMs = 0;
+        this.bargeInEmitted = false;
         events.push({ type: "started" });
       }
-      if (playbackActive && echoCancellation && this.speaking) events.push({ type: "barge_in" });
+      if (playbackActive && echoCancellation && this.speaking && !this.bargeInEmitted) {
+        this.bargeInEmitted = true;
+        events.push({ type: "barge_in" });
+      }
     } else {
       if (this.speaking) this.speechMs = 0;
       else {
@@ -85,7 +99,7 @@ export class VoiceVad {
       if (this.speaking) {
         this.silenceMs += frameMs;
         if (this.silenceMs >= this.options.endSilenceMs) {
-          this.speaking = false;
+          this.reset();
           events.push({ type: "ended" });
         }
       }
@@ -93,7 +107,7 @@ export class VoiceVad {
     if (this.speaking) {
       this.turnMs += frameMs;
       if (this.turnMs >= this.options.maxTurnMs) {
-        this.speaking = false;
+        this.reset();
         events.push({ type: "ended" });
       }
     }

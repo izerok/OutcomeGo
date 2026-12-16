@@ -51,7 +51,11 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return Response.json({ user }, { headers: { "set-auth-token": "web-bearer-token" } });
   }
   if (url === "https://team.example.test/api/auth/config") {
-    return Response.json({ mode: "required" });
+    return Response.json({
+      mode: "required",
+      serverKind: "personal",
+      space: { spaceKind: "personal" },
+    });
   }
   if (url === "https://team.example.test/api/auth/get-session") {
     if (authHeader === "Bearer web-bearer-token" || authHeader === "Bearer persisted-before-reload") {
@@ -91,16 +95,19 @@ describe("hosted web authenticated session", () => {
   test("persists bearer token on sign-in and clears it on sign-out and expiry", async () => {
     await auth.signOut();
     expect(auth.getAuthToken()).toBeNull();
+    const tokenKey = () =>
+      `outcomego:sp:${auth.getActivePartitionHash()}:web-auth-token`;
+    expect(values.get(tokenKey())).toBeUndefined();
     expect(values.get(auth.WEB_AUTH_TOKEN_KEY)).toBeUndefined();
 
     const signedIn = await auth.signIn("owner", "secret");
     expect(signedIn.status).toBe("authenticated");
     expect(auth.getAuthToken()).toBe("web-bearer-token");
-    expect(values.get(auth.WEB_AUTH_TOKEN_KEY)).toBe("web-bearer-token");
+    expect(values.get(tokenKey())).toBe("web-bearer-token");
 
     auth.expireAuthToken("web-bearer-token");
     expect(auth.getAuthToken()).toBeNull();
-    expect(values.get(auth.WEB_AUTH_TOKEN_KEY)).toBeUndefined();
+    expect(values.get(tokenKey())).toBeUndefined();
     expect(auth.getServerSignOut()).toEqual({ username: "owner" });
   });
 

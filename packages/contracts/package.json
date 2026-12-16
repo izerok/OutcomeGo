@@ -1,6 +1,6 @@
 {
   "name": "@outcomego/contracts",
-  "version": "0.1.9",
+  "version": "0.2.0",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",
@@ -87,7 +87,13 @@
     "./human-work": "./src/human-work.ts",
     "./outcome-runtime": "./src/outcome-runtime.ts",
     "./outcome-plan": "./src/outcome-plan.ts",
-    "./silent-reply": "./src/silent-reply.ts"
+    "./silent-reply": "./src/silent-reply.ts",
+    "./space-access": "./src/space-access.ts",
+    "./model-governance": "./src/model-governance.ts",
+    "./bot-ownership": "./src/bot-ownership.ts",
+    "./execution-environment": "./src/execution-environment.ts",
+    "./enterprise-collaboration": "./src/enterprise-collaboration.ts",
+    "./workflow-template": "./src/workflow-template.ts"
   },
   "scripts": {
     "build": "bun build src/index.ts --outdir dist --target bun",

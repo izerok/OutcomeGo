@@ -655,6 +655,39 @@ export class BrowserBroker {
     await writeFile(this.keyPath, key, { mode: 0o600 });
     return key;
   }
+
+  /**
+   * Removes synced browser origin records for one bot or wipes the entire persisted browser
+   * authority store (cookies, origin storage, encryption key, and part files) on transfer cleanup.
+   */
+  async clearBotState(botId?: string, options: { wipeAuthority?: boolean } = {}): Promise<void> {
+    if (botId) {
+      await this.detach(botId).catch(() => undefined);
+      this.synced.delete(botId);
+    }
+    if (options.wipeAuthority || !botId) {
+      for (const peerId of [...this.peers.keys()]) {
+        await this.detach(peerId).catch(() => undefined);
+      }
+      this.cookies.clear();
+      this.origins.clear();
+      this.synced.clear();
+      this.previousParts.clear();
+      this.savedDigest = null;
+      this.loaded = false;
+      await Promise.all([
+        rm(this.storePath, { force: true }),
+        rm(this.keyPath, { force: true }),
+        rm(this.partsDirectory, { recursive: true, force: true }),
+      ]);
+      return;
+    }
+    await this.load();
+    this.synced.delete(botId);
+    if (await stat(this.storePath).catch(() => null)) {
+      await this.save();
+    }
+  }
 }
 
 export const browserCookieInternals = { asCookie, cookieKey, cookieParameter };

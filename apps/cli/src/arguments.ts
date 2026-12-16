@@ -40,6 +40,7 @@ export type CommandName =
   | "model"
   | "model-list"
   | "model-use"
+  | "model-usage"
   | "account-update"
   | "notifications-configure"
   | "notifications-status"
@@ -153,6 +154,7 @@ const commands = new Set<CommandName>([
   "model",
   "model-list",
   "model-use",
+  "model-usage",
   "account-update",
   "notifications-configure",
   "notifications-status",
@@ -242,6 +244,7 @@ const commandFlags: Record<CommandName, ReadonlySet<string>> = {
   model: new Set(),
   "model-list": new Set(),
   "model-use": new Set(["--thinking"]),
+  "model-usage": new Set(["--json"]),
   "account-update": new Set(["--username", "--password"]),
   "notifications-configure": new Set([
     "--config",
@@ -330,7 +333,7 @@ const helpTopicFromArguments = (parts: readonly string[]): HelpTopic => {
     }
   } else if (topic === "model") {
     if (!action) return "model";
-    if (["list", "use"].includes(action)) return `model-${action}` as HelpTopic;
+    if (["list", "use", "usage"].includes(action)) return `model-${action}` as HelpTopic;
   } else if (topic === "account") {
     if (!action) return "account";
     if (action === "update") return "account-update";
@@ -466,13 +469,14 @@ export const parseArguments = (argv: readonly string[]): CliOptions => {
   const nestedProviderRemove = rawCommand === "provider" && providerAction === "remove";
   const nestedModelList = rawCommand === "model" && modelAction === "list";
   const nestedModelUse = rawCommand === "model" && modelAction === "use";
+  const nestedModelUsage = rawCommand === "model" && modelAction === "usage";
   if (
     rawCommand === "model" &&
     modelAction &&
     !modelAction.startsWith("-") &&
-    !["list", "use"].includes(modelAction)
+    !["list", "use", "usage"].includes(modelAction)
   ) {
-    const suggestion = closest(modelAction, ["list", "use"]);
+    const suggestion = closest(modelAction, ["list", "use", "usage"]);
     throw new CliError(
       `Unknown model command: ${modelAction}.${suggestion ? ` Did you mean "${suggestion}"?` : ""}`
     );
@@ -503,11 +507,13 @@ export const parseArguments = (argv: readonly string[]): CliOptions => {
                     ? "model-list"
                     : nestedModelUse
                       ? "model-use"
-                      : nestedEngine
-                        ? `engine-${rawRest[0]}`
-                        : rawCommand === "health"
-                          ? "status"
-                          : rawCommand;
+                      : nestedModelUsage
+                        ? "model-usage"
+                        : nestedEngine
+                          ? `engine-${rawRest[0]}`
+                          : rawCommand === "health"
+                            ? "status"
+                            : rawCommand;
   let rest =
     nestedResources ||
     nestedAutostart ||
@@ -522,7 +528,8 @@ export const parseArguments = (argv: readonly string[]): CliOptions => {
     nestedProviderAdd ||
     nestedProviderRemove ||
     nestedModelList ||
-    nestedModelUse
+    nestedModelUse ||
+    nestedModelUsage
       ? rawRest.slice(1)
       : rawRest;
   const separator = nestedEngine && command === "engine-docker" ? rest.indexOf("--") : -1;
@@ -558,7 +565,7 @@ export const parseArguments = (argv: readonly string[]): CliOptions => {
       );
     }
     if (rawCommand === "model") {
-      const suggestion = closest(rawRest[0] ?? "", ["list", "use"]);
+      const suggestion = closest(rawRest[0] ?? "", ["list", "use", "usage"]);
       throw new CliError(
         `Unknown model command: ${rawRest[0]}.${suggestion ? ` Did you mean "${suggestion}"?` : ""}`
       );

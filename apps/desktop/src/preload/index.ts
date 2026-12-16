@@ -213,27 +213,35 @@ contextBridge.exposeInMainWorld("outcomego", {
       subscribeFlag("window-visibility", callback),
   },
   auth: {
-    connectMachine: request<[serverUrl: string]>("machine:connect"),
+    connectMachine: request<[serverUrl: string, partitionKey?: string]>("machine:connect"),
+    disconnectMachine: request("machine:disconnect"),
     machineStatus: request("machine:status"),
-    testConnection: request<[serverUrl: string]>("auth:test-connection"),
+    testConnection: request<[serverUrl: string, options?: unknown]>("auth:test-connection"),
     openLocalNetworkSettings: request("local-network:open-settings"),
-    signIn: request<[serverUrl: string, username: string, password: string]>("auth:sign-in"),
+    signIn: request<[serverUrl: string, username: string, password: string, clientMetadata?: unknown]>("auth:sign-in"),
     signOut: request<[serverUrl: string, token: string]>("auth:sign-out"),
     listServers: request<[current?: unknown]>("servers:list"),
     rememberServer: request<[meta: unknown]>("servers:remember"),
     activateServer: request<[id: string]>("servers:activate"),
     renameServer: request<[id: string, name: string]>("servers:rename"),
     removeServer: request<[id: string]>("servers:remove"),
-    readToken: async () =>
-      authTokenStorageResult(await invoke("auth-token:read")),
-    writeToken: async (token: string, meta?: unknown) => {
+    readToken: async (partitionHash?: string) =>
+      authTokenStorageResult(await invoke("auth-token:read", partitionHash)),
+    writeToken: async (
+      token: string,
+      partitionHashOrMeta?: string | unknown,
+      meta?: unknown
+    ) => {
       if (typeof token !== "string" || !token.trim() || token.length > 16 * 1024) {
         throw new Error("Authentication token is invalid");
       }
-      return authTokenStorageResult(await invoke("auth-token:write", token, meta));
+      return authTokenStorageResult(
+        await invoke("auth-token:write", token, partitionHashOrMeta, meta)
+      );
     },
-    clearToken: async () =>
-      authTokenStorageResult(await invoke("auth-token:clear")),
+    setActivePartition: request<[partitionHash: string | null], string | null>("auth-token:set-active-partition"),
+    clearToken: async (partitionHash?: string) =>
+      authTokenStorageResult(await invoke("auth-token:clear", partitionHash)),
   },
   pluginOAuth: {
     start: (connectionId: string, force = false) =>
@@ -284,6 +292,7 @@ contextBridge.exposeInMainWorld("outcomego", {
     subscribe("deep-link", (value) => {
       if (typeof value === "string") callback(value);
     }),
+  takePendingDeepLink: request<[], string | null>("deep-link:take-pending"),
   providerSignIn: {
     capture: request<[authorizationUrl: string, redirectUri: string]>("provider-sign-in:capture"),
     cancel: request("provider-sign-in:cancel"),

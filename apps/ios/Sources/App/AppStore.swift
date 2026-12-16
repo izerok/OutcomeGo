@@ -26,14 +26,40 @@ final class AppStore {
   var authPath: [AuthStep] = []
   var authError: String?
   var validatedServer: String?
+  /// Default OFF: personal space connects directly to a standalone OutcomeGo Server;
+  /// checking this connects to an Enterprise Hub with endpoint validation and capability gating.
+  var connectToEnterprise = false
+  private(set) var validatedAuthConfig: AuthConfig?
+  private(set) var validatedEnterpriseId: String?
+  private(set) var validatedEnterpriseName: String?
+  private(set) var pendingInviteToken: String?
+  struct EnterpriseUpgradeBlock: Equatable, Sendable {
+    let server: String
+    let enterpriseName: String?
+    let result: EnterpriseCompatibilityResult
+    let message: String
+  }
+  private(set) var enterpriseBlock: EnterpriseUpgradeBlock?
+  private(set) var enterpriseConnectionState: EnterpriseConnectionState = .signedOut
+  private(set) var enterprisePauseReason: String?
+  private(set) var workspaceModelPolicy: WorkspaceModelPolicyView?
+  struct PendingEnterpriseInvite: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let target: EnterpriseInviteTarget
+    let verifiedEnterpriseId: String
+    let verifiedEnterpriseName: String
+    let authConfig: AuthConfig
+    let hubRelease: ServerRelease?
+  }
+  var pendingEnterpriseInvite: PendingEnterpriseInvite?
   /// "✓ Found OutcomeGo {version}" on the server screen, shown before it moves on.
-  struct FoundServer: Equatable { var version: String? }
+  struct FoundServer: Equatable { var version: String?; var enterpriseName: String? = nil }
   private(set) var foundServer: FoundServer?
   private var authGeneration = UUID()
   private var pendingDeepLink: URL?
   private var pendingOutcomeNotificationScope: String?
   var outcomeNavigation: OutcomeLinkTarget?
-  var requiresAuthentication: Bool { record?.mode == "required" }
+  var requiresAuthentication: Bool { record?.mode == "required" || isEnterpriseSpace }
   var server = UserDefaults.standard.string(forKey: "server") ?? ""
   var userName = ""
   var accountDisplayName: String { record?.displayName ?? "OutcomeGo owner" }
@@ -54,6 +80,51 @@ final class AppStore {
   /// opposed to no list yet). While set, persisting is blocked so a broken
   /// read never overwrites the stored list with a partial one.
   private var savedServersLoadFailed = false
+  var activeSpaceKind: SpaceKind {
+    if let context = state.bootstrap?.spaceContext { return context.spaceKind }
+    if let policy = workspaceModelPolicy { return policy.spaceMode }
+    return record?.spaceKind ?? .personal
+  }
+  var isEnterpriseSpace: Bool { activeSpaceKind == .enterprise }
+  /// 017.2 fail-safe: enterprise space always hides model/provider settings even before policy finishes loading.
+  var hidesModelSettings: Bool {
+    isEnterpriseSpace || workspaceModelPolicy?.hideModelSettings == true
+  }
+  var activeEnterpriseName: String? {
+    let fromBootstrap = state.bootstrap?.spaceContext?.enterpriseName?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if let fromBootstrap, !fromBootstrap.isEmpty { return fromBootstrap }
+    let fromRecord = record?.enterpriseName?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let fromRecord, !fromRecord.isEmpty { return fromRecord }
+    return nil
+  }
+  var activePolicyState: EnterprisePolicyState {
+    if enterpriseConnectionState == .enterprisePausedOffline { return .pausedUnverified }
+    return state.bootstrap?.spaceContext?.policyState ?? record?.policyState ?? .active
+  }
+  var isEnterprisePausedOffline: Bool {
+    isEnterpriseSpace
+      && (enterpriseConnectionState == .enterprisePausedOffline
+        || activePolicyState == .pausedUnverified)
+  }
+  var activeSpaceBadgeText: String {
+    if isEnterpriseSpace {
+      if let name = activeEnterpriseName { return "企业空间 · \(name)" }
+      return "企业空间"
+    }
+    return "个人空间"
+  }
+  var activePartitionHash: String {
+    if let record { return record.partitionHash }
+    return SpacePartitionKey.preAuthBucketHash(
+      spaceKind: connectToEnterprise ? .enterprise : .personal,
+      serverUrl: server,
+      enterpriseId: validatedEnterpriseId
+    )
+  }
+  var savedPartitions: [SessionRecord] {
+    testing ? [] : SecureSession.allSessions()
+  }
   var state = SavedState()
   private(set) var sidebarPluginsVerified = false
   @ObservationIgnored private var sidebarPluginsRefresh: (id: UUID, epoch: UUID, task: Task<Void, Never>)?
@@ -504,9 +575,22 @@ final class AppStore {
     foundServer = nil
     clearAuthenticationError()
   }
-  /// The username that last signed in to `server` on this iPhone, to prefill sign-in.
+  /// The username that last signed in to this space partition on this iPhone, to prefill sign-in.
   func lastUsername(for server: String) -> String {
-    testing ? "" : UserDefaults.standard.string(forKey: "last-username:" + server) ?? ""
+    guard !testing else { return "" }
+    let bucket = SpacePartitionKey.preAuthBucketHash(
+      spaceKind: connectToEnterprise ? .enterprise : .personal,
+      serverUrl: server,
+      enterpriseId: validatedEnterpriseId
+    )
+    if let value = UserDefaults.standard.string(forKey: "last-username:" + bucket), !value.isEmpty {
+      return value
+    }
+    // Personal space keeps read-only fallback for legacy installs before partition bucketing.
+    if !connectToEnterprise {
+      return UserDefaults.standard.string(forKey: "last-username:" + server) ?? ""
+    }
+    return ""
   }
   func clearAuthenticationError() {
     authError = UserDefaults.standard.bool(forKey: LocalDataReset.pendingKey)
@@ -569,6 +653,7 @@ final class AppStore {
 
   /// Upgrade path: the pre-multi-server single session becomes list entry one.
   private func migrateSavedServer(for saved: SessionRecord) {
+    guard !saved.isEnterprise else { return }
     let id = saved.server + "\n" + saved.userID
     guard !savedServers.contains(where: { $0.id == id }) else { return }
     savedServers = SavedServer.upserting(
@@ -714,6 +799,61 @@ final class AppStore {
     startEvents()
   }
 
+  private func buildEnterpriseBlock(
+    server: String,
+    enterpriseName: String?,
+    result: EnterpriseCompatibilityResult,
+    overrideMessage: String? = nil
+  ) -> EnterpriseUpgradeBlock {
+    let message: String
+    if let overrideMessage, !overrideMessage.isEmpty {
+      message = overrideMessage
+    } else if result.errorCode == .employeeInstanceUnassigned {
+      message = "当前企业账号尚未分配专属员工实例，请联系企业管理员分配实例后重试。"
+    } else if result.verdict == .enterpriseBlockedClientUpgradeRequired {
+      if !result.missingClientCapabilities.isEmpty {
+        message = "当前 iOS 客户端缺少企业空间要求的强制安全治理能力，请升级客户端后再连接企业空间。"
+      } else {
+        message = "当前 iOS 客户端版本低于企业 Hub 要求的最低版本，请升级客户端后再进入企业空间。"
+      }
+    } else {
+      if !result.missingInstanceCapabilities.isEmpty {
+        message = "当前企业员工实例缺少强制治理能力，已暂停接入。请联系企业管理员升级员工实例。"
+      } else {
+        message = "当前企业员工实例版本不满足企业 Hub 兼容要求，请联系企业管理员维护后再试。"
+      }
+    }
+    return EnterpriseUpgradeBlock(
+      server: server,
+      enterpriseName: enterpriseName,
+      result: result,
+      message: message
+    )
+  }
+
+  func leaveEnterpriseBlock() {
+    enterpriseBlock = nil
+    enterpriseConnectionState = .signedOut
+    authError = nil
+    if phase == .ready {
+      teardownActiveSpace(preserveCredentials: true, targetEnterprise: connectToEnterprise)
+    } else {
+      authPath = [.endpoint]
+    }
+  }
+
+  func retryEnterpriseGate() async {
+    let targetServer = enterpriseBlock?.server ?? server
+    enterpriseBlock = nil
+    server = targetServer
+    connectToEnterprise = true
+    if phase == .ready {
+      await retryEnterpriseConnection()
+    } else {
+      await checkServer(feedback: true)
+    }
+  }
+
   func checkServer(feedback: Bool = false) async {
     guard !connecting else { return }
     #if canImport(UIKit)
@@ -724,22 +864,48 @@ final class AppStore {
     connecting = true
     authError = nil
     foundServer = nil
+    enterpriseBlock = nil
+    enterpriseConnectionState = .probingAndGating
     defer {
       if authGeneration == epoch {
         connecting = false
         foundServer = nil
+        if enterpriseBlock == nil && phase == .signedOut {
+          enterpriseConnectionState = .signedOut
+        }
       }
     }
     do {
       try finishPendingLocalReset()
-      let candidate = try API(server: server, timeout: 15)
-      let mode = try await candidate.validateServer()
+      let intent: OutcomeGoSpaceIntent = connectToEnterprise ? .enterprise : .personal
+      let candidate = try API(server: server, timeout: 15, spaceIntent: intent)
+      let config = try await candidate.probeAuthConfig(timeout: 15)
       guard authGeneration == epoch, !Task.isCancelled else { return }
-      // Show what was found for a moment, then move on. The version is a nicety: one
-      // that doesn't arrive in time doesn't hold up connecting.
-      let version = try? await candidate.request("/api/system/version", timeout: 4)
+      try validateEnterpriseEndpointIntent(connectToEnterprise: connectToEnterprise, authConfig: config)
+      // Show what was found for a moment, then move on. The version is a nicety for personal
+      // servers and supplies Hub policy metadata for enterprise hubs.
+      let release = try? await candidate.fetchSystemVersion(timeout: 4)
       guard authGeneration == epoch, !Task.isCancelled else { return }
-      foundServer = FoundServer(version: version?["releaseVersion"].string)
+      if connectToEnterprise {
+        let compatibility = ServerUpdatePolicy.evaluateEnterprise(
+          clientVersion: API.defaultClientVersion,
+          employeeInstance: nil,
+          hubRequirement: config.compatibility,
+          hubRelease: release
+        )
+        if !compatibility.allowed {
+          enterpriseConnectionState = .blocked
+          enterpriseBlock = buildEnterpriseBlock(
+            server: candidate.baseURL.absoluteString,
+            enterpriseName: config.space?.enterpriseName,
+            result: compatibility
+          )
+          return
+        }
+      }
+      foundServer = FoundServer(
+        version: release?.releaseVersion,
+        enterpriseName: connectToEnterprise ? config.space?.enterpriseName : nil)
       #if canImport(UIKit)
         if feedback { NativeHaptics.play(.success, source: "auth.result") }
       #endif
@@ -747,15 +913,24 @@ final class AppStore {
       guard authGeneration == epoch, !Task.isCancelled else { return }
       server = candidate.baseURL.absoluteString
       validatedServer = server
-      if mode == "required" {
+      validatedAuthConfig = config
+      validatedEnterpriseId = connectToEnterprise ? config.space?.enterpriseId : nil
+      validatedEnterpriseName = connectToEnterprise ? config.space?.enterpriseName : nil
+      if config.mode == "required" || connectToEnterprise {
         authPath = [.endpoint, .credentials]
       } else {
         try await completeConnection(
-          candidate, mode: mode, username: "", password: "", epoch: epoch)
+          candidate, authConfig: config, hubRelease: release, username: "", password: "",
+          epoch: epoch)
       }
     } catch {
       if authGeneration == epoch, !UserFacingError.isCancelled(error) {
-        authError = UserFacingError.message(error)
+        if let mismatch = error as? EndpointValidationFailure {
+          enterpriseConnectionState = .blocked
+          authError = mismatch.message
+        } else {
+          authError = UserFacingError.message(error)
+        }
         #if canImport(UIKit)
           if feedback { NativeHaptics.failure(error, source: "auth.result") }
         #endif
@@ -769,21 +944,49 @@ final class AppStore {
     #endif
     connecting = true
     authError = nil
+    enterpriseBlock = nil
     let epoch = UUID()
     authGeneration = epoch
     defer { if authGeneration == epoch { connecting = false } }
     do {
       try finishPendingLocalReset()
-      let candidate = try API(server: server, timeout: 15)
-      let mode = try await candidate.validateServer()
+      let intent: OutcomeGoSpaceIntent = connectToEnterprise ? .enterprise : .personal
+      let candidate = try API(server: server, timeout: 15, spaceIntent: intent)
+      let config = try await candidate.probeAuthConfig(timeout: 15)
       guard authGeneration == epoch, !Task.isCancelled else { return }
+      try validateEnterpriseEndpointIntent(connectToEnterprise: connectToEnterprise, authConfig: config)
+      let release = try? await candidate.fetchSystemVersion(timeout: 4)
+      guard authGeneration == epoch, !Task.isCancelled else { return }
+      if connectToEnterprise {
+        let compatibility = ServerUpdatePolicy.evaluateEnterprise(
+          clientVersion: API.defaultClientVersion,
+          employeeInstance: nil,
+          hubRequirement: config.compatibility,
+          hubRelease: release
+        )
+        if !compatibility.allowed {
+          enterpriseConnectionState = .blocked
+          enterpriseBlock = buildEnterpriseBlock(
+            server: candidate.baseURL.absoluteString,
+            enterpriseName: config.space?.enterpriseName,
+            result: compatibility
+          )
+          return
+        }
+      }
       validatedServer = candidate.baseURL.absoluteString
-      if mode == "required", username.isEmpty || password.isEmpty {
+      validatedAuthConfig = config
+      validatedEnterpriseId = connectToEnterprise ? config.space?.enterpriseId : nil
+      validatedEnterpriseName = connectToEnterprise ? config.space?.enterpriseName : nil
+      if (config.mode == "required" || connectToEnterprise),
+        username.isEmpty || password.isEmpty
+      {
         authPath = [.endpoint, .credentials]
         throw APIError(L10n.text("Enter your OutcomeGo username and password."))
       }
       try await completeConnection(
-        candidate, mode: mode, username: username, password: password, epoch: epoch)
+        candidate, authConfig: config, hubRelease: release, username: username, password: password,
+        epoch: epoch)
       #if canImport(UIKit)
         if feedback, authGeneration == epoch, !Task.isCancelled {
           NativeHaptics.play(.success, source: "auth.result")
@@ -791,16 +994,72 @@ final class AppStore {
       #endif
     } catch {
       if authGeneration == epoch, !UserFacingError.isCancelled(error) {
-        authError = UserFacingError.message(error)
+        if let mismatch = error as? EndpointValidationFailure {
+          enterpriseConnectionState = .blocked
+          authError = mismatch.message
+        } else if let apiError = error as? APIError,
+          let block = enterpriseBlockFrom(
+            apiError,
+            server: validatedServer ?? server,
+            enterpriseName: validatedEnterpriseName
+          )
+        {
+          enterpriseConnectionState = .blocked
+          enterpriseBlock = block
+        } else {
+          authError = UserFacingError.message(error)
+        }
         #if canImport(UIKit)
           if feedback { NativeHaptics.failure(error, source: "auth.result") }
         #endif
       }
     }
   }
+  private func enterpriseBlockFrom(
+    _ error: APIError, server: String, enterpriseName: String?
+  ) -> EnterpriseUpgradeBlock? {
+    guard let code = error.enterpriseCode else { return nil }
+    let missing = error.details?["missingCapabilities"].array.map(\.string).filter { !$0.isEmpty } ?? []
+    switch code {
+    case .enterpriseCapabilityMissing, .enterpriseClientUpgradeRequired:
+      return buildEnterpriseBlock(
+        server: server,
+        enterpriseName: enterpriseName,
+        result: EnterpriseCompatibilityResult(
+          verdict: .enterpriseBlockedClientUpgradeRequired,
+          allowed: false,
+          missingClientCapabilities: missing,
+          errorCode: code
+        ),
+        overrideMessage: error.message
+      )
+    case .enterpriseInstanceCapabilityMissing, .enterpriseInstanceUpgradeRequired,
+      .employeeInstanceUnassigned:
+      return buildEnterpriseBlock(
+        server: server,
+        enterpriseName: enterpriseName,
+        result: EnterpriseCompatibilityResult(
+          verdict: .enterpriseBlockedInstanceUpgradeRequired,
+          allowed: false,
+          missingInstanceCapabilities: missing,
+          errorCode: code
+        ),
+        overrideMessage: error.message
+      )
+    default:
+      return nil
+    }
+  }
   private func completeConnection(
-    _ candidate: API, mode: String, username: String, password: String, epoch: UUID
+    _ candidate: API,
+    authConfig: AuthConfig,
+    hubRelease: ServerRelease?,
+    username: String,
+    password: String,
+    epoch: UUID
   ) async throws {
+    let isEnterprise = connectToEnterprise && authConfig.resolvedServerKind == .enterpriseHub
+    let mode = isEnterprise ? "required" : authConfig.mode
     let login: (token: String?, userID: String, name: String)
     if mode == "required" {
       guard !username.trimmingCharacters(in: .whitespaces).isEmpty, !password.isEmpty else {
@@ -820,20 +1079,100 @@ final class AppStore {
     } else {
       login = (nil, "auth-disabled", "Local owner")
     }
-    let next = SessionRecord(
-      server: candidate.baseURL.absoluteString, token: login.token, userID: login.userID,
-      userName: login.name, mode: mode, ownershipID: UUID().uuidString)
-    if mode == "required", !testing {
-      UserDefaults.standard.set(
-        username.trimmingCharacters(in: .whitespacesAndNewlines),
-        forKey: "last-username:" + next.server)
-    }
+    var next = SessionRecord(
+      server: candidate.baseURL.absoluteString,
+      token: login.token,
+      userID: login.userID,
+      userName: login.name,
+      mode: mode,
+      ownershipID: UUID().uuidString,
+      spaceKind: isEnterprise ? .enterprise : .personal,
+      enterpriseId: isEnterprise ? authConfig.space?.enterpriseId : nil,
+      enterpriseName: isEnterprise ? authConfig.space?.enterpriseName : nil,
+      policyState: isEnterprise ? (authConfig.compatibility?.policyState ?? .active) : .active,
+      grantedCapabilities: isEnterprise ? EnterpriseCapability.iosClientCapabilities.map(\.rawValue) : []
+    )
     // Verify a product response before saving or replacing a working account.
-    let bootstrap = try await API(server: next.server, token: next.token).get(
-      "/api/v0/client-bootstrap", as: Bootstrap.self)
-    guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
+    let sessionAPI = try API(
+      server: next.server,
+      token: next.token,
+      spaceIntent: isEnterprise ? .enterprise : .personal
+    )
+    let bootstrap = try await sessionAPI.get("/api/v0/client-bootstrap", as: Bootstrap.self)
+    guard authGeneration == epoch, !Task.isCancelled else { return }
+    if let ctx = bootstrap.spaceContext {
+      if isEnterprise {
+        if ctx.policyState == .revoked {
+          throw APIError(
+            "企业账号访问权限已被撤销，请联系企业管理员。",
+            status: 403,
+            code: EnterpriseErrorCode.enterpriseSessionRevoked.rawValue
+          )
+        }
+        if let enterpriseId = ctx.enterpriseId, !enterpriseId.isEmpty {
+          next.enterpriseId = enterpriseId
+        }
+        if let enterpriseName = ctx.enterpriseName, !enterpriseName.isEmpty {
+          next.enterpriseName = enterpriseName
+        }
+        next.policyState = ctx.policyState
+        if !ctx.grantedCapabilities.isEmpty {
+          next.grantedCapabilities = ctx.grantedCapabilities
+        }
+      }
+    }
+    if isEnterprise {
+      let instanceRelease = try? await sessionAPI.fetchSystemVersion(timeout: 4)
+      let instanceSubject: EnterpriseInstanceCompatibilitySubject? =
+        instanceRelease.map { rel in
+          EnterpriseInstanceCompatibilitySubject(
+            version: rel.releaseVersion,
+            apiProtocolVersion: rel.apiProtocolVersion,
+            capabilities: rel.instanceCapabilities ?? []
+          )
+        }
+      let effectiveRequirement = authConfig.compatibility.map { req in
+        EnterpriseCompatibilityRequirement(
+          minimumClientVersion: req.minimumClientVersion,
+          maximumClientVersionExclusive: req.maximumClientVersionExclusive,
+          recommendedClientVersion: req.recommendedClientVersion,
+          minimumInstanceVersion: req.minimumInstanceVersion,
+          mandatoryClientCapabilities: req.mandatoryClientCapabilities,
+          mandatoryInstanceCapabilities: req.mandatoryInstanceCapabilities,
+          optionalCapabilities: req.optionalCapabilities,
+          policyState: next.policyState
+        )
+      }
+      let compatibility = ServerUpdatePolicy.evaluateEnterprise(
+        clientVersion: API.defaultClientVersion,
+        employeeInstance: instanceSubject,
+        hubRequirement: effectiveRequirement,
+        hubRelease: hubRelease
+      )
+      if !compatibility.allowed {
+        enterpriseConnectionState = .blocked
+        enterpriseBlock = buildEnterpriseBlock(
+          server: next.server,
+          enterpriseName: next.enterpriseName,
+          result: compatibility
+        )
+        return
+      }
+    }
+    if mode == "required", !testing {
+      let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+      let preAuthBucket = SpacePartitionKey.preAuthBucketHash(
+        spaceKind: next.spaceKind,
+        serverUrl: next.server,
+        enterpriseId: next.enterpriseId
+      )
+      UserDefaults.standard.set(trimmedUsername, forKey: "last-username:" + next.partitionHash)
+      UserDefaults.standard.set(trimmedUsername, forKey: "last-username:" + preAuthBucket)
+    }
     try await activateVerified(next, bootstrap: bootstrap, epoch: epoch)
-    rememberServer(next, username: username)
+    // Saved servers are personal-space entries; enterprise sessions live in
+    // their space partition only.
+    if !isEnterprise { rememberServer(next, username: username) }
   }
 
   /// Shared tail of sign-in and server switching: retire the old account's
@@ -844,7 +1183,7 @@ final class AppStore {
     guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
     #if canImport(UIKit)
       var previous: SessionRecord?
-      if let current = record, current.server != next.server || current.userID != next.userID {
+      if let current = record, current.partitionHash != next.partitionHash {
         previous = current
       }
       if let previous {
@@ -879,6 +1218,8 @@ final class AppStore {
       }
     #endif
     online = true
+    enterpriseConnectionState = next.isEnterprise ? .enterpriseOnline : .enterpriseOnline
+    pendingInviteToken = nil
     persist()
     UserDefaults.standard.set(server, forKey: "server")
     startEvents()
@@ -890,14 +1231,17 @@ final class AppStore {
     _ next: SessionRecord, persistSession: Bool = false, requestPushPermission: Bool = true
   ) throws {
     let epoch = UUID()
-    let nextAPI = try API(server: next.server, token: next.token, onReachable: { [weak self] in
-      await self?.recordReachable(epoch: epoch)
-    })
+    let nextAPI = try API(
+      server: next.server,
+      token: next.token,
+      spaceIntent: next.isEnterprise ? .enterprise : .personal,
+      onReachable: { [weak self] in
+        await self?.recordReachable(epoch: epoch)
+      }
+    )
     let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
       .appendingPathComponent("OutcomeGo", isDirectory: true)
-    let scope = SHA256.hash(data: Data((next.server + "\n" + next.userID).utf8)).map {
-      String(format: "%02x", $0)
-    }.joined()
+    let scope = next.partitionHash
     let nextDisk = try DiskStore(
       directory: testing
         ? testDirectory
@@ -905,7 +1249,9 @@ final class AppStore {
     flushPersistence()
     let nextState = try nextDisk.load()
     if persistSession { try SecureSession.save(next) }
+    stopLiveVoice()
     lifecycle?.cancel()
+    lifecycle = nil
     stopBackgroundHistories()
     notifiedLatest = [:]
     unreadIntents = [:]
@@ -917,6 +1263,10 @@ final class AppStore {
     syncUnavailable = false
     cancelConnectionCheck()
     connectionUnavailable = false
+    workspaceModelPolicy = nil
+    enterpriseBlock = nil
+    enterprisePauseReason = nil
+    enterpriseConnectionState = next.isEnterprise ? next.connectionState : .enterpriseOnline
     generation = epoch
     activeSendID = nil
     checkingSendID = nil
@@ -939,6 +1289,7 @@ final class AppStore {
       SystemDiscovery.shared.clear(removeTransfers: true, transferScope: systemScope)
     }
     record = next
+    connectToEnterprise = next.isEnterprise
     #if canImport(UIKit)
       LocationSharing.shared.bind(next)
     #endif
@@ -953,11 +1304,14 @@ final class AppStore {
     state = nextState
     sidebarPluginsVerified = false
     drafts = nextState.drafts
-    onboarding =
-      UserDefaults.standard.bool(forKey: OnboardingDecision.key(server: next.server))
-        && !onboardingForcedForQA ? .hidden : .undecided
+    let onboardingDone =
+      UserDefaults.standard.bool(forKey: OnboardingDecision.key(partitionHash: scope))
+      || (!next.isEnterprise
+        && UserDefaults.standard.bool(forKey: OnboardingDecision.key(server: next.server)))
+    onboarding = onboardingDone && !onboardingForcedForQA ? .hidden : .undecided
     phase = .ready
     if systemDiscoveryEnabled { SystemDiscovery.shared.update(session: next, state: nextState) }
+    Task { await self.refreshWorkspaceModelPolicy(epoch: epoch) }
     if let pending = pendingSystemItem {
       pendingSystemItem = nil
       if pending.record, pending.requestID == systemOpenGeneration {
@@ -989,6 +1343,29 @@ final class AppStore {
       || previous?.channels.map { "\($0.id):\($0.name):\($0.hiddenFromSidebar == true)" }
         != bootstrap.channels.map { "\($0.id):\($0.name):\($0.hiddenFromSidebar == true)" }
     state.bootstrap = bootstrap
+    if let ctx = bootstrap.spaceContext, var current = record, current.isEnterprise {
+      if ctx.policyState == .revoked {
+        handle(
+          APIError(
+            "企业账号访问权限已被撤销，已清理当前企业会话。",
+            status: 403,
+            code: EnterpriseErrorCode.enterpriseSessionRevoked.rawValue
+          )
+        )
+        return
+      }
+      if let name = ctx.enterpriseName, !name.isEmpty { current.enterpriseName = name }
+      current.policyState = ctx.policyState
+      if !ctx.grantedCapabilities.isEmpty { current.grantedCapabilities = ctx.grantedCapabilities }
+      record = current
+      if ctx.policyState == .pausedUnverified {
+        enterpriseConnectionState = .enterprisePausedOffline
+        enterprisePauseReason = "无法确认企业策略状态，企业操作已安全暂停。"
+      } else if enterpriseConnectionState == .enterprisePausedOffline && online {
+        enterpriseConnectionState = .enterpriseOnline
+        enterprisePauseReason = nil
+      }
+    }
     let pendingNonces = Set(state.outbox.map(\.id))
     decideOnboarding()
     if !testing, directoryChanged { TeamAppShortcuts.updateAppShortcutParameters() }
@@ -1178,12 +1555,15 @@ final class AppStore {
     guard onboarding == .undecided, let bootstrap = state.bootstrap, let record else { return }
     if testing && !onboardingForcedForQA {
       onboarding = .hidden
-    } else if OnboardingDecision.needed(bots: bootstrap.bots.count, runtime: runtime) {
+    } else if OnboardingDecision.needed(
+      bots: bootstrap.bots.count, runtime: runtime, spaceKind: activeSpaceKind)
+    {
       onboarding = .showing
     } else {
       onboarding = .hidden
       if !testing {
-        UserDefaults.standard.set(true, forKey: OnboardingDecision.key(server: record.server))
+        UserDefaults.standard.set(
+          true, forKey: OnboardingDecision.key(partitionHash: record.partitionHash))
       }
     }
   }
@@ -1193,7 +1573,8 @@ final class AppStore {
   func finishOnboarding(landing channel: String? = nil) {
     guard onboarding == .showing, let record else { return }
     if !testing {
-      UserDefaults.standard.set(true, forKey: OnboardingDecision.key(server: record.server))
+      UserDefaults.standard.set(
+        true, forKey: OnboardingDecision.key(partitionHash: record.partitionHash))
     }
     landing = channel.flatMap { self.channel($0) == nil ? nil : $0 }
     onboarding = .hidden
@@ -1231,6 +1612,10 @@ final class AppStore {
   /// Starts a realtime call. A direct chat talks to its bot. A group takes the members chosen for the
   /// call, with `defaultSpeakerID` answering when nobody is named.
   func startLiveVoice(for channel: Channel, participantIDs: [String] = [], defaultSpeakerID: String? = nil) {
+    if isEnterprisePausedOffline {
+      error = "企业连接已安全暂停，请先恢复企业连接后再发起语音对话。"
+      return
+    }
     let group = channel.isGroup
     let members = group ? participantIDs : []
     let botID = group ? (defaultSpeakerID.flatMap { members.contains($0) ? $0 : nil } ?? members.first) : bot(for: channel)?.id
@@ -1259,6 +1644,31 @@ final class AppStore {
     liveVoiceSession?.setSpeakerMuted(muted)
   }
 
+  /// Executes an authenticated voice settings request that may return binary audio (e.g. WAV preview)
+  /// or JSON status payloads while preserving session-generation and 401 handling.
+  func rawVoiceRequest(
+    _ path: String, method: String = "GET", body: JSON? = nil, timeout: TimeInterval? = nil
+  ) async throws -> (Data, HTTPURLResponse) {
+    guard let api else { throw APIError(L10n.text("Sign in to continue."), status: 401) }
+    let epoch = generation
+    do {
+      let encoded = try body.map { try JSONEncoder().encode($0) }
+      let result = try await api.raw(
+        path,
+        method: method,
+        data: encoded,
+        headers: ["Accept": "application/json, audio/wav"],
+        timeout: timeout
+      )
+      guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
+      return result
+    } catch {
+      guard epoch == generation else { throw CancellationError() }
+      if (error as? APIError)?.unauthorized == true { handle(error) }
+      throw error
+    }
+  }
+
   func finishLaunch() {
     launchComplete = true
     startEvents()
@@ -1281,6 +1691,7 @@ final class AppStore {
       #endif
       startEvents()
     } else {
+      liveVoiceSession?.handleLifecycleInterruption()
       lifecycle?.cancel()
       lifecycle = nil
       cancelConnectionCheck()
@@ -1402,39 +1813,339 @@ final class AppStore {
     defer { stateSyncs.remove(sync) }
     if needsIdentityRefresh, let saved = record {
       do {
-        let updated = try await saved.refreshIdentity(
+        let outcome = try await saved.refreshIdentityOutcome(
           fetch: {
             do {
-              return try await API(server: saved.server, token: saved.token, timeout: 15)
-                .request("/api/auth/get-session")
+              return try await API(
+                server: saved.server,
+                token: saved.token,
+                timeout: 15,
+                spaceIntent: saved.isEnterprise ? .enterprise : .personal
+              ).request("/api/auth/get-session")
             } catch {
-              if epoch == generation, !Task.isCancelled { handle(error, quiet: true) }
+              if epoch == generation, !Task.isCancelled, !saved.isEnterprise {
+                handle(error, quiet: true)
+              }
               throw error
             }
-          }, save: { updated in
+          },
+          save: { updated in
             // A response from before Re-auth must never recreate the old
             // Keychain entry or overwrite a newly connected account.
             try Task.checkCancellation()
             guard epoch == self.generation else { throw CancellationError() }
             try SecureSession.save(updated)
-          })
+          }
+        )
         guard epoch == generation, !Task.isCancelled else { return false }
-        record = updated
-        userName = updated.displayName
-        needsIdentityRefresh = false
-        if let index = savedServers.firstIndex(where: { $0.id == currentServerID }),
-          savedServers[index].userName != updated.userName
-        {
-          savedServers[index].userName = updated.userName
-          persistSavedServers()
+        switch outcome {
+        case .online(let updated):
+          record = updated
+          userName = updated.displayName
+          needsIdentityRefresh = false
+          if let index = savedServers.firstIndex(where: { $0.id == currentServerID }),
+            savedServers[index].userName != updated.userName
+          {
+            savedServers[index].userName = updated.userName
+            persistSavedServers()
+          }
+          if updated.isEnterprise {
+            enterpriseConnectionState = .enterpriseOnline
+            enterprisePauseReason = nil
+          }
+        case .enterprisePausedOffline(let paused, let reason):
+          // Fail-Closed: retain credentials in this partition but pause controlled enterprise operations.
+          record = paused
+          userName = paused.displayName
+          enterpriseConnectionState = .enterprisePausedOffline
+          enterprisePauseReason = reason
+          online = false
+          connectionUnavailable = true
+          syncUnavailable = true
+          return false
         }
       } catch {
         guard epoch == generation, !Task.isCancelled else { return false }
-        handle(APIError(L10n.text("Your session expired. Sign in again."), status: 401))
+        let status = (error as? APIError)?.status ?? 401
+        handle(
+          APIError(
+            UserFacingError.message(error),
+            status: status,
+            code: (error as? APIError)?.code
+          )
+        )
         return false
       }
     }
-    return await refresh(quiet: true, flushPending: false)
+    let ok = await refresh(quiet: true, flushPending: false)
+    if ok && epoch == generation {
+      await refreshWorkspaceModelPolicy(epoch: epoch)
+    }
+    return ok
+  }
+
+  func refreshWorkspaceModelPolicy(epoch: UUID? = nil) async {
+    guard let api, phase == .ready else { return }
+    let targetEpoch = epoch ?? generation
+    do {
+      let policy = try await api.fetchWorkspaceModelPolicy(timeout: 10)
+      guard targetEpoch == generation, !Task.isCancelled else { return }
+      workspaceModelPolicy = policy
+      if isEnterpriseSpace && !policy.policyConfirmed {
+        enterpriseConnectionState = .enterprisePausedOffline
+        enterprisePauseReason = "无法确认企业模型与访问策略，已安全暂停企业操作。"
+      }
+    } catch let failure as APIError where failure.status == 404 {
+      // Legacy personal servers predate `/api/workspace/model-policy`.
+      if targetEpoch == generation, !isEnterpriseSpace { workspaceModelPolicy = nil }
+    } catch {
+      if targetEpoch == generation, isEnterpriseSpace,
+        let failure = error as? APIError,
+        [401, 403].contains(failure.status)
+      {
+        handle(failure)
+      }
+    }
+  }
+
+  /// Fetches the strictly allow-listed read-only personal enterprise Token usage summary.
+  func fetchEnterpriseTokenUsage() async throws -> PersonalEnterpriseTokenUsageView {
+    guard let api else { throw APIError(L10n.text("Sign in to continue."), status: 401) }
+    guard !isEnterprisePausedOffline else {
+      throw APIError("企业连接已安全暂停，暂时无法获取 Token 用量。", status: 503)
+    }
+    let epoch = generation
+    do {
+      let view = try await api.fetchPersonalEnterpriseTokenUsage(timeout: 15)
+      guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
+      return view
+    } catch {
+      guard epoch == generation else { throw CancellationError() }
+      if (error as? APIError)?.unauthorized == true { handle(error) }
+      throw error
+    }
+  }
+
+  /// Fetches detailed personal-space Token usage breakdown (blocked in enterprise spaces).
+  func fetchPersonalTokenUsageDetails(
+    period: PersonalUsagePeriod = .last30Days
+  ) async throws -> PersonalTokenUsageDetailsView {
+    guard !isEnterpriseSpace else {
+      throw APIError("企业空间不支持查看模型明细统计。", status: 403)
+    }
+    guard let api else { throw APIError(L10n.text("Sign in to continue."), status: 401) }
+    let epoch = generation
+    let tzOffsetMinutes = -(TimeZone.current.secondsFromGMT() / 60)
+    do {
+      let view = try await api.fetchPersonalTokenUsageDetails(
+        period: period,
+        tzOffsetMinutes: tzOffsetMinutes,
+        timeout: 15
+      )
+      guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
+      return view
+    } catch {
+      guard epoch == generation else { throw CancellationError() }
+      if (error as? APIError)?.unauthorized == true { handle(error) }
+      throw error
+    }
+  }
+
+  private func requireEnterpriseCollabAPI() throws -> API {
+    guard isEnterpriseSpace else {
+      throw APIError("当前非企业空间。", status: 403)
+    }
+    guard let api else { throw APIError(L10n.text("Sign in to continue."), status: 401) }
+    guard !isEnterprisePausedOffline else {
+      throw APIError("企业连接已安全暂停，暂时无法执行企业协作操作。", status: 503)
+    }
+    return api
+  }
+
+  func fetchEnterpriseDirectory(query: String? = nil) async throws -> [EnterpriseDirectoryEntry] {
+    try await requireEnterpriseCollabAPI().fetchEnterpriseDirectory(query: query, timeout: 15)
+  }
+
+  func fetchEnterpriseDelegations() async throws -> [EnterpriseDelegationSummary] {
+    try await requireEnterpriseCollabAPI().fetchEnterpriseDelegations(timeout: 15)
+  }
+
+  func decideEnterpriseDelegation(
+    delegationId: String,
+    decision: EnterpriseDelegationDecisionKind,
+    narrowedResources: [String] = [],
+    reason: String = ""
+  ) async throws -> EnterpriseDelegationSummary {
+    try await requireEnterpriseCollabAPI().decideEnterpriseDelegation(
+      delegationId: delegationId,
+      decision: decision,
+      narrowedResources: narrowedResources,
+      reason: reason,
+      timeout: 15
+    )
+  }
+
+  func forwardEnterpriseDelegation(
+    parent: EnterpriseDelegationSummary,
+    assigneeUserId: String,
+    purpose: String,
+    resources: [String]
+  ) async throws -> EnterpriseDelegationSummary {
+    try await requireEnterpriseCollabAPI().forwardEnterpriseDelegation(
+      parent: parent,
+      assigneeUserId: assigneeUserId,
+      purpose: purpose,
+      resources: resources,
+      timeout: 15
+    )
+  }
+
+  func decideEnterpriseDelegationAcceptance(
+    delegationId: String,
+    decision: String,
+    expectedAcceptanceLockVersion: Int,
+    reworkInstructions: String = ""
+  ) async throws -> EnterpriseDelegationSummary {
+    try await requireEnterpriseCollabAPI().decideEnterpriseDelegationAcceptance(
+      delegationId: delegationId,
+      decision: decision,
+      expectedAcceptanceLockVersion: expectedAcceptanceLockVersion,
+      reworkInstructions: reworkInstructions,
+      timeout: 15
+    )
+  }
+
+  func fetchEnterpriseTemplateCatalog() async throws -> [EnterpriseTemplateCatalogItem] {
+    try await requireEnterpriseCollabAPI().fetchEnterpriseTemplateCatalog(timeout: 15)
+  }
+
+  func importEnterpriseBotTemplate(templateId: String, templateVersion: String) async throws -> String {
+    try await requireEnterpriseCollabAPI().importEnterpriseBotTemplate(
+      templateId: templateId,
+      templateVersion: templateVersion,
+      timeout: 20
+    )
+  }
+
+  func instantiateEnterpriseOutcomeTemplate(
+    templateId: String,
+    templateVersion: String,
+    draft: EnterpriseWorkflowReauthDraft
+  ) async throws -> String {
+    try await requireEnterpriseCollabAPI().instantiateEnterpriseOutcomeTemplate(
+      templateId: templateId,
+      templateVersion: templateVersion,
+      draft: draft,
+      timeout: 20
+    )
+  }
+
+  func previewEnterpriseTemplateExport(
+    sourceType: String,
+    sourceId: String
+  ) async throws -> EnterpriseTemplateExportPreviewSummary {
+    try await requireEnterpriseCollabAPI().previewEnterpriseTemplateExport(
+      sourceType: sourceType,
+      sourceId: sourceId,
+      timeout: 20
+    )
+  }
+
+  func retryEnterpriseConnection() async {
+    guard phase == .ready, let saved = record, saved.isEnterprise else {
+      retryConnection()
+      return
+    }
+    let epoch = generation
+    needsIdentityRefresh = true
+    let sync = beginStateSync()
+    let recovered = await refreshSession(epoch: epoch, sync: sync)
+    if recovered, epoch == generation {
+      enterpriseConnectionState = .enterpriseOnline
+      enterprisePauseReason = nil
+      online = true
+      connectionUnavailable = false
+      startEvents()
+    }
+  }
+
+  /// Switches explicitly to another saved space partition, clearing all in-memory state and
+  /// cancelling SSE/history/voice tasks before activating the target partition.
+  func switchToPartition(_ target: SessionRecord) {
+    guard !testing else { return }
+    let previous = record
+    teardownActiveSpace(preserveCredentials: true, targetEnterprise: target.isEnterprise)
+    #if canImport(UIKit)
+      if let previous, previous.partitionHash != target.partitionHash {
+        Task { try? await NativeNotifications.shared.retire() }
+      }
+    #endif
+    do {
+      try activate(target, persistSession: true, requestPushPermission: false)
+      needsIdentityRefresh = true
+      startEvents()
+    } catch {
+      phase = .signedOut
+      authError = UserFacingError.message(error)
+    }
+  }
+
+  /// Leaves the currently active space for the sign-in flow without deleting saved partitions.
+  func switchToAnotherSpace(connectToEnterprise: Bool) {
+    teardownActiveSpace(preserveCredentials: true, targetEnterprise: connectToEnterprise)
+    server = ""
+    validatedServer = nil
+    validatedAuthConfig = nil
+    validatedEnterpriseId = nil
+    validatedEnterpriseName = nil
+    authPath = [.endpoint]
+  }
+
+  private func teardownActiveSpace(preserveCredentials: Bool, targetEnterprise: Bool) {
+    let exitingHash = record?.partitionHash
+    stopLiveVoice()
+    clearSystemContent()
+    #if canImport(UIKit)
+      NativeNotifications.shared.reset()
+    #endif
+    lifecycle?.cancel()
+    lifecycle = nil
+    stopBackgroundHistories()
+    cancelConnectionCheck()
+    connectionUnavailable = false
+    generation = UUID()
+    activeSendID = nil
+    checkingSendID = nil
+    flushPersistence()
+    stopPersistence()
+    api = nil
+    outcomeNavigation = nil
+    state = SavedState()
+    disk = nil
+    record = nil
+    workspaceModelPolicy = nil
+    enterpriseBlock = nil
+    enterprisePauseReason = nil
+    enterpriseConnectionState = .signedOut
+    phase = .signedOut
+    stateSyncs.removeAll()
+    awaitingInitialSync = false
+    navigation = []
+    landing = nil
+    activeChannel = nil
+    histories = [:]
+    historyLoadFailures.removeAll()
+    historyWindows = [:]
+    historyOpenings = [:]
+    caughtUpThrough = [:]
+    catchUpPending = []
+    online = false
+    connectToEnterprise = targetEnterprise
+    if !preserveCredentials, !testing, let exitingHash {
+      try? SecureSession.clear(partitionHash: exitingHash)
+    } else if preserveCredentials, !testing {
+      try? SecureSession.setActivePartition(nil)
+    }
   }
   /// Replies keep landing in chats that are not open, usually with a notification.
   /// Read the newest page of those chats in the background, one at a time, so
@@ -1975,7 +2686,7 @@ final class AppStore {
     pending.failure == nil && (pending.deliveryUnconfirmed != true || requestedSendIDs.contains(pending.id))
   }
   func flush() async {
-    guard let api else { return }
+    guard let api, !isEnterprisePausedOffline else { return }
     guard !sending else {
       flushRequested = true
       return
@@ -2265,6 +2976,10 @@ final class AppStore {
     _ path: String, method: String = "POST", body: JSON? = nil,
     successFeedback: HapticEffect? = nil, feedbackSource: String = "mutation"
   ) async -> JSON? {
+    if isEnterprisePausedOffline {
+      error = "企业连接已安全暂停，请先恢复企业连接后再继续操作。"
+      return nil
+    }
     if path == "/api/v0/settings/sidebar", method == "PATCH", let body {
       let epoch = generation
       do {
@@ -2328,6 +3043,7 @@ final class AppStore {
       throw error
     }
   }
+
   func outcomeInbox(category: String? = nil, cursor: String? = nil) async throws -> OutcomeInboxPage? {
     try await fetchOutcomeInbox(query: API.outcomeInboxQuery(category: category, cursor: cursor))
   }
@@ -2354,6 +3070,7 @@ final class AppStore {
       throw error
     }
   }
+
   func hasPendingOutcomes() async throws -> Bool {
     try await fetchOutcomeInbox(query: ["status": "pending", "limit": "1"])?.hasPendingActions ?? false
   }
@@ -2548,6 +3265,10 @@ final class AppStore {
     showConversation(channelID, fetched: !cachedVisible)
   }
   func deepLink(_ url: URL) async {
+    if let invite = parseEnterpriseInviteUrl(url.absoluteString) {
+      await handleEnterpriseInvite(invite)
+      return
+    }
     if OutcomeLinkTarget.parse(url) != nil {
       pendingDeepLink = url
       pendingOutcomeNotificationScope = nil
@@ -2567,6 +3288,77 @@ final class AppStore {
       $0.name == "messageId"
     }?.value
     await open(id, messageID: message)
+  }
+
+  /// Probes an enterprise invite link's target Hub WITHOUT attaching any bearer token from any
+  /// existing space, verifies `serverKind == .enterpriseHub`, and shows an explicit confirmation sheet.
+  private func handleEnterpriseInvite(_ target: EnterpriseInviteTarget) async {
+    do {
+      let probe = try API(server: target.hubUrl, token: nil, timeout: 15, spaceIntent: .enterprise)
+      let config = try await probe.probeAuthConfig(timeout: 15)
+      try validateEnterpriseEndpointIntent(connectToEnterprise: true, authConfig: config)
+      let release = try? await probe.fetchSystemVersion(timeout: 4)
+      let compatibility = ServerUpdatePolicy.evaluateEnterprise(
+        clientVersion: API.defaultClientVersion,
+        employeeInstance: nil,
+        hubRequirement: config.compatibility,
+        hubRelease: release
+      )
+      guard compatibility.allowed else {
+        enterpriseConnectionState = .blocked
+        enterpriseBlock = buildEnterpriseBlock(
+          server: target.hubUrl,
+          enterpriseName: config.space?.enterpriseName ?? target.expectedEnterpriseName,
+          result: compatibility
+        )
+        return
+      }
+      let enterpriseId = config.space?.enterpriseId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let verifiedName =
+        config.space?.enterpriseName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        ?? target.expectedEnterpriseName
+        ?? ServerAddressText.authority(target.hubUrl)
+      pendingEnterpriseInvite = PendingEnterpriseInvite(
+        target: target,
+        verifiedEnterpriseId: enterpriseId,
+        verifiedEnterpriseName: verifiedName,
+        authConfig: config,
+        hubRelease: release
+      )
+    } catch {
+      let message =
+        (error as? EndpointValidationFailure)?.message
+        ?? "无法验证企业邀请链接目标，请向企业管理员核对链接来源。"
+      if phase == .ready {
+        self.error = message
+      } else {
+        self.authError = message
+      }
+    }
+  }
+
+  func dismissEnterpriseInvite() {
+    pendingEnterpriseInvite = nil
+  }
+
+  /// Confirmed by the user from `EnterpriseInviteConfirmationSheet`: clears active in-memory space
+  /// state and enters independent authentication for the verified enterprise Hub.
+  func confirmEnterpriseInvite(_ invite: PendingEnterpriseInvite) {
+    pendingEnterpriseInvite = nil
+    if phase == .ready {
+      teardownActiveSpace(preserveCredentials: true, targetEnterprise: true)
+    } else {
+      cancelAuthentication()
+      connectToEnterprise = true
+    }
+    server = invite.target.hubUrl
+    validatedServer = invite.target.hubUrl
+    validatedAuthConfig = invite.authConfig
+    validatedEnterpriseId = invite.verifiedEnterpriseId
+    validatedEnterpriseName = invite.verifiedEnterpriseName
+    pendingInviteToken = invite.target.inviteToken
+    authError = nil
+    authPath = [.endpoint, .credentials]
   }
   private func routePendingDeepLink() async {
     guard phase == .ready, let url = pendingDeepLink else { return }
@@ -2652,7 +3444,7 @@ final class AppStore {
   private func openCachedBot(_ value: String, recordVoiceNote: Bool, requestID: UUID) async throws -> Bool {
     guard let id = SystemEntityID(value), id.kind == .bot else { return false }
     let session = try SystemIntentClient.savedSession()
-    let scope = SystemEntityID.scope(server: session.server, userID: session.userID)
+    let scope = SystemEntityID.scope(for: session)
     guard id.scope == scope else {
       throw APIError(L10n.text("This item belongs to a different OutcomeGo account. Choose it again."))
     }
@@ -2739,6 +3531,9 @@ final class AppStore {
     #endif
     defer { busy.remove("sign-out") }
     do {
+      let exitingHash = record?.partitionHash
+      let wasEnterprise = record?.isEnterprise == true
+      stopLiveVoice()
       mobileNetworkProvider.stop(revokeConsent: false)
       #if canImport(UIKit)
         try await NativeNotifications.shared.retire()
@@ -2750,11 +3545,10 @@ final class AppStore {
           // Already expired.
         }
       }
-      if !testing { try SecureSession.clear() }
+      if !testing, let exitingHash { try SecureSession.clear(partitionHash: exitingHash) }
       // Sign-out removes this server's saved entry too, unlike expiry which
-      // keeps it for prefill; clearing the current session alone would leave
-      // the entry and its token behind. A persist failure surfaces through
-      // the global error presenter (see persistSavedServers).
+      // keeps it for prefill; clearing the session alone would leave the
+      // entry and its token behind.
       if let currentServerID {
         savedServers.removeAll { $0.id == currentServerID }
         persistSavedServers()
@@ -2765,6 +3559,8 @@ final class AppStore {
         ConversationDonation.forgetAll()
       #endif
       lifecycle?.cancel()
+      lifecycle = nil
+      stopBackgroundHistories()
       generation = UUID()
       activeSendID = nil
       checkingSendID = nil
@@ -2776,6 +3572,10 @@ final class AppStore {
       }
       state = SavedState()
       record = nil
+      workspaceModelPolicy = nil
+      enterpriseBlock = nil
+      enterprisePauseReason = nil
+      enterpriseConnectionState = .signedOut
       stateSyncs.removeAll()
       awaitingInitialSync = false
       self.api = nil
@@ -2787,6 +3587,7 @@ final class AppStore {
       online = false
       cancelConnectionCheck()
       connectionUnavailable = false
+      connectToEnterprise = wasEnterprise
       authPath = []
       authError = cleanupFailure
       validatedServer = nil
@@ -2807,9 +3608,11 @@ final class AppStore {
     // The saved list goes first: even if the wipe below throws, the sign-in
     // screen must not still offer the servers being erased.
     savedServers = []
+    stopLiveVoice()
     clearSystemContent()
     lifecycle?.cancel()
     lifecycle = nil
+    stopBackgroundHistories()
     generation = UUID()
     activeSendID = nil
     checkingSendID = nil
@@ -2820,6 +3623,11 @@ final class AppStore {
     stopPersistence()
     phase = .signedOut
     record = nil
+    workspaceModelPolicy = nil
+    enterpriseBlock = nil
+    enterprisePauseReason = nil
+    enterpriseConnectionState = .signedOut
+    connectToEnterprise = false
     stateSyncs.removeAll()
     awaitingInitialSync = false
     api = nil
@@ -2893,12 +3701,35 @@ final class AppStore {
   }
   func handle(_ error: Error, quiet: Bool = false) {
     if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
-    if let e = error as? APIError, e.unauthorized {
+    let apiError = error as? APIError
+    let isEnterpriseRevocation =
+      isEnterpriseSpace && apiError?.status == 403
+      && (apiError?.enterpriseCode == nil
+        || apiError?.enterpriseCode == .enterpriseSessionRevoked
+        || apiError?.enterpriseCode == .enterpriseMemberBlocked)
+    if let apiError, isEnterpriseSpace,
+      let block = enterpriseBlockFrom(
+        apiError,
+        server: record?.server ?? server,
+        enterpriseName: activeEnterpriseName
+      )
+    {
+      enterpriseConnectionState = .blocked
+      enterpriseBlock = block
+      return
+    }
+    if apiError?.unauthorized == true || isEnterpriseRevocation {
+      let revokedPartition = record?.partitionHash
+      let wasEnterprise = record?.isEnterprise == true
+      let revokedEnterpriseName = activeEnterpriseName
+      stopLiveVoice()
       clearSystemContent()
       #if canImport(UIKit)
         NativeNotifications.shared.reset()
       #endif
       lifecycle?.cancel()
+      lifecycle = nil
+      stopBackgroundHistories()
       cancelConnectionCheck()
       connectionUnavailable = false
       generation = UUID()
@@ -2910,6 +3741,11 @@ final class AppStore {
       outcomeNavigation = nil
       state = SavedState()
       disk = nil
+      record = nil
+      workspaceModelPolicy = nil
+      enterpriseBlock = nil
+      enterprisePauseReason = nil
+      enterpriseConnectionState = .signedOut
       phase = .signedOut
       stateSyncs.removeAll()
       awaitingInitialSync = false
@@ -2923,26 +3759,47 @@ final class AppStore {
         savedServers[index].mode = "required"
         persisted = persistSavedServers()
       }
-      // The session is dead: drop the record (api/disk are already gone
-      // above) so "Back to ..." cannot resurrect it.
+      // The session is dead: drop the record so "Back to ..." cannot
+      // resurrect it, and clear its space partition.
       record = nil
       userName = ""
-      try? SecureSession.clear()
+      if !testing, let revokedPartition {
+        try? SecureSession.clear(partitionHash: revokedPartition)
+      }
+      connectToEnterprise = wasEnterprise
       validatedServer = server
+      validatedEnterpriseName = revokedEnterpriseName
       authPath = [.endpoint, .credentials]
       // Mid-setup there are no drafts yet; signing in again resumes setup where it was.
-      authError =
-        onboarding == .showing
-        ? "You were signed out. Sign in again to continue."
-        : "Your session expired. Sign in again. Your drafts are saved on this iPhone."
+      if wasEnterprise {
+        authError =
+          apiError?.status == 403
+          ? "企业账号访问权限已停权或被撤销，已清理当前企业会话，请重新登录或联系企业管理员。"
+          : "企业会话已失效，已清理当前企业分区凭据，请重新登录。"
+      } else {
+        authError =
+          onboarding == .showing
+          ? "You were signed out. Sign in again to continue."
+          : "Your session expired. Sign in again. Your drafts are saved on this iPhone."
+      }
       // A persist failure above already set the global error; keep it visible.
       if persisted { self.error = nil }
     } else {
       if error is URLError || ((error as? APIError)?.status ?? 0) >= 500 {
-        // A timed-out long poll or a failing endpoint does not establish an
-        // outage. Confirm it independently before showing a connection warning.
-        confirmConnectionFailure()
-        syncUnavailable = true
+        if isEnterpriseSpace {
+          // Fail-Closed: enterprise network/5xx outage immediately pauses controlled actions
+          // without ever falling back to a personal server.
+          enterpriseConnectionState = .enterprisePausedOffline
+          enterprisePauseReason = UserFacingError.message(error)
+          online = false
+          connectionUnavailable = true
+          syncUnavailable = true
+        } else {
+          // A timed-out long poll or a failing endpoint does not establish an
+          // outage. Confirm it independently before showing a connection warning.
+          confirmConnectionFailure()
+          syncUnavailable = true
+        }
       } else if error is DecodingError {
         // A reachable server can return data this client cannot decode.
         syncUnavailable = true

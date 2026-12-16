@@ -37,7 +37,20 @@ object UnsupportedFeatureGateway : FeatureGateway {
     override suspend fun saveImageGeneration(settings: ImageGenerationSettings) = unavailable<ImageGenerationSettings>()
     override suspend fun testImageGeneration(model: ImageModelRef, mode: ImageTestMode) = unavailable<ImageTestResult>()
     override suspend fun loadVoiceSettings() = unavailable<VoiceSettings>()
-    override suspend fun saveVoiceSettings(settings: VoiceSettings, volcengineApiKey: String?, deepgramApiKey: String?, removeVolcengineKey: Boolean, removeDeepgramKey: Boolean) = unavailable<VoiceSettings>()
+    override suspend fun saveVoiceSettings(
+        settings: VoiceSettings,
+        volcengineApiKey: String?,
+        deepgramApiKey: String?,
+        removeVolcengineKey: Boolean,
+        removeDeepgramKey: Boolean,
+        compatibleSttApiKey: String?,
+        compatibleTtsApiKey: String?,
+        removeCompatibleSttKey: Boolean,
+        removeCompatibleTtsKey: Boolean,
+        clearRouting: Boolean,
+        geminiApiKey: String?,
+        removeGeminiKey: Boolean,
+    ) = unavailable<VoiceSettings>()
     override suspend fun listPlugins() = unavailable<List<Plugin>>()
     override suspend fun installPlugin(pluginId: String) = unavailable<Plugin>()
     override suspend fun updatePlugin(pluginId: String) = unavailable<Plugin>()

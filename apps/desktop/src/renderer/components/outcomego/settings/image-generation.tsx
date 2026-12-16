@@ -9,6 +9,7 @@ import type {
 import { IMAGE_GENERATION_MAX_CALLS_LIMIT } from "@outcomego/contracts/image-generation-limits";
 import { ChevronDown } from "lucide-react";
 import { type ComponentProps, useEffect, useRef, useState } from "react";
+import { isEnterpriseSpace } from "../../../client/auth";
 import { api } from "../../../client/outcomego-api";
 import type { ModelTestState } from "../../../hooks/use-model-setup";
 import { useI18n } from "../../../lib/i18n";
@@ -108,6 +109,7 @@ export function ImageGenerationSettings({ client = api, preferredProviderId, con
   preferredProviderId?: string;
   connectionRevision?: string;
 }) {
+  const enterprise = isEnterpriseSpace();
   const { t } = useI18n();
   const [view, setView] = useState<ImageGenerationSettingsView | null>(null);
   const [model, setModel] = useState<ImageModelRef | null>(null);
@@ -127,6 +129,7 @@ export function ImageGenerationSettings({ client = api, preferredProviderId, con
   }
 
   useEffect(() => {
+    if (enterprise) return;
     let current = true;
     setLoadError(null);
     void withDeadline((signal) => client.imageGenerationSettings(undefined, signal)).then((saved) => {
@@ -205,7 +208,7 @@ export function ImageGenerationSettings({ client = api, preferredProviderId, con
     setBusy(null);
   };
 
-  if (unsupported) return null;
+  if (enterprise || unsupported) return null;
   const selectModel = (selected: ImageModelRef | null) => {
     setModel(selected);
     if (!selected) setEditModel(null);

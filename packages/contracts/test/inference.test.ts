@@ -25,8 +25,9 @@ describe("Pi inference model references", () => {
     );
   });
   test("keeps runtime engine and inference provider as separate concepts", () => {
-    expect(RUNTIME_ENGINES).toEqual(["pi"]);
+    expect(RUNTIME_ENGINES).toEqual(["pi", "acp"]);
     expect(isRuntimeEngine("pi")).toBe(true);
+    expect(isRuntimeEngine("acp")).toBe(true);
     expect(isRuntimeEngine("codex")).toBe(false);
     expect(piModelRef("Anthropic", "claude-sonnet-4-5")).toEqual({
       providerId: "anthropic",

@@ -89,12 +89,58 @@ type Options = {
   applied?: () => void;
 };
 
+export interface ReportedComputerNetworkPolicyStatus extends ComputerNetworkPolicyStatus {
+  /** Explicit alias of `appliedRevision` for multi-computer router policy-revision alignment. */
+  policyRevision: number | null;
+}
+
 const unknownStatus = (): ComputerNetworkPolicyStatus => ({
   state: "pending",
   appliedRevision: null,
   modelEndpointCount: 0,
   error: null,
 });
+
+/**
+ * Normalizes the `/v1/computer-network-policy` payload so multi-computer routers can reliably
+ * inspect both `appliedRevision` (`policyRevision`) and `state`.
+ */
+export function formatComputerNetworkPolicyStatus(raw: unknown): ReportedComputerNetworkPolicyStatus {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ...unknownStatus(),
+      policyRevision: null,
+    };
+  }
+  const value = raw as Record<string, unknown>;
+  const state: ComputerNetworkPolicyStatus["state"] =
+    value.state === "pending" ||
+    value.state === "applying" ||
+    value.state === "applied" ||
+    value.state === "error"
+      ? value.state
+      : "pending";
+  const appliedRevision =
+    typeof value.appliedRevision === "number" && Number.isSafeInteger(value.appliedRevision)
+      ? value.appliedRevision
+      : typeof value.policyRevision === "number" && Number.isSafeInteger(value.policyRevision)
+        ? value.policyRevision
+        : null;
+  const modelEndpointCount =
+    typeof value.modelEndpointCount === "number" &&
+    Number.isSafeInteger(value.modelEndpointCount) &&
+    value.modelEndpointCount >= 0
+      ? value.modelEndpointCount
+      : 0;
+  const error = typeof value.error === "string" ? value.error : null;
+  return {
+    state,
+    appliedRevision,
+    policyRevision: appliedRevision,
+    modelEndpointCount,
+    error,
+  };
+}
 
 export function startComputerNetworkPolicy(options: Options) {
   const modelsPath = options.modelsPath ?? MODEL_CONFIG;
@@ -240,7 +286,7 @@ export function startComputerNetworkPolicy(options: Options) {
   timer.unref();
   void refresh();
   return {
-    status: () => status,
+    status: () => formatComputerNetworkPolicyStatus(status),
     stop() {
       stopped = true;
       clearInterval(timer);

@@ -40,6 +40,14 @@ export const CHROME_PROFILE_SNAPSHOT_INTERVAL_MS = 30 * 60_000;
 
 type SnapshotContent = Buffer | Awaited<ReturnType<typeof stageFile>>;
 
+interface SnapshotCollection {
+  files: Map<string, ManifestFile>;
+  previousFiles: Map<string, ManifestFile>;
+  previousSignatures: Record<string, string>;
+  nextSignatures: Map<string, string>;
+  skippedMounts: string[];
+}
+
 export class BoxStoreSync {
   private readonly storeRoot: string;
   private readonly manifestPath: string;
@@ -59,6 +67,7 @@ export class BoxStoreSync {
   private readonly pendingDirtyPrefixes = new Set<string>();
   private pendingChromeSnapshot = false;
   private readonly pendingChromeProfiles = new Set<string>();
+  private snapshotsSuspended = false;
   private readonly chromeProfileIntervalMs: number;
   private readonly chromeProfileCapturedAt = new Map<string, number>();
   private readonly metrics: BoxStoreSyncMetrics = {
@@ -114,6 +123,7 @@ export class BoxStoreSync {
   }
 
   scheduleSnapshot(delayMs = 5_000, hint: BoxStoreDirtyHint = { all: true }): void {
+    if (this.snapshotsSuspended) return;
     this.metrics.scheduledRequests += 1;
     this.mergeDirtyHint(hint);
     if (this.scheduledRun) {
@@ -133,6 +143,10 @@ export class BoxStoreSync {
   }
 
   async flushScheduledSnapshots(): Promise<void> {
+    if (this.snapshotsSuspended) {
+      while (this.scheduledRun) await this.scheduledRun;
+      return;
+    }
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -141,11 +155,59 @@ export class BoxStoreSync {
     while (this.scheduledRun) await this.scheduledRun;
   }
 
+  /**
+   * Stops periodic and scheduled snapshots, waits for any active snapshot write to finish,
+   * and wipes all persisted manifest, signature cache, and blob artifacts so wiped user state
+   * can never be written back asynchronously or restored via `copyIn`.
+   */
+  async purgeAllSnapshots(
+    options: { suspendFutureSnapshots?: boolean } = {}
+  ): Promise<void> {
+    if (options.suspendFutureSnapshots !== false) {
+      this.snapshotsSuspended = true;
+    }
+    if (this.periodic) {
+      clearInterval(this.periodic);
+      this.periodic = null;
+    }
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.scheduledRerun = false;
+    this.pendingFullSnapshot = false;
+    this.pendingDirtyPrefixes.clear();
+    this.pendingChromeSnapshot = false;
+    this.pendingChromeProfiles.clear();
+    this.chromeProfileCapturedAt.clear();
+
+    while (this.scheduledRun) {
+      await this.scheduledRun;
+    }
+
+    await withBoxStoreOperation(this.storeRoot, async () => {
+      await rm(this.manifestPath, { force: true });
+      await rm(this.signatureCachePath, { force: true });
+      await rm(this.blobsRoot, { recursive: true, force: true });
+      const entries = await readdir(this.storeRoot).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      });
+      for (const entry of entries) {
+        if (entry.startsWith("conflict.manifest-")) {
+          await rm(join(this.storeRoot, entry), { force: true });
+        }
+      }
+      await mkdir(this.blobsRoot, { recursive: true, mode: 0o700 });
+    });
+  }
+
   diagnostics(): BoxStoreSyncMetrics {
     return { ...this.metrics };
   }
 
   private startScheduledRun(): void {
+    if (this.snapshotsSuspended) return;
     if (this.scheduledRun) {
       this.scheduledRerun = true;
       return;
@@ -157,10 +219,11 @@ export class BoxStoreSync {
       .finally(() => {
         if (this.scheduledRun === run) this.scheduledRun = null;
         if (
-          this.pendingFullSnapshot ||
-          this.pendingDirtyPrefixes.size > 0 ||
-          this.pendingChromeSnapshot ||
-          this.pendingChromeProfiles.size > 0
+          !this.snapshotsSuspended &&
+          (this.pendingFullSnapshot ||
+            this.pendingDirtyPrefixes.size > 0 ||
+            this.pendingChromeSnapshot ||
+            this.pendingChromeProfiles.size > 0)
         ) {
           this.startScheduledRun();
         }
@@ -169,6 +232,7 @@ export class BoxStoreSync {
 
   private async runScheduledSnapshots(): Promise<void> {
     do {
+      if (this.snapshotsSuspended) break;
       this.scheduledRerun = false;
       const hint = this.consumeDirtyHint();
       try {
@@ -177,11 +241,12 @@ export class BoxStoreSync {
         console.warn("box-store snapshot", error);
       }
     } while (
-      this.scheduledRerun ||
-      this.pendingFullSnapshot ||
-      this.pendingDirtyPrefixes.size > 0 ||
-      this.pendingChromeSnapshot ||
-      this.pendingChromeProfiles.size > 0
+      !this.snapshotsSuspended &&
+      (this.scheduledRerun ||
+        this.pendingFullSnapshot ||
+        this.pendingDirtyPrefixes.size > 0 ||
+        this.pendingChromeSnapshot ||
+        this.pendingChromeProfiles.size > 0)
     );
   }
 
@@ -349,25 +414,31 @@ export class BoxStoreSync {
           CHROME_PROFILE_SOURCE.test(logical) &&
           dirtyPrefixes.some((prefix) => logicalContains(prefix, logical))
       );
-    for (const target of targets) {
-      await this.collect(
-        target.path,
-        target.logical,
-        filesByPath,
-        previousFiles,
-        signatureCache?.signatures ?? {},
-        nextSignatures
-      );
+    const collection: SnapshotCollection = {
+      files: filesByPath,
+      previousFiles,
+      previousSignatures: signatureCache?.signatures ?? {},
+      nextSignatures,
+      skippedMounts: [],
+    };
+    for (const { source, segments } of targets) {
+      await this.collect(source.path, source.logical, collection, undefined, segments);
     }
     const files = [...filesByPath.values()];
     files.sort((left, right) => left.path.localeCompare(right.path));
     const livePaths = new Set(files.map(({ path }) => path));
     const priorTombstones = startingManifest?.tombstones ?? [];
     const priorTombstonePaths = new Set(priorTombstones.map(({ path }) => path));
+    // A mount can hide local files. Treating them as deleted would make
+    // copy-in remove them (or the mounted files) on a later restore.
+    const mounted = (path: string) =>
+      collection.skippedMounts.some((prefix) => logicalContains(prefix, path));
     const tombstones = [
-      ...priorTombstones.filter(({ path }) => !livePaths.has(path)),
+      ...priorTombstones.filter(({ path }) => !livePaths.has(path) && !mounted(path)),
       ...(startingManifest?.files ?? [])
-        .filter(({ path }) => !livePaths.has(path) && !priorTombstonePaths.has(path))
+        .filter(
+          ({ path }) => !livePaths.has(path) && !priorTombstonePaths.has(path) && !mounted(path)
+        )
         .map(({ path }) => ({ path, deletedAt: new Date().toISOString() })),
     ].sort((left, right) => left.path.localeCompare(right.path));
     const base = {
@@ -408,6 +479,91 @@ export class BoxStoreSync {
 
   async copyIn(): Promise<{ copied: number; skipped: number }> {
     return withBoxStoreOperation(this.storeRoot, () => this.copyInLocked());
+  }
+
+  /**
+   * Purges all persisted snapshot manifest entries and cached signatures belonging to a retired
+   * or transferred agent so a subsequent copy-in cannot resurrect its store or transcript files.
+   */
+  async purgeAgentPrefix(
+    agentId: string,
+    extraPrefixes: readonly string[] = []
+  ): Promise<{ removedFiles: number; revision: number }> {
+    if (!agentId || agentId === "." || agentId === ".." || /[\\/\0]/.test(agentId)) {
+      throw new Error("Invalid agent id for box-store purge");
+    }
+    const prefixes = [
+      `home/box/sand-data/agents/${agentId}`,
+      `home/box/sand-data/transcript-publish/${agentId}.json`,
+      `home/box/agent-data/agent-transcripts/${agentId}`,
+      `home/box/.outcomego/isolated-browser-profiles/${agentId}`,
+      ...extraPrefixes,
+    ];
+    for (const prefix of [...this.pendingDirtyPrefixes]) {
+      if (prefixes.some((target) => logicalContains(target, prefix))) {
+        this.pendingDirtyPrefixes.delete(prefix);
+      }
+    }
+    while (this.scheduledRun) {
+      await this.scheduledRun;
+    }
+    return withBoxStoreOperation(this.storeRoot, async () => {
+      const manifest = await this.readManifest();
+      if (!manifest) return { removedFiles: 0, revision: 0 };
+      const matchesAgent = (path: string) =>
+        prefixes.some((prefix) => logicalContains(prefix, path));
+
+      const removed: ManifestFile[] = [];
+      const retainedFiles: ManifestFile[] = [];
+      for (const file of manifest.files) {
+        if (matchesAgent(file.path)) removed.push(file);
+        else retainedFiles.push(file);
+      }
+      if (removed.length === 0) {
+        return { removedFiles: 0, revision: manifest.revision };
+      }
+
+      const nowIso = new Date().toISOString();
+      const priorTombstones = manifest.tombstones ?? [];
+      const priorTombstonePaths = new Set(priorTombstones.map(({ path }) => path));
+      const tombstones = [
+        ...priorTombstones,
+        ...removed
+          .filter(({ path }) => !priorTombstonePaths.has(path))
+          .map(({ path }) => ({ path, deletedAt: nowIso })),
+      ].sort((left, right) => left.path.localeCompare(right.path));
+
+      const base = {
+        version: 1 as const,
+        revision: manifest.revision + 1,
+        generatedAt: nowIso,
+        files: retainedFiles,
+        tombstones,
+      };
+      const nextManifest: BoxStoreManifest = { ...base, etag: manifestEtag(base) };
+      await atomicWrite(
+        this.manifestPath,
+        Buffer.from(`${JSON.stringify(nextManifest, null, 2)}\n`, "utf8")
+      );
+
+      const signatureCache = await this.readSignatureCache(manifest.etag);
+      if (signatureCache) {
+        const nextSignatures = Object.fromEntries(
+          Object.entries(signatureCache.signatures).filter(([path]) => !matchesAgent(path))
+        );
+        const nextCache: SnapshotSignatureCache = {
+          version: 1,
+          manifestEtag: nextManifest.etag,
+          signatures: nextSignatures,
+        };
+        await atomicWrite(
+          this.signatureCachePath,
+          Buffer.from(`${JSON.stringify(nextCache)}\n`, "utf8")
+        ).catch((error) => console.warn("box-store signature cache", error));
+      }
+
+      return { removedFiles: removed.length, revision: nextManifest.revision };
+    });
   }
 
   private async copyInLocked(): Promise<{ copied: number; skipped: number }> {
@@ -563,8 +719,8 @@ export class BoxStoreSync {
   private collectionTargets(
     dirtyPrefixes: readonly string[],
     sources: Array<{ path: string; logical: string }>
-  ): Array<{ path: string; logical: string }> {
-    const targets: Array<{ path: string; logical: string }> = [];
+  ) {
+    const targets = [];
     for (const prefix of dirtyPrefixes) {
       const source = sources.find(({ logical }) => logicalContains(logical, prefix));
       if (!source) continue;
@@ -584,46 +740,48 @@ export class BoxStoreSync {
       const path = segments.length ? resolve(source.path, ...segments) : source.path;
       const difference = relative(source.path, path);
       if (difference === ".." || difference.startsWith(`..${sep}`)) continue;
-      targets.push({ path, logical: prefix });
+      targets.push({ source, segments });
     }
-    return targets.filter(
-      (target, index) =>
-        !targets.some(
-          (candidate, candidateIndex) =>
-            candidateIndex !== index &&
-            logicalContains(candidate.logical, target.logical) &&
-            candidate.logical.length < target.logical.length
-        )
-    );
+    return targets;
   }
 
   private async collect(
     path: string,
     logical: string,
-    files: Map<string, ManifestFile>,
-    previousFiles: Map<string, ManifestFile>,
-    previousSignatures: Record<string, string>,
-    nextSignatures: Map<string, string>
+    collection: SnapshotCollection,
+    rootDev?: bigint,
+    segments: readonly string[] = []
   ): Promise<void> {
     const info = await lstat(path, { bigint: true }).catch(() => null);
     if (!info || info.isSymbolicLink()) return;
+    if (rootDev !== undefined && info.dev !== rootDev) {
+      collection.skippedMounts.push(logical);
+      return;
+    }
+    // Partial snapshots must check every ancestor from the configured source,
+    // without listing siblings or using the dirty path as a new device root.
+    const next = segments[0];
+    if (next) {
+      if (!info.isDirectory()) return;
+      return this.collect(
+        join(path, next),
+        `${logical}/${next}`,
+        collection,
+        info.dev,
+        segments.slice(1)
+      );
+    }
     if (info.isDirectory()) {
       if (excludedDirectory(logical)) return;
       this.metrics.directoriesVisited += 1;
       for (const entry of await readdir(path)) {
         if (temporaryName(entry) || sqliteSidecar(entry) || sqliteRecoveryArtifact(entry)) continue;
-        await this.collect(
-          join(path, entry),
-          `${logical}/${entry}`,
-          files,
-          previousFiles,
-          previousSignatures,
-          nextSignatures
-        );
+        await this.collect(join(path, entry), `${logical}/${entry}`, collection, info.dev);
       }
       return;
     }
     if (!info.isFile()) return;
+    const { files, previousFiles, previousSignatures, nextSignatures } = collection;
     this.metrics.sourceFilesInspected += 1;
     const signature = await this.sourceSignature(path, info, sqliteName(basename(path)));
     const previous = previousFiles.get(logical);
@@ -869,6 +1027,8 @@ export class BoxStoreSync {
   }
 
   private async repairTemporaryTree(root: string, recursive: boolean): Promise<void> {
+    const rootInfo = await lstat(root, { bigint: true }).catch(() => null);
+    if (!rootInfo?.isDirectory()) return;
     const pending = [root];
     while (pending.length > 0) {
       const directory = pending.pop();
@@ -877,16 +1037,14 @@ export class BoxStoreSync {
       for (const entry of await readdir(directory, { withFileTypes: true }).catch(() => [])) {
         this.metrics.repairEntriesInspected += 1;
         const path = join(directory, entry.name);
-        if (temporaryName(entry.name)) {
-          await rm(path, { recursive: true, force: true });
-          continue;
-        }
-        if (
-          recursive &&
-          entry.isDirectory() &&
-          !entry.isSymbolicLink() &&
-          !EXCLUDED_DIRECTORY_NAMES.has(entry.name)
-        ) {
+        const temporary = temporaryName(entry.name);
+        const descend = recursive && entry.isDirectory() && !EXCLUDED_DIRECTORY_NAMES.has(entry.name);
+        if (!temporary && !descend) continue;
+        const info = await lstat(path, { bigint: true }).catch(() => null);
+        if (!info || info.dev !== rootInfo.dev || info.isSymbolicLink()) continue;
+        if (temporary && info.isFile()) {
+          await rm(path, { force: true });
+        } else if (descend && info.isDirectory()) {
           pending.push(path);
         }
       }

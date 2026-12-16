@@ -121,7 +121,13 @@ export class ExternalInboundMessageService {
       where: { id: context.binding.botId },
       include: { subagentIdentity: { select: { id: true } }, conversation: { select: { id: true } } },
     });
-    if (!bot || bot.subagentIdentity || !bot.conversation || !TARGET_RUNNABLE.includes(bot.status))
+    if (
+      !bot ||
+      bot.subagentIdentity ||
+      !bot.conversation ||
+      !TARGET_RUNNABLE.includes(bot.status) ||
+      (bot.spaceType === "enterprise" && bot.enterpriseLifecycleStatus !== "active")
+    )
       return this.targetUnavailable(context.binding.id);
 
     let media: Awaited<ReturnType<ExternalInboundMessageService["registerMedia"]>>;
@@ -284,7 +290,12 @@ export class ExternalInboundMessageService {
       const binding = await tx.externalMessagingBinding.findUnique({ where: { id: context.binding.id } });
       if (!binding || !binding.enabled || binding.botId !== context.binding.botId) throw new Rollback("retry");
       const bot = await tx.bot.findUnique({ where: { id: binding.botId }, include: { subagentIdentity: { select: { id: true } } } });
-      if (!bot || bot.subagentIdentity || !TARGET_RUNNABLE.includes(bot.status)) throw new Rollback("target_unavailable");
+      if (
+        !bot ||
+        bot.subagentIdentity ||
+        !TARGET_RUNNABLE.includes(bot.status) ||
+        (bot.spaceType === "enterprise" && bot.enterpriseLifecycleStatus !== "active")
+      ) throw new Rollback("target_unavailable");
 
       // The contact's identity only. The conversation is the Bot's own chat: a WeChat message is
       // the owner talking to their Bot, so it joins the same thread and the same context.

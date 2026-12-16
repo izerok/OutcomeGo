@@ -1,4 +1,5 @@
 import React from "react";
+import { voiceSettingsFixture } from "./voice-settings-fixture";
 import { createRoot } from "react-dom/client";
 import { createOutcomeGoClient } from "@outcomego/client-core";
 import { api } from "../../src/renderer/client/outcomego-api";
@@ -9,6 +10,7 @@ import "../../src/renderer/styles.css";
 
 const fixture = (window as any).transcriptionFixture as { baseUrl: string };
 const client = createOutcomeGoClient({ baseUrl: fixture.baseUrl });
+api.voice.settings = async () => voiceSettingsFixture;
 api.transcriptionSettings = client.transcriptionSettings;
 api.updateTranscriptionSettings = client.updateTranscriptionSettings;
 api.checkTranscription = client.checkTranscription;

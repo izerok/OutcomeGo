@@ -64,11 +64,16 @@ export const prefixTsQuery = (value: string) =>
     })
     .join(" & ");
 
+export interface SearchOptions {
+  actorUserId?: string | null;
+}
+
 export class SearchService {
   constructor(private readonly prisma: PrismaClient) {}
 
-  search = (query: string, category: SearchCategory) =>
+  search = (query: string, category: SearchCategory, options: SearchOptions = {}) =>
     serviceEffect(async (): Promise<SearchResponse> => {
+      const actorUserId = options.actorUserId?.trim() || null;
       const normalized = normalizeSearchQuery(query);
       const tsQuery = prefixTsQuery(normalized);
       const kind = categoryKind(category);
@@ -125,11 +130,25 @@ export class SearchService {
             )
         `;
 
+      const enterpriseBotVisibilityPredicate = actorUserId
+        ? Prisma.sql`AND (
+              bot."spaceType" = 'personal'
+              OR (
+                bot."enterpriseLifecycleStatus" = 'active'
+                AND bot."ownerUserId" = ${actorUserId}
+              )
+            )`
+        : Prisma.sql`AND (
+              bot."spaceType" = 'personal'
+              OR bot."enterpriseLifecycleStatus" = 'active'
+            )`;
+
       const rows = await this.prisma.$queryRaw<SearchRow[]>(Prisma.sql`
           WITH visible_bots AS MATERIALIZED (
             SELECT bot."id"
             FROM "outcomego_bot" AS bot
             WHERE bot."status" <> 'archived'
+              ${enterpriseBotVisibilityPredicate}
               AND NOT EXISTS (
                 SELECT 1 FROM "outcomego_subagent" AS subagent
                 WHERE subagent."childBotId" = bot."id"

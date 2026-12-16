@@ -10,15 +10,16 @@ public struct APIError: Error, LocalizedError, Sendable {
 
   public let status: Int
   public let message: String
-  /// Stable server error code (`error.code`), when the server sent one.
-  /// Callers map codes they know to guidance instead of showing raw text.
   public let code: String?
+  public let details: JSON?
+  public var enterpriseCode: EnterpriseErrorCode? { EnterpriseErrorCode.normalize(code) }
   var isInvalidResponse: Bool { status == 0 && message == Self.invalidResponseText.key }
   public var errorDescription: String? { isInvalidResponse ? L10n.text(Self.invalidResponseText) : message }
-  public init(_ message: String, status: Int = 0, code: String? = nil) {
+  public init(_ message: String, status: Int = 0, code: String? = nil, details: JSON? = nil) {
     self.status = status
     self.message = UserFacingError.redact(message)
     self.code = code
+    self.details = details
   }
   public var unauthorized: Bool { status == 401 }
 }
@@ -42,17 +43,30 @@ final class RedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
 }
 
 public struct API: Sendable {
+  public static var defaultClientVersion: String {
+    Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+  }
   public let resourceGeneration = UUID()
   public let baseURL: URL
   public let token: String?
+  public let spaceIntent: OutcomeGoSpaceIntent
+  public let clientVersion: String
+  public let clientCapabilities: [EnterpriseCapability]
   private let session: URLSession
   private let onReachable: (@Sendable () async -> Void)?
   public init(
     server: String, token: String? = nil, session: URLSession? = nil, timeout: TimeInterval = 35,
+    spaceIntent: OutcomeGoSpaceIntent = .personal,
+    clientVersion: String? = nil,
+    clientCapabilities: [EnterpriseCapability] = EnterpriseCapability.iosClientCapabilities,
     onReachable: (@Sendable () async -> Void)? = nil
   ) throws {
     self.baseURL = try Self.normalize(server)
     self.token = token
+    self.spaceIntent = spaceIntent
+    let resolvedVersion = clientVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.clientVersion = (resolvedVersion?.isEmpty == false) ? resolvedVersion! : Self.defaultClientVersion
+    self.clientCapabilities = clientCapabilities
     self.onReachable = onReachable
     if let session {
       self.session = session
@@ -65,6 +79,20 @@ public struct API: Sendable {
       self.session = URLSession(
         configuration: configuration, delegate: RedirectPolicy(), delegateQueue: nil)
     }
+  }
+
+  public var clientHeaders: [String: String] {
+    var headers: [String: String] = [
+      OutcomeGoClientHeader.clientType: "ios",
+      OutcomeGoClientHeader.clientVersion: clientVersion,
+      OutcomeGoClientHeader.clientProtocol: String(OutcomeGoClientHeader.apiProtocolVersion),
+      OutcomeGoClientHeader.spaceIntent: spaceIntent.rawValue,
+    ]
+    let caps = clientCapabilities.map(\.rawValue)
+    if !caps.isEmpty {
+      headers[OutcomeGoClientHeader.clientCapabilities] = caps.joined(separator: ",")
+    }
+    return headers
   }
   /// Only the selected server receives authorization. No server redirect is followed.
   public func presentationImage(_ source: String) async throws -> Data {
@@ -92,6 +120,7 @@ public struct API: Sendable {
       return data
     #else
       var request = URLRequest(url: self.url("/api/v0/presentation-image", query: ["url": source]))
+      for (key, value) in clientHeaders { request.setValue(value, forHTTPHeaderField: key) }
       request.setValue("image/png,image/jpeg,image/webp", forHTTPHeaderField: "Accept")
       if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
       let configuration = session.configuration
@@ -232,6 +261,7 @@ public struct API: Sendable {
     var request = URLRequest(url: url(path, query: query))
     request.httpMethod = method
     request.httpBody = data
+    for (key, value) in clientHeaders { request.setValue(value, forHTTPHeaderField: key) }
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     if data != nil { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
     if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
@@ -270,11 +300,17 @@ public struct API: Sendable {
       let message = [json["error"]["message"].string, json["message"].string].first {
         !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       }
-      let code = json["error"]["code"].string
+      let rawCode = [json["error"]["code"].string, json["error"]["details"]["hubErrorCode"].string]
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty }
+      let normalizedCode = EnterpriseErrorCode.normalize(rawCode)?.rawValue ?? rawCode
+      let details: JSON? = json["error"]["details"] == .null ? nil : json["error"]["details"]
       throw APIError(
         message
           ?? UserFacingError.fallback(status: http.statusCode, signingIn: path == "/api/auth/login"),
-        status: http.statusCode, code: code.isEmpty ? nil : code)
+        status: http.statusCode,
+        code: normalizedCode,
+        details: details)
     }
     return (result, http)
   }
@@ -296,26 +332,71 @@ public struct API: Sendable {
     }
     return (token, try JSONDecoder().decode(JSON.self, from: data)["user"])
   }
-  public func validateServer() async throws -> String {
+  /// Probes `/api/auth/config` and parses server mode, space kind, descriptor, and enterprise
+  /// compatibility requirements. Older personal servers without `serverKind` default to `.personal`.
+  public func probeAuthConfig(timeout: TimeInterval? = nil) async throws -> AuthConfig {
     do {
-      let config = try await request("/api/auth/config")
-      guard ["required", "disabled"].contains(config["mode"].string) else {
+      let json = try await request("/api/auth/config", timeout: timeout)
+      guard ["required", "disabled"].contains(json["mode"].string) else {
         throw APIError(L10n.text("This address is reachable, but it is not a compatible OutcomeGo server."))
       }
-      return config["mode"].string
+      if json["serverKind"] != .null, ServerKind(rawValue: json["serverKind"].string) == nil {
+        throw APIError(L10n.text("This address is reachable, but it is not a compatible OutcomeGo server."))
+      }
+      return try json.decode(AuthConfig.self)
     } catch let error as APIError {
       if error.status >= 500 {
         throw APIError(
           "The OutcomeGo server is temporarily unavailable. Please try again shortly.",
-          status: error.status)
+          status: error.status,
+          code: error.code,
+          details: error.details)
       }
       if error.status > 0 || error.isInvalidResponse {
         throw APIError(
           "This address is reachable, but it is not a compatible OutcomeGo server.",
-          status: error.status)
+          status: error.status,
+          code: error.code,
+          details: error.details)
       }
       throw error
     }
+  }
+
+  public func validateServer() async throws -> String {
+    try await probeAuthConfig().mode
+  }
+
+  public func fetchSystemVersion(timeout: TimeInterval? = nil) async throws -> ServerRelease {
+    try await get("/api/system/version", as: ServerRelease.self, timeout: timeout)
+  }
+
+  public func fetchWorkspaceModelPolicy(timeout: TimeInterval? = nil) async throws -> WorkspaceModelPolicyView {
+    try await get("/api/workspace/model-policy", as: WorkspaceModelPolicyView.self, timeout: timeout)
+  }
+
+  /// Fetches `/api/workspace/token-usage` and applies strict allow-list sanitization so provider,
+  /// model, account, cost, budget, and other users' fields can never leak into iOS state or UI.
+  public func fetchPersonalEnterpriseTokenUsage(timeout: TimeInterval? = nil) async throws
+    -> PersonalEnterpriseTokenUsageView
+  {
+    let raw = try await request("/api/workspace/token-usage", timeout: timeout)
+    return try PersonalEnterpriseTokenUsageView.sanitize(from: raw)
+  }
+
+  /// Fetches `/api/workspace/token-usage/details` for personal spaces (period, model, bot, task type breakdown).
+  public func fetchPersonalTokenUsageDetails(
+    period: PersonalUsagePeriod = .last30Days,
+    tzOffsetMinutes: Int? = nil,
+    timeout: TimeInterval? = nil
+  ) async throws -> PersonalTokenUsageDetailsView {
+    var queryItems = ["period=\(period.rawValue)"]
+    if let tzOffsetMinutes {
+      queryItems.append("tzOffsetMinutes=\(tzOffsetMinutes)")
+    }
+    let path = "/api/workspace/token-usage/details?\(queryItems.joined(separator: "&"))"
+    let raw = try await request(path, timeout: timeout)
+    return try PersonalTokenUsageDetailsView.parse(from: raw)
   }
   public func send(
     channel: Channel, bot: Bot?, input: SendInput, timeout: TimeInterval? = nil

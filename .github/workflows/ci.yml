@@ -67,7 +67,7 @@ jobs:
       - name: Install native voice test dependency
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libopus0
+          sudo apt-get install --no-install-recommends -y libopus0 ffmpeg
       - name: Deploy disposable test database schema
         env:
           DATABASE_URL: postgresql://outcomego:outcomego@127.0.0.1:5432/outcomego

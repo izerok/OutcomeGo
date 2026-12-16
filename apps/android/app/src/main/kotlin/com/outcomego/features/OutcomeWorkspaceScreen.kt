@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -46,6 +48,7 @@ private sealed interface WorkspaceRoute {
     data class Outcome(val id: String) : WorkspaceRoute
     data class Decision(val id: String) : WorkspaceRoute
     data class HumanAction(val id: String) : WorkspaceRoute
+    data object EnterpriseCollab : WorkspaceRoute
 }
 
 @Composable
@@ -54,6 +57,7 @@ fun OutcomeWorkspaceScreen(
     bots: List<OutcomeBotOption>,
     initialTarget: OutcomeLinkTarget? = null,
     accountName: String = "",
+    isEnterpriseSpace: Boolean = false,
     onBack: () -> Unit,
     /** Opens a conversation by id, e.g. the one a bot request is waiting in. */
     onOpenConversation: (String) -> Unit,
@@ -72,7 +76,7 @@ fun OutcomeWorkspaceScreen(
     }
     var activeTab by rememberSaveable { mutableStateOf(WorkspaceTab.Overview) }
     // Kept here, not in the overview/library/calendar tabs, which leave the screen while a goal is open.
-    var overviewSection by rememberSaveable { mutableIntStateOf(0) }
+    var overviewSection by rememberSaveable { mutableStateOf(OverviewSection.NeedsMe) }
     var libraryScope by rememberSaveable { mutableStateOf(LibraryScope.All) }
     var calendarViewMode by rememberSaveable { mutableStateOf(CalendarViewMode.Month) }
     var calendarSelectedDateIso by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
@@ -134,6 +138,12 @@ fun OutcomeWorkspaceScreen(
                 },
                 onAuthenticationRequired = onAuthenticationRequired,
             )
+            WorkspaceRoute.EnterpriseCollab -> EnterpriseCollabTemplateRouteScreen(
+                gateway = gateway,
+                isEnterpriseSpace = isEnterpriseSpace,
+                currentUserId = accountName,
+                onBack = { route = WorkspaceRoute.Root },
+            )
             WorkspaceRoute.Root -> Unit
         }
         return
@@ -189,6 +199,18 @@ fun OutcomeWorkspaceScreen(
                 OutcomeBrandGoButton(
                     onClick = { route = WorkspaceRoute.NewOutcome },
                 )
+            }
+            if (visibleEnterpriseWorkspaceEntries(isEnterpriseSpace).isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = SpatialSpacing.md),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = { route = WorkspaceRoute.EnterpriseCollab }) {
+                        Text(localizedText("Enterprise Collaboration & Templates", "企业协作与模板"))
+                    }
+                }
             }
             Box(
                 modifier = Modifier

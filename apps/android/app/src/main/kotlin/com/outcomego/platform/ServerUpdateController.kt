@@ -21,22 +21,26 @@ class ServerUpdateController(
     val state: StateFlow<ServerUpdateUiState> = _state.asStateFlow()
 
     private var boundServer: String? = null
+    private var boundCacheKey: String? = null
 
     fun reset() {
         boundServer = null
+        boundCacheKey = null
         _state.value = ServerUpdateUiState(clientVersion = clientVersionProvider())
     }
 
-    fun bindServer(server: String?) {
+    fun bindServer(server: String?, partitionKey: String? = null) {
         val normalized = server?.trim().orEmpty()
         if (normalized.isEmpty()) {
             reset()
             return
         }
-        if (boundServer == normalized) return
+        val cacheKey = partitionKey?.trim()?.takeIf(String::isNotEmpty) ?: normalized
+        if (boundServer == normalized && boundCacheKey == cacheKey) return
         boundServer = normalized
+        boundCacheKey = cacheKey
         val clientVersion = clientVersionProvider()
-        val cached = cache.load(normalized, clock())
+        val cached = cache.load(cacheKey, clock())
         _state.value = if (cached != null) {
             ServerUpdateUiState(
                 server = normalized,
@@ -57,13 +61,14 @@ class ServerUpdateController(
         }
     }
 
-    suspend fun refresh(gateway: FeatureGateway, server: String) {
+    suspend fun refresh(gateway: FeatureGateway, server: String, partitionKey: String? = null) {
         val normalized = server.trim()
         if (normalized.isEmpty()) {
             reset()
             return
         }
-        bindServer(normalized)
+        val cacheKey = partitionKey?.trim()?.takeIf(String::isNotEmpty) ?: normalized
+        bindServer(normalized, cacheKey)
         val snapshot = _state.value
         if (snapshot.checking || snapshot.starting) return
         _state.update { it.copy(checking = true, clientVersion = clientVersionProvider()) }
@@ -71,13 +76,13 @@ class ServerUpdateController(
         try {
             gateway.loadServerRelease().fold(
                 onSuccess = { release ->
-                    if (boundServer != normalized) return
+                    if (boundServer != normalized || boundCacheKey != cacheKey) return
                     releaseRead = true
                     _state.update { it.copy(release = release, failure = null) }
                 },
                 onFailure = { error ->
                     if (error is CancellationException) throw error
-                    if (boundServer != normalized) return
+                    if (boundServer != normalized || boundCacheKey != cacheKey) return
                     _state.update { current ->
                         val active = current.update?.updating == true
                         current.copy(
@@ -91,7 +96,7 @@ class ServerUpdateController(
 
             gateway.loadServerUpdateStatus().fold(
                 onSuccess = { next ->
-                    if (boundServer != normalized) return
+                    if (boundServer != normalized || boundCacheKey != cacheKey) return
                     _state.update { current ->
                         // Keep active progress until /system/version confirms the restarted server.
                         if (next.status == "updated" && !releaseRead && current.update?.updating == true) {
@@ -111,7 +116,7 @@ class ServerUpdateController(
                 },
                 onFailure = { error ->
                     if (error is CancellationException) throw error
-                    if (boundServer != normalized) return
+                    if (boundServer != normalized || boundCacheKey != cacheKey) return
                     _state.update { current ->
                         if (current.update?.updating == true) {
                             current.copy(reconnecting = true)
@@ -124,22 +129,23 @@ class ServerUpdateController(
 
             val afterStatus = _state.value
             if (afterStatus.policy.targetVersion != null && !afterStatus.updating) {
-                refreshBusyBotsInternal(gateway, normalized)
+                refreshBusyBotsInternal(gateway, normalized, cacheKey)
             } else {
                 _state.update { it.copy(busyBots = emptyList(), busyCheckFailed = false) }
             }
         } finally {
-            if (boundServer == normalized) {
+            if (boundServer == normalized && boundCacheKey == cacheKey) {
                 _state.update { it.copy(checking = false, loading = false) }
-                persist(normalized)
+                persist(cacheKey)
             }
         }
     }
 
-    suspend fun startUpdate(gateway: FeatureGateway, server: String) {
+    suspend fun startUpdate(gateway: FeatureGateway, server: String, partitionKey: String? = null) {
         val normalized = server.trim()
         if (normalized.isEmpty()) return
-        bindServer(normalized)
+        val cacheKey = partitionKey?.trim()?.takeIf(String::isNotEmpty) ?: normalized
+        bindServer(normalized, cacheKey)
         val initial = _state.value
         if (initial.starting || initial.update?.updating == true) return
         _state.update { it.copy(starting = true, actionFailure = null) }
@@ -148,17 +154,17 @@ class ServerUpdateController(
             while (_state.value.checking) {
                 delay(40)
             }
-            if (boundServer != normalized) return
+            if (boundServer != normalized || boundCacheKey != cacheKey) return
             val current = _state.value
             val target = current.policy.targetVersion
             if (target == null || current.update?.updaterAvailable != true) return
             // Re-check busy bots right before starting; the host also enforces this.
-            val busy = refreshBusyBotsInternal(gateway, normalized)
-            if (busy == null || busy.isNotEmpty() || boundServer != normalized) return
+            val busy = refreshBusyBotsInternal(gateway, normalized, cacheKey)
+            if (busy == null || busy.isNotEmpty() || boundServer != normalized || boundCacheKey != cacheKey) return
             val startedAt = clock()
             gateway.startServerUpdate(target).fold(
                 onSuccess = { next ->
-                    if (boundServer != normalized) return
+                    if (boundServer != normalized || boundCacheKey != cacheKey) return
                     _state.update {
                         it.copy(
                             update = next,
@@ -171,53 +177,55 @@ class ServerUpdateController(
                 },
                 onFailure = { error ->
                     if (error is CancellationException) throw error
-                    if (boundServer != normalized) return
+                    if (boundServer != normalized || boundCacheKey != cacheKey) return
                     _state.update {
                         it.copy(actionFailure = error.message ?: "Could not start the server update.")
                     }
                 },
             )
         } finally {
-            if (boundServer == normalized) {
+            if (boundServer == normalized && boundCacheKey == cacheKey) {
                 _state.update { it.copy(starting = false) }
-                persist(normalized)
+                persist(cacheKey)
             }
         }
     }
 
-    suspend fun stopBusyBot(gateway: FeatureGateway, server: String, botId: String) {
+    suspend fun stopBusyBot(gateway: FeatureGateway, server: String, botId: String, partitionKey: String? = null) {
         val normalized = server.trim()
         if (normalized.isEmpty() || botId.isBlank()) return
+        val cacheKey = partitionKey?.trim()?.takeIf(String::isNotEmpty) ?: boundCacheKey ?: normalized
         if (_state.value.stoppingBotId != null) return
         _state.update { it.copy(stoppingBotId = botId, actionFailure = null) }
         try {
             gateway.stopBot(botId).onFailure { error ->
                 if (error is CancellationException) throw error
-                if (boundServer == normalized) {
+                if (boundServer == normalized && boundCacheKey == cacheKey) {
                     _state.update { it.copy(actionFailure = error.message ?: "Could not stop the busy bot.") }
                 }
             }
-            if (boundServer == normalized) {
-                refreshBusyBotsInternal(gateway, normalized)
+            if (boundServer == normalized && boundCacheKey == cacheKey) {
+                refreshBusyBotsInternal(gateway, normalized, cacheKey)
             }
         } finally {
-            if (boundServer == normalized) {
+            if (boundServer == normalized && boundCacheKey == cacheKey) {
                 _state.update { it.copy(stoppingBotId = null) }
             }
         }
     }
 
-    suspend fun setChannel(gateway: FeatureGateway, server: String, channel: String) {
+    suspend fun setChannel(gateway: FeatureGateway, server: String, channel: String, partitionKey: String? = null) {
         require(channel == "stable" || channel == "beta") { "channel must be \"stable\" or \"beta\"" }
         val normalized = server.trim()
         if (normalized.isEmpty()) return
-        bindServer(normalized)
+        val cacheKey = partitionKey?.trim()?.takeIf(String::isNotEmpty) ?: normalized
+        bindServer(normalized, cacheKey)
         if (_state.value.channelSaving) return
         _state.update { it.copy(channelSaving = true, actionFailure = null) }
         try {
             gateway.setServerUpdateChannel(channel).fold(
                 onSuccess = { savedChannel ->
-                    if (boundServer != normalized) return
+                    if (boundServer != normalized || boundCacheKey != cacheKey) return
                     _state.update { current ->
                         current.copy(
                             release = current.release?.copy(updateChannel = savedChannel),
@@ -227,37 +235,41 @@ class ServerUpdateController(
                 },
                 onFailure = { error ->
                     if (error is CancellationException) throw error
-                    if (boundServer != normalized) return
+                    if (boundServer != normalized || boundCacheKey != cacheKey) return
                     _state.update {
                         it.copy(actionFailure = error.message ?: "Could not change the server update channel.")
                     }
                 },
             )
         } finally {
-            if (boundServer == normalized) {
+            if (boundServer == normalized && boundCacheKey == cacheKey) {
                 _state.update { it.copy(channelSaving = false) }
             }
         }
     }
 
-    private suspend fun refreshBusyBotsInternal(gateway: FeatureGateway, server: String): List<BusyBot>? =
+    private suspend fun refreshBusyBotsInternal(
+        gateway: FeatureGateway,
+        server: String,
+        cacheKey: String,
+    ): List<BusyBot>? =
         gateway.loadBusyBots().fold(
             onSuccess = { bots ->
-                if (boundServer == server) {
+                if (boundServer == server && boundCacheKey == cacheKey) {
                     _state.update { it.copy(busyBots = bots, busyCheckFailed = false) }
                 }
                 bots
             },
             onFailure = { error ->
                 if (error is CancellationException) throw error
-                if (boundServer == server) {
+                if (boundServer == server && boundCacheKey == cacheKey) {
                     _state.update { it.copy(busyCheckFailed = true) }
                 }
                 null
             },
         )
 
-    private fun persist(server: String) {
+    private fun persist(cacheKey: String) {
         val current = _state.value
         val update = current.update
         val observed = current.observedAtMillis
@@ -271,6 +283,6 @@ class ServerUpdateController(
         } else {
             null
         }
-        cache.save(server, snapshot)
+        cache.save(cacheKey, snapshot)
     }
 }
