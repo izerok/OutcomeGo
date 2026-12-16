@@ -1664,6 +1664,24 @@ export const sourceTranslations: Record<string, string> = {
   "Reasoning effort": "推理强度",
   "Higher effort is slower but more careful.": "更高的推理强度速度更慢，但结果更谨慎。",
   "This model doesn't offer reasoning levels.": "此模型不提供推理强度选项。",
+  "Context window limit": "上下文长度限制",
+  "Custom context window limit": "自定义上下文长度限制",
+  "Model max ({tokens})": "模型上限 ({tokens})",
+  "Model default": "模型默认",
+  "Enter an integer between {min} and {max} tokens.": "请输入 {min} 到 {max} 之间的整数 token 数。",
+  "Enter an integer of at least {min} tokens.": "请输入不小于 {min} 的整数 token 数。",
+  "Model supports up to {max} tokens. Lowering this caps context size and cold-start cost.":
+    "模型支持上限 {max} tokens。调低上限可控制上下文体积与缓存冷启动耗时。",
+  "Explicit maximum context length used before automatic compaction.":
+    "显式定义用于自动压缩计算的上下文长度上限。",
+  "Auto-compaction threshold": "自动压缩比例",
+  "Custom auto-compaction percentage": "自定义自动压缩百分比",
+  "{percent}% (default)": "{percent}%（默认）",
+  "Enter an integer percentage between {min}% and {max}%.": "请输入 {min}% 到 {max}% 之间的整数百分比。",
+  "Automatically compacts at {percent}% of the active context limit ({trigger} / {limit} tokens).":
+    "上下文达到有效上限的 {percent}%（{trigger} / {limit} tokens）时自动触发压缩。",
+  "Percentage of the active context window limit that triggers automatic compaction.":
+    "达到显式上下文上限的指定百分比时自动触发压缩。",
   Reasoning: "推理强度",
   Minimal: "极低",
   Low: "低",
