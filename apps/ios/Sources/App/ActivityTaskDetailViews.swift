@@ -22,7 +22,7 @@ struct ActivityTaskDetailView: View {
   @State private var reloadCounter = 0
 
   private var refreshKey: String {
-    "\(task.id)|\(store.currentServerID ?? "")|\(store.activityRevision)|\(reloadCounter)"
+    "\(task.id)|\(store.accountServer)|\(store.activityRevision)|\(reloadCounter)"
   }
   private var ops: [ActivityOp] { detail?.ops ?? [] }
   private var selectedOp: ActivityOp? {
