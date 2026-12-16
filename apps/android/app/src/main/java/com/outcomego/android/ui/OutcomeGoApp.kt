@@ -509,6 +509,7 @@ fun OutcomeGoApp(
                         validatedEnterpriseName = state.validatedEnterpriseName,
                         prefillServer = state.signInPrefillServer,
                         prefillEnterprise = state.signInPrefillEnterprise,
+                        prefillUsername = state.signInPrefillUsername,
                         error = state.error,
                         savedSpaces = loginSavedSpaces,
                         switchingSpace = state.switchingSpace,

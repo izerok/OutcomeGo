@@ -165,6 +165,14 @@ class HttpMobileGateway internal constructor(
     private var accountName: String? = null
     private var session: Session? = null
     private var activePartitionHash: String? = null
+
+    /**
+     * Bumped whenever the active session identity changes (switch, sign-in/out, expiry).
+     * In-flight work captures it so a late response or 401 from the previous space can
+     * neither apply to nor expire the new space's session.
+     */
+    @Volatile
+    private var sessionGeneration: Long = 0
     private var enterprisePausedOffline: Boolean = false
     private var directory: List<Conversation> = emptyList()
     private var channels: Map<String, JsonObject> = emptyMap()
@@ -183,6 +191,17 @@ class HttpMobileGateway internal constructor(
             enterpriseId = saved.enterpriseId,
             userId = saved.userId,
         )
+        if (saved.token.isBlank()) {
+            // Retained entry whose sign-in already expired: prefill re-login for this space.
+            clearInMemorySession()
+            return SessionRestoreResult.SessionExpired(
+                server = saved.server,
+                userId = saved.userId,
+                spaceKind = saved.spaceKind,
+                enterpriseName = saved.enterpriseName,
+                message = "Your saved sign-in expired. Sign in again to continue.",
+            )
+        }
         if (!saved.isEnterprise) {
             session = saved
             server = saved.server
@@ -194,20 +213,44 @@ class HttpMobileGateway internal constructor(
                 legacyKeys = listOf(legacyAccountKey(saved.server, saved.userId)),
                 targetPartitionHash = partitionHash,
             )
-            // Personal space remains offline-tolerant during session restore.
-            val restoredDisplayName = runCatching {
+            // Personal space remains offline-tolerant during session restore: only a
+            // definitive rejection (401/403 or an empty session) expires the entry;
+            // unreachable/5xx keeps the saved sign-in usable offline.
+            val sessionCheck = runCatching {
                 jsonRequest(
                     saved.server,
                     "/api/auth/get-session",
                     token = saved.token,
                     headers = spaceHeaders(SpaceKind.PERSONAL.wireValue),
                 ).body
-                    .objectAt("user")
-                    .let { user ->
-                        listOf(user.string("username"), user.string("name"), user.string("email"))
-                            .firstOrNull(String::isNotBlank)
-                    }
-            }.getOrNull()
+            }
+            val definitiveRejection = sessionCheck.fold(
+                onSuccess = { body ->
+                    val user = body.objectAt("user")
+                    listOf(user.string("id"), user.string("username"), user.string("name"))
+                        .none(String::isNotBlank)
+                },
+                onFailure = { error ->
+                    error is OutcomeGoRequestException && error.error.status in listOf(401, 403)
+                },
+            )
+            if (definitiveRejection) {
+                sessions.expire(partitionHash)
+                clearInMemorySession()
+                return SessionRestoreResult.SessionExpired(
+                    server = saved.server,
+                    userId = saved.userId,
+                    spaceKind = saved.spaceKind,
+                    enterpriseName = null,
+                    message = "Your saved sign-in expired. Sign in again to continue.",
+                )
+            }
+            val restoredDisplayName = sessionCheck.getOrNull()
+                ?.objectAt("user")
+                ?.let { user ->
+                    listOf(user.string("username"), user.string("name"), user.string("email"))
+                        .firstOrNull(String::isNotBlank)
+                }
             accountName = restoredDisplayName ?: saved.userId
             return SessionRestoreResult.Restored(
                 MobileSession(
@@ -290,7 +333,7 @@ class HttpMobileGateway internal constructor(
             ?: saved.policyState
 
         if (policyState == EnterprisePolicyState.REVOKED.wireValue) {
-            clearEnterprisePartition(partitionHash)
+            expireEnterprisePartition(partitionHash)
             return SessionRestoreResult.EnterpriseRevoked(
                 server = saved.server,
                 enterpriseName = effectiveEnterpriseName,
@@ -366,6 +409,7 @@ class HttpMobileGateway internal constructor(
                     spaceKind = saved.spaceKind,
                     enterpriseId = saved.enterpriseId,
                     enterpriseName = saved.enterpriseName,
+                    needsSignIn = saved.token.isBlank(),
                 )
             }
             .sortedWith(
@@ -377,8 +421,147 @@ class HttpMobileGateway internal constructor(
                 ),
             )
 
+    /**
+     * Verifies the target space's saved sign-in before any switch state changes, so a
+     * dead or unreachable enterprise target leaves the current session untouched.
+     * Personal spaces keep restore's offline tolerance: only a definitive rejection
+     * (401/403 or an empty session) blocks the switch and expires the target entry.
+     */
+    override suspend fun validatePartition(partitionHash: String): SpaceSwitchValidation {
+        val target = sessions.read(partitionHash)
+            ?: return SpaceSwitchValidation.Rejected("That saved space is no longer available.")
+        if (target.token.isBlank()) {
+            return SpaceSwitchValidation.Rejected(
+                message = "Your saved sign-in for that space expired. Sign in again to continue.",
+                needsSignIn = true,
+            )
+        }
+        if (!target.isEnterprise) {
+            val check = runCatching {
+                jsonRequest(
+                    target.server,
+                    "/api/auth/get-session",
+                    token = target.token,
+                    headers = spaceHeaders(SpaceKind.PERSONAL.wireValue),
+                ).body
+            }
+            val rejected = check.fold(
+                onSuccess = { body ->
+                    val user = body.objectAt("user")
+                    listOf(user.string("id"), user.string("username"), user.string("name"))
+                        .none(String::isNotBlank)
+                },
+                onFailure = { error ->
+                    error is OutcomeGoRequestException && error.error.status in listOf(401, 403)
+                },
+            )
+            if (rejected) {
+                sessions.expire(partitionHash)
+                return SpaceSwitchValidation.Rejected(
+                    message = "Your saved sign-in for that space expired. Sign in again to continue.",
+                    needsSignIn = true,
+                )
+            }
+            return SpaceSwitchValidation.Allowed
+        }
+
+        // Enterprise targets fail closed, mirroring restore: config, compatibility,
+        // and session authority must all verify before the current session is dropped.
+        val enterpriseHeaders = spaceHeaders(SpaceKind.ENTERPRISE.wireValue)
+        val config = runCatching {
+            jsonRequest(target.server, "/api/auth/config", headers = enterpriseHeaders)
+        }.getOrElse { error ->
+            return enterpriseValidationRejection(partitionHash, target, error)
+        }
+        val serverKind = ServerKind.fromWire(config.body.string("serverKind")) ?: ServerKind.PERSONAL
+        if (serverKind != ServerKind.ENTERPRISE_HUB) {
+            return SpaceSwitchValidation.Rejected(
+                "Could not verify the Enterprise Hub endpoint. Enterprise operations are paused.",
+            )
+        }
+        val requirement = config.body.parseCompatibilityRequirement()
+        val compat = evaluateEnterpriseCompatibility(
+            client = EnterpriseClientCompatibilitySubject(
+                version = clientVersionProvider(),
+                apiProtocolVersion = OUTCOMEGO_SHARED_API_PROTOCOL_VERSION,
+                capabilities = clientCapabilitiesProvider(),
+            ),
+            employeeInstance = null,
+            hub = requirement.toHubPolicy(),
+        )
+        if (!compat.allowed) {
+            return SpaceSwitchValidation.Rejected(upgradeBlockedMessage(compat))
+        }
+        val sessionResponse = runCatching {
+            jsonRequest(
+                target.server,
+                "/api/auth/get-session",
+                token = target.token,
+                headers = enterpriseHeaders,
+            )
+        }.getOrElse { error ->
+            return enterpriseValidationRejection(partitionHash, target, error)
+        }
+        val policyState = sessionResponse.body["spaceContext"]?.jsonObjectOrNull()
+            ?.string("policyState")?.takeIf(String::isNotBlank)
+            ?: requirement?.policyState?.takeIf(String::isNotBlank)
+            ?: target.policyState
+        return when (policyState) {
+            EnterprisePolicyState.REVOKED.wireValue -> {
+                sessions.expire(partitionHash)
+                SpaceSwitchValidation.Rejected(
+                    message = "Your enterprise session has been revoked. Sign in again to continue.",
+                    needsSignIn = true,
+                )
+            }
+            EnterprisePolicyState.PAUSED_UNVERIFIED.wireValue -> SpaceSwitchValidation.Rejected(
+                "Enterprise policy could not be verified. Enterprise operations are paused.",
+            )
+            else -> SpaceSwitchValidation.Allowed
+        }
+    }
+
+    private suspend fun enterpriseValidationRejection(
+        partitionHash: String,
+        target: Session,
+        error: Throwable,
+    ): SpaceSwitchValidation {
+        if (error is OutcomeGoRequestException) {
+            val normalizedCode = extractNormalizedErrorCode(error.error)
+            if (isEnterpriseCapabilityUpgradeError(error.error.status, normalizedCode)) {
+                return SpaceSwitchValidation.Rejected(
+                    upgradeBlockedMessage(buildCapabilityUpgradeResult(error.error, normalizedCode)),
+                )
+            }
+            if (error.error.status == 401 || isEnterpriseRevocationCode(normalizedCode)) {
+                sessions.expire(partitionHash)
+                return SpaceSwitchValidation.Rejected(
+                    message = error.error.message.ifBlank {
+                        "Your enterprise session is no longer valid. Sign in again."
+                    },
+                    needsSignIn = true,
+                )
+            }
+        }
+        return SpaceSwitchValidation.Rejected(
+            error.message?.takeIf(String::isNotBlank)
+                ?: "Unable to reach the Enterprise Hub. Enterprise operations are paused.",
+        )
+    }
+
     override suspend fun switchToPartition(partitionHash: String): SessionRestoreResult {
-        sessions.read(partitionHash) ?: return SessionRestoreResult.NoSession
+        val target = sessions.read(partitionHash) ?: return SessionRestoreResult.NoSession
+        when (val validation = validatePartition(partitionHash)) {
+            is SpaceSwitchValidation.Rejected -> return SessionRestoreResult.SwitchRejected(
+                server = target.server,
+                userId = target.userId,
+                spaceKind = target.spaceKind,
+                enterpriseName = target.enterpriseName,
+                message = validation.message,
+                needsSignIn = validation.needsSignIn,
+            )
+            SpaceSwitchValidation.Allowed -> Unit
+        }
         clearInMemorySession()
         sessions.setActivePartition(partitionHash)
         return restoreSessionState()
@@ -549,6 +732,7 @@ class HttpMobileGateway internal constructor(
             this.server = normalizedServer
             token = nextToken
             accountName = resolvedDisplayName
+            sessionGeneration += 1
             session = activeSession
             enterprisePausedOffline = false
             MobileSession(
@@ -890,6 +1074,7 @@ class HttpMobileGateway internal constructor(
 
     override suspend fun pollEvents(waitMs: Int): EventBatch {
         ensureWriteAllowed()
+        val generation = sessionGeneration
         val activeSession = session ?: throw IllegalStateException("Sign in to a server first.")
         val key = activePartitionHash ?: computeSessionPartitionHash(
             activeSession.spaceKind,
@@ -908,7 +1093,7 @@ class HttpMobileGateway internal constructor(
                 ),
             )
         } catch (error: com.outcomego.mobile.core.OutcomeGoRequestException) {
-            handleEnterpriseSyncError(activeSession, error)
+            handleEnterpriseSyncError(activeSession, error, generation)
         }
     }
 
@@ -937,6 +1122,7 @@ class HttpMobileGateway internal constructor(
 
     override suspend fun deliveryStatus(channelId: String, clientId: String): DeliveryLookup {
         ensureWriteAllowed()
+        val generation = sessionGeneration
         val activeSession = session ?: throw IllegalStateException("Sign in to a server first.")
         return try {
             syncApi.lookupDelivery(
@@ -946,12 +1132,13 @@ class HttpMobileGateway internal constructor(
                 clientId,
             )
         } catch (error: com.outcomego.mobile.core.OutcomeGoRequestException) {
-            handleEnterpriseSyncError(activeSession, error)
+            handleEnterpriseSyncError(activeSession, error, generation)
         }
     }
 
     override suspend fun syncEvents(applyEvent: suspend (ProductEvent) -> Unit): Int {
         ensureWriteAllowed()
+        val generation = sessionGeneration
         val activeSession = session ?: throw IllegalStateException("Sign in to a server first.")
         val key = activePartitionHash ?: computeSessionPartitionHash(
             activeSession.spaceKind,
@@ -968,13 +1155,18 @@ class HttpMobileGateway internal constructor(
             clock = object : MobileClock {
                 override fun nowUtc(): String = Instant.now().toString()
             },
-            applyEvent = applyEvent,
-            onUnauthorized = { signOut() },
+            applyEvent = { event ->
+                // Drop events that arrive after a space switch superseded this session.
+                if (generation == sessionGeneration) applyEvent(event)
+            },
+            // pollOnce rethrows the 401; handleEnterpriseSyncError expires the entry
+            // under the generation guard so the typed error reaches the UI.
+            onUnauthorized = {},
         )
         return try {
             synchronizer.pollOnce()
         } catch (error: com.outcomego.mobile.core.OutcomeGoRequestException) {
-            handleEnterpriseSyncError(activeSession, error)
+            handleEnterpriseSyncError(activeSession, error, generation)
         }
     }
 
@@ -1319,6 +1511,7 @@ class HttpMobileGateway internal constructor(
     )
 
     private fun clearInMemorySession() {
+        sessionGeneration += 1
         session = null
         token = null
         server = null
@@ -1337,11 +1530,42 @@ class HttpMobileGateway internal constructor(
         if (avatarDir.exists()) avatarDir.deleteRecursively()
     }
 
-    private suspend fun clearEnterprisePartition(partitionHash: String) {
-        sessions.clear(partitionHash)
+    /**
+     * Enterprise revocation: drop the token, sync cursor, and partition caches, but keep
+     * the saved entry (without credentials) so re-login can be prefilled for this space.
+     */
+    private suspend fun expireEnterprisePartition(partitionHash: String) {
+        sessions.expire(partitionHash)
         syncState.clearPartition(partitionHash)
         clearPartitionCacheFiles(partitionHash)
         clearInMemorySession()
+    }
+
+    /**
+     * A runtime 401 for the active space: expire the saved entry instead of deleting it,
+     * and surface a typed error so the UI routes to prefilled re-login.
+     */
+    private suspend fun expireActiveSession(message: String): SessionExpiredException {
+        val current = session
+        val partitionHash = activePartitionHash ?: current?.let {
+            computeSessionPartitionHash(it.spaceKind, it.server, it.enterpriseId, it.userId)
+        }
+        if (partitionHash != null) {
+            if (current?.isEnterprise == true) {
+                syncState.clearPartition(partitionHash)
+                clearPartitionCacheFiles(partitionHash)
+            }
+            sessions.expire(partitionHash)
+        }
+        val expired = SessionExpiredException(
+            server = current?.server ?: server.orEmpty(),
+            userId = current?.userId.orEmpty(),
+            spaceKind = current?.spaceKind ?: SpaceKind.PERSONAL.wireValue,
+            enterpriseName = current?.enterpriseName,
+            message = message,
+        )
+        clearInMemorySession()
+        return expired
     }
 
     private fun enterEnterprisePausedOffline(
@@ -1418,7 +1642,10 @@ class HttpMobileGateway internal constructor(
     private suspend fun handleEnterpriseSyncError(
         activeSession: Session,
         error: OutcomeGoRequestException,
+        generation: Long,
     ): Nothing {
+        // A late failure from a superseded space must not touch the new session.
+        if (generation != sessionGeneration) throw error
         val normalizedCode = extractNormalizedErrorCode(error.error)
         if (activeSession.isEnterprise && isEnterpriseCapabilityUpgradeError(error.error.status, normalizedCode)) {
             val compat = buildCapabilityUpgradeResult(error.error, normalizedCode)
@@ -1431,7 +1658,9 @@ class HttpMobileGateway internal constructor(
             )
         }
         if (error.error.status == 401 || (activeSession.isEnterprise && isEnterpriseRevocationCode(normalizedCode))) {
-            signOut()
+            throw expireActiveSession(
+                error.error.message.ifBlank { "Your saved sign-in expired. Sign in again to continue." },
+            )
         }
         throw error
     }
@@ -1455,7 +1684,7 @@ class HttpMobileGateway internal constructor(
                 )
             }
             if (error.error.status == 401 || isEnterpriseRevocationCode(normalizedCode)) {
-                clearEnterprisePartition(partitionHash)
+                expireEnterprisePartition(partitionHash)
                 return SessionRestoreResult.EnterpriseRevoked(
                     server = saved.server,
                     enterpriseName = enterpriseName,
@@ -1493,7 +1722,7 @@ class HttpMobileGateway internal constructor(
         if (error.error.status == 401 || isEnterpriseRevocationCode(normalizedCode)) {
             val partitionHash = activePartitionHash
                 ?: computeSessionPartitionHash(current.spaceKind, current.server, current.enterpriseId, current.userId)
-            clearEnterprisePartition(partitionHash)
+            expireEnterprisePartition(partitionHash)
         }
     }
 

@@ -19,7 +19,9 @@ import com.outcomego.android.data.LiveMessagingApi
 import com.outcomego.android.data.ReplyPreview
 import com.outcomego.android.data.ReplyPreviewSnapshot
 import com.outcomego.android.data.SavedSpacePartition
+import com.outcomego.android.data.SessionExpiredException
 import com.outcomego.android.data.SessionRestoreResult
+import com.outcomego.android.data.SpaceSwitchValidation
 import com.outcomego.mobile.core.ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR
 import com.outcomego.mobile.core.EnterpriseCompatibilityResult
 import com.outcomego.mobile.core.EnterpriseInviteTarget
@@ -220,6 +222,7 @@ data class AppState(
     val validatedEnterpriseName: String? = null,
     val signInPrefillServer: String? = null,
     val signInPrefillEnterprise: Boolean = false,
+    val signInPrefillUsername: String? = null,
     val signInInviteToken: String? = null,
     val enterprisePausedOffline: EnterprisePausedNotice? = null,
     val enterpriseBlockedUpgrade: EnterpriseUpgradeBlock? = null,
@@ -292,26 +295,35 @@ class AppViewModel @JvmOverloads constructor(
     val outcomeReadGateway: FeatureGateway get() = activeFeatureGateway
     internal val pluginFeatureApi: MobileFeatureApi? get() = activeGateway as? MobileFeatureApi
     private var searchGeneration = 0L
+
+    /**
+     * Bumped on every session identity change (space switch, sign-in/out, expiry).
+     * In-flight loads capture it and drop their results when it has moved on, so a
+     * late response from the previous space cannot land in the new space's state.
+     * The same epoch guards in-flight stops: a stop or run snapshot started
+     * against the previous server cannot land its trace, warning or unlock
+     * on the new session's chats.
+     */
+    @Volatile
+    private var sessionGeneration = 0L
+
+    private fun retireSessionGeneration() {
+        sessionGeneration += 1
+        searchGeneration += 1
+        directoryRefreshJob?.cancel()
+        conversationRefreshJob?.cancel()
+        activityJob?.cancel()
+        // In-flight stops lose their right to land on the next session too:
+        // their unlock timers are cancelled with the generation bump above.
+        stoppingTimeoutJobs.values.forEach { it.cancel() }
+        stoppingTimeoutJobs.clear()
+    }
     private var syncJob: Job? = null
     private var directoryRefreshJob: Job? = null
     private var activityJob: Job? = null
 
     /** Unlock timers for in-flight stops, by channel. */
     private val stoppingTimeoutJobs = mutableMapOf<String, Job>()
-
-    /**
-     * Epoch bumped whenever the signed-in session changes, so a stop or run
-     * snapshot started against the previous server cannot land its result
-     * (trace, warning, unlock) on the new session's chats.
-     */
-    private var sessionGeneration = 0L
-
-    /** Drops every in-flight stop's right to land on the next session. */
-    private fun invalidateStopSession() {
-        sessionGeneration += 1
-        stoppingTimeoutJobs.values.forEach { it.cancel() }
-        stoppingTimeoutJobs.clear()
-    }
 
     /** Serializes sidebar saves so each one is based on the version the previous one produced. */
     private val sidebarSaveLock = Mutex()
@@ -476,6 +488,40 @@ class AppViewModel @JvmOverloads constructor(
                 startLiveSync()
                 flushOutbox()
             }
+            is SessionRestoreResult.SessionExpired -> {
+                activeGateway = gateway
+                retireSessionGeneration()
+                syncJob?.cancel()
+                outboxJob?.cancel()
+                mutableState.update {
+                    it.copy(
+                        session = null,
+                        restoringSession = false,
+                        switchingSpace = false,
+                        loading = false,
+                        enterprisePausedOffline = null,
+                        enterpriseBlockedUpgrade = null,
+                        signInPrefillServer = restoreResult.server,
+                        signInPrefillEnterprise = restoreResult.isEnterprise,
+                        signInPrefillUsername = restoreResult.userId.takeIf(String::isNotBlank),
+                        validatedServer = null,
+                        validatedConnectToEnterprise = restoreResult.isEnterprise,
+                        validatedEnterpriseName = restoreResult.enterpriseName,
+                        error = restoreResult.message,
+                    )
+                }
+            }
+            is SessionRestoreResult.SwitchRejected -> {
+                // Pre-validation failed before any switch state changed: keep the
+                // current session (if any) and only surface why the switch was refused.
+                mutableState.update {
+                    it.copy(
+                        restoringSession = false,
+                        switchingSpace = false,
+                        error = restoreResult.message,
+                    )
+                }
+            }
             is SessionRestoreResult.EnterpriseRevoked -> {
                 activeGateway = gateway
                 syncJob?.cancel()
@@ -549,12 +595,56 @@ class AppViewModel @JvmOverloads constructor(
         }
     }
 
-    /** Switches directly to another saved space partition without deleting other partitions. */
+    /**
+     * Switches directly to another saved space partition without deleting other partitions.
+     * The target's saved sign-in is verified first; on rejection the current session is
+     * left fully intact and only the reason is surfaced. An expired entry routes to
+     * prefilled re-login instead of a doomed switch.
+     */
     fun switchToSavedSpace(partitionHash: String) {
         val current = mutableState.value
         if (current.switchingSpace) return
         if (current.session?.partitionHash == partitionHash) return
-        invalidateStopSession()
+        val target = current.savedSpaces.firstOrNull { it.partitionHash == partitionHash }
+        if (target?.needsSignIn == true) {
+            switchSpaceToSignIn(
+                prefillServer = target.server,
+                prefillEnterprise = target.isEnterprise,
+                prefillUsername = target.userId.takeIf(String::isNotBlank),
+            )
+            return
+        }
+        mutableState.update { it.copy(switchingSpace = true, error = null) }
+        viewModelScope.launch {
+            when (val validation = runCatching { gateway.validatePartition(partitionHash) }
+                .getOrElse { error ->
+                    SpaceSwitchValidation.Rejected(error.message ?: "Unable to switch space.")
+                }) {
+                is SpaceSwitchValidation.Rejected -> {
+                    val target = mutableState.value.savedSpaces
+                        .firstOrNull { it.partitionHash == partitionHash }
+                    if (validation.needsSignIn && mutableState.value.session == null && target != null) {
+                        // No live session to preserve: land on prefilled re-login.
+                        switchSpaceToSignIn(
+                            prefillServer = target.server,
+                            prefillEnterprise = target.isEnterprise,
+                            prefillUsername = target.userId.takeIf(String::isNotBlank),
+                        )
+                    } else {
+                        mutableState.update {
+                            it.copy(switchingSpace = false, error = validation.message)
+                        }
+                        refreshSavedSpaces()
+                    }
+                }
+                SpaceSwitchValidation.Allowed -> commitSpaceSwitch(partitionHash)
+            }
+        }
+    }
+
+    private fun commitSpaceSwitch(partitionHash: String) {
+        val current = mutableState.value
+        retireSessionGeneration()
         val preservedSettings = current.features.settings
         val preservedVoiceInputMode = current.features.voiceInputModePreference
         val preservedSavedSpaces = current.savedSpaces
@@ -617,8 +707,12 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     /** Explicitly leaves the current space to sign into another space without deleting other saved partitions. */
-    fun switchSpaceToSignIn(prefillServer: String? = null, prefillEnterprise: Boolean = false) {
-        invalidateStopSession()
+    fun switchSpaceToSignIn(
+        prefillServer: String? = null,
+        prefillEnterprise: Boolean = false,
+        prefillUsername: String? = null,
+    ) {
+        retireSessionGeneration()
         val preservedSettings = mutableState.value.features.settings
         val preservedVoiceInputMode = mutableState.value.features.voiceInputModePreference
         AndroidLiveVoiceForeground.stop(getApplication())
@@ -639,6 +733,7 @@ class AppViewModel @JvmOverloads constructor(
             restoringSession = false,
             signInPrefillServer = prefillServer,
             signInPrefillEnterprise = prefillEnterprise,
+            signInPrefillUsername = prefillUsername,
             features = FeatureState(
                 settings = preservedSettings,
                 voiceInputModePreference = preservedVoiceInputMode,
@@ -979,7 +1074,7 @@ class AppViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             target.signIn(server, username, credential, connectToEnterprise, inviteToken).fold(
                 onSuccess = { session ->
-                    invalidateStopSession()
+                    retireSessionGeneration()
                     migrateLegacyPersonalData(session)
                     indexedAccount?.takeIf { it != accountScope(session) }?.let { previousAccount ->
                         runLocalIndexUpdate("SQLite search") { systemSearch.clear(previousAccount) }
@@ -1001,6 +1096,7 @@ class AppViewModel @JvmOverloads constructor(
                             enterpriseInvitePrompt = null,
                             signInPrefillServer = null,
                             signInPrefillEnterprise = false,
+                            signInPrefillUsername = null,
                             activeRuns = emptyList(),
                             stoppingByChannel = emptyMap(),
                             stoppedNotices = emptyMap(),
@@ -1273,9 +1369,13 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     private suspend fun loadDirectoryNow() {
+        val generation = sessionGeneration
         run {
             runCatching { activeGateway.conversations() }
                 .onSuccess { rows ->
+                    // A space switch superseded this load; its rows (and search index
+                    // writes under the new account scope) must not land.
+                    if (generation != sessionGeneration) return@onSuccess
                     mutableState.update { it.copy(conversations = rows) }
                     if (routineOwnerId == null) loadRoutines()
                     val searchItems = rows.map { row ->
@@ -1293,12 +1393,23 @@ class AppViewModel @JvmOverloads constructor(
                         }
                     }
                 }
-                .onFailure { error -> mutableState.update { it.copy(error = error.message) } }
+                .onFailure { error ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(error = error.message) }
+                    }
+                }
+            if (generation != sessionGeneration) return
             // Load pins and grouping after the directory so both requests settle in order.
             runCatching { activeGateway.sidebarPreferences() }
-                .onSuccess(::adoptServerSidebar)
+                .onSuccess { sidebar ->
+                    if (generation == sessionGeneration) adoptServerSidebar(sidebar)
+                }
             runCatching { activeGateway.hiddenConversations() }
-                .onSuccess { hidden -> mutableState.update { it.copy(hiddenConversations = hidden) } }
+                .onSuccess { hidden ->
+                    if (generation == sessionGeneration) {
+                        mutableState.update { it.copy(hiddenConversations = hidden) }
+                    }
+                }
         }
     }
 
@@ -1647,6 +1758,19 @@ class AppViewModel @JvmOverloads constructor(
                 val pending = mutableState.value.outbox.firstOrNull { it.failure == null } ?: return@launch
                 val delivery = try {
                     live.deliveryStatus(pending.channelId, pending.id)
+                } catch (expired: SessionExpiredException) {
+                    if (generation == sessionGeneration) {
+                        applyRestoreResult(
+                            SessionRestoreResult.SessionExpired(
+                                server = expired.server,
+                                userId = expired.userId,
+                                spaceKind = expired.spaceKind,
+                                enterpriseName = expired.enterpriseName,
+                                message = expired.message,
+                            ),
+                        )
+                    }
+                    break
                 } catch (blocked: EnterpriseUpgradeBlockedException) {
                     mutableState.update { state ->
                         state.copy(
@@ -1728,14 +1852,30 @@ class AppViewModel @JvmOverloads constructor(
     private fun startLiveSync() {
         syncJob?.cancel()
         val live = activeGateway as? LiveMessagingApi ?: return
+        val generation = sessionGeneration
         syncJob = viewModelScope.launch {
             var failureDelay = 500L
-            while (isActive && mutableState.value.session != null) {
+            while (isActive && generation == sessionGeneration && mutableState.value.session != null) {
                 try {
-                    live.syncEvents(::handleProductEvent)
+                    live.syncEvents { event ->
+                        if (generation == sessionGeneration) handleProductEvent(event)
+                    }
                     if (failureDelay > 500L) refreshMemoryAfterReconnect()
                     flushOutbox()
                     failureDelay = 500L
+                } catch (expired: SessionExpiredException) {
+                    if (generation == sessionGeneration) {
+                        applyRestoreResult(
+                            SessionRestoreResult.SessionExpired(
+                                server = expired.server,
+                                userId = expired.userId,
+                                spaceKind = expired.spaceKind,
+                                enterpriseName = expired.enterpriseName,
+                                message = expired.message,
+                            ),
+                        )
+                    }
+                    break
                 } catch (blocked: EnterpriseUpgradeBlockedException) {
                     mutableState.update { state ->
                         state.copy(
@@ -1845,10 +1985,12 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     private suspend fun refreshConversationNow(conversationId: String) {
+        val generation = sessionGeneration
         run {
             runCatching { activeGateway.historyPage(conversationId) }
                 .onSuccess { page ->
-                    // The user may have switched chats while this request was in flight.
+                    // The user may have switched chats or spaces while this was in flight.
+                    if (generation != sessionGeneration) return@onSuccess
                     if (mutableState.value.activeConversationId != conversationId) return@onSuccess
                     mutableState.update {
                         it.copy(
@@ -2332,7 +2474,7 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     fun signOut() {
-        invalidateStopSession()
+        retireSessionGeneration()
         AndroidLiveVoiceForeground.stop(getApplication())
         AndroidNetworkProvider.stop(getApplication())
         mutableState.value.session?.let {
