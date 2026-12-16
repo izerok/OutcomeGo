@@ -1,4 +1,4 @@
-# 017-外发通知渠道 设计
+# 020-外发通知渠道 设计
 
 需求见 [requirements.md](requirements.md)，任务与验证见 [tasks.md](tasks.md)。
 
