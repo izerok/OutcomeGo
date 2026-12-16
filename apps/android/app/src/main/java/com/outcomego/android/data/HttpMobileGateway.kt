@@ -351,6 +351,35 @@ class HttpMobileGateway internal constructor(
         clearInMemorySession()
     }
 
+    override suspend fun listSavedSpaces(): List<SavedSpacePartition> =
+        sessions.listSavedPartitions()
+            .entries
+            .map { (key, saved) ->
+                SavedSpacePartition(
+                    partitionHash = key,
+                    server = saved.server,
+                    userId = saved.userId,
+                    spaceKind = saved.spaceKind,
+                    enterpriseId = saved.enterpriseId,
+                    enterpriseName = saved.enterpriseName,
+                )
+            }
+            .sortedWith(
+                compareBy<SavedSpacePartition>(
+                    { it.partitionHash != activePartitionHash },
+                    { it.isEnterprise },
+                    { it.enterpriseName.orEmpty().lowercase() },
+                    { it.server.lowercase() },
+                ),
+            )
+
+    override suspend fun switchToPartition(partitionHash: String): SessionRestoreResult {
+        sessions.read(partitionHash) ?: return SessionRestoreResult.NoSession
+        clearInMemorySession()
+        sessions.setActivePartition(partitionHash)
+        return restoreSessionState()
+    }
+
     override suspend fun signOut() {
         val current = session
         val partitionHash = activePartitionHash ?: current?.let {

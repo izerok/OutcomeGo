@@ -418,6 +418,80 @@ class EnterpriseSpaceAccessTest {
         assertNull(DeepLinkRouter.parseEnterpriseInvite("outcomego://app/v1/enterprise/join?hub=https://a:b@hub.corp.example"))
     }
 
+    @Test
+    fun listSavedSpacesAndSwitchToPartitionSwitchesBetweenPersonalAndEnterprise() = runBlocking {
+        val personalHash = computeSessionPartitionHash("personal", "https://home.example.com", null, "user-1")
+        val entHash = computeSessionPartitionHash("enterprise", "https://hub.acme.example", "ent_01", "emp_1")
+        val store = AndroidSecureSessionStore(InMemorySharedPreferences())
+        store.write(
+            personalHash,
+            Session(
+                server = "https://home.example.com",
+                token = "personal-token",
+                userId = "user-1",
+                createdAt = "2026-12-15T00:00:00Z",
+                spaceKind = "personal",
+            ),
+        )
+        store.write(
+            entHash,
+            Session(
+                server = "https://hub.acme.example",
+                token = "ent-token",
+                userId = "emp_1",
+                createdAt = "2026-12-15T00:00:00Z",
+                spaceKind = "enterprise",
+                enterpriseId = "ent_01",
+                enterpriseName = "Acme",
+            ),
+        )
+
+        val gateway = buildGateway(
+            transport = FakeTransport { server, _, req ->
+                when {
+                    server == "https://hub.acme.example" && req.path == "/api/auth/config" -> MobileResponse(
+                        200,
+                        body = """{"mode":"required","serverKind":"enterprise_hub","space":{"spaceKind":"enterprise","enterpriseId":"ent_01","enterpriseName":"Acme"},"compatibility":{"minimumClientVersion":"0.1.0"}}""",
+                    )
+                    server == "https://hub.acme.example" && req.path == "/api/auth/get-session" -> MobileResponse(
+                        200,
+                        body = """{"user":{"id":"emp_1","name":"Alice"},"spaceContext":{"spaceKind":"enterprise","enterpriseId":"ent_01","enterpriseName":"Acme","policyState":"active"}}""",
+                    )
+                    server == "https://home.example.com" && req.path == "/api/auth/get-session" -> MobileResponse(
+                        200,
+                        body = """{"user":{"id":"user-1","username":"jackson"}}""",
+                    )
+                    else -> MobileResponse(200, body = "{}")
+                }
+            },
+            sessionStore = store,
+        )
+
+        val initialRestore = gateway.restoreSessionState()
+        assertTrue(initialRestore is SessionRestoreResult.Restored)
+        assertEquals(entHash, (initialRestore as SessionRestoreResult.Restored).session.partitionHash)
+
+        val savedBefore = gateway.listSavedSpaces()
+        assertEquals(2, savedBefore.size)
+        assertEquals(entHash, savedBefore.first().partitionHash)
+        assertTrue(savedBefore.any { it.partitionHash == personalHash && !it.isEnterprise })
+
+        val switchedToPersonal = gateway.switchToPartition(personalHash)
+        assertTrue(switchedToPersonal is SessionRestoreResult.Restored)
+        val personalSession = (switchedToPersonal as SessionRestoreResult.Restored).session
+        assertEquals(personalHash, personalSession.partitionHash)
+        assertEquals("jackson", personalSession.accountName)
+        assertFalse(personalSession.isEnterprise)
+
+        val savedAfter = gateway.listSavedSpaces()
+        assertEquals(personalHash, savedAfter.first().partitionHash)
+
+        val switchedBack = gateway.switchToPartition(entHash)
+        assertTrue(switchedBack is SessionRestoreResult.Restored)
+        assertEquals("Alice", (switchedBack as SessionRestoreResult.Restored).session.accountName)
+        assertTrue(switchedBack.session.isEnterprise)
+    }
+
     private fun buildGateway(
         transport: OutcomeGoTransport,
         sessionStore: AndroidSecureSessionStore = AndroidSecureSessionStore(InMemorySharedPreferences()),

@@ -18,6 +18,7 @@ import com.outcomego.android.data.HttpMobileGateway
 import com.outcomego.android.data.LiveMessagingApi
 import com.outcomego.android.data.ReplyPreview
 import com.outcomego.android.data.ReplyPreviewSnapshot
+import com.outcomego.android.data.SavedSpacePartition
 import com.outcomego.android.data.SessionRestoreResult
 import com.outcomego.mobile.core.ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR
 import com.outcomego.mobile.core.EnterpriseCompatibilityResult
@@ -203,6 +204,8 @@ data class AppState(
     val enterprisePausedOffline: EnterprisePausedNotice? = null,
     val enterpriseBlockedUpgrade: EnterpriseUpgradeBlock? = null,
     val enterpriseInvitePrompt: EnterpriseInvitePromptState? = null,
+    val savedSpaces: List<SavedSpacePartition> = emptyList(),
+    val switchingSpace: Boolean = false,
     val pendingLink: ChatTarget? = null,
     val pendingOutcomeLink: com.outcomego.mobile.core.OutcomeLinkTarget? = null,
     val pendingVoiceShortcut: Boolean = false,
@@ -400,17 +403,22 @@ class AppViewModel @JvmOverloads constructor(
     private fun applyRestoreResult(restoreResult: SessionRestoreResult) {
         when (restoreResult) {
             SessionRestoreResult.NoSession -> {
-                mutableState.update { it.copy(restoringSession = false) }
+                mutableState.update { it.copy(restoringSession = false, switchingSpace = false) }
             }
             is SessionRestoreResult.Restored -> {
                 val restored = restoreResult.session
                 activeGateway = gateway
+                activeFeatureGateway = featureGateway
+                    ?: (gateway as? MobileFeatureApi)?.let(::LiveFeatureGateway)
+                    ?: UnsupportedFeatureGateway
                 migrateLegacyPersonalData(restored)
                 indexedAccount = accountScope(restored)
                 mutableState.update {
                     it.copy(
                         session = restored,
                         restoringSession = false,
+                        switchingSpace = false,
+                        loading = false,
                         enterprisePausedOffline = null,
                         enterpriseBlockedUpgrade = null,
                         error = null,
@@ -431,6 +439,8 @@ class AppViewModel @JvmOverloads constructor(
                     it.copy(
                         session = null,
                         restoringSession = false,
+                        switchingSpace = false,
+                        loading = false,
                         enterprisePausedOffline = null,
                         enterpriseBlockedUpgrade = null,
                         signInPrefillServer = restoreResult.server,
@@ -450,6 +460,8 @@ class AppViewModel @JvmOverloads constructor(
                     it.copy(
                         session = restoreResult.session,
                         restoringSession = false,
+                        switchingSpace = false,
+                        loading = false,
                         enterprisePausedOffline = EnterprisePausedNotice(
                             server = restoreResult.session.server,
                             enterpriseName = restoreResult.session.enterpriseName,
@@ -469,6 +481,8 @@ class AppViewModel @JvmOverloads constructor(
                     it.copy(
                         session = null,
                         restoringSession = false,
+                        switchingSpace = false,
+                        loading = false,
                         enterprisePausedOffline = null,
                         enterpriseBlockedUpgrade = EnterpriseUpgradeBlock(
                             server = restoreResult.server,
@@ -479,6 +493,60 @@ class AppViewModel @JvmOverloads constructor(
                     )
                 }
             }
+        }
+        refreshSavedSpaces()
+    }
+
+    fun refreshSavedSpaces() {
+        viewModelScope.launch {
+            val spaces = runCatching { gateway.listSavedSpaces() }.getOrDefault(emptyList())
+            mutableState.update { it.copy(savedSpaces = spaces) }
+        }
+    }
+
+    /** Switches directly to another saved space partition without deleting other partitions. */
+    fun switchToSavedSpace(partitionHash: String) {
+        val current = mutableState.value
+        if (current.switchingSpace) return
+        if (current.session?.partitionHash == partitionHash) return
+        val preservedSettings = current.features.settings
+        val preservedVoiceInputMode = current.features.voiceInputModePreference
+        val preservedSavedSpaces = current.savedSpaces
+        AndroidLiveVoiceForeground.stop(getApplication())
+        AndroidNetworkProvider.stop(getApplication())
+        inFlightLibraryDownloads.clear()
+        inFlightChatDownloads.clear()
+        runLocalIndexUpdate("launcher shortcuts") { launcherShortcuts.clear() }
+        syncJob?.cancel()
+        outboxJob?.cancel()
+        activeGateway = gateway
+        routineOwnerId = null
+        confirmedSidebarVersion = SidebarVersion()
+        serverUpdateController.reset()
+        mutableState.value = AppState(
+            session = current.session,
+            restoringSession = true,
+            switchingSpace = true,
+            savedSpaces = preservedSavedSpaces,
+            features = FeatureState(
+                settings = preservedSettings,
+                voiceInputModePreference = preservedVoiceInputMode,
+            ),
+        )
+        viewModelScope.launch {
+            val result = runCatching { gateway.switchToPartition(partitionHash) }
+                .getOrElse { error ->
+                    mutableState.update {
+                        it.copy(
+                            restoringSession = false,
+                            switchingSpace = false,
+                            error = error.message ?: "Unable to switch space.",
+                        )
+                    }
+                    refreshSavedSpaces()
+                    return@launch
+                }
+            applyRestoreResult(result)
         }
     }
 
@@ -504,6 +572,8 @@ class AppViewModel @JvmOverloads constructor(
 
     /** Explicitly leaves the current space to sign into another space without deleting other saved partitions. */
     fun switchSpaceToSignIn(prefillServer: String? = null, prefillEnterprise: Boolean = false) {
+        val preservedSettings = mutableState.value.features.settings
+        val preservedVoiceInputMode = mutableState.value.features.voiceInputModePreference
         AndroidLiveVoiceForeground.stop(getApplication())
         AndroidNetworkProvider.stop(getApplication())
         inFlightLibraryDownloads.clear()
@@ -511,7 +581,10 @@ class AppViewModel @JvmOverloads constructor(
         runLocalIndexUpdate("launcher shortcuts") { launcherShortcuts.clear() }
         syncJob?.cancel()
         outboxJob?.cancel()
-        viewModelScope.launch { runCatching { activeGateway.switchSpaceToSignIn() } }
+        viewModelScope.launch {
+            runCatching { activeGateway.switchSpaceToSignIn() }
+            refreshSavedSpaces()
+        }
         activeGateway = gateway
         confirmedSidebarVersion = SidebarVersion()
         serverUpdateController.reset()
@@ -519,6 +592,10 @@ class AppViewModel @JvmOverloads constructor(
             restoringSession = false,
             signInPrefillServer = prefillServer,
             signInPrefillEnterprise = prefillEnterprise,
+            features = FeatureState(
+                settings = preservedSettings,
+                voiceInputModePreference = preservedVoiceInputMode,
+            ),
         )
     }
 
@@ -890,6 +967,7 @@ class AppViewModel @JvmOverloads constructor(
                     loadDirectory()
                     loadFeatureData()
                     refreshServerUpdate()
+                    refreshSavedSpaces()
                     mutableState.update { it.copy(outbox = outboxStore.read(accountScope(session))) }
                     startLiveSync()
                     flushOutbox()
@@ -2063,11 +2141,22 @@ class AppViewModel @JvmOverloads constructor(
         runLocalIndexUpdate("launcher shortcuts") { launcherShortcuts.clear() }
         syncJob?.cancel()
         outboxJob?.cancel()
-        viewModelScope.launch { runCatching { activeGateway.signOut() } }
+        val preservedSettings = mutableState.value.features.settings
+        val preservedVoiceInputMode = mutableState.value.features.voiceInputModePreference
+        viewModelScope.launch {
+            runCatching { activeGateway.signOut() }
+            refreshSavedSpaces()
+        }
         activeGateway = gateway
         confirmedSidebarVersion = SidebarVersion()
         serverUpdateController.reset()
-        mutableState.value = AppState(restoringSession = false)
+        mutableState.value = AppState(
+            restoringSession = false,
+            features = FeatureState(
+                settings = preservedSettings,
+                voiceInputModePreference = preservedVoiceInputMode,
+            ),
+        )
     }
 
     fun startVoice() {

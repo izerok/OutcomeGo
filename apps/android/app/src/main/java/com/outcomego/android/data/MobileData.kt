@@ -423,6 +423,17 @@ data class MobileSession(
     val isEnterprise: Boolean get() = spaceKind == SpaceKind.ENTERPRISE.wireValue
 }
 
+data class SavedSpacePartition(
+    val partitionHash: String,
+    val server: String,
+    val userId: String,
+    val spaceKind: String = SpaceKind.PERSONAL.wireValue,
+    val enterpriseId: String? = null,
+    val enterpriseName: String? = null,
+) {
+    val isEnterprise: Boolean get() = spaceKind == SpaceKind.ENTERPRISE.wireValue
+}
+
 data class ServerValidation(
     val server: String,
     val authenticationRequired: Boolean,
@@ -561,6 +572,8 @@ interface MobileGateway {
     suspend fun retryEnterpriseSession(): SessionRestoreResult = restoreSessionState()
     suspend fun signOut() = Unit
     suspend fun switchSpaceToSignIn() = Unit
+    suspend fun listSavedSpaces(): List<SavedSpacePartition> = emptyList()
+    suspend fun switchToPartition(partitionHash: String): SessionRestoreResult = SessionRestoreResult.NoSession
     suspend fun signIn(server: String, username: String, credential: String): Result<MobileSession>
     suspend fun signIn(
         server: String,
