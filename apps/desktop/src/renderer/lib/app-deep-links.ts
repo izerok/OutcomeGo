@@ -8,6 +8,7 @@ export type SettingsView =
   | "general"
   | "keyboard"
   | "computer"
+  | "devices"
   | "model"
   | "goals"
   | "voice"

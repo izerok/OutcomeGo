@@ -864,6 +864,43 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
         Unit
     }.onFailure { if (it is CancellationException) throw it }
 
+    override suspend fun loadDevices(): Result<DevicesState> = runCatching {
+        client.request(HttpMethod.GET, DEVICES_PATH).devicesState()
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun renameDeviceNode(machineId: String, label: String): Result<Unit> = runCatching {
+        client.request(HttpMethod.PATCH, "$MACHINES_PATH/${segment(machineId)}", buildJsonObject { put("label", label) })
+        Unit
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun setDeviceNodeEnabled(machineId: String, enabled: Boolean): Result<Unit> = runCatching {
+        client.request(HttpMethod.PATCH, "$MACHINES_PATH/${segment(machineId)}", buildJsonObject { put("enabled", enabled) })
+        Unit
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun revokeDeviceNode(machineId: String): Result<Unit> = runCatching {
+        client.request(HttpMethod.POST, "$MACHINES_PATH/${segment(machineId)}/revoke")
+        Unit
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun kickDeviceClient(sessionId: String): Result<Unit> = runCatching {
+        client.request(HttpMethod.POST, "$DEVICES_PATH/clients/${segment(sessionId)}/kick")
+        Unit
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun redispatchDeviceMismatch(mismatchId: String, machineId: String): Result<Unit> = runCatching {
+        client.request(
+            HttpMethod.POST, "$DEVICES_PATH/mismatches/${segment(mismatchId)}/redispatch",
+            buildJsonObject { put("machineId", machineId) },
+        )
+        Unit
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun dismissDeviceMismatch(mismatchId: String): Result<Unit> = runCatching {
+        client.request(HttpMethod.POST, "$DEVICES_PATH/mismatches/${segment(mismatchId)}/dismiss")
+        Unit
+    }.onFailure { if (it is CancellationException) throw it }
+
     override suspend fun loadServerRelease(): Result<com.outcomego.platform.ServerRelease> = runCatching {
         client.request(HttpMethod.GET, "/api/v0/system/version").serverRelease()
     }.onFailure { if (it is CancellationException) throw it }
@@ -1308,10 +1345,92 @@ private fun JsonObject.providerPreset(): ProviderPreset? {
 }
 
 private const val CALENDAR_CAPABILITIES_PATH = "/api/calendar/capabilities"
+private const val DEVICES_PATH = "/api/v0/server-settings/devices"
+private const val MACHINES_PATH = "/api/v0/server-settings/machines"
 private const val CALENDAR_FEEDS_PATH = "/api/calendar/feeds"
 private const val CALENDAR_SYNC_ACCOUNTS_PATH = "/api/calendar/sync-accounts"
 
 private fun JsonObject.stringList(name: String): List<String> = array(name).mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+
+/** Parses the devices payload tolerantly: a missing or mistyped field degrades to an empty value. */
+private fun JsonObject.devicesState(): DevicesState = DevicesState(
+    center = this["center"]?.jsonObjectOrNull()?.let { center ->
+        DeviceCenter(
+            label = center.string("label").trim(),
+            online = center.boolean("online"),
+            platform = center.nullableString("platform"),
+            botsRunning = center.int("botsRunning").coerceAtLeast(0),
+            capabilities = center.safeArray("capabilities")
+                .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
+        )
+    },
+    nodes = safeArray("nodes").mapNotNull { it.jsonObjectOrNull()?.deviceNode() },
+    clients = safeArray("clients").mapNotNull { it.jsonObjectOrNull()?.deviceClient() },
+    mismatches = safeArray("mismatches").mapNotNull { it.jsonObjectOrNull()?.deviceMismatch() },
+)
+
+private fun JsonObject.safeArray(name: String): List<JsonElement> =
+    runCatching { array(name) }.getOrDefault(emptyList())
+
+private fun JsonObject.deviceNode(): DeviceNode? {
+    val machineId = nullableString("machineId")?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    return DeviceNode(
+        machineId = machineId,
+        label = nullableString("label")?.trim()?.takeIf(String::isNotEmpty) ?: machineId,
+        platform = nullableString("platform"),
+        shellKind = nullableString("shellKind"),
+        appVersion = nullableString("appVersion"),
+        online = boolean("online"),
+        enabled = boolean("enabled", default = true),
+        revoked = boolean("revoked"),
+        capabilities = this["capabilities"]?.jsonObjectOrNull()?.let { caps ->
+            DeviceCapabilities(
+                shell = caps.boolean("shell"), files = caps.boolean("files"),
+                browser = caps.boolean("browser"), desktopControl = caps.boolean("desktopControl"),
+                imessage = caps.boolean("imessage"), contacts = caps.boolean("contacts"),
+                chromeImport = caps.boolean("chromeImport"),
+            )
+        },
+        lastSeenAt = nullableString("lastSeenAt"),
+        currentTask = nullableString("currentTask")?.trim()?.takeIf(String::isNotEmpty),
+        queuedCount = int("queuedCount").coerceAtLeast(0),
+        messages = nullableString("messages") ?: "unavailable",
+    )
+}
+
+private fun JsonObject.deviceClient(): DeviceClient? {
+    val sessionId = nullableString("sessionId")?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    return DeviceClient(
+        sessionId = sessionId,
+        label = nullableString("label")?.trim()?.takeIf(String::isNotEmpty) ?: sessionId,
+        platform = nullableString("platform") ?: "unknown",
+        online = boolean("online"),
+        lastSeenAt = nullableString("lastSeenAt"),
+        isCurrent = boolean("isCurrent"),
+    )
+}
+
+private fun JsonObject.deviceMismatch(): DeviceMismatch? {
+    val id = nullableString("id")?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    return DeviceMismatch(
+        id = id,
+        machineId = string("machineId"),
+        machineLabel = string("machineLabel"),
+        missingCapability = string("missingCapability"),
+        humanLabel = string("humanLabel"),
+        alternatives = safeArray("alternatives").mapNotNull { element ->
+            val alternative = element.jsonObjectOrNull() ?: return@mapNotNull null
+            val machineId = alternative.nullableString("machineId")?.trim()
+                ?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
+            DeviceMismatch.Alternative(
+                machineId,
+                alternative.nullableString("label")?.trim()?.takeIf(String::isNotEmpty) ?: machineId,
+            )
+        },
+        redispatchable = boolean("redispatchable", true),
+        createdAt = nullableString("createdAt"),
+    )
+}
 
 private fun JsonObject.calendarSubscription() = CalendarSubscription(
     id = string("id"), name = string("name"), kinds = stringList("kinds"),

@@ -5,6 +5,7 @@ import { FN_KEY } from "../renderer/lib/keyboard-shortcuts";
 import { randomBytes } from "node:crypto";
 import { loadMachineIdentity } from "./host/machine-identity";
 import { DesktopMachineEnrollment } from "./host/machine-enrollment";
+import { buildMachineReport } from "./host/machine-report";
 import { MessagesAccess } from "./host/messages-access";
 import { nativeCommand } from "./host/native-command";
 import { existsSync } from "node:fs";
@@ -2221,6 +2222,12 @@ if (!hasSingleInstanceLock) {
           const settings = await computerSettings!.read();
           return {
             label: settings.machineLabel ?? localMachine.label,
+            // Platform/shell/capabilities for the Devices page and dispatch
+            // checks; enroll, heartbeat and poll all carry this identity.
+            report: buildMachineReport({
+              platform: process.platform,
+              appVersion: app.getVersion(),
+            }),
             ...(messagesAccess
               ? {
                   messages: {

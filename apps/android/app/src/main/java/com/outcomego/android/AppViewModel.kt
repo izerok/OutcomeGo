@@ -1672,6 +1672,14 @@ class AppViewModel @JvmOverloads constructor(
     suspend fun setCalendarSyncAccountWritable(id: String, writable: Boolean) = activeFeatureGateway.setCalendarSyncAccountWritable(id, writable)
     suspend fun rotateCalendarSyncAccount(id: String) = activeFeatureGateway.rotateCalendarSyncAccount(id)
     suspend fun revokeCalendarSyncAccount(id: String) = activeFeatureGateway.revokeCalendarSyncAccount(id)
+    suspend fun loadDevices() = activeFeatureGateway.loadDevices()
+    suspend fun renameDeviceNode(machineId: String, label: String) = activeFeatureGateway.renameDeviceNode(machineId, label)
+    suspend fun setDeviceNodeEnabled(machineId: String, enabled: Boolean) = activeFeatureGateway.setDeviceNodeEnabled(machineId, enabled)
+    suspend fun revokeDeviceNode(machineId: String) = activeFeatureGateway.revokeDeviceNode(machineId)
+    suspend fun kickDeviceClient(sessionId: String) = activeFeatureGateway.kickDeviceClient(sessionId)
+    suspend fun redispatchDeviceMismatch(mismatchId: String, machineId: String) =
+        activeFeatureGateway.redispatchDeviceMismatch(mismatchId, machineId)
+    suspend fun dismissDeviceMismatch(mismatchId: String) = activeFeatureGateway.dismissDeviceMismatch(mismatchId)
 
     suspend fun saveImageGeneration(settings: ImageGenerationSettings) = activeFeatureGateway.saveImageGeneration(settings)
 

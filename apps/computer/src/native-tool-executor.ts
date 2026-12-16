@@ -1,4 +1,5 @@
 import { MachineDirectory } from "./machine-directory";
+import { requiredCapabilityForBridgePath } from "@outcomego/contracts/machine-capabilities";
 import { DESKTOP_MESSAGES_TOOLS } from "@outcomego/contracts/desktop-capability-names";
 import type { TaskConfiguration } from "@outcomego/contracts/task-configuration";
 import type { ChildProcess } from "node:child_process";
@@ -78,6 +79,25 @@ interface ReadSource {
 
 /** A Read result the model sees verbatim and flagged as failed (no "Error: " prefix). */
 class ReadResultError extends Error {}
+
+/**
+ * The node was offline and the server queued the work instead of running it.
+ * Callers turn this into an explicit "queued, not done" tool result.
+ */
+export class QueuedMachineJob extends Error {
+  constructor(
+    readonly jobId: string,
+    readonly expiresAt: string | null,
+    serverMessage?: string
+  ) {
+    super(serverMessage ?? "节点离线，任务已排队，等节点上线后执行");
+    this.name = "QueuedMachineJob";
+  }
+  /** The exact text the bot sees: queued, waiting, expiring — never a fake success. */
+  text(): string {
+    return `节点离线，任务已排队（jobId: ${this.jobId}），等节点上线后执行；24 小时内未上线将过期不执行${this.expiresAt ? `（过期时间 ${this.expiresAt}）` : ""}。任务尚未执行，不要当作已完成，也不要重复派发同一任务。`;
+  }
+}
 const SHELL_HARD_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
 /** How often a running command's terminal header refreshes `running_for_ms`. */
 const TERMINAL_HEADER_UPDATE_MS = 5_000;
@@ -104,15 +124,22 @@ export interface CopyFileInput { computer_path?: string; box_path?: string; mach
 
 export class NativeToolExecutor {
   async desktopCapability(tool: string, botId: string, args: unknown, signal?: AbortSignal, callId?: string, channelId?: string): Promise<Record<string, any>> {
-    if (!(DESKTOP_MESSAGES_TOOLS as readonly string[]).includes(tool)) {
-      const machineId = await this.machines?.preferred(botId, channelId, signal);
-      return this.hostFetch(HOST_BRIDGE_PATHS.capabilities, { tool, botId, arguments: args, callId, machineId }, signal, undefined, 15 * 60_000);
+    try {
+      if (!(DESKTOP_MESSAGES_TOOLS as readonly string[]).includes(tool)) {
+        const machineId = await this.machines?.preferred(botId, channelId, signal);
+        return await this.hostFetch(HOST_BRIDGE_PATHS.capabilities, { tool, botId, arguments: args, callId, machineId }, signal, undefined, 15 * 60_000, callId);
+      }
+      // Messages runs only on a Mac that turned it on; the server picks one when the call names none.
+      const { machineId: requested, ...rest } = (args ?? {}) as Record<string, unknown>;
+      if (!this.machines) throw new Error("Messages needs the OutcomeGo server's computer directory");
+      const machineId = await this.machines.messagesMachine(botId, channelId, typeof requested === "string" ? requested : undefined, signal);
+      return await this.hostFetch(HOST_BRIDGE_PATHS.capabilities, { tool, botId, arguments: rest, callId, machineId }, signal, undefined, 15 * 60_000, callId);
+    } catch (error) {
+      if (error instanceof QueuedMachineJob) {
+        return { queued: true, jobId: error.jobId, expiresAt: error.expiresAt, message: error.text() };
+      }
+      throw error;
     }
-    // Messages runs only on a Mac that turned it on; the server picks one when the call names none.
-    const { machineId: requested, ...rest } = (args ?? {}) as Record<string, unknown>;
-    if (!this.machines) throw new Error("Messages needs the OutcomeGo server's computer directory");
-    const machineId = await this.machines.messagesMachine(botId, channelId, typeof requested === "string" ? requested : undefined, signal);
-    return this.hostFetch(HOST_BRIDGE_PATHS.capabilities, { tool, botId, arguments: rest, callId, machineId }, signal, undefined, 15 * 60_000);
   }
 
   /** Whether any connected Mac offers Messages right now. */
@@ -412,14 +439,15 @@ export class NativeToolExecutor {
     return textResult(renderShellAwaitResult(result), { ...result });
   }
 
-  async externalAwaitShell(input: AwaitShellInput, signal?: AbortSignal) {
+  async externalAwaitShell(input: AwaitShellInput, signal?: AbortSignal, callId?: string) {
     const blockMs = validateShellWait(input);
     const result = await this.hostFetch(
       HOST_BRIDGE_PATHS.awaitShell,
       input,
       signal,
       parseShellAwaitResponse,
-      Math.max(120_000, blockMs + 60_000)
+      Math.max(120_000, blockMs + 60_000),
+      callId
     );
     return textResult(renderShellAwaitResult(result), { ...result });
   }
@@ -443,7 +471,8 @@ export class NativeToolExecutor {
 
   async externalShell(
     input: ShellToolInput,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    callId?: string
   ): Promise<AgentToolResult<Record<string, unknown>>> {
     const request = { ...input } satisfies HostShellRequest;
     const blockMs = input.block_until_ms ?? DEFAULT_BLOCK_MS;
@@ -452,12 +481,17 @@ export class NativeToolExecutor {
       request,
       signal,
       parseHostShellResponse,
-      Math.min(2_147_483_647, Math.max(120_000, blockMs + 60_000))
+      Math.min(2_147_483_647, Math.max(120_000, blockMs + 60_000)),
+      callId
     ).catch((error) => {
+      if (error instanceof QueuedMachineJob) return error;
       // The computer cannot see how far the command got before the call was stopped.
       if (signal?.aborted) throw new Error("Error: Shell command was interrupted before it completed. It may still be running.");
       throw error;
     });
+    if (response instanceof QueuedMachineJob) {
+      return textResult(response.text(), { queued: true, jobId: response.jobId, expiresAt: response.expiresAt });
+    }
     const details = { ...response };
     if (response.status === "running")
       return textResult(blockMs === 0
@@ -477,15 +511,24 @@ export class NativeToolExecutor {
 
   async externalRead(
     input: ReadToolInput,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    callId?: string
   ): Promise<AgentToolResult<Record<string, unknown>>> {
     const request = { ...input } satisfies HostReadRequest;
     const response = await this.hostFetch(
       HOST_BRIDGE_PATHS.read,
       request,
       signal,
-      parseHostReadResponse
-    );
+      parseHostReadResponse,
+      120_000,
+      callId
+    ).catch((error) => {
+      if (error instanceof QueuedMachineJob) return error;
+      throw error;
+    });
+    if (response instanceof QueuedMachineJob) {
+      return textResult(response.text(), { queued: true, jobId: response.jobId, expiresAt: response.expiresAt, host: true });
+    }
     if (response.kind === "image" && response.data && response.mimeType) {
       return {
         content: [
@@ -509,12 +552,12 @@ export class NativeToolExecutor {
 
   async listMachines(signal?: AbortSignal): Promise<AgentToolResult<Record<string, unknown>>> {
     const response = this.machines ? {machines:await this.machines.list(signal)} : await this.hostFetch(HOST_BRIDGE_PATHS.machines,{},signal,parseHostMachinesResponse);
-    return textResult(JSON.stringify({ machines: response.machines.map(machine => ({ machineId:machine.machineId, label:machine.label, connected:(machine as HostMachine & {connected?:boolean}).connected ?? true, messages:(machine as {messages?:string}).messages ?? "unavailable" })) }, null, 2), {
+    return textResult(JSON.stringify({ machines: response.machines.map(machine => ({ machineId:machine.machineId, label:machine.label, connected:(machine as HostMachine & {connected?:boolean}).connected ?? true, messages:(machine as {messages?:string}).messages ?? "unavailable", platform:(machine as {platform?:string|null}).platform ?? null, shellKind:(machine as {shellKind?:string|null}).shellKind ?? null, capabilities:(machine as {capabilities?:unknown}).capabilities ?? null })) }, null, 2), {
       machines: response.machines,
     });
   }
 
-  async copyFile(direction: "toBox" | "fromBox", input: CopyFileInput, cwd: string, signal?: AbortSignal) {
+  async copyFile(direction: "toBox" | "fromBox", input: CopyFileInput, cwd: string, signal?: AbortSignal, callId?: string) {
     const toBox = direction === "toBox";
     const boxPath = localPath(input.box_path ?? `uploads/${basename(input.computer_path!)}`, cwd);
     const computerPath = input.computer_path ?? basename(boxPath);
@@ -524,11 +567,11 @@ export class NativeToolExecutor {
     const permit = await this.hostFetch<{ transferId: string; path: string }>(HOST_BRIDGE_PATHS.transfer, {
       direction: toBox ? "read" : "write", path: computerPath, machineId: input.machineId,
       ...(sourceSize !== undefined ? { bytes: sourceSize } : {}),
-    }, signal);
+    }, signal, undefined, 120_000, callId);
     const source = toBox ? undefined : agentReadStream(boxPath, signal);
     let size=sourceSize ?? 0;
     try {
-      const bridgeUrl = await this.machines?.endpoint(input.machineId,signal) ?? this.hostBridgeUrl;
+      const bridgeUrl = await this.machines?.endpoint(input.machineId,signal,"files") ?? this.hostBridgeUrl;
       const response = await fetch(`${bridgeUrl}${HOST_BRIDGE_PATHS.transfer}/${encodeURIComponent(permit.transferId)}`, {
         method: toBox ? "GET" : "PUT", headers: { authorization: `Bearer ${this.controlToken}`, "content-type": "application/octet-stream", ...(sourceSize === undefined ? {} : { "content-length": String(sourceSize) }) },
         ...(source ? { body: Readable.toWeb(source.stream) as unknown as ReadableStream<Uint8Array>, duplex:"half" } : {}), signal,
@@ -755,16 +798,25 @@ export class NativeToolExecutor {
     body: unknown,
     signal?: AbortSignal,
     parse?: (value: unknown) => T,
-    timeoutMs = 120_000
+    timeoutMs = 120_000,
+    callId?: string
   ): Promise<T> {
     const timeout = AbortSignal.timeout(Math.ceil(timeoutMs));
     const machineId = (body as {machineId?:string})?.machineId;
-    const bridgeUrl = await this.machines?.endpoint(machineId,signal) ?? this.hostBridgeUrl;
+    // Capability gate before any connection, direct transport included:
+    // endpoint() refuses a node that reported it cannot run this work.
+    const required = requiredCapabilityForBridgePath(path, body);
+    const bridgeUrl = await this.machines?.endpoint(machineId,signal,required) ?? this.hostBridgeUrl;
+    // Stable per tool call: a retry of the same call reuses the key, so an
+    // offline queue never enqueues the same work twice. Without a callId a
+    // fresh key is minted for this attempt.
+    const idempotencyKey = callId ? `call:${callId}` : `call:${randomUUID()}`;
     const response = await fetch(`${bridgeUrl}${path}`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${this.controlToken}`,
         "content-type": "application/json",
+        "idempotency-key": idempotencyKey,
       },
       body: JSON.stringify(body),
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -778,11 +830,25 @@ export class NativeToolExecutor {
       value && typeof value === "object" && !Array.isArray(value)
         ? (value as Record<string, unknown>)
         : {};
+    if (response.status === 202 && envelope.queued === true && typeof envelope.jobId === "string") {
+      throw new QueuedMachineJob(
+        envelope.jobId,
+        typeof envelope.expiresAt === "string" ? envelope.expiresAt : null,
+        typeof envelope.message === "string" ? envelope.message : undefined
+      );
+    }
     if (!response.ok) {
+      // Server refusals (capability_mismatch, offline, disabled) carry a
+      // human message for the model inside the error envelope.
+      const nested = envelope.error && typeof envelope.error === "object" && !Array.isArray(envelope.error)
+        ? (envelope.error as Record<string, unknown>).message
+        : undefined;
       throw new Error(
         typeof envelope.error === "string"
           ? envelope.error
-          : `Physical-host bridge rejected the call (${response.status})`
+          : typeof nested === "string"
+            ? nested
+            : `Physical-host bridge rejected the call (${response.status})`
       );
     }
     return parse ? parse(value) : (value as T);

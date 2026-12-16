@@ -1,14 +1,24 @@
 import { HOST_BRIDGE_PATHS } from "@outcomego/contracts/service-protocol";
+import type { MachineReport } from "./machine-report";
 
 interface RelayRequest { id: string; method: string; path: string; headers: Record<string, string>; hasBody: boolean }
 export interface DesktopEnrollmentConnection { credential: string; connectionId: string; serverUrl: string }
 type Enrollment = DesktopEnrollmentConnection;
+/**
+ * Sent verbatim with enroll, heartbeat and poll: every field here reaches
+ * the center on all three, so new identity facts only need adding once.
+ */
+export interface MachineIdentity {
+  label: string;
+  messages?: { enabled: boolean } & Record<string, unknown>;
+  report?: MachineReport;
+}
 interface Options {
   machineId: string;
   localUrl: string;
   localToken: string;
   getToken: () => Promise<string | null>;
-  getIdentity: () => Promise<{ label: string }>;
+  getIdentity: () => Promise<MachineIdentity>;
   fetch?: typeof fetch;
   retryMs?: number;
   onConnection?: (connection: DesktopEnrollmentConnection | null) => void;

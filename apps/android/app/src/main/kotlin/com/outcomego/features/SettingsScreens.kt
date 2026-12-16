@@ -106,6 +106,7 @@ fun SettingsScreen(
     /** True when this server offers calendar subscriptions; an older server keeps the entry hidden. */
     calendarSupported: suspend () -> Boolean = { false },
     onCalendar: () -> Unit = {},
+    onDevices: () -> Unit = {},
     savedServers: List<com.outcomego.android.data.SavedServer> = emptyList(),
     onSwitchServer: (String) -> Unit = {},
     onRemoveSavedServer: (String) -> Unit = {},
@@ -380,6 +381,15 @@ item { SettingsSectionTitle(text("Appearance", "外观")) }
                             text("Providers", "服务商"),
                             text("Web search and page fetching", "网络搜索和网页抓取"),
                             onWebProviders,
+                        )
+                        SettingsDivider()
+                        SettingsActionRow(
+                            text("Devices", "设备"),
+                            text(
+                                "Center, execution nodes and signed-in clients",
+                                "中心、执行节点与已登录的界面客户端",
+                            ),
+                            onDevices,
                         )
                     }
                 }

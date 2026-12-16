@@ -378,11 +378,12 @@ export class RuntimeTools {
   private async awaitShellForTurn(
     turn: ActiveTurn,
     args: unknown,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    callId?: string
   ): Promise<AgentToolResult<Record<string, unknown>>> {
     const started = Date.now();
     try {
-      return await this.awaitShellOnce(turn, args, started, signal);
+      return await this.awaitShellOnce(turn, args, started, signal, callId);
     } catch (error) {
       if (signal?.aborted) throw new Error(`Error: Await was interrupted by the user after ${Date.now() - started}ms.`);
       throw new Error(`Error awaiting task: ${error instanceof Error ? error.message : String(error)}`);
@@ -393,14 +394,15 @@ export class RuntimeTools {
     turn: ActiveTurn,
     args: unknown,
     started: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    callId?: string
   ): Promise<AgentToolResult<Record<string, unknown>>> {
     assertShellWait(turn, args, "");
     const input = Schema.decodeUnknownSync(AwaitShellInput)(parseHostAwaitShellRequest(args));
     if (input.machineId && (turn.subagentType || turn.runtimeProfile === "subagent"))
       throw new Error("Subagents cannot target the user's local computer");
     const result = input.machineId
-      ? await this.nativeToolExecutor.externalAwaitShell(input, signal)
+      ? await this.nativeToolExecutor.externalAwaitShell(input, signal, callId)
       : await this.nativeToolExecutor.awaitShell(input, signal, turn.botId);
     if (
       input.machineId &&
@@ -1065,7 +1067,7 @@ export class RuntimeTools {
       if (shellInput.machineId && active.subagentType) throw new Error("Graphical subagents cannot target the user's local computer");
       if (shellInput.machineId) {
         return (async () => {
-          const result = await this.nativeToolExecutor.externalShell(shellInput, signal);
+          const result = await this.nativeToolExecutor.externalShell(shellInput, signal, callId);
           recordBackgroundShell(active, shellInput.machineId, result.details);
           if (
             result.details.status === "running" &&
@@ -1115,7 +1117,7 @@ export class RuntimeTools {
           throw new Error("Graphical subagents cannot target the user's local computer");
         }
         return (() =>
-          this.nativeToolExecutor.externalRead(readInput, signal))();
+          this.nativeToolExecutor.externalRead(readInput, signal, callId))();
       }
       const earlierWriters = [...(this.stepFileWriters.get(active.runId) ?? [])];
       const secrets = active.accessMode === "research_readonly" ? [] : Object.values(await this.processSecrets(active, signal));
@@ -2240,7 +2242,7 @@ export class RuntimeTools {
       (turn, callId, args, signal) => this.executeTodoWrite(turn, callId, args, signal),
       (...args) => this.executeTask(...args),
       active,
-      (turn, _callId, args, signal) => this.awaitShellForTurn(turn, args, signal),
+      (turn, callId, args, signal) => this.awaitShellForTurn(turn, args, signal, callId),
       [
         ...(this.images && imageGenerationAvailable(active) ? [generateImageTool(this.images, this.workspaceRoot)] : []),
         ...outcomeThreadToolDefinitions(active).map((definition): RuntimeDynamicTool => ({
@@ -2469,7 +2471,8 @@ export class RuntimeTools {
                       name === "CopyToBox" ? "toBox" : "fromBox",
                       args as Parameters<NativeToolExecutor["copyFile"]>[1],
                       turn.cwd,
-                      signal
+                      signal,
+                      callId
                     ))(),
               };
             })),

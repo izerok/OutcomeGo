@@ -161,9 +161,9 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       const machineRelay = path.match(/^\/api\/internal\/machines\/([\da-f-]{36})\/bridge(\/.*)$/i);
       if (machineRelay) {
         if (!authorizedInternal(request)) return json({ error: "Unauthorized" }, 401);
-        await app.machines.assertRoutable(machineRelay[1]!);
         requestServer.timeout(networkRequest, 0);
-        return await app.machines.relay.forward(machineRelay[1]!, machineRelay[2]!, request);
+        // Capability interception and offline queueing live in the service.
+        return await app.machines.bridgeForward(machineRelay[1]!, machineRelay[2]!, request);
       }
       if (request.method === "GET" && path === "/api/internal/computer-network-policy") {
         if (!authorizedInternal(request)) return json({ error: "Unauthorized" }, 401);
@@ -294,6 +294,13 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         if(path === "/api/internal/machines/messages" && request.method === "GET")return json(await app.machines.messagesMachine(url.searchParams.get("botId") ?? "", url.searchParams.get("channelId") ?? undefined, url.searchParams.get("machineId") ?? undefined));
         if(path === "/api/internal/machines/register" && request.method === "POST")return json(await app.machines.save(await request.json()));
         if(path === "/api/internal/machines/observe" && request.method === "POST")return json(await app.machines.observe(await request.json()));
+        const machineJob = path.match(/^\/api\/internal\/machines\/jobs\/([\da-f-]{36})$/i);
+        if(machineJob?.[1] && request.method === "GET")return json(await app.machines.getJob(machineJob[1]));
+        const machineJobs = path.match(/^\/api\/internal\/machines\/([\da-f-]{36})\/jobs$/i);
+        if(machineJobs?.[1] && request.method === "POST") {
+          const job = await app.machines.enqueueJob(machineJobs[1], await request.json());
+          return json(job, job.queued ? 202 : 200);
+        }
         return json({error:{code:"not_found",message:"Not found"}},404);
       }
       if (request.method === "GET" && path === "/api/internal/busy-bots") {

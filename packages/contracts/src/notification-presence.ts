@@ -7,7 +7,9 @@ export interface NotificationPresenceInput {
   /** A new ID for each client lifecycle; sequence orders overlapping requests. */
   clientId: string;
   sequence: number;
-  platform: "macos" | "windows" | "ios" | "android";
+  // "web" is the browser UI: its lease marks the client online on the devices
+  // page, but it never counts as a desktop for suppressing mobile push.
+  platform: "macos" | "windows" | "ios" | "android" | "web";
   active: boolean;
   idleSeconds?: number;
 }
@@ -33,6 +35,8 @@ export interface NotificationRouting {
 export function notificationPresenceLifetime(input: NotificationPresenceInput): number {
   if (!input.active) return 0;
   if (input.platform === "ios" || input.platform === "android") return NOTIFICATION_PRESENCE_TTL_MS;
+  // Desktop and web leases shrink with reported idle time; web sends
+  // idleSeconds 0 while its tab is visible, earning the full TTL.
   return Math.max(
     0,
     Math.min(
@@ -49,9 +53,6 @@ export function suppressMobileNotification(
 ): boolean {
   const mobileActiveUntil =
     platform === "android" ? (routing.androidActiveUntil ?? 0) : routing.iosActiveUntil;
-  const desktopActiveUntil = Math.max(
-    routing.macActiveUntil,
-    routing.windowsActiveUntil ?? 0
-  );
+  const desktopActiveUntil = Math.max(routing.macActiveUntil, routing.windowsActiveUntil ?? 0);
   return routing.smartEnabled && mobileActiveUntil <= now && desktopActiveUntil > now;
 }

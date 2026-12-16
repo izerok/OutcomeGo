@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   startNotificationPresence,
   type DesktopActivity,
+  type PresenceInput,
 } from "../src/renderer/lib/notification-presence";
 import type { NotificationPresenceInput } from "@outcomego/contracts/notification-presence";
 import { syncDesktopNotificationSnapshot } from "../src/renderer/lib/notifications";
@@ -85,4 +86,25 @@ test("heartbeats renew availability without extending the Mac idle threshold; st
   await Bun.sleep(15);
   expect(sent).toHaveLength(count);
   expect(sent.at(-1)!.active).toBeFalse();
+});
+
+test("hosted web reports platform web on heartbeat and release", async () => {
+  const sent: PresenceInput[] = [];
+  const stop = startNotificationPresence({
+    platform: "web",
+    activity: async () => ({ active: true, idleSeconds: 0 }),
+    send: async (input) => {
+      sent.push(input);
+    },
+    release: (input) => {
+      sent.push(input);
+    },
+    subscribe: () => () => {},
+  });
+  await Bun.sleep(0);
+  stop();
+  expect(sent.map((input) => [input.platform, input.active])).toEqual([
+    ["web", true],
+    ["web", false],
+  ]);
 });

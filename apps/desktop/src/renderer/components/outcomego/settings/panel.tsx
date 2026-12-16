@@ -7,6 +7,7 @@ import {
 } from "../../../lib/app-deep-links";
 import { cn } from "../../../lib/cn";
 import { useI18n } from "../../../lib/i18n";
+import { DeviceStatusDot } from "../device-status-dot";
 import { SettingsHeading } from "./heading";
 import { visibleSettingsNavigation } from "./navigation";
 import {
@@ -20,6 +21,7 @@ import {
 const loadGeneralSettings = () => import("./general");
 const loadKeyboardSettings = () => import("./keyboard");
 const loadComputerSettings = () => import("./computer");
+const loadDevicesSettings = () => import("./devices");
 const loadModelSettings = () => import("./model");
 const loadGoalsSettings = () => import("./goals");
 const loadVoiceSettings = () => import("./transcription");
@@ -31,6 +33,7 @@ const loadUpdatesSettings = () => import("./updates");
 const GeneralSettings = lazy(loadGeneralSettings);
 const KeyboardSettings = lazy(loadKeyboardSettings);
 const ComputerSettings = lazy(loadComputerSettings);
+const DevicesSettings = lazy(loadDevicesSettings);
 const ModelSettings = lazy(loadModelSettings);
 const GoalsSettings = lazy(loadGoalsSettings);
 const VoiceSettings = lazy(loadVoiceSettings);
@@ -43,6 +46,7 @@ const sectionLoaders: Record<SettingsView, () => Promise<unknown>> = {
   general: loadGeneralSettings,
   keyboard: loadKeyboardSettings,
   computer: loadComputerSettings,
+  devices: loadDevicesSettings,
   model: loadModelSettings,
   goals: loadGoalsSettings,
   voice: loadVoiceSettings,
@@ -56,6 +60,7 @@ const sectionComponents = {
   general: GeneralSettings,
   keyboard: KeyboardSettings,
   computer: ComputerSettings,
+  devices: DevicesSettings,
   model: ModelSettings,
   goals: GoalsSettings,
   voice: VoiceSettings,
@@ -165,6 +170,7 @@ export function SettingsPanel({
                 >
                   <Icon className="size-[15px] shrink-0" strokeWidth={1.75} />
                   <span className="truncate">{t(item.label)}</span>
+                  {item.id === "devices" ? <DeviceStatusDot className="ml-auto" /> : null}
                 </button>
               );
             })}

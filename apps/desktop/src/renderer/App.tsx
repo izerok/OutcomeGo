@@ -1,4 +1,8 @@
-import { startNotificationPresence } from "./lib/notification-presence";
+import {
+  startNotificationPresence,
+  type PresenceInput,
+} from "./lib/notification-presence";
+import type { NotificationPresenceInput } from "@outcomego/contracts/notification-presence";
 import { startTimeZoneReporting } from "./lib/time-zone";
 import { useI18n } from "./lib/i18n";
 import { authHeaders, changeServer } from "./client/auth";
@@ -566,20 +570,40 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (!appReady) return;
     const native = window.outcomego;
-    if (
-      !appReady ||
-      !native ||
-      !["darwin", "win32"].includes(native?.platform ?? "") ||
-      !native.notifications?.activity
-    )
-      return;
+    const desktop =
+      native && ["darwin", "win32"].includes(native.platform ?? "") && native.notifications
+        ? native
+        : null;
+    // Hosted web has no native bridge; the tab itself is the client, so it
+    // reports platform "web" with visibility as its activity signal. The
+    // contracts enum does not carry "web" yet (server stream adds it) —
+    // the value is sent truthfully instead of faking a desktop platform.
+    if (!desktop && !isHostedWebMode()) return;
     const headers = { "content-type": "application/json", ...authHeaders() };
     const stop = startNotificationPresence({
-      platform: native.platform === "win32" ? "windows" : "macos",
-      activity: () => native.notifications.activity(),
-      subscribe: (changed) => native.notifications.onActivityChange(changed),
-      send: (input) => api.updateNotificationPresence(input),
+      platform: desktop ? (desktop.platform === "win32" ? "windows" : "macos") : "web",
+      activity: desktop
+        ? () => desktop.notifications.activity()
+        : async () => ({
+            active: document.visibilityState === "visible",
+            idleSeconds: 0,
+          }),
+      subscribe: desktop
+        ? (changed) => desktop.notifications.onActivityChange(changed)
+        : (changed) => {
+            document.addEventListener("visibilitychange", changed);
+            window.addEventListener("focus", changed);
+            window.addEventListener("blur", changed);
+            return () => {
+              document.removeEventListener("visibilitychange", changed);
+              window.removeEventListener("focus", changed);
+              window.removeEventListener("blur", changed);
+            };
+          },
+      send: (input: PresenceInput) =>
+        api.updateNotificationPresence(input as NotificationPresenceInput),
       release: (input) => {
         // Capture the old credentials: logout/server switch must retire the old lease.
         void fetch(`${API_BASE}/api/v0/notification-presence`, {

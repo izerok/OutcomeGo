@@ -1950,12 +1950,26 @@ model AutomationWebhookSettings {
 model HostMachine {
   machineId String @id
   label String
+  // True once the owner renames the node on the devices page: heartbeat and
+  // enroll label reports then stop overwriting the owner's name.
+  labelOverridden Boolean @default(false)
   bridgeUrl String? @unique
   transport String @default("direct")
   credentialHash String?
   authSessionId String?
   enabled Boolean @default(true)
   lastSeenAt DateTime?
+  // Capability report from enroll/heartbeat. Null means the node never reported
+  // (an older app); the server then keeps its legacy routing behaviour.
+  platform String?
+  shellKind String?
+  appVersion String?
+  capabilities Json?
+  capabilitiesUpdatedAt DateTime?
+  // Set when the owner kicks this node off the devices page: the credential is
+  // dead and re-enrollment is refused until the node is enabled again.
+  revokedAt DateTime?
+  jobs HostMachineJob[]
   // Messages state as the desktop reports it. Only the Mac itself turns Messages on;
   // null means the app has not reported Messages support (not a Mac, or an older app).
   messagesEnabled Boolean @default(false)
@@ -1966,6 +1980,55 @@ model HostMachine {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   @@map("outcomego_host_machine")
+}
+
+/// Work queued for an offline execution node. Dispatched in creation order when
+/// the node reconnects; a job interrupted mid-forward becomes "unknown" and is
+/// never replayed automatically, because it may already have run. A job the
+/// capability gate refused is "blocked": its payload is held here (never in
+/// the audit log) so the devices page can redispatch it to a capable node.
+/// Once a job is past expiresAt, payload and result are swept to {}/null and
+/// clearedAt is stamped, so stored commands and output do not live forever.
+model HostMachineJob {
+  id String @id @default(uuid()) @db.Uuid
+  machineId String
+  machine HostMachine @relation(fields: [machineId], references: [machineId], onDelete: Cascade)
+  botId String? @db.Uuid
+  kind String
+  payload Json
+  requiredCapability String?
+  idempotencyKey String @unique(map: "outcomego_host_machine_job_idempotency_key_key")
+  status String @default("queued")
+  humanLabel String
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+  dispatchedAt DateTime?
+  completedAt DateTime?
+  result Json?
+  error String?
+  // When the retention sweep emptied payload/result after expiry.
+  clearedAt DateTime?
+
+  @@index([machineId, status, createdAt], map: "outcomego_host_machine_job_machine_status_created_idx")
+  @@index([status, expiresAt], map: "outcomego_host_machine_job_status_expires_idx")
+  @@map("outcomego_host_machine_job")
+}
+
+/// Device-page audit trail: renames, revocations, session kicks, capability
+/// mismatches and queue lifecycle. Detail holds metadata only (ids, labels,
+/// capability names) — never payloads, commands, message text or file paths;
+/// a redispatchable payload lives on its blocked HostMachineJob row instead.
+model DeviceAuditLog {
+  id String @id @default(uuid()) @db.Uuid
+  action String
+  targetKind String
+  targetId String
+  detail Json @default("{}")
+  createdAt DateTime @default(now())
+
+  @@index([action, createdAt], map: "outcomego_device_audit_log_action_created_idx")
+  @@index([targetKind, targetId], map: "outcomego_device_audit_log_target_idx")
+  @@map("outcomego_device_audit_log")
 }
 
 /// A handle the user allowed a Mac to text without an approval card.

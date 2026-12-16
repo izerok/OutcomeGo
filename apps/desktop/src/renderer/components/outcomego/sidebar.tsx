@@ -119,6 +119,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
 import { BotName, BotRenameContext } from "./bot-name";
 import { DesktopUpdateCard } from "./desktop-update-card";
+import { DeviceStatusDot } from "./device-status-dot";
 import { SidebarCollapseMotion, SidebarMotion } from "./sidebar-motion";
 import { SidebarActivityProvider, useSidebarComposing } from "./sidebar-activity";
 import { SidebarUnreadAvatar, SidebarUnreadDot } from "./sidebar-unread";
@@ -3436,6 +3437,7 @@ export const Sidebar = memo(function Sidebar({
                 {account.initials}
               </span>
               <span className="sidebar-account-name">{account.name}</span>
+              <DeviceStatusDot />
             </button>
           </AccountMenu>
           <button

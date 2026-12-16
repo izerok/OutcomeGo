@@ -116,6 +116,7 @@ import com.outcomego.features.SettingsScreen
 import com.outcomego.features.UpdatesScreen
 import com.outcomego.features.VoiceSettingsScreen
 import com.outcomego.features.CalendarSettingsScreen
+import com.outcomego.features.DevicesScreen
 import com.outcomego.features.WebProviderSettingsScreen
 import com.outcomego.features.BotImageGenerationEntry
 import com.outcomego.features.ImageGenerationSettingsScreen
@@ -150,6 +151,7 @@ private const val PROVIDERS = "providers"
 private const val WEB_PROVIDERS = "web-providers"
 private const val IMAGE_GENERATION = "image-generation"
 private const val CALENDAR_SETTINGS = "calendar-settings"
+private const val DEVICES = "devices"
 private const val REALTIME_VOICE = "realtime-voice"
 private const val OUTBOX = "outbox"
 private const val SHARE = "share"
@@ -848,6 +850,7 @@ fun OutcomeGoApp(
                         onSidebar = { navController.navigate(SIDEBAR) },
                         calendarSupported = appViewModel::calendarSupported,
                         onCalendar = { navController.navigate(CALENDAR_SETTINGS) },
+                        onDevices = { navController.navigate(DEVICES) },
                         savedServers = state.savedServers,
                         onSwitchServer = { key ->
                             appViewModel.switchServer(key)
@@ -863,6 +866,18 @@ fun OutcomeGoApp(
                             navController.navigate(LOGIN)
                         },
                         authBusy = state.authBusy,
+                    )
+                }
+                spatialComposable(DEVICES) {
+                    DevicesScreen(
+                        load = appViewModel::loadDevices,
+                        renameNode = appViewModel::renameDeviceNode,
+                        setNodeEnabled = appViewModel::setDeviceNodeEnabled,
+                        revokeNode = appViewModel::revokeDeviceNode,
+                        kickClient = appViewModel::kickDeviceClient,
+                        redispatchMismatch = appViewModel::redispatchDeviceMismatch,
+                        dismissMismatch = appViewModel::dismissDeviceMismatch,
+                        onBack = { navController.popBackStack() },
                     )
                 }
                 spatialComposable(CALENDAR_SETTINGS) {

@@ -1,0 +1,143 @@
+name: Desktop unsigned (Windows)
+
+# Fork-only workflow: builds the Electron desktop app as an unsigned NSIS
+# installer for Windows x64, so a Windows PC can enroll as an execution
+# node. The embedded update feed is repointed from the upstream repo to
+# this fork so fork builds never pull official updates.
+# Unsigned: SmartScreen will warn on first install — "More info" >
+# "Run anyway". Verify the SHA-256 against SHA256SUMS before running.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/win-node-devices
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-windows-unsigned
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      # build:native compiles the Windows drag/file-open helpers with Go
+      # and fails hard in CI when Go is missing.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - run: bun run db:generate
+      - run: bun run prepare:plugins
+
+      - name: Build desktop app
+        working-directory: apps/desktop
+        run: |
+          bun run clean:release
+          bun run build
+
+      - name: Package unsigned NSIS installer
+        working-directory: apps/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          bun ./node_modules/electron-builder/cli.js --win nsis --x64 --publish never `
+            -c.publish.provider=github `
+            -c.publish.owner=izerok `
+            -c.publish.repo=OutcomeGo
+          Get-ChildItem release | Format-Table Name, Length
+
+      - name: Verify bundle
+        working-directory: apps/desktop
+        run: |
+          $installer = Get-ChildItem release/OutcomeGo-*-win-*.exe
+          if (-not $installer) { throw "NSIS installer not found in release/" }
+          Write-Host "Installer: $($installer.Name)"
+          # update feed must point at the fork, never upstream
+          $updateYml = "release/win-unpacked/resources/app-update.yml"
+          Get-Content $updateYml
+          if (-not (Select-String -Path $updateYml -Pattern "owner: izerok" -Quiet)) {
+            throw "app-update.yml does not point at owner izerok"
+          }
+          if (-not (Select-String -Path $updateYml -Pattern "repo: OutcomeGo" -Quiet)) {
+            throw "app-update.yml does not point at repo OutcomeGo"
+          }
+          # electron-builder writes the update feed manifest next to the
+          # installer (release/latest.yml) when a publish provider is set;
+          # ship it with the release so the feed resolves.
+          $latestYml = "release/latest.yml"
+          if (Test-Path $latestYml) {
+            Write-Host "Update manifest: $latestYml"
+            Get-Content $latestYml
+          } else {
+            Write-Host "No latest.yml generated; publishing installer only"
+          }
+          # Go helpers must be inside the package (asar-unpacked)
+          foreach ($helper in @("dock-drag.exe", "file-open.exe")) {
+            $path = "release/win-unpacked/resources/app.asar.unpacked/dist-electron/$helper"
+            if (-not (Test-Path $path)) { throw "Missing Windows helper: $path" }
+            Write-Host "Helper ok: $helper"
+          }
+          # SHA256SUMS next to the installer, sha256sum-compatible format
+          $summed = @($installer)
+          if (Test-Path $latestYml) { $summed += Get-Item $latestYml }
+          $lines = foreach ($file in $summed) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($file.Name)"
+          }
+          $lines | Set-Content -Encoding ascii release/SHA256SUMS
+          Get-Content release/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-x64
+          path: |
+            apps/desktop/release/OutcomeGo-*-win-*.exe
+            apps/desktop/release/latest.yml
+            apps/desktop/release/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: ${{ always() && !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-windows-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh dist/
+          ls dist/OutcomeGo-*-win-*.exe >/dev/null
+          cd dist && sha256sum -c SHA256SUMS && cd ..
+          version="$(ls dist | sed -n 's/OutcomeGo-\([0-9.]*\)-win-.*/\1/p' | head -n 1)"
+          echo "version=$version"
+          test -n "$version"
+          tag="outcomego-desktop-windows-unsigned"
+          gh release delete "$tag" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+          assets=(dist/OutcomeGo-*-win-*.exe dist/SHA256SUMS)
+          if [ -f dist/latest.yml ]; then assets+=(dist/latest.yml); fi
+          gh release create "$tag" "${assets[@]}" \
+            -R "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --title "OutcomeGo $version desktop unsigned (Windows x64)" \
+            --notes "Unsigned Windows desktop build from this fork: install it, sign in, and this PC enrolls as an execution node (Shell/PowerShell, files, browser). NOT code-signed: SmartScreen will warn on first install - click \"More info\" then \"Run anyway\" (更多信息 → 仍要运行). Before running, verify the installer against SHA256SUMS (PowerShell: Get-FileHash .\\OutcomeGo-*-win-x64.exe -Algorithm SHA256) and only continue if the hash matches. Update feed points at this fork, not upstream."

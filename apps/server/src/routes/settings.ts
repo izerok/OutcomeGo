@@ -32,11 +32,29 @@ export async function settingsRoutes(context: RouteContext): Promise<Response | 
   }
   const machine=path.match(/^\/api\/server-settings\/machines\/([^/]+)$/);
   if (machine?.[1] && request.method === "PATCH") {
-    const input = await request.json() as { enabled?: unknown };
+    const input = await request.json() as { enabled?: unknown; label?: unknown };
+    if (input.label !== undefined && input.enabled === undefined) {
+      return json(await app.machines.rename(decodeURIComponent(machine[1]), input.label));
+    }
     if (typeof input.enabled !== "boolean") throw new ApiError(400, "machine_enabled_invalid", "enabled must be a boolean");
-    return json(await app.machines.setEnabled(decodeURIComponent(machine[1]), input.enabled));
+    const result = await app.machines.setEnabled(decodeURIComponent(machine[1]), input.enabled);
+    if (input.label !== undefined) await app.machines.rename(decodeURIComponent(machine[1]), input.label);
+    return json(result);
   }
   if(machine?.[1] && request.method === "DELETE")return json(await app.machines.remove(decodeURIComponent(machine[1])));
+  const machineRevoke=path.match(/^\/api\/server-settings\/machines\/([^/]+)\/revoke$/);
+  if(machineRevoke?.[1] && request.method === "POST")return json(await app.machines.revoke(decodeURIComponent(machineRevoke[1])));
+  if(path === "/api/server-settings/devices" && request.method === "GET") {
+    return json(await app.machines.devices(context.authenticatedSessionId));
+  }
+  const clientKick=path.match(/^\/api\/server-settings\/devices\/clients\/([^/]+)\/kick$/);
+  if(clientKick?.[1] && request.method === "POST")return json(await app.machines.kickSession(decodeURIComponent(clientKick[1])));
+  const mismatchAction=path.match(/^\/api\/server-settings\/devices\/mismatches\/([^/]+)\/(redispatch|dismiss)$/);
+  if(mismatchAction?.[1] && request.method === "POST") {
+    if (mismatchAction[2] === "dismiss") return json(await app.machines.dismissMismatch(decodeURIComponent(mismatchAction[1])));
+    const input = await request.json().catch(() => null) as { machineId?: unknown } | null;
+    return json(await app.machines.redispatchMismatch(decodeURIComponent(mismatchAction[1]), input?.machineId));
+  }
   const messages=path.match(/^\/api\/server-settings\/machines\/([^/]+)\/messages$/);
   if(messages?.[1] && request.method === "GET")return json(await app.machines.messagesSettings(decodeURIComponent(messages[1])));
   if(messages?.[1] && request.method === "PATCH")return json(await app.machines.updateMessagesSettings(decodeURIComponent(messages[1]), await request.json()));

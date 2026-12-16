@@ -548,6 +548,85 @@ data class NewCalendarSubscription(val name: String, val kinds: List<String>, va
 
 data class NewCalendarSyncAccount(val name: String, val kinds: List<String>, val includeTasks: Boolean, val writable: Boolean)
 
+/** The center server itself, as listed at the top of the devices page. */
+data class DeviceCenter(
+    val label: String,
+    val online: Boolean,
+    val platform: String?,
+    val botsRunning: Int,
+    /** Server-provided capability labels (for example the task queue); shown as given. */
+    val capabilities: List<String>,
+)
+
+/** What an execution node can do. The seven keys are fixed; null on a node means not reported yet. */
+data class DeviceCapabilities(
+    val shell: Boolean,
+    val files: Boolean,
+    val browser: Boolean,
+    val desktopControl: Boolean,
+    val imessage: Boolean,
+    val contacts: Boolean,
+    val chromeImport: Boolean,
+) {
+    /** The fixed display order, as (wire key, available) pairs. */
+    val entries: List<Pair<String, Boolean>>
+        get() = listOf(
+            "shell" to shell, "files" to files, "browser" to browser,
+            "desktopControl" to desktopControl, "imessage" to imessage,
+            "contacts" to contacts, "chromeImport" to chromeImport,
+        )
+}
+
+/** One execution node: a computer running the desktop app that bots can act through. */
+data class DeviceNode(
+    val machineId: String,
+    val label: String,
+    val platform: String?,
+    val shellKind: String?,
+    val appVersion: String?,
+    val online: Boolean,
+    val enabled: Boolean,
+    val revoked: Boolean,
+    val capabilities: DeviceCapabilities?,
+    val lastSeenAt: String?,
+    val currentTask: String?,
+    val queuedCount: Int,
+    /** Messages state: ready, needs_permission, off or unavailable. */
+    val messages: String,
+)
+
+/** One signed-in interface client (phone, desktop window or browser tab). */
+data class DeviceClient(
+    val sessionId: String,
+    val label: String,
+    val platform: String,
+    val online: Boolean,
+    val lastSeenAt: String?,
+    val isCurrent: Boolean,
+)
+
+/** A task that was held back because the node it was sent to lacks a capability. */
+data class DeviceMismatch(
+    val id: String,
+    val machineId: String,
+    val machineLabel: String,
+    val missingCapability: String,
+    val humanLabel: String,
+    val alternatives: List<Alternative>,
+    val redispatchable: Boolean = true,
+    val createdAt: String?,
+) {
+    data class Alternative(val machineId: String, val label: String)
+}
+
+/** Everything the devices page shows, from `GET /api/v0/server-settings/devices`. */
+data class DevicesState(
+    val center: DeviceCenter? = null,
+    val nodes: List<DeviceNode> = emptyList(),
+    val clients: List<DeviceClient> = emptyList(),
+    val mismatches: List<DeviceMismatch> = emptyList(),
+)
+
 data class VoiceProviderSettings(
     val configured: Boolean = false,
     val stt: Boolean = false,
@@ -803,6 +882,22 @@ interface FeatureGateway {
         Result.failure(UnsupportedOperationException("Calendar sync accounts are not available for this session."))
     suspend fun revokeCalendarSyncAccount(id: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("Calendar sync accounts are not available for this session."))
+    /** The center, execution nodes and signed-in clients for the devices page. */
+    suspend fun loadDevices(): Result<DevicesState> =
+        Result.failure(UnsupportedOperationException("Devices are not available for this session."))
+    suspend fun renameDeviceNode(machineId: String, label: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Devices are not available for this session."))
+    /** Re-enabling also clears a revocation on the server. */
+    suspend fun setDeviceNodeEnabled(machineId: String, enabled: Boolean): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Devices are not available for this session."))
+    suspend fun revokeDeviceNode(machineId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Devices are not available for this session."))
+    suspend fun kickDeviceClient(sessionId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Devices are not available for this session."))
+    suspend fun redispatchDeviceMismatch(mismatchId: String, machineId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Devices are not available for this session."))
+    suspend fun dismissDeviceMismatch(mismatchId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Devices are not available for this session."))
     suspend fun loadServerRelease(): Result<com.outcomego.platform.ServerRelease> =
         Result.failure(UnsupportedOperationException("Server version check is not available for this session."))
     suspend fun loadServerUpdateStatus(): Result<com.outcomego.platform.ServerUpdateStatus> =

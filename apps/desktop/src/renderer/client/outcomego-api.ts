@@ -9,6 +9,7 @@ import { createOutcomeGoClient } from "@outcomego/client-core";
 import { authHeaders, getDesktopMachineId } from "./auth";
 import { API_BASE, desktopTransportOptions } from "./http";
 import { createCalendarSyncApi } from "./calendar-sync-api";
+import { createDevicesApi } from "./devices-api";
 import { request } from "./http";
 import type {
   VoiceSessionCreateInput,
@@ -79,6 +80,8 @@ export const api = {
     `/api/outcomes/${encodeURIComponent(id)}/attention`, { method: "POST", body: JSON.stringify(sample), keepalive: true }
   ),
   ...outcomeGoClient,
+  // Overrides client-core's devices() list call with the full devices-page API.
+  devices: createDevicesApi(request),
   authenticatePlugin: (connectionId: string, force = false) =>
     window.outcomego?.pluginOAuth
       ? window.outcomego.pluginOAuth.start(connectionId, force)

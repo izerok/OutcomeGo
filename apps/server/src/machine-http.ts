@@ -29,7 +29,11 @@ export async function machineChannelResponse(
       throw new ApiError(400, "machine_request_invalid", "Invalid computer request");
     } finally { reader?.releaseLock(); }
   };
-  if (path === `${prefix}/connect` && request.method === "POST") return Response.json(machines.relay.connect(machine.machineId));
+  if (path === `${prefix}/connect` && request.method === "POST") {
+    const connection = machines.relay.connect(machine.machineId);
+    machines.onMachineConnected(machine.machineId);
+    return Response.json(connection);
+  }
   if (path === `${prefix}/disconnect` && request.method === "POST") {
     machines.relay.disconnect(machine.machineId, connectionId);
     return new Response(null, { status: 204 });

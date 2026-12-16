@@ -2,6 +2,8 @@ import type { ServerUpdateView } from "@outcomego/contracts";
 import type { ReplyPreviewSnapshot } from "@outcomego/contracts";
 import type { DingTalkActionInput, DingTalkStatus } from "@outcomego/contracts";
 import type { BotMessageNotifyLevel, NotificationPresenceInput, NotificationRouting } from "@outcomego/contracts/notification-presence";
+import type { DevicesView, MachineCapabilities } from "@outcomego/contracts/machine-capabilities";
+export type { DevicesView, MachineCapabilities };
 import type { BrowserNetworkView, NetworkSettingsUpdate, NetworkEgress, NetworkQuality } from "@outcomego/contracts/browser-network";
 import type {
   AutomationWebhookInput,
@@ -248,7 +250,7 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
         body: audio,
         signal,
       }),
-    machines: () => transport.request<Array<{machineId:string;label:string;bridgeUrl:string|null;transport?:string;connected:boolean;enabled:boolean;lastSeenAt:string|null;messages:"ready"|"needs_permission"|"off"|"unavailable";messagesPermissions:{fullDiskAccess:boolean;automation:string;contacts:string}|null}>>("/api/v0/server-settings/machines"),
+    machines: () => transport.request<Array<{machineId:string;label:string;bridgeUrl:string|null;transport?:string;connected:boolean;enabled:boolean;revoked?:boolean;lastSeenAt:string|null;platform?:string|null;shellKind?:string|null;appVersion?:string|null;capabilities?:MachineCapabilities|null;messages:"ready"|"needs_permission"|"off"|"unavailable";messagesPermissions:{fullDiskAccess:boolean;automation:string;contacts:string}|null}>>("/api/v0/server-settings/machines"),
     machineMessages: (machineId:string) => transport.request<MachineMessagesSettings>(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}/messages`),
     updateMachineMessages: (machineId:string, input:{sendWithoutAsking?:boolean;removeRecipient?:string}) => transport.request<MachineMessagesSettings>(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}/messages`,{method:"PATCH",body:JSON.stringify(input)}),
     browserNetwork: () => transport.request<BrowserNetworkView>("/api/v0/server-settings/browser-network"),
@@ -270,6 +272,12 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
     registerMachine: (bridgeUrl:string) => transport.request("/api/v0/server-settings/machines",{method:"POST",body:JSON.stringify({bridgeUrl})}),
     setMachineEnabled: (machineId:string, enabled:boolean) => transport.request(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}`,{method:"PATCH",body:JSON.stringify({enabled})}),
     removeMachine: (machineId:string) => transport.request(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}`,{method:"DELETE"}),
+    devices: () => transport.request<DevicesView>("/api/v0/server-settings/devices"),
+    renameMachine: (machineId:string, label:string) => transport.request<{updated:boolean;label:string}>(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}`,{method:"PATCH",body:JSON.stringify({label})}),
+    revokeMachine: (machineId:string) => transport.request<{revoked:boolean}>(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}/revoke`,{method:"POST",body:"{}"}),
+    kickClientSession: (sessionId:string) => transport.request<{kicked:boolean}>(`/api/v0/server-settings/devices/clients/${encodeURIComponent(sessionId)}/kick`,{method:"POST",body:"{}"}),
+    redispatchMismatch: (mismatchId:string, machineId:string) => transport.request<{redispatched:boolean;jobId:string;queued:boolean;status:string;message:string}>(`/api/v0/server-settings/devices/mismatches/${encodeURIComponent(mismatchId)}/redispatch`,{method:"POST",body:JSON.stringify({machineId})}),
+    dismissMismatch: (mismatchId:string) => transport.request<{dismissed:boolean}>(`/api/v0/server-settings/devices/mismatches/${encodeURIComponent(mismatchId)}/dismiss`,{method:"POST",body:"{}"}),
     automationWebhooks: () => transport.request<AutomationWebhookView[]>("/api/v0/server-settings/automation-webhooks"),
     saveAutomationWebhook: (input: AutomationWebhookInput) => transport.request<AutomationWebhookView>("/api/v0/server-settings/automation-webhooks",{method:"POST",body:JSON.stringify(input)}),
     removeAutomationWebhook: (id: string) => transport.request<{removed:boolean;notice:string|null}>(`/api/v0/server-settings/automation-webhooks/${encodeURIComponent(id)}`,{method:"DELETE"}),

@@ -386,6 +386,48 @@ export interface HostShellExecutionOptions {
   terminationGraceMs?: number;
 }
 
+export interface HostShellCommand {
+  file: string;
+  args: string[];
+  shellKind: "powershell" | "bash";
+  /**
+   * Whether the POSIX environment capture (fd 3 + trap) can run. PowerShell
+   * has no equivalent trap/fd contract here, so Windows skips capture and
+   * persistence entirely: each job starts from the app's own environment
+   * instead of a saved one. That is a deliberate degradation, not a silent
+   * half-state — nothing is written that a later job would misread.
+   */
+  captureEnvironment: boolean;
+}
+
+/** Pure platform → shell selection, so the split is unit-testable off Windows. */
+export const hostShellCommand = (platform: string, command: string): HostShellCommand =>
+  platform === "win32"
+    ? {
+        file: "powershell.exe",
+        args: [
+          "-NoProfile",
+          "-NonInteractive",
+          // Process-scope only: this invocation may run the command without
+          // touching the machine/user execution policy.
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          // Force UTF-8 output (the console default code page mangles
+          // non-ASCII) and propagate the last native command's exit code,
+          // which powershell.exe would otherwise report as success.
+          `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; & {\n${command}\n}; exit $LASTEXITCODE`,
+        ],
+        shellKind: "powershell",
+        captureEnvironment: false,
+      }
+    : {
+        file: "/bin/bash",
+        args: ["--noprofile", "--norc", "-c", `${SHELL_ENVIRONMENT_CAPTURE}\n${command}`],
+        shellKind: "bash",
+        captureEnvironment: true,
+      };
+
 interface ShellOutcome {
   exitCode: number | null;
   reason?: HostChildStopReason;
@@ -435,15 +477,28 @@ export const executeShell = async (
     if (Buffer.byteLength(frontmatter("running")) + SHELL_LOG_FOOTER_RESERVE_BYTES > MAX_SHELL_LOG_BYTES) {
       throw new Error("ExternalShell command metadata exceeds the terminal log limit");
     }
-    const savedEnvironment = await loadShellEnvironment(terminalDir, "host", process.env);
-    const environmentCapture = createShellEnvironmentCapture(dirname(savedEnvironment.path));
-    const child = spawn("/bin/bash", ["--noprofile", "--norc", "-c", `${SHELL_ENVIRONMENT_CAPTURE}\n${input.command}`], {
+    const shell = hostShellCommand(process.platform, input.command);
+    // Windows: no saved environment and no capture (see HostShellCommand).
+    // Jobs inherit the app environment; a stale POSIX-saved file, if one was
+    // ever written by another platform build, is never read back here.
+    const savedEnvironment = shell.captureEnvironment
+      ? await loadShellEnvironment(terminalDir, "host", process.env)
+      : null;
+    const environmentCapture = savedEnvironment
+      ? createShellEnvironmentCapture(dirname(savedEnvironment.path))
+      : null;
+    const child = spawn(shell.file, shell.args, {
       cwd: workingDirectory,
       detached: process.platform !== "win32",
-      env: { ...savedEnvironment.environment, PWD: workingDirectory },
-      stdio: ["ignore", "pipe", "pipe", environmentCapture.fd],
+      windowsHide: true,
+      env: savedEnvironment
+        ? { ...savedEnvironment.environment, PWD: workingDirectory }
+        : { ...process.env },
+      stdio: environmentCapture
+        ? ["ignore", "pipe", "pipe", environmentCapture.fd]
+        : ["ignore", "pipe", "pipe"],
     }) as HostChildProcess;
-    child.once("close", () => environmentCapture.closeParent());
+    child.once("close", () => environmentCapture?.closeParent());
     pid = child.pid;
     const logHeader = frontmatter("running");
     const logHeaderBytes = Buffer.byteLength(logHeader);
@@ -533,7 +588,10 @@ export const executeShell = async (
       if (settled) return;
       settled = true;
       childClosed = true;
-      try { await environmentCapture.persist(savedEnvironment.path, [], savedEnvironment.environment); }
+      try {
+        if (environmentCapture && savedEnvironment)
+          await environmentCapture.persist(savedEnvironment.path, [], savedEnvironment.environment);
+      }
       catch (error) { processError = error instanceof Error ? error : new Error("Could not persist shell environment"); stopReason = "output_stream_error"; }
       tree.rootClosed();
       clearInterval(headerTimer);
