@@ -277,7 +277,7 @@ export interface PlatformPrompt {
   outcomesEnabled?: boolean;
   /** The turn is a member's turn in a group chat: the worker forwards it so the computer offers the group task tools (specs/010). */
   groupTasksEnabled?: boolean;
-  /** The turn is in a coordinated group (specs/020): the worker forwards it so the computer offers the coordination tools. */
+  /** The turn is in a coordinated group (specs/021): the worker forwards it so the computer offers the coordination tools. */
   groupCoordinationEnabled?: boolean;
   /** This bot coordinates that group; coordinator-only tools are offered only then. */
   isGroupCoordinator?: boolean;
@@ -997,7 +997,7 @@ export async function groupRootVoice(
 export class AgentMessaging {
   readonly agentData: AgentDataStore;
   readonly assets: AssetStore;
-  /** specs/020 coordinated-group delegation, reports, fence, goal and shared memory. */
+  /** specs/021 coordinated-group delegation, reports, fence, goal and shared memory. */
   readonly groupCoordination: GroupCoordinationService;
 
   constructor(
@@ -1598,7 +1598,7 @@ export class AgentMessaging {
       select: { sender: true, content: true },
     });
     const eligible = allMembers.filter((member) => member.botId !== input.initiatorBotId);
-    // specs/020: in a coordinated group a user (or system seed) message wakes by policy,
+    // specs/021: in a coordinated group a user (or system seed) message wakes by policy,
     // a bot's visible reply wakes nobody, and explicit responderIds (delegation, summary,
     // voice) are honoured as given. Relay routing below is unchanged.
     const coordination = input.responderIds
@@ -1709,7 +1709,7 @@ export class AgentMessaging {
         if (round.deliveries.some((delivery) => ["queued", "processing"].includes(delivery.status)))
           return false;
         const deliveredMessages = await groupMessageCount(tx, round.channelId, round.rootMessageId);
-        // specs/020: the delivered-message budget is shared with settleGroupOutbox
+        // specs/021: the delivered-message budget is shared with settleGroupOutbox
         // (groupMemberTurnCap) so a 24-member all_turns round is not truncated by
         // one side while the other still expects replies.
         const coordinated = round.channel.groupMode === "coordinated";
@@ -1795,7 +1795,7 @@ export class AgentMessaging {
             // A spoken room has no free-running follow-up rounds. A reply that @-names another
             // participant hands that member the next turn. It starts as soon as the reply is
             // published, while the voice session is still speaking it, so thinking and speech overlap.
-            // specs/020: coordinated groups never relay — a bot reply wakes nobody,
+            // specs/021: coordinated groups never relay — a bot reply wakes nobody,
             // voice included; only the user or DelegateGroupWork wakes the next turn.
             if (round.roundIndex + 1 >= GROUP_MAX_ROUNDS || deliveredMessages >= memberTurnCap) return null;
             const runIds = round.deliveries.flatMap((candidate) => (candidate.run ? [candidate.run.id] : []));
@@ -1826,7 +1826,7 @@ export class AgentMessaging {
             return relay.status === "completed" ? null : relay.id;
           }
           if (coordinated) {
-            // specs/020 three-state wake: the round ends here. Only a user message or an
+            // specs/021 three-state wake: the round ends here. Only a user message or an
             // explicit delegation wakes anyone next.
             await finishGroupRoutine();
             return null;
@@ -2153,7 +2153,7 @@ export class AgentMessaging {
   }
 
   /**
-   * specs/020 delivery hook: a delegated member whose delivery settled without a report
+   * specs/021 delivery hook: a delegated member whose delivery settled without a report
    * has their subtask settled as blocked (unreported) and the fence checked, inside the
    * delivery transaction. Returns the summary round to advance after commit.
    */
@@ -2404,7 +2404,7 @@ export class AgentMessaging {
       }));
     // Null outside a group the bot belongs to; an automation or goal run never sees the shared board.
     const groupBoard = !automation && channelId ? await new GroupTaskService(this.prisma).snapshotFor(botId, channelId) : null;
-    // specs/020: coordinated groups add an ambient coordination block and the tool flags.
+    // specs/021: coordinated groups add an ambient coordination block and the tool flags.
     const coordination = groupBoard !== null && channelId
       ? await this.prisma.channel.findFirst({
           where: { id: channelId, kind: "group", archivedAt: null, groupMode: "coordinated" },

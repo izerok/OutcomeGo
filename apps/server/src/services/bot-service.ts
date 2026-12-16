@@ -550,7 +550,7 @@ export class BotService {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bot-run-claim:${childBotId}`}))`;
         }
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`routine-bot:${botId}`}))`;
-        // specs/020: take every group channel lock (sorted, so concurrent archives
+        // specs/021: take every group channel lock (sorted, so concurrent archives
         // and membership changes cannot deadlock) before releasing group tasks.
         // Delegation and membership changes hold the same lock, so a delegation
         // cannot be created for this bot while it is being archived, and the

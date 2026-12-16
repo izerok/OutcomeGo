@@ -857,7 +857,7 @@ model Channel {
   workingDirectory String?
   hiddenFromSidebar Boolean    @default(false)
   archivedAt DateTime?
-  /// specs/020-统筹群模式: relay keeps the baton behaviour; coordinated adds a coordinator.
+  /// specs/021-统筹群模式: relay keeps the baton behaviour; coordinated adds a coordinator.
   groupMode GroupMode @default(relay)
   coordinatorBotId String? @db.Uuid
   wakePolicy String @default("chief_first")
@@ -2997,9 +2997,9 @@ model GroupTask {
   assignee Bot? @relation("GroupTaskAssignee", fields: [assigneeBotId], references: [id], onDelete: SetNull)
   /// Completion summary, blocked reason or cancel reason.
   note String?
-  /// specs/020: evidence a member attached when reporting delegated work.
+  /// specs/021: evidence a member attached when reporting delegated work.
   evidence String?
-  /// specs/020: set atomically when the delegation fence woke the coordinator once (parent task).
+  /// specs/021: set atomically when the delegation fence woke the coordinator once (parent task).
   summaryWokenAt DateTime?
   /// Monotonic; every successful change adds one.
   revision Int @default(1)
@@ -3295,7 +3295,7 @@ model TemplateProvenance {
   @@map("outcomego_template_provenance")
 }
 
-/// specs/020-统筹群模式: the one goal a coordinated group works towards. Stages are a JSON list
+/// specs/021-统筹群模式: the one goal a coordinated group works towards. Stages are a JSON list
 /// of { title, status, evidence, reworkReason }; status is drafting/active/paused/complete/stopped.
 model GroupGoal {
   id String @id @default(uuid()) @db.Uuid

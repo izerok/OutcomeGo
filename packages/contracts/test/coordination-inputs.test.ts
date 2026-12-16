@@ -11,7 +11,7 @@ const decode = <A>(schema: Schema.Schema<A>, value: unknown): A =>
     onExcessProperty: "error",
   }) as A;
 
-describe("coordinated group inputs (specs/020)", () => {
+describe("coordinated group inputs (specs/021)", () => {
   test("create group carries mode, coordinator and wake policy; botIds cap is 24", () => {
     const botIds = Array.from({ length: 24 }, (_, index) => `bot-${index}`);
     expect(

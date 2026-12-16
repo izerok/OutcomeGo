@@ -1324,7 +1324,7 @@ export class VoiceService {
       orderBy: { ordinal: "asc" },
       include: { bot: { select: { id: true, name: true } } },
     });
-    // specs/020: in a coordinated group a spoken transcript follows the same
+    // specs/021: in a coordinated group a spoken transcript follows the same
     // three-state wake as text — naming a participant wakes them, naming nobody
     // follows the wake policy/coordinator among the call participants.
     const channel = await this.prisma.channel.findUnique({

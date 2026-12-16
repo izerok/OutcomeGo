@@ -1,4 +1,4 @@
-/** specs/020-统筹群模式: relay groups keep the small roster, coordinated groups scale up. */
+/** specs/021-统筹群模式: relay groups keep the small roster, coordinated groups scale up. */
 export type GroupMode = "relay" | "coordinated";
 export type GroupWakePolicy = "chief_first" | "all_turns";
 

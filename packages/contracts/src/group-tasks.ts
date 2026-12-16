@@ -44,7 +44,7 @@ export interface GroupTaskView {
   status: GroupTaskStatus;
   /** Completion summary, blocked reason or cancel reason. */
   note: string | null;
-  /** specs/020: evidence attached to a delegated-work report. */
+  /** specs/021: evidence attached to a delegated-work report. */
   evidence?: string | null;
   /** Monotonic; every successful change adds one. */
   revision: number;
@@ -61,7 +61,7 @@ export type GroupTaskCounts = Record<GroupTaskStatus, number>;
 export interface GroupTaskBoard {
   tasks: GroupTaskView[];
   counts: GroupTaskCounts;
-  /** specs/020: the coordinated group's goal, or null for relay groups and unset goals. */
+  /** specs/021: the coordinated group's goal, or null for relay groups and unset goals. */
   goal: GroupGoalView | null;
 }
 
@@ -291,7 +291,7 @@ const groupConversationTools = new Set([
 
 export function requiresGroupTaskClaim(tool: string, args: unknown, channelId: string): boolean {
   // Coordination tools are the task ledger themselves (delegation creates the subtasks,
-  // reporting settles them), so they never need a prior claim (specs/020).
+  // reporting settles them), so they never need a prior claim (specs/021).
   if (isGroupTaskTool(tool) || isGroupCoordinationTool(tool) || groupConversationTools.has(tool)) return false;
   if (tool !== "SendToUser" || !args || typeof args !== "object") return true;
   const input = args as { type?: string; channel?: string; to?: string; images?: unknown[]; url?: string };
@@ -344,7 +344,7 @@ export const GROUP_TASK_BOARD_RULES =
   "ListGroupTasks reads the live board; this snapshot is from the start of your turn.";
 
 /**
- * specs/020 board rules: in a coordinated group subtasks exist only as delegated
+ * specs/021 board rules: in a coordinated group subtasks exist only as delegated
  * work, so they settle with ReportGroupWork (never UpdateGroupTask), and the
  * coordinator delegates directly without registering a task first.
  */
@@ -361,7 +361,7 @@ export function renderGroupTaskBoard(input: {
   viewerBotId: string;
   tasks: readonly GroupTaskView[];
   counts: GroupTaskCounts;
-  /** specs/020: coordinated groups render the delegation/report rules instead. */
+  /** specs/021: coordinated groups render the delegation/report rules instead. */
   coordinated?: boolean;
 }): string {
   const active = input.tasks.filter((task) => !isGroupTaskClosed(task.status));

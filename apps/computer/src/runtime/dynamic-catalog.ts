@@ -229,7 +229,7 @@ export function dynamicCatalog(
             callControlPlaneTool(turn, callId, tool.name, args, signal),
         }))
       : []),
-    // Coordinated-group tools (specs/020): the coordinator gets all five, an ordinary
+    // Coordinated-group tools (specs/021): the coordinator gets all five, an ordinary
     // member only ReportGroupWork; never workers, routines or read-only runs.
     ...(active.groupCoordinationEnabled && active.runtimeProfile !== "subagent" && active.requestSource !== "automation" && (active.accessMode ?? "full") === "full" && !active.goalThread
       ? GROUP_COORDINATION_TOOLS.filter((tool) =>

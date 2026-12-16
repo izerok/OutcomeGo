@@ -772,7 +772,7 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
         method: "PUT",
         body: JSON.stringify({ pngBase64, clientId: createId() }),
       }),
-    /** specs/020: mode/coordinator/policy and the user-editable goal of a group. */
+    /** specs/021: mode/coordinator/policy and the user-editable goal of a group. */
     updateGroupCoordination: (
       channelId: string,
       input: Omit<UpdateGroupCoordinationInput, "clientId"> & { clientId?: string }

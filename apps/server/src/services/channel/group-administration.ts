@@ -590,7 +590,7 @@ export class GroupAdministration {
       return serialize(result.updated);
     });
 
-  /** specs/020: mode/coordinator/policy and the user-editable goal, idempotent per clientId. */
+  /** specs/021: mode/coordinator/policy and the user-editable goal, idempotent per clientId. */
   updateGroupCoordination = (channelId: string, input: UpdateGroupCoordinationInput) =>
     serviceEffect(async (): Promise<ChannelView> => {
       const scope = `channel:${channelId}:coordination`;

@@ -139,7 +139,7 @@ export type MessageRole = typeof MessageRole.Type;
 export const ChannelKind = Schema.Literal("bot_dm", "agent_dm", "group", "external_dm", "enterprise_channel");
 export type ChannelKind = typeof ChannelKind.Type;
 
-/** specs/020-统筹群模式: relay is the existing baton group; coordinated adds a coordinator. */
+/** specs/021-统筹群模式: relay is the existing baton group; coordinated adds a coordinator. */
 export const GroupMode = Schema.Literal("relay", "coordinated");
 export type GroupMode = typeof GroupMode.Type;
 export const GroupWakePolicy = Schema.Literal("chief_first", "all_turns");
@@ -158,7 +158,7 @@ export interface GroupGoalStageView {
   reworkReason: string | null;
 }
 
-/** The one goal of a coordinated group (specs/020). Rides on GroupTaskBoard.goal. */
+/** The one goal of a coordinated group (specs/021). Rides on GroupTaskBoard.goal. */
 export interface GroupGoalView {
   id: string;
   channelId: string;
@@ -417,7 +417,7 @@ export const SetChannelMembersInput = Schema.Struct({
 });
 export type SetChannelMembersInput = typeof SetChannelMembersInput.Type;
 
-/** specs/020: mode/coordinator/policy plus the user-editable goal title, criteria and status. */
+/** specs/021: mode/coordinator/policy plus the user-editable goal title, criteria and status. */
 export const UpdateGroupCoordinationInput = Schema.Struct({
   groupMode: Schema.optional(GroupMode),
   coordinatorBotId: Schema.optional(
@@ -1674,7 +1674,7 @@ export const ComputerTurnRequest = Schema.Struct({
   outcomesEnabled: Schema.optional(Schema.Boolean),
   /** A member's turn in a group chat: the turn gets the group task board tools (specs/010-群任务看板). */
   groupTasksEnabled: Schema.optional(Schema.Boolean),
-  /** A member's turn in a coordinated group: the turn gets the coordination tools (specs/020). */
+  /** A member's turn in a coordinated group: the turn gets the coordination tools (specs/021). */
   groupCoordinationEnabled: Schema.optional(Schema.Boolean),
   /** This bot is the coordinated group's coordinator; coordinator-only tools are offered only then. */
   isGroupCoordinator: Schema.optional(Schema.Boolean),
@@ -1916,7 +1916,7 @@ export interface ChannelView {
   hiddenFromSidebar?: boolean;
   /** Set on `external_dm` chats: the messaging platform the peer is on, e.g. `wechat`. */
   externalPlatform?: string;
-  /** specs/020: absent on older payloads, which are relay groups. */
+  /** specs/021: absent on older payloads, which are relay groups. */
   groupMode?: GroupMode;
   coordinatorBotId?: string | null;
   wakePolicy?: GroupWakePolicy;

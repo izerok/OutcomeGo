@@ -16,7 +16,7 @@ import {
 import type { Prisma, PrismaClient } from "@outcomego/db";
 
 /**
- * specs/020-统筹群模式: the coordinated-group layer. The coordinator delegates parallel work
+ * specs/021-统筹群模式: the coordinated-group layer. The coordinator delegates parallel work
  * (parent task + one subtask and one round per member), members report with evidence, and a
  * persisted fence (GroupTask.summaryWokenAt, claimed by conditional update) wakes the
  * coordinator exactly once when every subtask has settled. Goal stages and the shared
@@ -242,7 +242,7 @@ export const nextGoalStatus = (input: {
   input.explicitStatus ??
   (input.stagesReplaced ? "drafting" : (input.existingStatus ?? "drafting"));
 
-/** The ambient block every coordinated-group turn carries (specs/020). Bounded by the caps. */
+/** The ambient block every coordinated-group turn carries (specs/021). Bounded by the caps. */
 export function renderGroupCoordinationAmbient(input: {
   groupName: string;
   coordinatorName: string | null;
