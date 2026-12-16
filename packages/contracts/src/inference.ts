@@ -10,6 +10,11 @@ export const isRuntimeEngine = (value: unknown): value is RuntimeEngine =>
 export const DEFAULT_PI_INFERENCE_PROVIDER = "openai-codex";
 export const DEFAULT_PI_REASONING_LEVEL = "medium" as const;
 
+export const MIN_CONTEXT_WINDOW_LIMIT = 16_000;
+export const DEFAULT_COMPACTION_THRESHOLD_PERCENT = 90;
+export const MIN_COMPACTION_THRESHOLD_PERCENT = 50;
+export const MAX_COMPACTION_THRESHOLD_PERCENT = 95;
+
 export const PI_REASONING_LEVELS = [
   "off",
   "minimal",
@@ -30,6 +35,10 @@ export interface ServerInferenceSettings extends PiModelRef {
   /** Empty until a model is selected from a connected provider's catalog. */
   modelId: string;
   reasoning: PiReasoningLevel;
+  /** Explicit context window cap in tokens; undefined uses the model's catalog context window. */
+  contextWindowLimit?: number;
+  /** Auto-compaction trigger percentage of the effective context window (50–95, default 90). */
+  compactionThresholdPercent?: number;
 }
 
 export interface InferenceModelSelection {
@@ -159,23 +168,77 @@ export const normalizePiReasoningLevel = (value: unknown): PiReasoningLevel => {
   return value as PiReasoningLevel;
 };
 
+export const normalizeContextWindowLimit = (value: unknown): number | undefined => {
+  if (value === undefined || value === null || value === "") return undefined;
+  const parsed = typeof value === "string" ? Number(value.trim()) : value;
+  if (
+    typeof parsed !== "number" ||
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_CONTEXT_WINDOW_LIMIT
+  ) {
+    throw new Error(
+      `Invalid context window limit: ${String(value)}. Must be an integer >= ${MIN_CONTEXT_WINDOW_LIMIT}.`
+    );
+  }
+  return parsed;
+};
+
+export const normalizeCompactionThresholdPercent = (value: unknown): number | undefined => {
+  if (value === undefined || value === null || value === "") return undefined;
+  const parsed = typeof value === "string" ? Number(value.trim()) : value;
+  if (
+    typeof parsed !== "number" ||
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_COMPACTION_THRESHOLD_PERCENT ||
+    parsed > MAX_COMPACTION_THRESHOLD_PERCENT
+  ) {
+    throw new Error(
+      `Invalid compaction threshold percent: ${String(value)}. Must be an integer between ${MIN_COMPACTION_THRESHOLD_PERCENT} and ${MAX_COMPACTION_THRESHOLD_PERCENT}.`
+    );
+  }
+  return parsed;
+};
+
+export interface ServerInferenceContextOptions {
+  contextWindowLimit?: unknown;
+  compactionThresholdPercent?: unknown;
+}
+
 export const serverInferenceSettings = (
   providerId: string,
   modelId: string,
-  reasoning: unknown
-): ServerInferenceSettings => ({
-  ...piModelRef(providerId, modelId),
-  reasoning: normalizePiReasoningLevel(reasoning),
-});
+  reasoning: unknown,
+  options?: ServerInferenceContextOptions
+): ServerInferenceSettings => {
+  const contextWindowLimit = normalizeContextWindowLimit(options?.contextWindowLimit);
+  const compactionThresholdPercent = normalizeCompactionThresholdPercent(
+    options?.compactionThresholdPercent
+  );
+  return {
+    ...piModelRef(providerId, modelId),
+    reasoning: normalizePiReasoningLevel(reasoning),
+    ...(contextWindowLimit !== undefined ? { contextWindowLimit } : {}),
+    ...(compactionThresholdPercent !== undefined ? { compactionThresholdPercent } : {}),
+  };
+};
 
 export const defaultServerInferenceSettings = (
   providerId = DEFAULT_PI_INFERENCE_PROVIDER,
-  reasoning: unknown = DEFAULT_PI_REASONING_LEVEL
-): ServerInferenceSettings => ({
-  providerId: normalizeInferenceProviderId(providerId),
-  modelId: "",
-  reasoning: normalizePiReasoningLevel(reasoning),
-});
+  reasoning: unknown = DEFAULT_PI_REASONING_LEVEL,
+  options?: ServerInferenceContextOptions
+): ServerInferenceSettings => {
+  const contextWindowLimit = normalizeContextWindowLimit(options?.contextWindowLimit);
+  const compactionThresholdPercent = normalizeCompactionThresholdPercent(
+    options?.compactionThresholdPercent
+  );
+  return {
+    providerId: normalizeInferenceProviderId(providerId),
+    modelId: "",
+    reasoning: normalizePiReasoningLevel(reasoning),
+    ...(contextWindowLimit !== undefined ? { contextWindowLimit } : {}),
+    ...(compactionThresholdPercent !== undefined ? { compactionThresholdPercent } : {}),
+  };
+};
 
 export const piModelRef = (providerId: string, modelId: string): PiModelRef => ({
   providerId: normalizeInferenceProviderId(providerId),

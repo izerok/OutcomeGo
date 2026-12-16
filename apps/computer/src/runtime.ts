@@ -71,7 +71,8 @@ import { textFromContent } from "./runtime/content";
 import { graphicalFinalReport } from "./runtime/graphical-completion";
 import { attachSession, routeEvent, startAgentMessage } from "./runtime/events";
 import { inferenceReasoningOptions, reasoningExtension } from "./runtime/reasoning";
-import { withAgentOutputBudget } from "./runtime/output-budget";
+import { withAgentOutputBudget, type AgentContextBudgetOptions } from "./runtime/output-budget";
+import { withProviderCacheCompat } from "./runtime/provider-cache-compat";
 import { inferenceMetricsExtension } from "./runtime/inference-metrics";
 import { IdleProviderConnections, InferenceProviderConnections } from "./runtime/provider-connections";
 import { untrustedResultsExtension } from "./runtime/untrusted-results";
@@ -659,6 +660,12 @@ export class ComputerRuntime {
       ...(policyContext.desktopRequired !== undefined ? { desktopRequired: policyContext.desktopRequired } : {}),
       modelRef,
       reasoning: request.reasoning,
+      ...(request.contextWindowLimit !== undefined
+        ? { contextWindowLimit: request.contextWindowLimit }
+        : {}),
+      ...(request.compactionThresholdPercent !== undefined
+        ? { compactionRatio: request.compactionThresholdPercent / 100 }
+        : {}),
       cwd: request.cwd,
       instructions: request.instructions,
       connectorInstructions: request.connectorInstructions,
@@ -1316,10 +1323,10 @@ export class ComputerRuntime {
     this.authenticated = Boolean(this.authentication);
   }
 
-  private resolveModel(ref: PiModelRef) {
+  private resolveModel(ref: PiModelRef, budget?: AgentContextBudgetOptions) {
     const modelRuntime = this.modelRuntime;
     if (!modelRuntime) throw new Error("Pi model runtime is not initialized");
-    return withAgentOutputBudget(requireInferenceModel(modelRuntime, ref));
+    return withAgentOutputBudget(withProviderCacheCompat(requireInferenceModel(modelRuntime, ref)), budget);
   }
 
   private requireModelRuntime(): ModelRuntime {
@@ -1386,6 +1393,10 @@ export class ComputerRuntime {
         personalSlotCredential.source !== "legacy_default" &&
         (personalSlotCredential.apiKey || personalSlotCredential.headers)
     );
+    const contextBudget: AgentContextBudgetOptions = {
+      contextWindowLimit: active.contextWindowLimit,
+      compactionRatio: active.compactionRatio,
+    };
     let model = enterpriseMode
       ? withAgentOutputBudget(
           gateway.buildEnterprisePiModel(
@@ -1393,18 +1404,18 @@ export class ComputerRuntime {
             active.subagentType === "computerUse" ? "computer_use" : "chat"
           ).model
         )
-      : this.resolveModel(modelRef);
+      : this.resolveModel(modelRef, contextBudget);
     if (!enterpriseMode && personalSlotCredential?.baseUrl) {
       model = { ...model, baseUrl: personalSlotCredential.baseUrl };
     }
     if (!enterpriseMode && active.subagentType === "computerUse" && !model.input.includes("image")) {
       // Refresh stale saved capabilities before rejecting a graphical task.
       await this.inferenceProviders.verify({ ...modelRef, reasoning: active.reasoning });
-      model = this.resolveModel(modelRef);
+      model = this.resolveModel(modelRef, contextBudget);
     }
     assertGraphicalModel(model, active.subagentType);
     const thinkingLevel = clampThinkingLevel(model, active.reasoning);
-    const persistReserve = botPiPersistReserve(model.contextWindow ?? 0);
+    const persistReserve = botPiPersistReserve(model.contextWindow ?? 0, active.compactionRatio);
     const retry = resolvePiRetrySettings(active.enterprisePolicy, active.retryBudget);
     const settingsManager = SettingsManager.inMemory({
       defaultProvider: model.provider,
@@ -1533,7 +1544,11 @@ export class ComputerRuntime {
   ): Promise<BotSummaryResult> {
     return inferCompaction(
       this.modelRuntime,
-      (ref) => this.resolveModel(ref),
+      (ref) =>
+        this.resolveModel(ref, {
+          contextWindowLimit: active.contextWindowLimit,
+          compactionRatio: active.compactionRatio,
+        }),
       (turn) => this.customTools(turn),
       active,
       request,

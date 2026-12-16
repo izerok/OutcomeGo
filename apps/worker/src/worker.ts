@@ -2156,6 +2156,8 @@ export class WakeWorker {
               providerId: HUB_MANAGED_PROVIDER_SENTINEL,
               modelId: "chat",
               reasoning: "medium" as const,
+              contextWindowLimit: undefined,
+              compactionThresholdPercent: undefined,
             })
           : this.agentData.loadInferenceSettings(),
         this.agentData.loadTaskConfiguration(),
@@ -2435,6 +2437,12 @@ export class WakeWorker {
         ...(claimed.origin === "group" ? { groupTurn: true } : {}),
         model: formatPiModelRef(selectedInference),
         reasoning: selectedInference.reasoning,
+        ...(!enterpriseMode && inference.contextWindowLimit !== undefined
+          ? { contextWindowLimit: inference.contextWindowLimit }
+          : {}),
+        ...(!enterpriseMode && inference.compactionThresholdPercent !== undefined
+          ? { compactionThresholdPercent: inference.compactionThresholdPercent }
+          : {}),
         ...(narrationModelRef !== null
           ? { voiceNarration: { model: narrationModelRef, reasoning: "off" as const } }
           : {}),

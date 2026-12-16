@@ -596,8 +596,14 @@ const parseRootSettings = (value: Record<string, unknown>): RootSettings => {
   const parsed: RootSettings = {
     version: 1,
     inference: inference.modelId === ""
-      ? defaultServerInferenceSettings(inference.providerId, inference.reasoning)
-      : serverInferenceSettings(inference.providerId, inference.modelId, inference.reasoning),
+      ? defaultServerInferenceSettings(inference.providerId, inference.reasoning, {
+          contextWindowLimit: inference.contextWindowLimit,
+          compactionThresholdPercent: inference.compactionThresholdPercent,
+        })
+      : serverInferenceSettings(inference.providerId, inference.modelId, inference.reasoning, {
+          contextWindowLimit: inference.contextWindowLimit,
+          compactionThresholdPercent: inference.compactionThresholdPercent,
+        }),
     mcpBoxServers: uniqueStrings(value.mcpBoxServers, "settings.json mcpBoxServers", true),
     autoUpdateWhenIdleOptIn: value.autoUpdateWhenIdleOptIn as boolean,
     egressTunnelEnabled: value.egressTunnelEnabled as boolean,

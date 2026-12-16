@@ -69,7 +69,9 @@ export const modelVisibleSummaryTools = (
 const STREAMING_CHAT_CONTEXT_TARGET = 256_000;
 
 function compactionThreshold(active: ActiveTurn, maxTokens: number): number | undefined {
-  return active.directTextReply && maxTokens > STREAMING_CHAT_CONTEXT_TARGET
+  const hasExplicitContextPolicy =
+    active.contextWindowLimit !== undefined || active.compactionRatio !== undefined;
+  return !hasExplicitContextPolicy && active.directTextReply && maxTokens > STREAMING_CHAT_CONTEXT_TARGET
     ? Math.min(active.compactionEarlyThreshold ?? Infinity, STREAMING_CHAT_CONTEXT_TARGET)
     : active.compactionEarlyThreshold;
 }
@@ -96,6 +98,7 @@ export function compactionObservation(active: ActiveTurn): Omit<BotObservation, 
     maxTokens,
     modelKey: sha256(canonicalJson({ model: active.modelRef, reasoning: active.reasoning, tools })),
     earlyThreshold: compactionThreshold(active, maxTokens),
+    ...(active.compactionRatio !== undefined ? { compactionRatio: active.compactionRatio } : {}),
     tools,
     projectRoot: active.cwd,
     isRootProject: active.isRootProject,

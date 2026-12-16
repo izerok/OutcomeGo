@@ -40,6 +40,10 @@ export interface ActiveTurn {
   subagentType: SubagentType | null;
   modelRef: PiModelRef;
   reasoning: PiReasoningLevel;
+  /** Explicit context window cap in tokens configured in Model settings. */
+  contextWindowLimit?: number;
+  /** Explicit auto-compaction trigger ratio (e.g. 0.8 for 80%) configured in Model settings. */
+  compactionRatio?: number;
   cwd: string;
   instructions: string;
   userInfoMessage: BotMessage | null;

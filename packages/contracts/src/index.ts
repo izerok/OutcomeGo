@@ -1627,6 +1627,12 @@ export const ComputerTurnRequest = Schema.Struct({
   groupTurn: Schema.optional(Schema.Boolean),
   model: Schema.String,
   reasoning: Schema.Literal(...PI_REASONING_LEVELS),
+  /** Explicit context window cap in tokens configured in Model settings. */
+  contextWindowLimit: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.positive())),
+  /** Auto-compaction trigger percentage of the effective context window (50–95). */
+  compactionThresholdPercent: Schema.optional(
+    Schema.Number.pipe(Schema.int(), Schema.between(50, 95))
+  ),
   fileAttachments: Schema.optional(Schema.Array(Schema.String)),
   attachmentOwnerBotId: Schema.optional(Schema.String),
   imageGeneration: Schema.optional(TurnImageGeneration),

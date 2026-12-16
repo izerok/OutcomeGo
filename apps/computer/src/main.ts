@@ -362,7 +362,10 @@ const server = Bun.serve({
         if (!body || typeof body.providerId !== "string" || typeof body.modelId !== "string") {
           return json({ error: "providerId, modelId, and reasoning are required" }, 400);
         }
-        const settings = serverInferenceSettings(body.providerId, body.modelId, body.reasoning);
+        const settings = serverInferenceSettings(body.providerId, body.modelId, body.reasoning, {
+          contextWindowLimit: body.contextWindowLimit,
+          compactionThresholdPercent: body.compactionThresholdPercent,
+        });
         await runtime.verifyInferenceSettings(settings);
         return json({ settings });
       }
