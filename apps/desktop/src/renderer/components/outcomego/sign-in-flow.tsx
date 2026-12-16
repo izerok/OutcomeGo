@@ -5,11 +5,13 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   canOpenLocalNetworkSettings,
   clearAuthCredentialsForServerChange,
+  getAuthConfig,
   getServerSignOut,
   isLocalNetworkDeniedError,
   openLocalNetworkSettings,
   refreshAuthSession,
   serverSignOutNote,
+  setupOwnerAccount,
   signIn,
   signInToServer,
   testServerConnection,
@@ -85,6 +87,12 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
   const [connectedApiBase, setConnectedApiBase] = useState(API_BASE);
   const [username, setUsername] = useState(signedOut?.username ?? "");
   const [password, setPassword] = useState("");
+  // Hosted web UI on a first-boot server: no owner exists yet, so the
+  // credentials step becomes owner creation with the console setup code.
+  // null while the config check is in flight.
+  const [setupRequired, setSetupRequired] = useState<boolean | null>(hostedWeb ? null : false);
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [setupCode, setSetupCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [localNetworkBlocked, setLocalNetworkBlocked] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -138,6 +146,21 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
   }, [auth.error]);
 
   useEffect(() => {
+    if (!hostedWeb) return;
+    let mounted = true;
+    void getAuthConfig()
+      .then((config) => {
+        if (mounted) setSetupRequired(config.setupRequired);
+      })
+      .catch(() => {
+        if (mounted) setSetupRequired(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [hostedWeb]);
+
+  useEffect(() => {
     // A saved server choice wins; otherwise offer the server installed on this computer.
     if (localStorage.getItem(CONFIGURED_API_BASE_KEY)) return;
     void window.outcomego?.localServer
@@ -175,6 +198,43 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
       setPassword("");
     } catch (cause) {
       setError(authErrorMessage(cause, t("Could not sign in to OutcomeGo")));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const submitSetup = async () => {
+    if (!username.trim() || !password || !setupCode.trim() || submitting) return;
+    if (password !== confirmPassword) {
+      setError(t("Passwords do not match."));
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await setupOwnerAccount(username, password, setupCode.trim());
+      setPassword("");
+      setConfirmPassword("");
+      setSetupCode("");
+    } catch (cause) {
+      const code =
+        cause && typeof cause === "object" && "code" in cause
+          ? String((cause as { code?: unknown }).code)
+          : "";
+      if (code === "setup_already_completed") {
+        // Someone (or the console) created the owner first; sign in instead.
+        setSetupRequired(false);
+        setPassword("");
+        setConfirmPassword("");
+        setSetupCode("");
+        setError(t("This server already has an owner account. Sign in instead."));
+      } else if (code === "invalid_setup_token") {
+        setError(t("The setup code is incorrect. Check the VM console and try again."));
+      } else if (code === "setup_rate_limited") {
+        setError(t("Too many setup attempts. Wait a few minutes and try again."));
+      } else {
+        setError(authErrorMessage(cause, t("Could not create the owner account")));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -440,6 +500,140 @@ export default function SignInFlow({ auth }: { auth: ReturnType<typeof useAuthSe
           ) : (
             <>
               {t("Lost it? Run")} <code>outcomego status</code> {t("on your server.")}
+            </>
+          )}
+        </p>
+      </SetupLayout>
+    );
+  }
+
+  if (hostedWeb && setupRequired === null) {
+    return (
+      <SetupLayout
+        body={t("Checking this server…")}
+        direction={direction}
+        footer={<SetupPrimary busy>{t("Sign in")}</SetupPrimary>}
+        onSubmit={() => {}}
+        screenKey="credentials-checking"
+        stage={0}
+        title={t("Sign in to your server")}
+        visual={<TerminalVisual highlight="username" />}
+      >
+        <p className="setup-host" title={connectedApiBase}>
+          <Server aria-hidden="true" className="size-3.5" />
+          <span>{hostOf(connectedApiBase)}</span>
+        </p>
+      </SetupLayout>
+    );
+  }
+
+  if (hostedWeb && setupRequired) {
+    return (
+      <SetupLayout
+        body={t(
+          "This server has no owner account yet. Create it here with the one-time setup code shown on the VM console."
+        )}
+        direction={direction}
+        footer={
+          <SetupPrimary
+            busy={submitting}
+            disabled={!username.trim() || !password || !confirmPassword || !setupCode.trim()}
+          >
+            {t("Create account")}
+          </SetupPrimary>
+        }
+        onSubmit={() => void submitSetup()}
+        screenKey="setup-owner"
+        stage={0}
+        title={t("Create your owner account")}
+        visual={<TerminalVisual highlight="username" />}
+      >
+        <p className="setup-host" title={connectedApiBase}>
+          <Server aria-hidden="true" className="size-3.5" />
+          <span>{hostOf(connectedApiBase)}</span>
+        </p>
+        <label className="setup-label" htmlFor="setup-username">
+          {t("Username")}
+        </label>
+        <input
+          autoCapitalize="none"
+          autoComplete="username"
+          // biome-ignore lint/a11y/noAutofocus: Focus lands on the first field.
+          autoFocus
+          className="setup-input"
+          id="setup-username"
+          onChange={(event) => {
+            setUsername(event.target.value);
+            setError(null);
+          }}
+          placeholder={t("Username")}
+          readOnly={submitting}
+          spellCheck={false}
+          value={username}
+        />
+        <label className="setup-label" htmlFor="setup-password">
+          {t("Password")}
+        </label>
+        <input
+          autoComplete="new-password"
+          className="setup-input"
+          id="setup-password"
+          onChange={(event) => {
+            setPassword(event.target.value);
+            setError(null);
+          }}
+          placeholder={t("At least 8 characters")}
+          readOnly={submitting}
+          type="password"
+          value={password}
+        />
+        <label className="setup-label" htmlFor="setup-confirm-password">
+          {t("Confirm password")}
+        </label>
+        <input
+          autoComplete="new-password"
+          className="setup-input"
+          id="setup-confirm-password"
+          onChange={(event) => {
+            setConfirmPassword(event.target.value);
+            setError(null);
+          }}
+          placeholder={t("Confirm password")}
+          readOnly={submitting}
+          type="password"
+          value={confirmPassword}
+        />
+        <label className="setup-label" htmlFor="setup-code">
+          {t("Setup code")}
+        </label>
+        <input
+          aria-describedby="setup-hint"
+          aria-invalid={Boolean(error)}
+          autoCapitalize="characters"
+          autoComplete="one-time-code"
+          className="setup-input"
+          id="setup-code"
+          onChange={(event) => {
+            setSetupCode(event.target.value);
+            setError(null);
+          }}
+          placeholder="XXXX-XXXX-XXXX-XXXX"
+          readOnly={submitting}
+          spellCheck={false}
+          value={setupCode}
+        />
+        <p
+          aria-live={error ? undefined : "polite"}
+          className="setup-note"
+          data-tone={error ? "error" : undefined}
+          id="setup-hint"
+          role={error ? "alert" : undefined}
+        >
+          {error ?? (
+            <>
+              {t("Lost the code? Log in on the VM console and run")}{" "}
+              <code>sudo outcomego-setup-token</code>
+              {t(".")}
             </>
           )}
         </p>

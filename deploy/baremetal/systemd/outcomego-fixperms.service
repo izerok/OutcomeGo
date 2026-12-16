@@ -1,0 +1,12 @@
+[Unit]
+Description=OutcomeGo credential permission repair (computer runs as root)
+Documentation=https://github.com/izerok/OutcomeGo-baremetal/tree/OutcomeGo/deploy/baremetal
+After=outcomego-computer.service
+
+[Service]
+Type=oneshot
+# The computer supervisor runs as root and writes credential files (API
+# keys under /home/box/.pi) as root:0600; bot processes run as uid 1000
+# (box) and then cannot read their own keys. Hand the credential tree
+# back to box on a short timer. Scoped to .pi only, so it stays cheap.
+ExecStart=/bin/sh -c 'chown -R box:box /home/box/.pi 2>/dev/null; true'

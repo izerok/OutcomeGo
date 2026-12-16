@@ -274,4 +274,66 @@ describe("shared authentication protocol", () => {
     });
     expect(tokenReads).toBe(0);
   });
+
+  test("reads first-boot setup state from the auth config", async () => {
+    const fresh = createOutcomeGoAuthClient({
+      baseUrl: "https://outcomego.test",
+      fetch: async () => Response.json({ mode: "required", setupRequired: true }),
+    });
+    expect(await fresh.discoverConfig()).toEqual({ mode: "required", setupRequired: true });
+    expect(await fresh.validateServerConfig()).toEqual({
+      mode: "required",
+      setupRequired: true,
+    });
+
+    // Older servers omit setupRequired; that must read as "no setup offered".
+    const legacy = createOutcomeGoAuthClient({
+      baseUrl: "https://outcomego.test",
+      fetch: async () => Response.json({ mode: "required" }),
+    });
+    expect(await legacy.discoverConfig()).toEqual({ mode: "required", setupRequired: false });
+    expect(await legacy.discoverMode()).toBe("required");
+  });
+
+  test("creates the owner with the console setup code", async () => {
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    const client = createOutcomeGoAuthClient({
+      baseUrl: "https://outcomego.test/",
+      fetch: async (input, init) => {
+        requests.push({ url: String(input), init });
+        return Response.json({ username: "owner" }, { status: 201 });
+      },
+    });
+
+    expect(await client.setupOwner("  Owner  ", "long-enough", "ABCD-EFGH")).toEqual({
+      username: "owner",
+    });
+    expect(requests[0]?.url).toBe("https://outcomego.test/api/auth/setup-owner");
+    expect(requests[0]?.init?.method).toBe("POST");
+    expect(JSON.parse(String(requests[0]?.init?.body))).toEqual({
+      username: "Owner",
+      password: "long-enough",
+      setupToken: "ABCD-EFGH",
+    });
+  });
+
+  test("keeps the server error code when setup is already completed", async () => {
+    const client = createOutcomeGoAuthClient({
+      baseUrl: "https://outcomego.test",
+      fetch: async () =>
+        Response.json(
+          {
+            error: {
+              code: "setup_already_completed",
+              message: "OutcomeGo owner account has already been created",
+            },
+          },
+          { status: 409 }
+        ),
+    });
+    await expect(client.setupOwner("owner", "long-enough", "ABCD-EFGH")).rejects.toMatchObject({
+      code: "setup_already_completed",
+      status: 409,
+    });
+  });
 });

@@ -1,0 +1,21 @@
+[Unit]
+Description=OutcomeGo server (API, auth, app connections)
+After=network.target postgresql.service outcomego-firstboot.service outcomego-computer.service
+Requires=postgresql.service
+Wants=outcomego-computer.service
+
+[Service]
+Type=simple
+User=box
+Group=box
+WorkingDirectory=/opt/outcomego/current/server
+EnvironmentFile=/etc/outcomego/outcomego.env
+Environment=NODE_ENV=production
+ExecStart=/usr/lib/outcomego/bin/bun /opt/outcomego/current/server/main.js
+Restart=on-failure
+RestartSec=3
+MemoryMax=2G
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

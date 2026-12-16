@@ -35,6 +35,16 @@ export interface OutcomeGoSignInResult {
   user: OutcomeGoAuthUser | null;
 }
 
+export interface OutcomeGoAuthConfig {
+  mode: OutcomeGoAuthMode;
+  /**
+   * The server has no owner account yet and accepts first-boot setup with
+   * the one-time code shown on its console. Older servers omit the field,
+   * which reads as false.
+   */
+  setupRequired: boolean;
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
@@ -145,7 +155,7 @@ export const createOutcomeGoAuthClient = (options: OutcomeGoAuthClientOptions) =
     }
   };
 
-  const requestMode = (strict: boolean): Promise<OutcomeGoAuthMode> =>
+  const requestConfig = (strict: boolean): Promise<OutcomeGoAuthConfig> =>
     withDeadline(async (signal) => {
       const response = await transport.open("/api/auth/config", { signal });
       if (!response.ok) {
@@ -154,7 +164,7 @@ export const createOutcomeGoAuthClient = (options: OutcomeGoAuthClientOptions) =
             ? unavailableOutcomeGoServer(response.status)
             : invalidOutcomeGoServer(response.status);
         }
-        return "required";
+        return { mode: "required", setupRequired: false };
       }
       let body: Record<string, unknown> | null;
       try {
@@ -166,13 +176,49 @@ export const createOutcomeGoAuthClient = (options: OutcomeGoAuthClientOptions) =
         if (strict) throw interruptedOutcomeGoServer(response.status);
         body = null;
       }
-      if (body?.mode === "required" || body?.mode === "disabled") return body.mode;
+      if (body?.mode === "required" || body?.mode === "disabled") {
+        return { mode: body.mode, setupRequired: body.setupRequired === true };
+      }
       if (strict) throw invalidOutcomeGoServer(response.status);
-      return "required";
+      return { mode: "required", setupRequired: false };
     });
 
-  const discoverMode = (): Promise<OutcomeGoAuthMode> => requestMode(false);
-  const validateServer = (): Promise<OutcomeGoAuthMode> => requestMode(true);
+  const discoverMode = async (): Promise<OutcomeGoAuthMode> =>
+    (await requestConfig(false)).mode;
+  const validateServer = async (): Promise<OutcomeGoAuthMode> =>
+    (await requestConfig(true)).mode;
+  const discoverConfig = (): Promise<OutcomeGoAuthConfig> => requestConfig(false);
+  const validateServerConfig = (): Promise<OutcomeGoAuthConfig> => requestConfig(true);
+
+  /**
+   * Creates the owner account on a first-boot server using the one-time
+   * setup code from its console. Create-only on the server: once an owner
+   * exists this fails with code "setup_already_completed" (409). Sign in
+   * afterwards with the new credentials.
+   */
+  const setupOwner = (
+    username: string,
+    password: string,
+    setupToken: string
+  ): Promise<{ username: string }> =>
+    withDeadline(async (signal) => {
+      const response = await transport.open("/api/auth/setup-owner", {
+        method: "POST",
+        signal,
+        body: JSON.stringify({ username: username.trim(), password, setupToken }),
+      });
+      if (!response.ok) {
+        const body = await responseBody(response);
+        const nested = isRecord(body?.error) ? body.error : null;
+        const code = typeof nested?.code === "string" ? nested.code : "setup_failed";
+        const message =
+          (typeof nested?.message === "string" && nested.message) ||
+          "Could not create the owner account. Please try again.";
+        throw new OutcomeGoClientError(message, code, response.status);
+      }
+      const body = await responseBody(response);
+      return { username: typeof body?.username === "string" ? body.username : username.trim() };
+    });
 
   const signIn = (username: string, password: string): Promise<OutcomeGoSignInResult> =>
     withDeadline(async (signal) => {
@@ -226,7 +272,17 @@ export const createOutcomeGoAuthClient = (options: OutcomeGoAuthClientOptions) =
         );
     });
 
-  return { baseUrl: transport.baseUrl, discoverMode, getSession, signIn, signOut, validateServer };
+  return {
+    baseUrl: transport.baseUrl,
+    discoverConfig,
+    discoverMode,
+    getSession,
+    setupOwner,
+    signIn,
+    signOut,
+    validateServer,
+    validateServerConfig,
+  };
 };
 
 export type OutcomeGoAuthClient = ReturnType<typeof createOutcomeGoAuthClient>;

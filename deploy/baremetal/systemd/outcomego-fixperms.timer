@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically repair OutcomeGo credential file ownership
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

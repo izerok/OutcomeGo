@@ -276,9 +276,27 @@ export const signIn = async (username: string, password: string): Promise<Outcom
   return session;
 };
 
+/** Auth mode plus whether this server still needs its first owner account. */
+export const getAuthConfig = () => authClient().discoverConfig();
+
+/**
+ * First-boot owner creation (hosted web UI): creates the account with the
+ * one-time console setup code, then signs in with the new credentials.
+ */
+export const setupOwnerAccount = async (
+  username: string,
+  password: string,
+  setupToken: string
+): Promise<OutcomeGoAuthSnapshot> => {
+  await authClient().setupOwner(username, password, setupToken);
+  return signIn(username, password);
+};
+
 export interface OutcomeGoServerConnection {
   baseUrl: string;
   mode: "required" | "disabled";
+  /** The server has no owner yet and offers first-boot setup in its web UI. */
+  setupRequired: boolean;
 }
 
 export const LOCAL_NETWORK_DENIED_CODE = "local_network_denied" as const;
@@ -309,7 +327,9 @@ export const testServerConnection = async (
   if (nativeTest) {
     const result = await nativeTest(baseUrl);
     if (result.ok) {
-      return { baseUrl: result.baseUrl, mode: result.mode };
+      // The native bridge predates first-boot setup; the hosted web UI is
+      // where a fresh server offers owner creation.
+      return { baseUrl: result.baseUrl, mode: result.mode, setupRequired: false };
     }
     if (result.code === "local-network-denied") {
       throw new OutcomeGoClientError(
@@ -337,7 +357,8 @@ export const testServerConnection = async (
     throw new Error(result.message);
   }
   try {
-    return { baseUrl, mode: await authClient(baseUrl).validateServer() };
+    const config = await authClient(baseUrl).validateServerConfig();
+    return { baseUrl, mode: config.mode, setupRequired: config.setupRequired };
   } catch (cause) {
     if (cause instanceof OutcomeGoClientError && cause.code === "offline" && cause.status === 0) {
       throw new Error(

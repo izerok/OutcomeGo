@@ -1,0 +1,28 @@
+[Unit]
+Description=OutcomeGo computer (bot desktops supervisor)
+After=network.target outcomego-firstboot.service
+# Upstream runs this as root in a privileged container; the supervisor drops
+# bot processes to uid 1000 itself (apps/computer/src/agent-process.ts).
+# Per-desktop cgroup memory limits (OUTCOMEGO_DESKTOP_MEMORY_LIMIT) stay off
+# on bare metal: they need the container memory-init helper. MemoryMax below
+# is the whole-computer cap instead (compose mem_limit default 12g; 10g here
+# leaves room for server/worker/postgres in a 12 GB VM - tune to your VM).
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/workspace
+EnvironmentFile=/etc/outcomego/outcomego.env
+Environment=OUTCOMEGO_AGENT_UID=1000
+Environment=OUTCOMEGO_AGENT_GID=1000
+ExecStart=/usr/lib/outcomego/bin/bun /opt/outcomego/current/apps/computer/dist/main.js
+Restart=on-failure
+RestartSec=3
+# Shutdown closes bot browsers and saves profiles (compose stop_grace_period).
+TimeoutStopSec=30
+MemoryMax=10G
+MemorySwapMax=0
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

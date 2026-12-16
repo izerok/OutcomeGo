@@ -1,3 +1,13 @@
+> **izerok/OutcomeGo-baremetal** — OutcomeGo 裸机虚拟机仓：上游
+> `jingyi0605/OutcomeGo` 产品 + Debian 13 VM 原生 systemd 部署（无
+> Docker）+ 首启浏览器建号（一次性 setup 码）。预装 qcow2 见
+> Releases（prerelease，三分片 + SHA256SUMS），构建/导入/首启步骤、
+> 与功能 fork `izerok/OutcomeGo` 的差异、8787 与 6200–6299 只放
+> LAN/Tailscale 的警告，见
+> [deploy/baremetal/README.md](deploy/baremetal/README.md)。
+> 本仓不含功能 fork 的产品功能（服务器切换、Bark/额外通知渠道、
+> 活动面板、统筹群）。
+
 <p align="center">
   <img src="docs/images/outcomego-logo.png" alt="OutcomeGo 标志" height="180">
 </p>

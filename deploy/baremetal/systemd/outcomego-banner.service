@@ -1,0 +1,14 @@
+[Unit]
+Description=OutcomeGo console banner (web UI address, first-boot setup code)
+After=network-online.target postgresql.service outcomego-firstboot.service
+Wants=network-online.target
+Before=outcomego-server.service getty.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/outcomego/bin/outcomego-banner
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
