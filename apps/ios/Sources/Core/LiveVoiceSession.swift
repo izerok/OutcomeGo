@@ -29,8 +29,18 @@ public enum VoiceVadMode: String, Codable, Equatable, Sendable, CaseIterable {
 public enum VoiceRouteKind: String, Codable, Equatable, Sendable, CaseIterable {
   case volcengine
   case deepgram
+  case gemini
   case compatible
   case managed
+
+  public var apiKeyURL: URL? {
+    switch self {
+    case .volcengine: URL(string: "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default")
+    case .deepgram: URL(string: "https://console.deepgram.com/signup?jump=keys")
+    case .gemini: URL(string: "https://aistudio.google.com/apikey")
+    case .compatible, .managed: nil
+    }
+  }
 }
 
 public enum VoiceCompatibleTtsFormat: String, Codable, Equatable, Sendable, CaseIterable {
@@ -443,6 +453,8 @@ public struct VoiceSettingsDraft: Equatable, Sendable {
   public var volcengineTtsUrl: String
   public var volcengineSttResourceId: String
   public var volcengineTtsResourceId: String
+  public var geminiApiKey = ""
+  public var removeGeminiApiKey = false
   public var deepgramApiKey: String
   public var removeDeepgramApiKey: Bool
   public var deepgramBaseUrl: String
@@ -488,6 +500,7 @@ public struct VoiceSettingsDraft: Equatable, Sendable {
   /// between cloud, compatible, and managed services never submits stale identifiers.
   public mutating func setSttKind(_ newKind: VoiceRouteKind) {
     guard newKind != sttKind else { return }
+    if sttKind == .gemini { sttRouteModel = "" }
     sttKind = newKind
     sttApiKey = ""
     removeSttApiKey = false
@@ -509,6 +522,10 @@ public struct VoiceSettingsDraft: Equatable, Sendable {
       sttBaseUrl = ""
       sttRouteModel = ""
       if sttLanguage.isEmpty { sttLanguage = "zh-CN" }
+    case .gemini:
+      sttBaseUrl = ""
+      sttRouteModel = ""
+      sttLanguage = ""
     case .deepgram:
       sttBaseUrl = ""
       sttRouteModel = ""
@@ -520,6 +537,10 @@ public struct VoiceSettingsDraft: Equatable, Sendable {
   /// between cloud, compatible, and managed services never submits stale identifiers.
   public mutating func setTtsKind(_ newKind: VoiceRouteKind) {
     guard newKind != ttsKind else { return }
+    if ttsKind == .gemini {
+      ttsRouteModel = ""
+      ttsVoice = ""
+    }
     ttsKind = newKind
     ttsApiKey = ""
     removeTtsApiKey = false
@@ -553,6 +574,12 @@ public struct VoiceSettingsDraft: Equatable, Sendable {
       ttsVoice = ""
       ttsFormat = .pcm
       if ttsLanguage.isEmpty { ttsLanguage = "zh-CN" }
+    case .gemini:
+      ttsBaseUrl = ""
+      ttsRouteModel = ""
+      ttsVoice = "Kore"
+      ttsLanguage = ""
+      ttsFormat = .pcm
     case .deepgram:
       ttsBaseUrl = ""
       ttsRouteModel = ""
@@ -645,6 +672,15 @@ public struct VoiceSettingsDraft: Equatable, Sendable {
     // Legacy server compatibility: never send Spec 002.2 fields when capabilities are absent.
     guard !saved.isLegacyServer else {
       return .object(body)
+    }
+
+    if saved.providers["gemini"] != nil {
+      let key = geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+      if removeGeminiApiKey {
+        body["geminiApiKey"] = .null
+      } else if !key.isEmpty {
+        body["geminiApiKey"] = .string(key)
+      }
     }
 
     guard interaction.isEndSilenceValid else {

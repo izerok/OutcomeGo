@@ -648,6 +648,33 @@ final class LiveVoiceSessionTests: XCTestCase {
     XCTAssertEqual(transport.decodedControls().last?["type"] as? String, "cancel_turn")
   }
 
+  func testVoiceKeyLinksAreLimitedToHostedProviders() {
+    XCTAssertEqual(VoiceRouteKind.gemini.apiKeyURL?.absoluteString, "https://aistudio.google.com/apikey")
+    XCTAssertEqual(VoiceRouteKind.deepgram.apiKeyURL?.absoluteString, "https://console.deepgram.com/signup?jump=keys")
+    XCTAssertEqual(VoiceRouteKind.volcengine.apiKeyURL?.absoluteString, "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default")
+    XCTAssertNil(VoiceRouteKind.managed.apiKeyURL)
+    XCTAssertNil(VoiceRouteKind.compatible.apiKeyURL)
+  }
+
+  func testGeminiVoiceDecodesSharedRoutingAndUsesOneKey() throws {
+    let view = VoiceSettingsView(
+      enabled: true,
+      defaultProvider: "volcengine",
+      providers: ["gemini": VoiceProviderSettingsView()],
+      capabilities: VoiceCapabilities(splitSpeech: true, pauseOutput: true, pushToTalk: true, managedModels: true),
+      routing: VoiceRoutingView(stt: VoiceStageRouteView(kind: .gemini), tts: VoiceStageRouteView(kind: .gemini, voice: "Kore"))
+    )
+    let decoded = try JSONDecoder().decode(VoiceSettingsView.self, from: JSONEncoder().encode(view))
+    var draft = VoiceSettingsDraft(from: decoded)
+    draft.geminiApiKey = " test-key "
+    let body = try draft.buildPutPayload(against: decoded)
+    XCTAssertEqual(body["geminiApiKey"].string, "test-key")
+    XCTAssertEqual(body["routing"]["stt"]["kind"].string, "gemini")
+    XCTAssertEqual(body["routing"]["tts"]["voice"].string, "Kore")
+    draft.setTtsKind(.compatible)
+    XCTAssertEqual(draft.ttsVoice, "")
+  }
+
   func testSwitchingSttAndTtsKindsResetsIncompatibleModelsVoicesAndKeys() {
     let view = VoiceSettingsView(
       enabled: true,

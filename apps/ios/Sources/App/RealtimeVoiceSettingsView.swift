@@ -119,6 +119,9 @@ struct RealtimeVoiceSettingsView: View {
             .textInputAutocapitalization(.never).autocorrectionDisabled()
             .accessibilityIdentifier("realtime-voice-api-key")
         }
+        if let url = VoiceRouteKind(rawValue: draftBinding.wrappedValue.defaultProvider)?.apiKeyURL {
+          Link("Get a key", destination: url)
+        }
       }
       Section("Provider connection") {
         if draftBinding.wrappedValue.defaultProvider == "volcengine" {
@@ -242,7 +245,12 @@ struct RealtimeVoiceSettingsView: View {
     Section {
       Picker("STT service", selection: Binding(
         get: { draft.wrappedValue.sttKind },
-        set: { draft.wrappedValue.setSttKind($0) }
+        set: { kind in
+          if kind == .gemini && current.sttKind == current.ttsKind {
+            draft.wrappedValue.setTtsKind(.gemini)
+          }
+          draft.wrappedValue.setSttKind(kind)
+        }
       )) {
         ForEach(availableRouteKinds(saved: saved), id: \.self) { kind in
           Text(routeKindLabel(kind)).tag(kind)
@@ -253,7 +261,7 @@ struct RealtimeVoiceSettingsView: View {
       switch effectiveKind {
       case .volcengine:
         cloudKeyFields(
-          providerName: "Volcengine",
+          kind: effectiveKind,
           savedProvider: saved.providers["volcengine"],
           keyText: draft.volcengineApiKey,
           removeKey: draft.removeVolcengineApiKey
@@ -263,9 +271,16 @@ struct RealtimeVoiceSettingsView: View {
         TextField("STT resource ID", text: draft.volcengineSttResourceId).textInputAutocapitalization(.never).autocorrectionDisabled()
         TextField("STT model", text: draft.sttRouteModel).textInputAutocapitalization(.never).autocorrectionDisabled()
         TextField("Language", text: draft.sttLanguage).textInputAutocapitalization(.never).autocorrectionDisabled()
+      case .gemini:
+        cloudKeyFields(
+          kind: effectiveKind,
+          savedProvider: saved.providers["gemini"],
+          keyText: draft.geminiApiKey,
+          removeKey: draft.removeGeminiApiKey
+        )
       case .deepgram:
         cloudKeyFields(
-          providerName: "Deepgram",
+          kind: effectiveKind,
           savedProvider: saved.providers["deepgram"],
           keyText: draft.deepgramApiKey,
           removeKey: draft.removeDeepgramApiKey
@@ -342,7 +357,7 @@ struct RealtimeVoiceSettingsView: View {
       switch effectiveKind {
       case .volcengine:
         cloudKeyFields(
-          providerName: "Volcengine",
+          kind: effectiveKind,
           savedProvider: saved.providers["volcengine"],
           keyText: draft.volcengineApiKey,
           removeKey: draft.removeVolcengineApiKey
@@ -353,9 +368,19 @@ struct RealtimeVoiceSettingsView: View {
         TextField("TTS model", text: draft.ttsRouteModel).textInputAutocapitalization(.never).autocorrectionDisabled()
         TextField("Voice", text: draft.ttsVoice).textInputAutocapitalization(.never).autocorrectionDisabled()
         TextField("Language", text: draft.ttsLanguage).textInputAutocapitalization(.never).autocorrectionDisabled()
+      case .gemini:
+        if current.sttKind != .gemini {
+          cloudKeyFields(
+            kind: effectiveKind,
+            savedProvider: saved.providers["gemini"],
+            keyText: draft.geminiApiKey,
+            removeKey: draft.removeGeminiApiKey
+          )
+        }
+        TextField("Voice", text: draft.ttsVoice).textInputAutocapitalization(.never).autocorrectionDisabled()
       case .deepgram:
         cloudKeyFields(
-          providerName: "Deepgram",
+          kind: effectiveKind,
           savedProvider: saved.providers["deepgram"],
           keyText: draft.deepgramApiKey,
           removeKey: draft.removeDeepgramApiKey
@@ -680,11 +705,12 @@ struct RealtimeVoiceSettingsView: View {
 
   @ViewBuilder
   private func cloudKeyFields(
-    providerName: String,
+    kind: VoiceRouteKind,
     savedProvider: VoiceProviderSettingsView?,
     keyText: Binding<String>,
     removeKey: Binding<Bool>
   ) -> some View {
+    let providerName = routeKindLabel(kind)
     if savedProvider?.configured == true {
       HStack {
         Text("\(providerName) key")
@@ -697,6 +723,9 @@ struct RealtimeVoiceSettingsView: View {
     SecureField(savedProvider?.configured == true ? "Replace API key" : "API key", text: keyText)
       .textInputAutocapitalization(.never).autocorrectionDisabled()
       .accessibilityIdentifier("realtime-voice-api-key")
+    if let url = kind.apiKeyURL {
+      Link("Get a key", destination: url)
+    }
     if savedProvider?.configured == true {
       Toggle("Remove saved \(providerName) key", isOn: removeKey).tint(NativePalette.destructive)
     }
@@ -921,6 +950,7 @@ struct RealtimeVoiceSettingsView: View {
 
   private func availableRouteKinds(saved: VoiceSettingsView) -> [VoiceRouteKind] {
     var kinds: [VoiceRouteKind] = [.volcengine, .deepgram, .compatible]
+    if saved.providers["gemini"] != nil { kinds.insert(.gemini, at: 2) }
     if saved.supportsManagedModels {
       kinds.append(.managed)
     }
@@ -931,6 +961,7 @@ struct RealtimeVoiceSettingsView: View {
     switch kind {
     case .volcengine: "Volcengine"
     case .deepgram: "Deepgram"
+    case .gemini: "Gemini Live Voice"
     case .compatible: "Custom compatible"
     case .managed: "Local managed"
     }
