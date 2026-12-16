@@ -183,7 +183,7 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
           ? {
               ...runs[where.id],
               inboxEvents: inbox[where.id]
-                ? [{ payload: {}, type: "group.message", status: inbox[where.id].status }]
+                ? [{ payload: {}, type: "group.message", status: inbox[where.id]!.status }]
                 : [],
             }
           : null,
