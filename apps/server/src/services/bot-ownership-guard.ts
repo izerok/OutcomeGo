@@ -285,7 +285,7 @@ export const assertConversationBotOwnership = async (
   actor: BotOwnershipActor,
   operation = "conversation_access"
 ): Promise<VerifiedBotOwnership | null> => {
-  if (!UUID_PATTERN.test(conversationId)) return null;
+  if (!UUID_PATTERN.test(conversationId) || !db?.conversation?.findUnique) return null;
   const conversation = await db.conversation.findUnique({
     where: { id: conversationId },
     select: { botId: true },
@@ -300,7 +300,7 @@ export const assertRoutineBotOwnership = async (
   actor: BotOwnershipActor,
   operation = "routine_access"
 ): Promise<VerifiedBotOwnership | null> => {
-  if (!UUID_PATTERN.test(routineId)) return null;
+  if (!UUID_PATTERN.test(routineId) || !db?.routine?.findUnique) return null;
   const routine = await db.routine.findUnique({
     where: { id: routineId },
     select: { botId: true },
@@ -315,7 +315,7 @@ export const assertRunBotOwnership = async (
   actor: BotOwnershipActor,
   operation = "run_access"
 ): Promise<VerifiedBotOwnership | null> => {
-  if (!UUID_PATTERN.test(runId)) return null;
+  if (!UUID_PATTERN.test(runId) || !db?.run?.findUnique) return null;
   const run = await db.run.findUnique({
     where: { id: runId },
     select: { botId: true },
@@ -330,7 +330,7 @@ export const assertChannelMessageBotOwnership = async (
   actor: BotOwnershipActor,
   operation = "channel_message_access"
 ): Promise<VerifiedBotOwnership | null> => {
-  if (!UUID_PATTERN.test(messageId)) return null;
+  if (!UUID_PATTERN.test(messageId) || !db?.channelMessage?.findUnique) return null;
   const message = await db.channelMessage.findUnique({
     where: { id: messageId },
     select: { channelId: true },

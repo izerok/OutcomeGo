@@ -108,7 +108,11 @@ describe("prompt-context frozen epoch fast path", () => {
 
     const rendered = await store.renderSkills("bot-1");
     // Five past the cap are fetched so the notice can name the omitted skills' folders, as the reference's does.
-    expect(findArgs).toEqual({ orderBy: { updatedAt: "desc" }, take: 105 });
+    expect(findArgs).toEqual({
+      where: { OR: [{ botId: null }, { botId: "bot-1" }] },
+      orderBy: { updatedAt: "desc" },
+      take: 105,
+    });
     expect(rendered).toContain("/agent-data/workflows/one/SKILL.md");
     expect(rendered).toContain("/agent-data/workflows/s99/SKILL.md");
     expect(rendered).not.toContain("/agent-data/workflows/s100/SKILL.md");

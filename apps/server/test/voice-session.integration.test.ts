@@ -471,6 +471,10 @@ describe.skipIf(!db)("VoiceService end-to-end integration (real Opus + WebSocket
       server.stop(true);
       await inputEncoder.close();
       await outputDecoder.close();
+      await prisma.channel.deleteMany({ where: { id: { in: [dmChannel.id, groupChannel.id] } } });
+      await prisma.bot.deleteMany({ where: { id: { in: [botA.id, botB.id] } } });
+      await prisma.session.deleteMany({ where: { id: ownerSession.id } });
+      await prisma.user.deleteMany({ where: { id: ownerUser.id } });
     }
   }, 30_000);
 });

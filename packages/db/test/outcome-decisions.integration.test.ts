@@ -4,7 +4,7 @@ const url = process.env.OUTCOMEGO_TEST_DATABASE_URL;
 describe.skipIf(!url)("OutcomeDecision additive schema", () => {
   let db: ReturnType<typeof createPrismaClient>; let botId: string | undefined;
   beforeAll(() => { db = createPrismaClient(url!); });
-  afterAll(async () => { if (botId) await db.bot.delete({ where: { id: botId } }); await db.$disconnect(); });
+  afterAll(async () => { if (botId) { await db.outcome.deleteMany({ where: { botId } }); await db.bot.delete({ where: { id: botId } }); } await db.$disconnect(); });
   test("retains snapshots, constrains active work and allows historical decisions after closure", async () => {
     const bot = await db.bot.create({ data: { name: "Decision schema", defaultDirectory: "/tmp" } }); botId = bot.id;
     const outcome = await db.outcome.create({ data: { botId, title: "Schema fixture" } });

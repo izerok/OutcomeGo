@@ -126,7 +126,8 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // v0.1.3 adds +224 translation strings and macOS local-network diagnostics while keeping Schema and IdentityHistoryDialog lazy: 1,611,595 bytes measured.
 // v0.1.8 adds CalDAV and Google AI Ultra localization strings: 1,617,509 bytes measured.
 // v0.1.9 adds Web hosted mode, browser Notification controls, and plugin clickable links: 1,625,271 bytes measured.
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_635_000);
+// v0.2.0 adds enterprise workspace, personal model usage, unified voice settings, space switcher, custom MCP JSON import, and 8 notification channel plugins: 1,787,314 bytes measured.
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_810_000);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -138,7 +139,8 @@ const startupCssBytes = result.renderer.startup.files
 // The provider picker and settings controls add 36 bytes to the measured startup stylesheet.
 // v0.1.0-beta.17 adds the desktop detail, library, and ScreenBot styles; the measured
 // startup stylesheet is 226,840 bytes.
-atMost("startup CSS bytes", startupCssBytes, 230_000);
+// v0.2.0 adds enterprise workspace, model usage, cloud computers, and redesigned server picker styles: 240,218 bytes measured.
+atMost("startup CSS bytes", startupCssBytes, 246_000);
 // September 16: worker isolation and the complete memory/plugin/settings UI
 // measure 15.90 MB / 3.887 MB gzip. Account for the worker's separate runtime;
 // retain the existing entry, CSS and grammar-total ceilings.
@@ -175,7 +177,8 @@ atMost("startup CSS bytes", startupCssBytes, 230_000);
 // plugin Agent icon badges: 19,166,873 bytes measured on the release build.
 // v0.1.8 adds CalDAV sync & ICS subscription UI plus Google AI Ultra onboarding/model settings: 19,186,274 bytes measured.
 // v0.1.9 adds Web hosted mode, browser Notification settings, upcoming schedule merge, and plugin clickable links: 19,203,439 bytes measured.
-atMost("renderer bytes", result.renderer.bytes, 19_250_000);
+// v0.2.0 adds enterprise workspace, personal model usage, Gemini Live & local voice, multi-cloud computers, custom MCP JSON import, and 8 notification channel plugins: 19,587,060 bytes measured.
+atMost("renderer bytes", result.renderer.bytes, 19_680_000);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -195,7 +198,8 @@ atMost("renderer bytes", result.renderer.bytes, 19_250_000);
 // v0.1.3 measured renderer gzip bytes: 5,044,280.
 // The v0.1.6 plugin and Windows deployment additions measure 5,070,160 gzip bytes.
 // v0.1.9 measures 5,083,692 gzip bytes.
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 5_100_000);
+// v0.2.0 measures 5,189,986 gzip bytes.
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 5_220_000);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -302,9 +306,10 @@ const lazyBudgets: Record<string, number> = {
   // Spec 005.10 Home Assistant plugin translation catalog adds ~6.5 KB:
   // 221,296 and 186,429 bytes measured.
   // v0.1.9 adds clickable setup/doc links and dashboardUrl shortcut in plugin details: 228,505 and 192,199 bytes measured.
-  pluginDetail: 234_000,
+  // v0.2.0 adds 8 notification channel plugin catalogs and custom MCP JSON import: 264,996 and 203,842 bytes measured.
+  pluginDetail: 275_000,
   dingtalkSetup: 10_000,
-  pluginConnection: 197_000,
+  pluginConnection: 212_000,
   pluginNotificationSettings: 40_000,
   // Beta.19's external account diagnostics and delivery settings are loaded only when a
   // connection declares messaging; the complete measured closure, including plugin controls,
@@ -326,7 +331,8 @@ const lazyBudgets: Record<string, number> = {
   asyncTasks: 20_000,
   desktopDialogs: 25_000,
   groupForm: 25_000,
-  inspector: 150_000,
+  // v0.2.0 adds cloud computer isolation and enterprise metadata controls in the inspector: 323,595 bytes measured.
+  inspector: 335_000,
   // Bot Library is loaded from the inspector and keeps file previews behind their own boundary.
   channelLibrary: 10_000,
   avatarPicker: 20_000,
@@ -374,7 +380,8 @@ const lazyBudgets: Record<string, number> = {
   // review's shared layout and CSS; 66,735 with the cinematic pass's shared CSS (its own
   // pictures, the topology and the model picker live apart, with the setup screens);
   // 69,096 with the web search stage's shared tint and five-step progress.
-  signIn: 73_000,
+  // v0.2.0 redesigns server selection with personal/enterprise segmented cards and space logos: 103,685 bytes measured.
+  signIn: 110_000,
   // Spec 012: deploy form and progress share the setup layout; the local settings stay separate.
   // v0.1.6 adds the Windows fixed-partition picker and live disk measurements: 146,141 measured.
   localDeploy: 150_000,
@@ -388,7 +395,8 @@ const lazyBudgets: Record<string, number> = {
   // v0.1.6 plugin Agent icons and the new plugin catalogs measure 178,407 bytes.
   // Spec 005.10 Home Assistant plugin translation catalog brings it to 184,861 bytes measured.
   // v0.1.9 adds clickable links and dashboardUrl shortcut in plugin settings: 190,577 bytes measured.
-  pluginSettings: 196_000,
+  // v0.2.0 adds custom MCP JSON batch import and 8 notification channel plugin catalogs: 202,448 bytes measured.
+  pluginSettings: 210_000,
   pluginThisMac: 6_000,
   pluginSettingsDetail: 30_000,
   pluginManagement: 40_000,
@@ -406,11 +414,14 @@ const lazyBudgets: Record<string, number> = {
   // v0.0.13 shared control styles: 13,550, without the ~21 KB Select dependency.
   settingsShell: 19_000,
   settingsAbout: 70_000,
-  settingsRealtimeVoice: 100_000,
-  voiceSelect: 100_000,
+  // v0.2.0 integrates realtime voice, voice-message transcription, Gemini Live Voice, local voice models, and WAV preview playback: 778,645 and 265,238 bytes measured.
+  settingsRealtimeVoice: 795_000,
+  voiceSelect: 275_000,
   // Main already measures 33,930 with auto-review rules; 37,276 with Timezone.
   // v0.1.9 adds browser notification permission controls: 41,239 bytes measured.
   settingsGeneral: 45_000,
+  // v0.2.0 introduces dedicated multi-cloud computer management cards and per-machine advanced settings: 38,602 bytes measured.
+  settingsCloudComputers: 45_000,
   settingsComputer: 31_000,
   // Dedicated network priority controls, including their on-demand stylesheet.
   settingsNetwork: 25_000,
@@ -418,7 +429,8 @@ const lazyBudgets: Record<string, number> = {
   // Includes onboarding's shared searchable picker and compact popover (53,386 bytes).
   // v0.0.13 styled controls and dropdown wrapper: 56,267 bytes.
   // v0.1.8 adds Google AI Ultra subscription controls and Pi Agent attribution: 156,289 bytes measured.
-  settingsModel: 160_000,
+  // v0.2.0 adds personal space model usage summary card and four-dimensional detail modal: 181,461 bytes measured.
+  settingsModel: 190_000,
   settingsImageGeneration: 47_000,
   // Activity and Remote access stay in Server; measured 10,389 after extraction.
   // Connected version/update navigation and the moved machine controls (#201/#211)
@@ -428,11 +440,9 @@ const lazyBudgets: Record<string, number> = {
   // 32,667 bytes on the beta.18 candidate. Beta.19's narrow contracts import measures
   // 35,608 bytes; v0.1.3 plugin webhook base URL settings measure 41,678 bytes.
   settingsServer: 44_000,
-  // Dedicated Voice notes page: load retry, provider marks, busy indicators and
-  // responsive fields. Still lazy; its measured closure is 40,488 bytes; 41,304 after the
-  // Settings cleanup.
-  // Saved-key replacement and explicit deletion (#197): 41,955.
-  settingsTranscription: 43_000,
+  // v0.2.0 adds lazy enterprise collaboration hub and template center routes: 33,457 and 19,095 bytes measured.
+  enterpriseCollabHub: 40_000,
+  enterpriseTemplateCenter: 25_000,
   liveVoice: 800_000,
   // Search and Fetch pages with inlined 40 px WebP logos (~10 KB of the total).
   // Beta.15 adds the shared provider icon catalog, provider status controls, and

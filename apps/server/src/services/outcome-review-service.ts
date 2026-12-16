@@ -57,7 +57,7 @@ const assertOutcomeAcceptanceAuthority = (
     }
     return;
   }
-  if (outcome.ownerId !== "local" && actorUserId !== outcome.ownerId) {
+  if (outcome.ownerId && outcome.ownerId !== "local" && actorUserId !== outcome.ownerId) {
     throw new ApiError(
       403,
       "outcome_acceptance_forbidden",
@@ -359,14 +359,16 @@ export class OutcomeReviewService {
       tx.outcomeHumanActionCard.count({ where: { workItem: {
         outcomeId, contractRevisionId: revisionId, executorType: "human", status: { notIn: ["accepted", "cancelled"] },
       } } }),
-      tx.enterpriseDelegation.count({ where: {
-        outcomeId,
-        direction: "outbound",
-        OR: [
-          { status: { in: ["pending_acceptance", "accepted", "in_progress", "paused_policy", "delivered", "rework_requested"] } },
-          { needsVerification: true },
-        ],
-      } }),
+      tx.enterpriseDelegation?.count
+        ? tx.enterpriseDelegation.count({ where: {
+            outcomeId,
+            direction: "outbound",
+            OR: [
+              { status: { in: ["pending_acceptance", "accepted", "in_progress", "paused_policy", "delivered", "rework_requested"] } },
+              { needsVerification: true },
+            ],
+          } })
+        : Promise.resolve(0),
     ]);
     return !openDecisions && !openHumanActions && !blockingDelegations;
   }
