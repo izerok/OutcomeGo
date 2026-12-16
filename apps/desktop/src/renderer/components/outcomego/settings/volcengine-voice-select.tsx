@@ -1,11 +1,14 @@
-import type {
-  VoiceLocalModelVoice,
-  VoiceRouteKind,
-  VoiceSettingsView,
+import {
+  GEMINI_VOICE_DEFAULTS,
+  GEMINI_VOICE_NAMES,
+  type VoiceLocalModelVoice,
+  type VoiceRouteKind,
+  type VoiceSettingsView,
 } from "@outcomego/contracts/voice";
 import { Check, ChevronDown, Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { VOLCENGINE_VOICE_GROUPS, VOLCENGINE_VOICES } from "../../../lib/volcengine-voices";
+import { defaultVoiceLabel, voiceOptionLabel, volcengineVoiceLabel } from "../../../lib/voice-labels";
 import { cn } from "../../../lib/cn";
 import { Popover, PopoverContent, PopoverTrigger } from "../../ui/popover";
 import { Select, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
@@ -18,6 +21,10 @@ export interface SimpleVoiceOption {
   name: string;
   language: string;
 }
+
+export const GEMINI_VOICES: readonly SimpleVoiceOption[] = GEMINI_VOICE_NAMES.map((name) => ({
+  id: name, name, language: "",
+}));
 
 export const DEEPGRAM_VOICES: readonly SimpleVoiceOption[] = [
   { id: "aura-2-thalia-en", name: "Thalia", language: "en-US" },
@@ -60,6 +67,7 @@ export interface BotVoicePickerState {
 const DEFAULT_VOICE_BY_TTS_KIND: Record<VoiceRouteKind, string> = {
   volcengine: "zh_female_vv_uranus_bigtts",
   deepgram: "aura-2-thalia-en",
+  gemini: GEMINI_VOICE_DEFAULTS.voice,
   managed: "zf_001",
   compatible: "default",
 };
@@ -83,7 +91,7 @@ export function resolveBotVoicePickerState(settings: VoiceSettingsView): BotVoic
   const defaultVoiceId =
     settings.effectiveRoute?.tts.voice ||
     settings.routing?.tts.voice ||
-    settings.voice ||
+    (ttsKind !== "gemini" && settings.voice) ||
     DEFAULT_VOICE_BY_TTS_KIND[ttsKind];
   return {
     hidden: false,
@@ -95,7 +103,7 @@ export function resolveBotVoicePickerState(settings: VoiceSettingsView): BotVoic
 const AUTOMATIC_VALUE = "__automatic__";
 
 /**
- * Simple select dropdown for Deepgram and Managed Kokoro voice presets.
+ * Simple select dropdown for Gemini, Deepgram and managed Kokoro voice presets.
  * Keeps any previously saved custom voice selectable instead of silently resetting.
  */
 export function ProviderVoiceSelect({
@@ -115,20 +123,20 @@ export function ProviderVoiceSelect({
   triggerClassName?: string;
   onChange: (value: string) => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const options = useMemo(() => {
     const list = voices.map((voice) => ({
       id: voice.id,
-      label: `${voice.name} (${voice.id})`,
+      label: voiceOptionLabel(voice, locale),
     }));
     if (value && !list.some((item) => item.id === value)) {
       list.unshift({ id: value, label: value });
     }
     return list;
-  }, [value, voices]);
+  }, [locale, value, voices]);
 
   const effectiveValue = value || (allowAutomatic ? AUTOMATIC_VALUE : defaultVoiceId);
-  const defaultName = voices.find((item) => item.id === defaultVoiceId)?.name;
+  const defaultVoice = voices.find((item) => item.id === defaultVoiceId);
 
   return (
     <Select
@@ -137,20 +145,21 @@ export function ProviderVoiceSelect({
     >
       <SelectTrigger
         aria-label={t("TTS voice")}
+        title={value || defaultVoiceId}
         className={triggerClassName ?? `${settingsSelect} w-[330px] max-w-full`}
       >
-        <SelectValue />
+        <span className="truncate">
+          <SelectValue />
+        </span>
       </SelectTrigger>
       <SettingsSelectContent>
         {allowAutomatic ? (
           <SelectItem value={AUTOMATIC_VALUE}>
-            {defaultName
-              ? `${t(automaticLabel)} (${defaultName})`
-              : t(automaticLabel)}
+            {defaultVoiceLabel(t(automaticLabel), defaultVoice, locale)}
           </SelectItem>
         ) : null}
         {options.map((option) => (
-          <SelectItem key={option.id} value={option.id}>
+          <SelectItem key={option.id} value={option.id} title={option.id}>
             {option.label}
           </SelectItem>
         ))}
@@ -160,7 +169,7 @@ export function ProviderVoiceSelect({
 }
 
 /**
- * Unified lazy-loadable bot voice picker for Volcengine, Deepgram, and Managed Kokoro TTS routes.
+ * Unified lazy-loadable bot voice picker for Volcengine, Deepgram, Gemini, and Managed Kokoro TTS routes.
  */
 export function BotProviderVoiceSelect({
   ttsKind,
@@ -170,7 +179,7 @@ export function BotProviderVoiceSelect({
   triggerClassName,
   onChange,
 }: {
-  ttsKind: "volcengine" | "deepgram" | "managed";
+  ttsKind: "volcengine" | "deepgram" | "gemini" | "managed";
   value: string;
   defaultVoiceId: string;
   automaticLabel?: string;
@@ -195,7 +204,7 @@ export function BotProviderVoiceSelect({
       onChange={onChange}
       triggerClassName={triggerClassName}
       value={value}
-      voices={ttsKind === "managed" ? MANAGED_KOKORO_VOICES : DEEPGRAM_VOICES}
+      voices={ttsKind === "managed" ? MANAGED_KOKORO_VOICES : ttsKind === "gemini" ? GEMINI_VOICES : DEEPGRAM_VOICES}
     />
   );
 }
@@ -208,9 +217,6 @@ interface Option {
   group: string;
   haystack: string;
 }
-
-const labelOf = (voice: { name: string; gender: string }) =>
-  `${voice.name}${voice.gender ? ` · ${voice.gender}` : ""}`;
 
 /**
  * Searchable voice picker. Radix Select cannot host a search field because its
@@ -233,21 +239,21 @@ export function VolcengineVoiceSelect({
   onChange: (value: string) => void;
   onClose?: () => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const list = useRef<HTMLDivElement>(null);
 
   const options = useMemo<Option[]>(() => {
-    const defaultName = VOLCENGINE_VOICES.find((voice) => voice.id === defaultVoiceId)?.name;
-    const automaticText = t(automaticLabel);
+    const defaultVoice = VOLCENGINE_VOICES.find((voice) => voice.id === defaultVoiceId);
+    const automaticText = defaultVoiceLabel(t(automaticLabel), defaultVoice, locale);
     const result: Option[] = [
       {
         value: AUTOMATIC,
-        label: `${automaticText}${defaultName ? ` (${defaultName})` : ""}`,
+        label: automaticText,
         group: "",
-        haystack: "automatic default",
+        haystack: `automatic default ${automaticText}`.toLowerCase(),
       },
     ];
     // A voice saved by hand that is not in the catalog stays selectable instead of silently resetting.
@@ -255,15 +261,16 @@ export function VolcengineVoiceSelect({
       result.push({ value, label: value, group: "Current", haystack: value.toLowerCase() });
     }
     for (const voice of VOLCENGINE_VOICES) {
+      const label = volcengineVoiceLabel(voice, locale);
       result.push({
         value: voice.id,
-        label: labelOf(voice),
+        label,
         group: voice.group,
-        haystack: `${voice.name} ${voice.id} ${voice.group} ${voice.gender}`.toLowerCase(),
+        haystack: `${label} ${voice.name} ${voice.id} ${voice.group} ${t(voice.group)} ${voice.gender}`.toLowerCase(),
       });
     }
     return result;
-  }, [automaticLabel, defaultVoiceId, t, value]);
+  }, [automaticLabel, defaultVoiceId, locale, t, value]);
 
   const filtered = useMemo(() => {
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);

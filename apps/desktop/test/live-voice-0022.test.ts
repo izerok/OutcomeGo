@@ -23,11 +23,18 @@ import {
   buildVoiceSettingsPayload,
   draftFromVoiceSettingsView,
   getVoiceSettingsUiCapabilities,
+  localVoiceTasks,
+  selectVoiceProvider,
+  voiceProviderChoice,
 } from "../src/renderer/components/outcomego/settings/realtime-voice";
 import {
+  DEEPGRAM_VOICES,
+  GEMINI_VOICES,
   MANAGED_KOKORO_VOICES,
   resolveBotVoicePickerState,
 } from "../src/renderer/components/outcomego/settings/volcengine-voice-select";
+import { defaultVoiceLabel, voiceName, voiceOptionLabel, volcengineVoiceLabel } from "../src/renderer/lib/voice-labels";
+import { VOLCENGINE_VOICES } from "../src/renderer/lib/volcengine-voices";
 import {
   classifyVoiceServerError,
   isStaleVoiceGeneration,
@@ -532,6 +539,138 @@ describe("Spec 002.2 enterprise hiding and legacy server payload compatibility",
     expect(payload.sttModel).toBe("bigmodel");
   });
 
+  test("voice notes opt into shared STT without enabling calls or resending the saved key", () => {
+    const capabilities = { splitSpeech: true, pauseOutput: true, pushToTalk: true, managedModels: true };
+    const view = baseSettingsView({
+      enabled: false,
+      capabilities: { ...capabilities, voiceTranscription: true },
+    });
+    const removals = {
+      removeVolcengineKey: false,
+      removeDeepgramKey: false,
+      removeSttCompatibleKey: false,
+      removeTtsCompatibleKey: false,
+    };
+    const draft = draftFromVoiceSettingsView(view);
+    expect(buildVoiceSettingsPayload(view, draft, removals).routing).not.toHaveProperty("transcribeNotes");
+    draft.transcribeNotes = true;
+    const payload = buildVoiceSettingsPayload(view, draft, removals);
+    expect(payload.enabled).toBe(false);
+    expect(payload.routing?.transcribeNotes).toBe(true);
+    expect(payload.routing?.stt.kind).toBe("volcengine");
+    expect(payload).not.toHaveProperty("volcengineApiKey");
+    expect(buildVoiceSettingsPayload({ ...view, capabilities }, draft, removals).routing)
+      .not.toHaveProperty("transcribeNotes");
+    const saved = baseSettingsView({
+      ...view,
+      routing: {
+        transcribeNotes: true, localOnly: false, retention: "balanced",
+        stt: { kind: "volcengine", baseUrl: null, model: "bigmodel", language: "zh-CN" },
+        tts: { kind: "volcengine", baseUrl: null, model: "", language: "zh-CN" },
+      },
+    });
+    const reopened = draftFromVoiceSettingsView(saved);
+    expect(reopened.transcribeNotes).toBe(true);
+    reopened.transcribeNotes = false;
+    expect(buildVoiceSettingsPayload(saved, reopened, removals).routing?.transcribeNotes).toBe(false);
+  });
+
+  test("Gemini Live Voice selects both models, shares one key and supports transcription without calls", () => {
+    const view = baseSettingsView({
+      enabled: false,
+      capabilities: { splitSpeech: true, pauseOutput: true, pushToTalk: true, managedModels: true, voiceTranscription: true },
+    });
+    view.providers.gemini = { configured: false, stt: false, tts: false, baseUrl: null };
+    const draft = selectVoiceProvider(draftFromVoiceSettingsView(view), "gemini");
+    expect(voiceProviderChoice(draft)).toBe("gemini");
+    const removals = {
+      removeVolcengineKey: false, removeDeepgramKey: false,
+      removeSttCompatibleKey: false, removeTtsCompatibleKey: false,
+    };
+    expect(buildVoiceSettingsPayload(view, draft, removals)).not.toHaveProperty("geminiApiKey");
+    draft.geminiApiKey = " example-key ";
+    draft.transcribeNotes = true;
+    const payload = buildVoiceSettingsPayload(view, draft, removals);
+    expect(payload.enabled).toBe(false);
+    expect(payload.geminiApiKey).toBe("example-key");
+    expect(payload.routing?.transcribeNotes).toBe(true);
+    expect(payload.routing?.stt).toEqual({ kind: "gemini", model: "gemini-transcribe-live-1", language: "" });
+    expect(payload.routing?.tts).toEqual({ kind: "gemini", model: "gemini-3.8-flash-tts", voice: "Kore", language: "" });
+    expect(buildVoiceSettingsPayload(view, draft, { ...removals, removeGeminiKey: true }).geminiApiKey).toBeNull();
+    expect(selectVoiceProvider(draft, "deepgram").ttsStageVoice).toBe("aura-2-thalia-en");
+  });
+
+  test("one online choice sets both routes and replaces incompatible cloud defaults", () => {
+    const view = baseSettingsView({
+      capabilities: { splitSpeech: true, pauseOutput: true, pushToTalk: true, managedModels: true },
+    });
+    const removals = {
+      removeVolcengineKey: false,
+      removeDeepgramKey: false,
+      removeSttCompatibleKey: false,
+      removeTtsCompatibleKey: false,
+    };
+    const draft = draftFromVoiceSettingsView(view);
+    expect(voiceProviderChoice(draft)).toBe("volcengine");
+    const deepgram = selectVoiceProvider(draft, "deepgram");
+    expect(voiceProviderChoice(deepgram)).toBe("deepgram");
+    deepgram.deepgramApiKey = "new-key";
+    const payload = buildVoiceSettingsPayload(view, deepgram, removals);
+    expect(payload.defaultProvider).toBe("deepgram");
+    expect(payload.deepgramApiKey).toBe("new-key");
+    expect(payload.routing?.stt).toEqual({ kind: "deepgram", model: "nova-3", language: "en-US" });
+    expect(payload.routing?.tts).toEqual({
+      kind: "deepgram",
+      model: "aura-2-thalia-en",
+      language: "en-US",
+      voice: "aura-2-thalia-en",
+    });
+
+    const old = { ...view, defaultProvider: "deepgram" as const, ttsModel: "aura-2-thalia-en" };
+    const volcengine = selectVoiceProvider(draftFromVoiceSettingsView(old), "volcengine");
+    const switched = buildVoiceSettingsPayload(old, volcengine, removals);
+    expect(switched.ttsModel).toBe("");
+    expect(switched.routing?.tts.kind).toBe("volcengine");
+    expect(switched.routing?.tts.language).toBe("zh-CN");
+    expect(switched.routing?.stt.model).toBe("bigmodel");
+  });
+
+  test("local presets retain separate model controls and respect the local-only lock", () => {
+    const draft = selectVoiceProvider(draftFromVoiceSettingsView(baseSettingsView()), "managed");
+    expect(voiceProviderChoice(draft)).toBe("managed");
+    expect(draft.sttStageModel).toBe("sensevoice-small-int8");
+    expect(draft.ttsStageModel).toBe("kokoro-multi-lang-v1_1");
+    expect(draft.ttsStageVoice).toBe("zf_001");
+    const mixed = selectVoiceProvider(draft, "deepgram", "stt");
+    expect(voiceProviderChoice(mixed)).toBe("custom");
+    expect(mixed.ttsStageModel).toBe(draft.ttsStageModel);
+    expect(voiceProviderChoice(selectVoiceProvider(draft, "compatible"))).toBe("custom");
+    draft.localOnly = true;
+    expect(selectVoiceProvider(draft, "volcengine")).toBe(draft);
+  });
+
+  test("local model controls follow the selected providers before saving", () => {
+    const view = baseSettingsView({
+      capabilities: { splitSpeech: true, pauseOutput: true, pushToTalk: true, managedModels: true },
+    });
+    const ui = getVoiceSettingsUiCapabilities(view);
+    const draft = draftFromVoiceSettingsView(view);
+    draft.vad = "energy";
+    expect(localVoiceTasks(ui, draft)).toEqual([]);
+    draft.sttKind = "managed";
+    expect(localVoiceTasks(ui, draft)).toEqual(["stt"]);
+    draft.ttsKind = "managed";
+    expect(localVoiceTasks(ui, draft)).toEqual(["stt", "tts"]);
+    expect(localVoiceTasks(getVoiceSettingsUiCapabilities(view, "enterprise"), draft)).toEqual([]);
+    expect(localVoiceTasks(getVoiceSettingsUiCapabilities(baseSettingsView()), draft)).toEqual([]);
+    draft.sttKind = "compatible";
+    expect(localVoiceTasks(ui, draft)).toEqual(["tts"]);
+    draft.vad = "silero";
+    expect(localVoiceTasks(ui, draft)).toEqual(["tts", "vad"]);
+    draft.ttsKind = "deepgram";
+    expect(localVoiceTasks(ui, draft)).toEqual([]);
+  });
+
   test("personal 002.2 server emits valid independent routing, localOnly lock, and interaction fields", () => {
     const personalView = baseSettingsView({
       workspaceScope: "personal",
@@ -576,6 +715,7 @@ describe("Spec 002.2 enterprise hiding and legacy server payload compatibility",
 
     // Independent compatible STT + cloud TTS payload
     const draft = draftFromVoiceSettingsView(personalView);
+    expect(voiceProviderChoice(draft)).toBe("custom");
     draft.endSilenceMs = "1500";
     const mixed = buildVoiceSettingsPayload(personalView, draft, {
       removeVolcengineKey: false,
@@ -654,6 +794,38 @@ describe("Spec 002.2 review fixes: recoverable errors, stale generation filterin
     expect(isStaleVoiceGeneration(2, 2)).toBe(true);
     expect(isStaleVoiceGeneration(1, 2)).toBe(true);
     expect(isStaleVoiceGeneration(3, 2)).toBe(false);
+  });
+
+  test("Chinese preset names cover the global and bot selectors without changing provider IDs", () => {
+    for (const catalog of [GEMINI_VOICES, DEEPGRAM_VOICES, MANAGED_KOKORO_VOICES]) {
+      const labels = catalog.map((voice) => voiceOptionLabel(voice, "zh-CN"));
+      expect(labels.every((label) => /\p{Script=Han}/u.test(label))).toBe(true);
+      expect(labels.every((label) => /男声|女声/.test(label))).toBe(true);
+      expect(new Set(labels).size).toBe(catalog.length);
+    }
+    const kore = GEMINI_VOICES.find((voice) => voice.id === "Kore")!;
+    const puck = GEMINI_VOICES.find((voice) => voice.id === "Puck")!;
+    expect(voiceOptionLabel(puck, "zh-CN")).toBe("帕克 · 男声 · 轻快");
+    expect(voiceName(kore, "zh-CN")).toBe("科蕾 · 女声 · 坚定有力");
+    expect(defaultVoiceLabel("自动", kore, "zh-CN")).toBe("自动（科蕾 · 女声 · 坚定有力）");
+    expect(defaultVoiceLabel("服务器默认", puck, "zh-CN")).toBe("服务器默认（帕克 · 男声 · 轻快）");
+    expect(defaultVoiceLabel("Server default", kore, "en-US")).toBe("Server default (Kore)");
+    expect(defaultVoiceLabel("服务器默认", undefined, "zh-CN")).toBe("服务器默认");
+    expect(voiceOptionLabel(kore, "en-US")).toBe("Kore");
+    expect(kore.id).toBe("Kore");
+    expect(voiceOptionLabel(DEEPGRAM_VOICES[0]!, "en-US")).toBe("Thalia (aura-2-thalia-en)");
+    expect(voiceName({ id: "zf_001", name: "Chinese Female 001" }, "zh-CN")).toBe("中文女声 001");
+    expect(voiceName({ id: "custom", name: "Custom voice" }, "zh-CN")).toBe("Custom voice");
+  });
+
+  test("Volcengine displays Chinese names and gender labels in Chinese only", () => {
+    const vivi = VOLCENGINE_VOICES.find((voice) => voice.id === "zh_female_vv_uranus_bigtts")!;
+    expect(volcengineVoiceLabel(vivi, "zh-CN")).toBe("薇薇 2.0 · 女声");
+    expect(volcengineVoiceLabel(vivi, "en-US")).toBe("Vivi 2.0 · Female");
+    for (const voice of VOLCENGINE_VOICES) {
+      expect(voiceName(voice, "zh-CN")).toMatch(/\p{Script=Han}/u);
+      expect(volcengineVoiceLabel(voice, "zh-CN")).not.toMatch(/Male|Female/);
+    }
   });
 
   test("MANAGED_KOKORO_VOICES matches the complete managed voice catalog including af_maple, af_sol, and bf_vale", () => {

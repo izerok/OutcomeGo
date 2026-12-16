@@ -165,7 +165,7 @@ async function run() {
   const reports: string[] = [];
   render(false);
   await pause(80);
-  const disabled = button("Set up transcription in Voice notes settings to use voice notes")!;
+  const disabled = button("Set up transcription in Voice settings to use voice notes")!;
   assert(disabled?.disabled, "Microphone must be disabled before setup");
   disabled.click();
   await pause();
@@ -516,7 +516,7 @@ async function run() {
   root.render(<ThreadTray {...threadProps} transcriptionConfigured={false} />);
   await pause(100);
   assert(
-    button("Set up transcription in Voice notes settings to use voice notes")?.disabled,
+    button("Set up transcription in Voice settings to use voice notes")?.disabled,
     "Unconfigured thread mic was enabled"
   );
   root.render(<ThreadTray {...threadProps} transcriptionConfigured />);
@@ -576,13 +576,13 @@ async function run() {
   assert(
     // Server settings legitimately contains network controls; only transcription belongs elsewhere.
     !document.querySelector('[aria-label^="Transcription "]') &&
-      !textButton("Save transcription") &&
-      !textButton("Test connection") &&
+      !textButton("Save transcription settings") &&
+      !textButton("Test transcription") &&
       !textButton("Apply"),
     "Server settings still exposes transcription controls"
   );
   assert(configurationCalls.length === 0, "Server settings accessed configuration APIs");
-  reports.push("Server settings leaves transcription in its dedicated Voice notes section");
+  reports.push("Server settings leaves transcription in Voice settings");
   return { reports, uploads };
 }
 run()

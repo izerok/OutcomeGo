@@ -1197,6 +1197,7 @@ export const sourceTranslations: Record<string, string> = {
   Computer: "电脑",
   Model: "模型",
   "Voice notes": "语音消息",
+  "Review the transcript before sending.": "录音转成文字，确认后发送。",
   "Realtime voice": "实时语音",
   Server: "服务器",
   Providers: "服务商",
@@ -1679,6 +1680,14 @@ export const sourceTranslations: Record<string, string> = {
   "No model chosen yet. Bots can't reply until you choose one.":
     "尚未选择模型。选择模型后机器人才能回复。",
   "Transcription service": "转写服务",
+  "Save transcription settings": "保存转写设置",
+  "Save voice settings": "保存语音设置",
+  "Voice settings saved.": "语音设置已保存。",
+  "Enable voice transcription": "启用语音转写",
+  "Transcribe voice notes with {provider}.": "语音消息使用 {provider} 转成文字。",
+  "Independent transcription": "独立转写服务",
+  "Enabling transcription below replaces this service.": "开启下方的语音转写后，将改用所选语音服务商。",
+  "Test transcription": "测试转写",
   "Turn recordings into text you can review before sending. Shared by all apps connected to this server.":
     "将录音转换为文本，审核后再发送。所有连接到此服务器的应用都会共享此设置。",
   "Enable transcription for recorded messages on desktop and iPhone.":
@@ -2509,9 +2518,9 @@ export const sourceTranslations: Record<string, string> = {
   "Sent to": "发送给",
   "Sent without asking, as allowed on {where}": "未询问即发送，因为 {where} 已允许",
   "Sent without review: drafts are off for this Bot": "未经审核已发送：此机器人已关闭草稿",
-  "Set up transcription in Voice notes settings": "在“语音消息”设置中配置转写",
-  "Set up transcription in Voice notes settings to use voice notes":
-    "在“语音消息”设置中配置转写后即可使用语音消息",
+  "Set up transcription in Voice settings": "在“语音”设置中配置转写",
+  "Set up transcription in Voice settings to use voice notes":
+    "在“语音”设置中配置转写后即可使用语音消息",
   "Show less": "收起",
   "Show more": "展开",
   "Showing the start of this file": "仅显示此文件的开头部分",
@@ -3040,9 +3049,9 @@ export const sourceTranslations: Record<string, string> = {
   "Check {name} {tool}": "检查 {name} {tool}",
   "{name} {tool} API key": "{name} {tool} API 密钥",
   "Optional provider-specific URL": "可选的服务商专用地址",
-  "STT model": "STT 模型",
-  "TTS model": "TTS 模型",
-  "TTS voice": "TTS 语音",
+  "STT model": "识别模型",
+  "TTS model": "合成模型",
+  "TTS voice": "音色",
   "Server {server} cannot support desktop {desktop}. Update the connected server below.":
     "服务器 {server} 无法支持桌面端 {desktop}。请更新下方连接的服务器。",
   "Desktop {desktop} is outside server {server}'s supported range. Update the desktop app.":
@@ -3412,7 +3421,7 @@ export const sourceTranslations: Record<string, string> = {
   "Needs {grants}": "需要 {grants}",
   "New section": "新分区",
   "No matching Bots.": "没有匹配的机器人。",
-  "No matching voices": "没有匹配的语音",
+  "No matching voices": "没有匹配的音色",
   "No newer desktop release is currently published": "当前没有发布更新的桌面版本",
   "Not checked": "未检查",
   "OAuth client ID": "OAuth 客户端 ID",
@@ -3458,7 +3467,7 @@ export const sourceTranslations: Record<string, string> = {
   "Search failed": "搜索失败",
   "Search messages, bots, groups, files, links, routines, and actions.":
     "搜索消息、机器人、群组、文件、链接、例程和操作。",
-  "Search voices": "搜索语音",
+  "Search voices": "搜索音色",
   Searching: "正在搜索",
   "Section name": "分区名称",
   "Setup needs attention": "设置需要处理",
@@ -4356,14 +4365,15 @@ export const sourceTranslations: Record<string, string> = {
     "此登录与模型调用能力由内置 Pi Agent 提供，并非 OutcomeGo 官方服务。",
   "{provider} (Pi Agent)": "{provider}（由 Pi Agent 提供）",
   "Active sessions: {count}": "活动会话：{count}",
-  "Allow voice interrupt": "允许语音插话打断",
-  "Audio is sent to your OutcomeGo server and routed to the providers above. Local voice does not make LLM chat, narration models, or tool calls offline—transcripts and messages still follow your normal chat and model settings.":
-    "音频会发送至你的 OutcomeGo 服务器并按上述配置路由。本地语音不会让对话大模型、旁白模型或工具调用离线运行——转写文字和消息仍沿用常规聊天与模型配置。",
-  "Audio processing & privacy": "音频处理位置与隐私说明",
-  "Both STT and TTS are locked to managed local models. Saving this immediately ends any active calls using cloud or external endpoints and blocks all cloud voice requests.":
-    "识别与合成已锁定为本实例托管的本地模型。保存后会立即结束使用云端或外部地址的活动通话，并阻止全部云端语音请求。",
-  "Briefly pause playback on a cough or short noise and resume from the same position if no speech follows.":
-    "检测到咳嗽或短暂噪声时先暂停播报，若无后续有效说话则从原位置继续播放。",
+  "Allow voice interrupt": "允许打断播报",
+  "Audio goes to your OutcomeGo server. Transcripts and messages follow your chat settings and may reach cloud chat or narration models.":
+    "音频会发送到你的 OutcomeGo 服务器。转写和消息按聊天设置保存，云端对话或旁白模型仍可能处理这些文字。",
+  "Audio processing & privacy": "当前音频处理位置与隐私",
+  "Block external voice providers for calls and shared transcription.":
+    "禁止通话和共用此配置的转写使用外部语音服务。",
+  "Changing the URL clears the saved key.": "更改地址会清除已保存的密钥。",
+  "Model ID required": "请填写模型 ID",
+  "Local voice service is not running.": "本地语音服务未启动。",
   "Browser microphone access requires HTTPS or localhost. Open this workspace over HTTPS or localhost to start voice calls. Text chat continues to work.":
     "浏览器访问麦克风需要 HTTPS 或 localhost 安全上下文。请通过 HTTPS 或 localhost 打开以发起语音通话；文字聊天不受影响。",
   "Catalog version {version} · Shared by all clients connected to this server.":
@@ -4394,8 +4404,7 @@ export const sourceTranslations: Record<string, string> = {
   "Downloading": "下载中",
   "Effective STT route": "当前生效的识别路由",
   "Effective TTS route": "当前生效的合成路由",
-  "Enabling local-only mode will immediately disconnect active calls that rely on cloud or external compatible voice services.":
-    "开启仅本地语音模式后，将立即结束当前依赖云端或外部兼容服务的活动语音通话。",
+  "Saving will end calls using external voice services.": "保存后，使用外部语音服务的通话将立即结束。",
   "End silence threshold must be an integer between {min} and {max} ms.":
     "断句静音时长必须是 {min} 到 {max} 毫秒之间的整数。",
   "Energy VAD": "能量阈值检测",
@@ -4413,14 +4422,15 @@ export const sourceTranslations: Record<string, string> = {
   "Listening… Release to send": "正在收音… 松开发送",
   "Load failed": "加载失败",
   "Loaded": "已加载",
-  "Local inference service": "本地推理服务",
-  "Local managed service (on this server)": "本机托管推理服务（当前服务器）",
+  "Local inference service": "本地语音服务",
+  "Local managed service (on this server)": "当前服务器",
   "Local voice model failed to load": "本地语音模型加载失败",
   "Local voice models": "本地语音模型",
-  "Local-only voice mode": "仅本地语音模式",
+  "Local-only calls": "通话仅使用本地语音",
   "Locked to managed local models while local-only mode is on.": "开启仅本地模式后，已锁定为本机托管模型。",
-  "Managed local model": "本机托管模型",
-  "Memory retention policy": "内存驻留策略",
+  "Local voice": "本地语音",
+  "Custom combination": "自定义组合",
+  "Memory retention policy": "模型释放时间",
   "Microphone & browser environment": "麦克风与浏览器环境",
   "Microphone access was blocked. Allow microphone permission in your browser site settings and system privacy settings, then try again. Text chat continues to work.":
     "麦克风权限已被拒绝。请在浏览器站点设置和系统隐私设置中允许麦克风权限后重试；文字聊天仍可正常使用。",
@@ -4444,14 +4454,14 @@ export const sourceTranslations: Record<string, string> = {
     "可选的 voice-local 本地服务未运行，其他语音路由仍可正常使用。",
   "Or hold Spacebar": "或按住空格键",
   "Output paused": "播报已暂缓",
-  "Pause before sending turn": "说话停顿断句时长",
+  "Pause before sending turn": "停顿多久后发送",
   "Pause threshold: {ms} ms · VAD: {vad}": "断句阈值：{ms} 毫秒 · 语音检测：{vad}",
   "Permission denied": "权限被拒",
   "Preview voice": "试听音色",
   "Push to talk": "按住说话",
   "Raw 24 kHz PCM is lowest latency; WAV supports automatic resampling.":
     "24 kHz 原始 PCM 延迟最低；WAV 支持服务端自动重采样。",
-  "Recover from false interrupts": "噪声误判自动恢复",
+  "Recover from false interrupts": "噪声打断后自动继续播报",
   "Relaxed": "从容",
   "Release after 5 min idle": "空闲 5 分钟后释放",
   "Release after call": "通话结束后立即释放",
@@ -4474,8 +4484,8 @@ export const sourceTranslations: Record<string, string> = {
   "Silero neural VAD improves noise rejection on servers with the model installed and automatically falls back to energy VAD if unavailable.":
     "在已安装模型的服务器上，Silero 神经网络检测可提升抗噪能力；不可用时会自动回退到能量检测。",
   "Slide up or press Esc to cancel": "上滑或按 Esc 取消",
-  "Speech recognition (STT)": "语音识别（STT）",
-  "Speech synthesis (TTS)": "语音合成（TTS）",
+  "Speech recognition (STT)": "语音识别",
+  "Speech synthesis (TTS)": "语音合成",
   "Status & diagnostics": "状态与诊断",
   "Stop": "停止",
   "Stop playback": "停止播报",
@@ -4505,7 +4515,7 @@ export const sourceTranslations: Record<string, string> = {
   "Used when a bot does not specify a compatible voice.": "当机器人未指定兼容音色时使用此默认音色。",
   "Using energy VAD (neural VAD unavailable)": "已回退能量检测（神经网络检测不可用）",
   "Verifying checksum…": "正在校验文件完整性…",
-  "Voice activity detection (VAD)": "语音活动检测（VAD）",
+  "Voice activity detection (VAD)": "说话检测",
   "Voice input mode": "语音输入模式",
   "Voice interaction": "语音交互",
   "Voice preview failed.": "音色试听失败。",
@@ -4575,7 +4585,6 @@ export const sourceTranslations: Record<string, string> = {
   "Space type": "空间类型",
   "Connected spaces": "已连接的空间",
   "Remove saved space": "移除保存的空间",
-  "Remove": "移除",
   "This removes the saved space and its sign-in from this device. Your Bots and chats stay on the server, and you can connect again later.":
     "这会从本设备移除已保存的空间及其登录状态。你的机器人和对话仍保留在服务器上，之后可以重新连接。",
   "Read-only usage for your account in the current enterprise space.":
@@ -4621,7 +4630,6 @@ export const sourceTranslations: Record<string, string> = {
   "Local statistics across models, bots, and task types.": "按模型、机器人与任务类型统计本机消耗。",
   "Breakdown by period, model, bot, and task type in your personal space.":
     "按周期、模型、机器人与任务类型拆分查看个人空间用量。",
-  "View details": "查看详情",
   "By period": "按周期",
   "By model": "按模型",
   "By bot": "按 Bot",
@@ -4639,8 +4647,6 @@ export const sourceTranslations: Record<string, string> = {
   "{count} calls": "{count} 次调用",
   "In": "输入",
   "Out": "输出",
-  "Chat": "对话",
-  "Routine": "例程",
   "Other / Background": "其他 / 后台",
   "Unknown model": "未知模型",
   "System / Background": "系统 / 后台任务",

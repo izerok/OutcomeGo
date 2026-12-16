@@ -14,7 +14,6 @@ export type SettingsView =
   | "model"
   | "goals"
   | "voice"
-  | "realtime-voice"
   | "server"
   | "cloud-computers"
   | "providers"

@@ -1,5 +1,5 @@
 import type { BotView, ChannelView, UpdateBotInput } from "@outcomego/contracts";
-import type { VoiceRouteKind, VoiceSettingsView } from "@outcomego/contracts/voice";
+import { GEMINI_VOICE_DEFAULTS, type VoiceRouteKind, type VoiceSettingsView } from "@outcomego/contracts/voice";
 import { CircleHelp, History, Plus, Share, Trash2, X } from "lucide-react";
 import {
   lazy,
@@ -80,6 +80,7 @@ interface BotVoicePickerState {
 const DEFAULT_BOT_VOICE_BY_TTS_KIND: Record<VoiceRouteKind, string> = {
   volcengine: "zh_female_vv_uranus_bigtts",
   deepgram: "aura-2-thalia-en",
+  gemini: GEMINI_VOICE_DEFAULTS.voice,
   managed: "zf_001",
   compatible: "default",
 };
@@ -95,7 +96,7 @@ function botVoicePickerStateFromSettings(settings: VoiceSettingsView): BotVoiceP
   const defaultVoiceId =
     settings.effectiveRoute?.tts.voice ||
     settings.routing?.tts.voice ||
-    settings.voice ||
+    (ttsKind !== "gemini" && settings.voice) ||
     DEFAULT_BOT_VOICE_BY_TTS_KIND[ttsKind];
   return { hidden: false, ttsKind, defaultVoiceId };
 }
@@ -467,6 +468,7 @@ function BotSettings({
             {voicePicker &&
             (voicePicker.ttsKind === "volcengine" ||
               voicePicker.ttsKind === "deepgram" ||
+              voicePicker.ttsKind === "gemini" ||
               voicePicker.ttsKind === "managed") ? (
               <Suspense
                 fallback={

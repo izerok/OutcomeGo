@@ -1,5 +1,6 @@
 import {
   DEFAULT_VOICE_INTERACTION,
+  GEMINI_VOICE_DEFAULTS,
   VOICE_DEFAULT_END_SILENCE_MS,
   VOICE_END_SILENCE_PRESETS,
   VOICE_MAX_END_SILENCE_MS,
@@ -32,13 +33,15 @@ import {
   RefreshCw,
   ShieldAlert,
   Square,
-  Volume2,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SpaceKind } from "@outcomego/contracts/space-access";
 import { isEnterpriseSpace } from "../../../client/auth";
 import { api } from "../../../client/outcomego-api";
+import VoiceNotesSettings from "./transcription";
+import { VoiceKeyLink } from "./voice-key-link";
+import { requestRuntimeRefresh } from "../../../lib/runtime-refresh";
 import { useI18n } from "../../../lib/i18n";
 import { assessMicrophoneCapability } from "../../../lib/live-voice-audio";
 import {
@@ -62,6 +65,7 @@ import {
 import { SettingsSelectContent } from "./select-content";
 import {
   DEEPGRAM_VOICES,
+  GEMINI_VOICES,
   MANAGED_KOKORO_VOICES,
   ProviderVoiceSelect,
   VolcengineVoiceSelect,
@@ -84,9 +88,11 @@ const MANAGED_TTS_MODEL_OPTIONS = [
 
 const VALID_MANAGED_VOICE_IDS = new Set(MANAGED_KOKORO_VOICES.map((voice) => voice.id));
 
-/** Display-only mirror of the server's per-provider defaults, shown as placeholders for blank fields. */
+type OnlineVoiceProvider = VoiceProviderId | "gemini";
+
+/** Presets for new online selections and placeholders for custom combinations. */
 const speechDefaults: Record<
-  VoiceProviderId,
+  OnlineVoiceProvider,
   { sttModel: string; ttsModel: string; voice: string; language: string }
 > = {
   volcengine: {
@@ -95,6 +101,7 @@ const speechDefaults: Record<
     voice: "zh_female_vv_uranus_bigtts",
     language: "zh-CN",
   },
+  gemini: GEMINI_VOICE_DEFAULTS,
   deepgram: {
     sttModel: "nova-3",
     ttsModel: "aura-2-thalia-en",
@@ -169,6 +176,7 @@ export interface VoiceSettingsDraft {
   volcengineTtsUrl: string;
   volcengineSttResourceId: string;
   volcengineTtsResourceId: string;
+  geminiApiKey: string;
   deepgramApiKey: string;
   deepgramBaseUrl: string;
   sttModel: string;
@@ -177,6 +185,7 @@ export interface VoiceSettingsDraft {
   language: string;
   narrationModel: string;
   // 002.2 independent routing
+  transcribeNotes: boolean;
   localOnly: boolean;
   retention: VoiceModelRetention;
   sttKind: VoiceRouteKind;
@@ -198,8 +207,53 @@ export interface VoiceSettingsDraft {
   recoverNoise: boolean;
 }
 
+type VoiceProviderChoice = OnlineVoiceProvider | "managed" | "custom";
+
+export function voiceProviderChoice(draft: VoiceSettingsDraft): VoiceProviderChoice {
+  return draft.sttKind === draft.ttsKind && draft.sttKind !== "compatible"
+    ? draft.sttKind
+    : "custom";
+}
+
+export function selectVoiceProvider(
+  draft: VoiceSettingsDraft,
+  kind: VoiceRouteKind,
+  stage: "stt" | "tts" | "both" = "both"
+): VoiceSettingsDraft {
+  if (draft.localOnly) return draft;
+  const next = { ...draft };
+  const defaults = kind === "compatible" || kind === "managed" ? undefined : speechDefaults[kind];
+  if (stage !== "tts" && kind !== draft.sttKind) {
+    next.sttKind = kind;
+    next.sttStageModel = kind === "managed" ? DEFAULT_MANAGED_STT_MODEL : defaults?.sttModel ?? "";
+    next.sttStageLanguage = kind === "managed" ? "zh" : defaults?.language ?? "";
+    next.sttCompatibleApiKey = "";
+  }
+  if (stage !== "stt" && kind !== draft.ttsKind) {
+    next.ttsKind = kind;
+    next.ttsStageModel = kind === "managed" ? DEFAULT_MANAGED_TTS_MODEL : defaults?.ttsModel ?? "";
+    next.ttsStageVoice = kind === "managed" ? DEFAULT_MANAGED_TTS_VOICE : defaults?.voice ?? "";
+    next.ttsStageLanguage = kind === "managed" ? "zh-CN" : defaults?.language ?? "";
+    next.ttsCompatibleApiKey = "";
+  }
+  return next;
+}
+
+export function localVoiceTasks(
+  ui: VoiceSettingsUiCapabilities,
+  draft: VoiceSettingsDraft
+): VoiceLocalModelView["task"][] {
+  if (!ui.showLocalModels) return [];
+  const tasks: VoiceLocalModelView["task"][] = [];
+  if (draft.sttKind === "managed") tasks.push("stt");
+  if (draft.ttsKind === "managed") tasks.push("tts");
+  if (tasks.length && draft.vad === "silero") tasks.push("vad");
+  return tasks;
+}
+
 export interface VoiceKeyRemovalFlags {
   removeVolcengineKey: boolean;
+  removeGeminiKey?: boolean;
   removeDeepgramKey: boolean;
   removeSttCompatibleKey: boolean;
   removeTtsCompatibleKey: boolean;
@@ -219,6 +273,7 @@ export function draftFromVoiceSettingsView(view: VoiceSettingsView): VoiceSettin
     volcengineTtsUrl: view.providers.volcengine.ttsUrl ?? "",
     volcengineSttResourceId: view.providers.volcengine.sttResourceId ?? "",
     volcengineTtsResourceId: view.providers.volcengine.ttsResourceId ?? "",
+    geminiApiKey: "",
     deepgramApiKey: "",
     deepgramBaseUrl: view.providers.deepgram.baseUrl ?? DEFAULT_DEEPGRAM_BASE_URL,
     sttModel: view.sttModel,
@@ -226,6 +281,7 @@ export function draftFromVoiceSettingsView(view: VoiceSettingsView): VoiceSettin
     voice: view.voice,
     language: view.language,
     narrationModel: view.narrationModel,
+    transcribeNotes: routing?.transcribeNotes ?? false,
     localOnly: routing?.localOnly ?? false,
     retention: routing?.retention ?? "balanced",
     sttKind: routing?.stt.kind ?? fallbackKind,
@@ -261,6 +317,10 @@ export function buildVoiceSettingsPayload(
         ? "volcengine"
         : saved.defaultProvider;
 
+  // Blank route fields fall back to legacy settings on the server. Keep those
+  // defaults in sync when moving both stages to a different cloud provider.
+  const switchCloud = !legacyMode && defaultProvider !== saved.defaultProvider &&
+    draft.sttKind === defaultProvider && draft.ttsKind === defaultProvider;
   const basePayload: VoiceSettingsInput = {
     enabled: draft.enabled,
     defaultProvider,
@@ -270,16 +330,19 @@ export function buildVoiceSettingsPayload(
     volcengineSttResourceId: draft.volcengineSttResourceId.trim(),
     volcengineTtsResourceId: draft.volcengineTtsResourceId.trim(),
     deepgramBaseUrl: draft.deepgramBaseUrl.trim() || DEFAULT_DEEPGRAM_BASE_URL,
-    sttModel: legacyMode ? draft.sttModel.trim() : saved.sttModel,
-    ttsModel: legacyMode ? draft.ttsModel.trim() : saved.ttsModel,
-    voice: legacyMode ? draft.voice.trim() : saved.voice,
-    language: legacyMode ? draft.language.trim() : saved.language,
+    sttModel: legacyMode ? draft.sttModel.trim() : switchCloud ? draft.sttStageModel.trim() : saved.sttModel,
+    ttsModel: legacyMode ? draft.ttsModel.trim() : switchCloud ? draft.ttsStageModel.trim() : saved.ttsModel,
+    voice: legacyMode ? draft.voice.trim() : switchCloud ? draft.ttsStageVoice.trim() : saved.voice,
+    language: legacyMode ? draft.language.trim() : switchCloud ? draft.sttStageLanguage.trim() : saved.language,
     narrationModel: draft.narrationModel.trim(),
     ...(removals.removeVolcengineKey
       ? { volcengineApiKey: null }
       : draft.volcengineApiKey.trim()
         ? { volcengineApiKey: draft.volcengineApiKey.trim() }
         : {}),
+    ...(saved.providers.gemini && (removals.removeGeminiKey || draft.geminiApiKey.trim())
+      ? { geminiApiKey: removals.removeGeminiKey ? null : draft.geminiApiKey.trim() }
+      : {}),
     ...(removals.removeDeepgramKey
       ? { deepgramApiKey: null }
       : draft.deepgramApiKey.trim()
@@ -362,6 +425,10 @@ export function buildVoiceSettingsPayload(
     ...basePayload,
     interaction,
     routing: {
+      ...(saved.capabilities?.voiceTranscription &&
+        (draft.transcribeNotes || saved.routing?.transcribeNotes !== undefined)
+        ? { transcribeNotes: draft.transcribeNotes }
+        : {}),
       localOnly: draft.localOnly,
       retention: draft.retention,
       stt: sttRoute,
@@ -382,7 +449,9 @@ export default function RealtimeVoiceSettings() {
   const { t } = useI18n();
   const [saved, setSaved] = useState<VoiceSettingsView | null>(null);
   const [draft, setDraft] = useState<VoiceSettingsDraft | null>(null);
+  const [editingCustom, setEditingCustom] = useState(false);
   const [removeVolcengineKey, setRemoveVolcengineKey] = useState(false);
+  const [removeGeminiKey, setRemoveGeminiKey] = useState(false);
   const [removeDeepgramKey, setRemoveDeepgramKey] = useState(false);
   const [removeSttCompatibleKey, setRemoveSttCompatibleKey] = useState(false);
   const [removeTtsCompatibleKey, setRemoveTtsCompatibleKey] = useState(false);
@@ -393,7 +462,7 @@ export default function RealtimeVoiceSettings() {
   // Stage connectivity tests & TTS preview
   const [sttCheck, setSttCheck] = useState<VoiceCheckResultView | null>(null);
   const [ttsCheck, setTtsCheck] = useState<VoiceCheckResultView | null>(null);
-  const [checkingStage, setCheckingStage] = useState<"stt" | "tts" | "preview" | null>(null);
+  const [checkingStage, setCheckingStage] = useState<"stt" | "tts" | "both" | "preview" | null>(null);
   const [previewPlaying, setPreviewPlaying] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -482,48 +551,50 @@ export default function RealtimeVoiceSettings() {
     setMessage("");
     try {
       const value = await api.voice.settings();
+      setEditingCustom(false);
       setSaved(value);
       setDraft(draftFromVoiceSettingsView(value));
       setSttCheck(null);
       setTtsCheck(null);
       setPreviewError("");
-      if (!isEnterpriseSpace() && value.workspaceScope !== "enterprise" && value.capabilities?.managedModels) {
-        void loadModels();
-      }
     } catch (cause) {
       setError(true);
       setMessage(clientErrorMessage(cause, t("Could not load realtime voice settings.")));
     } finally {
       setBusy(null);
     }
-  }, [loadModels, t]);
+  }, [t]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  const hasActiveModelTransition = useMemo(
-    () =>
-      Boolean(
-        modelsView?.models.some(
-          (model) =>
-            model.diskStatus === "downloading" ||
-            model.diskStatus === "verifying" ||
-            model.memoryStatus === "loading"
-        )
-      ),
-    [modelsView]
+  const ui =
+    saved && getVoiceSettingsUiCapabilities(saved, isEnterpriseSpace() ? "enterprise" : "personal");
+  const localTasks = ui && draft ? localVoiceTasks(ui, draft) : [];
+  const showLocalModels = localTasks.length > 0;
+
+  useEffect(() => {
+    if (showLocalModels) void loadModels();
+  }, [showLocalModels, loadModels]);
+
+  const visibleModels = modelsView?.models.filter((model) => localTasks.includes(model.task));
+  const hasActiveModelTransition = visibleModels?.some(
+    (model) =>
+      model.diskStatus === "downloading" ||
+      model.diskStatus === "verifying" ||
+      model.memoryStatus === "loading"
   );
 
   useEffect(() => {
-    if (!hasActiveModelTransition) return undefined;
+    if (!showLocalModels || !hasActiveModelTransition) return undefined;
     const timer = window.setInterval(() => {
       void loadModels(true);
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [hasActiveModelTransition, loadModels]);
+  }, [showLocalModels, hasActiveModelTransition, loadModels]);
 
-  if (!draft || !saved) {
+  if (!draft || !saved || !ui) {
     return (
       <SettingsGroup>
         <div
@@ -547,11 +618,10 @@ export default function RealtimeVoiceSettings() {
     );
   }
 
-  const ui = getVoiceSettingsUiCapabilities(saved, isEnterpriseSpace() ? "enterprise" : "personal");
   const initialDraft = draftFromVoiceSettingsView(saved);
 
-  const set = <K extends keyof VoiceSettingsDraft>(key: K, value: VoiceSettingsDraft[K]) => {
-    setDraft((current) => (current ? { ...current, [key]: value } : current));
+  const updateDraft = (next: VoiceSettingsDraft) => {
+    setDraft(next);
     setMessage("");
     setSttCheck(null);
     setTtsCheck(null);
@@ -559,84 +629,15 @@ export default function RealtimeVoiceSettings() {
     stopPreview();
   };
 
-  const setLocalOnly = (enabled: boolean) => {
-    setDraft((current) => {
-      if (!current) return current;
-      if (!enabled) return { ...current, localOnly: false };
-      return {
-        ...current,
-        localOnly: true,
-        sttKind: "managed",
-        sttStageModel:
-          current.sttKind === "managed" && current.sttStageModel
-            ? current.sttStageModel
-            : DEFAULT_MANAGED_STT_MODEL,
-        sttStageLanguage: current.sttStageLanguage || "zh",
-        ttsKind: "managed",
-        ttsStageModel:
-          current.ttsKind === "managed" && current.ttsStageModel
-            ? current.ttsStageModel
-            : DEFAULT_MANAGED_TTS_MODEL,
-        ttsStageVoice:
-          current.ttsKind === "managed" && VALID_MANAGED_VOICE_IDS.has(current.ttsStageVoice)
-            ? current.ttsStageVoice
-            : DEFAULT_MANAGED_TTS_VOICE,
-        ttsStageLanguage: current.ttsStageLanguage || "zh-CN",
-      };
-    });
-    setMessage("");
-    setSttCheck(null);
-    setTtsCheck(null);
-    setPreviewError("");
-    stopPreview();
-  };
+  const set = <K extends keyof VoiceSettingsDraft>(key: K, value: VoiceSettingsDraft[K]) =>
+    updateDraft({ ...draft, [key]: value });
 
-  const setSttKind = (nextKind: VoiceRouteKind) => {
-    setDraft((current) => {
-      if (!current) return current;
-      return {
-        ...current,
-        sttKind: nextKind,
-        sttStageModel:
-          nextKind === "managed"
-            ? DEFAULT_MANAGED_STT_MODEL
-            : nextKind === current.sttKind
-              ? current.sttStageModel
-              : "",
-        sttCompatibleApiKey: "",
-      };
-    });
-    setRemoveSttCompatibleKey(false);
-    setMessage("");
-    setSttCheck(null);
-  };
-
-  const setTtsKind = (nextKind: VoiceRouteKind) => {
-    setDraft((current) => {
-      if (!current) return current;
-      return {
-        ...current,
-        ttsKind: nextKind,
-        ttsStageModel:
-          nextKind === "managed"
-            ? DEFAULT_MANAGED_TTS_MODEL
-            : nextKind === current.ttsKind
-              ? current.ttsStageModel
-              : "",
-        ttsStageVoice:
-          nextKind === "managed"
-            ? DEFAULT_MANAGED_TTS_VOICE
-            : nextKind === current.ttsKind
-              ? current.ttsStageVoice
-              : "",
-        ttsCompatibleApiKey: "",
-      };
-    });
-    setRemoveTtsCompatibleKey(false);
-    setMessage("");
-    setTtsCheck(null);
-    setPreviewError("");
-    stopPreview();
+  const chooseProvider = (kind: VoiceRouteKind, stage: "stt" | "tts" | "both") => {
+    const next = selectVoiceProvider(draft, kind, stage);
+    if (next.sttKind !== draft.sttKind) setRemoveSttCompatibleKey(false);
+    if (next.ttsKind !== draft.ttsKind) setRemoveTtsCompatibleKey(false);
+    setEditingCustom(stage !== "both");
+    updateDraft(next);
   };
 
   const parsedEndSilence = Number(draft.endSilenceMs.trim());
@@ -672,6 +673,7 @@ export default function RealtimeVoiceSettings() {
       draft.volcengineTtsResourceId !== initialDraft.volcengineTtsResourceId ||
       draft.deepgramBaseUrl !== initialDraft.deepgramBaseUrl ||
       draft.narrationModel !== initialDraft.narrationModel ||
+      draft.transcribeNotes !== initialDraft.transcribeNotes ||
       draft.localOnly !== initialDraft.localOnly ||
       draft.retention !== initialDraft.retention ||
       draft.sttKind !== initialDraft.sttKind ||
@@ -693,44 +695,45 @@ export default function RealtimeVoiceSettings() {
       Boolean(draft.sttCompatibleApiKey.trim()) ||
       Boolean(draft.ttsCompatibleApiKey.trim()) ||
       removeVolcengineKey ||
+      Boolean(draft.geminiApiKey.trim()) ||
+      removeGeminiKey ||
       removeDeepgramKey ||
       removeSttCompatibleKey ||
       removeTtsCompatibleKey;
 
+  const endSilenceError = endSilenceInvalid
+    ? t("End silence threshold must be an integer between {min} and {max} ms.", {
+        min: VOICE_MIN_END_SILENCE_MS,
+        max: VOICE_MAX_END_SILENCE_MS,
+      })
+    : undefined;
+
   const save = async () => {
-    if (endSilenceInvalid) {
-      setError(true);
-      setMessage(
-        t("End silence threshold must be an integer between {min} and {max} ms.", {
-          min: VOICE_MIN_END_SILENCE_MS,
-          max: VOICE_MAX_END_SILENCE_MS,
-        })
-      );
-      return;
-    }
+    if (endSilenceInvalid) return;
     setBusy("save");
     setError(false);
     setMessage("");
     try {
       const input = buildVoiceSettingsPayload(saved, draft, {
         removeVolcengineKey,
+        removeGeminiKey,
         removeDeepgramKey,
         removeSttCompatibleKey,
         removeTtsCompatibleKey,
       });
       const value = await api.voice.saveSettings(input);
+      if (value.capabilities?.voiceTranscription) requestRuntimeRefresh();
       setSaved(value);
       setDraft(draftFromVoiceSettingsView(value));
       setRemoveVolcengineKey(false);
+      setRemoveGeminiKey(false);
       setRemoveDeepgramKey(false);
       setRemoveSttCompatibleKey(false);
       setRemoveTtsCompatibleKey(false);
       setSttCheck(null);
       setTtsCheck(null);
       setPreviewError("");
-      setMessage(
-        value.enabled ? t("Realtime voice settings saved.") : t("Realtime voice is disabled.")
-      );
+      setMessage(t("Voice settings saved."));
     } catch (cause) {
       // Preserve draft inputs intact on failed save so the user can correct and retry.
       setError(true);
@@ -740,27 +743,34 @@ export default function RealtimeVoiceSettings() {
     }
   };
 
-  const runStageCheck = async (stage: "stt" | "tts") => {
-    setCheckingStage(stage);
-    if (stage === "stt") setSttCheck(null);
-    else {
-      setTtsCheck(null);
-      setPreviewError("");
-    }
+  const checkStage = async (stage: "stt" | "tts"): Promise<VoiceCheckResultView> => {
     try {
-      const result = await api.voice.check({ stage });
-      if (stage === "stt") setSttCheck(result);
-      else setTtsCheck(result);
+      return await api.voice.check({ stage });
     } catch (cause) {
-      const failed: VoiceCheckResultView = {
+      return {
         stage,
         ok: false,
         latencyMs: 0,
         code: "request_failed",
         message: clientErrorMessage(cause, t("Voice service test failed.")),
       };
-      if (stage === "stt") setSttCheck(failed);
-      else setTtsCheck(failed);
+    }
+  };
+
+  const runStageCheck = async (stage: "stt" | "tts" | "both") => {
+    setCheckingStage(stage);
+    if (stage !== "tts") setSttCheck(null);
+    if (stage !== "stt") {
+      setTtsCheck(null);
+      setPreviewError("");
+    }
+    try {
+      const [stt, tts] = await Promise.all([
+        stage !== "tts" ? checkStage("stt") : null,
+        stage !== "stt" ? checkStage("tts") : null,
+      ]);
+      if (stt) setSttCheck(stt);
+      if (tts) setTtsCheck(tts);
     } finally {
       setCheckingStage(null);
     }
@@ -815,14 +825,49 @@ export default function RealtimeVoiceSettings() {
     switch (kind) {
       case "volcengine":
         return "Volcengine";
+      case "gemini":
+        return "Gemini Live Voice";
       case "deepgram":
         return "Deepgram";
       case "compatible":
         return t("Compatible endpoint");
       case "managed":
-        return t("Managed local model");
+        return t("Local voice");
     }
   };
+
+  const routeKinds: VoiceRouteKind[] = ["volcengine", "deepgram"];
+  if (saved.providers.gemini) routeKinds.push("gemini");
+  routeKinds.push("compatible");
+  if (ui.showLocalModels) routeKinds.push("managed");
+
+  const renderProviderRow = (
+    title: string,
+    kind: VoiceRouteKind,
+    onChange: (kind: VoiceRouteKind) => void
+  ) => (
+    <SettingsRow
+      title={title}
+      control={
+        <Select
+          disabled={draft.localOnly}
+          value={kind}
+          onValueChange={(value) => onChange(value as VoiceRouteKind)}
+        >
+          <SelectTrigger aria-label={title} className={`${settingsSelect} w-[200px]`}>
+            <SelectValue />
+          </SelectTrigger>
+          <SettingsSelectContent>
+            {routeKinds.map((option) => (
+              <SelectItem key={option} value={option}>
+                {routeKindLabel(option)}
+              </SelectItem>
+            ))}
+          </SettingsSelectContent>
+        </Select>
+      }
+    />
+  );
 
   const dataLocationLabel = (location: VoiceDataLocation): string => {
     switch (location) {
@@ -907,9 +952,6 @@ export default function RealtimeVoiceSettings() {
   const renderDeviceInputModeRow = () => (
     <SettingsRow
       title={t("Default input mode (this device)")}
-      description={t(
-        "Stored locally on this device. Open mic detects speech automatically; Push to talk sends audio only while held."
-      )}
       control={
         <Select
           value={inputModePref}
@@ -935,7 +977,7 @@ export default function RealtimeVoiceSettings() {
   if (ui.isEnterprise) {
     return (
       <div>
-        <SettingsIntro>
+        <SettingsIntro className="mt-0">
           {t(
             "Voice services and models in this workspace are managed centrally by your enterprise."
           )}
@@ -977,63 +1019,63 @@ export default function RealtimeVoiceSettings() {
     );
   }
 
-  const keyField = (
-    provider: "volcengine" | "deepgram",
-    label: string,
-    savedKey: boolean,
-    value: string,
-    onChange: (value: string) => void,
-    remove: boolean,
-    toggleRemove: () => void
-  ) => (
-    <SettingsRow
-      title={t("{label} API key", { label })}
-      stackControl
-      description={
-        remove
-          ? t("The saved key will be deleted when you save.")
-          : savedKey
-            ? t("Enter a new key to replace the saved key.")
-            : t("The key is stored encrypted on the OutcomeGo server.")
-      }
-      control={
-        <div className="flex w-[330px] max-w-full flex-wrap items-center gap-2">
-          <input
-            className={`${settingsInput} min-w-0 flex-1`}
-            type={["pass", "word"].join("")}
-            autoComplete="new-password"
-            aria-label={t("{label} API key", { label })}
-            value={value}
-            placeholder={
-              savedKey ? `••••${saved.providers[provider].apiKeySuffix ?? ""}` : t("API key")
-            }
-            onChange={(event) => {
-              onChange(event.target.value);
-              if (event.target.value.trim()) {
-                if (provider === "volcengine") setRemoveVolcengineKey(false);
-                else setRemoveDeepgramKey(false);
+  const keyField = (provider: OnlineVoiceProvider) => {
+    const label = routeKindLabel(provider);
+    const savedKey = saved.providers[provider]?.configured;
+    const field = `${provider}ApiKey` as const;
+    const [remove, setRemove] = ({
+      volcengine: [removeVolcengineKey, setRemoveVolcengineKey],
+      deepgram: [removeDeepgramKey, setRemoveDeepgramKey],
+      gemini: [removeGeminiKey, setRemoveGeminiKey],
+    } as const)[provider];
+    return (
+      <SettingsRow
+        title={t("{label} API key", { label })}
+        stackControl
+        description={
+          <>
+            <VoiceKeyLink provider={provider} label={label} />
+            {remove ? <div>{t("The saved key will be deleted when you save.")}</div> : null}
+          </>
+        }
+        control={
+          <div className="flex w-[330px] max-w-full flex-wrap items-center gap-2">
+            <input
+              className={`${settingsInput} min-w-0 flex-1`}
+              type={["pass", "word"].join("")}
+              autoComplete="new-password"
+              aria-label={t("{label} API key", { label })}
+              value={draft[field]}
+              placeholder={
+                savedKey ? `••••${saved.providers[provider]?.apiKeySuffix ?? ""}` : t("API key")
               }
-            }}
-          />
-          {savedKey ? (
-            <button
-              className={`${settingsSecondaryButton} text-destructive`}
-              onClick={toggleRemove}
-              type="button"
-            >
-              {remove ? t("Undo deletion") : t("Delete key")}
-            </button>
-          ) : null}
-        </div>
-      }
-    />
-  );
+              onChange={(event) => {
+                set(field, event.target.value);
+                if (event.target.value.trim()) setRemove(false);
+              }}
+            />
+            {savedKey ? (
+              <button
+                className={`${settingsSecondaryButton} text-destructive`}
+                onClick={() => setRemove(!remove)}
+                type="button"
+              >
+                {remove ? t("Undo deletion") : t("Delete key")}
+              </button>
+            ) : null}
+          </div>
+        }
+      />
+    );
+  };
 
   // Legacy server compatibility: hide all 002.2 sections and send only legacy PUT fields.
   if (ui.isLegacyServer) {
     return (
       <div>
-        <SettingsIntro>
+        <VoiceNotesSettings />
+        <SectionLabel>{t("Realtime voice")}</SectionLabel>
+        <SettingsIntro className="mt-0">
           {t(
             "Configure the server-side realtime conversation service. These settings are shared by macOS and Android clients."
           )}
@@ -1086,26 +1128,27 @@ export default function RealtimeVoiceSettings() {
           </SettingsGroup>
 
           <SettingsGroup>
-            {draft.defaultProvider === "volcengine"
-              ? keyField(
-                  "volcengine",
-                  "Volcengine",
-                  saved.providers.volcengine.configured,
-                  draft.volcengineApiKey,
-                  (value) => set("volcengineApiKey", value),
-                  removeVolcengineKey,
-                  () => setRemoveVolcengineKey((value) => !value)
-                )
-              : keyField(
-                  "deepgram",
-                  "Deepgram",
-                  saved.providers.deepgram.configured,
-                  draft.deepgramApiKey,
-                  (value) => set("deepgramApiKey", value),
-                  removeDeepgramKey,
-                  () => setRemoveDeepgramKey((value) => !value)
-                )}
+            {keyField(draft.defaultProvider)}
           </SettingsGroup>
+
+          <div className="mt-4 flex items-center justify-end gap-2 px-2">
+            {message ? (
+              <span
+                className={`mr-auto flex items-center gap-1 text-[12px] ${error ? "text-red-600 dark:text-red-400" : "text-emerald-700 dark:text-emerald-400"}`}
+              >
+                {!error ? <CheckCircle2 className="size-3.5" /> : <AudioLines className="size-3.5" />}
+                {message}
+              </span>
+            ) : null}
+            <button
+              className={settingsPrimaryButton}
+              disabled={!changed || Boolean(busy)}
+              onClick={() => void save()}
+              type="button"
+            >
+              {busy === "save" ? <LoadingOrb aria-hidden size={14} /> : null} {t("Save voice settings")}
+            </button>
+          </div>
 
           <details className="group mt-4">
             <summary className="flex cursor-pointer list-none items-center justify-between rounded-[10px] px-2 py-2 text-[12px] text-foreground-secondary outline-none hover:bg-black/[0.04] focus-visible:ring-2 focus-visible:ring-ring/40 dark:hover:bg-white/[0.06] [&::-webkit-details-marker]:hidden">
@@ -1214,36 +1257,24 @@ export default function RealtimeVoiceSettings() {
               </SettingsGroup>
             </div>
           </details>
-          <div className="mt-4 flex items-center justify-end gap-2 px-2">
-            {message ? (
-              <span
-                className={`mr-auto flex items-center gap-1 text-[12px] ${error ? "text-red-600 dark:text-red-400" : "text-emerald-700 dark:text-emerald-400"}`}
-              >
-                {!error ? <CheckCircle2 className="size-3.5" /> : <AudioLines className="size-3.5" />}
-                {message}
-              </span>
-            ) : null}
-            <button
-              className={settingsPrimaryButton}
-              disabled={!changed || Boolean(busy)}
-              onClick={() => void save()}
-              type="button"
-            >
-              {busy === "save" ? <LoadingOrb aria-hidden size={14} /> : null} {t("Save settings")}
-            </button>
-          </div>
         </fieldset>
       </div>
     );
   }
 
   // Personal workspace (002.2 full experience)
+  const provider = editingCustom ? "custom" : voiceProviderChoice(draft);
+  const online = provider !== "custom" && provider !== "managed";
+  const onlineCheck = draft.transcribeNotes && !draft.enabled ? "stt" : "both";
+  const checkTarget = online ? onlineCheck : "tts";
   const effectiveStt = saved.effectiveRoute?.stt;
   const effectiveTts = saved.effectiveRoute?.tts;
+  const pairedCloud =
+    effectiveStt?.dataLocation === "cloud" && effectiveStt.kind === effectiveTts?.kind;
   const savedSttCompatConfigured = Boolean(saved.routing?.stt.apiKeyConfigured);
   const savedTtsCompatConfigured = Boolean(saved.routing?.tts.apiKeyConfigured);
-  const sttUsesCloud = draft.sttKind === "volcengine" || draft.sttKind === "deepgram";
-  const ttsUsesCloud = draft.ttsKind === "volcengine" || draft.ttsKind === "deepgram";
+  const sttUsesCloud = draft.sttKind !== "managed" && draft.sttKind !== "compatible";
+  const ttsUsesCloud = draft.ttsKind !== "managed" && draft.ttsKind !== "compatible";
   const managedTtsModelFromCatalog = modelsView?.models.find(
     (model) => model.task === "tts" && model.id === (draft.ttsStageModel || DEFAULT_MANAGED_TTS_MODEL)
   );
@@ -1280,19 +1311,349 @@ export default function RealtimeVoiceSettings() {
     );
   };
 
+  const renderOnlineCheck = () => {
+    if (onlineCheck === "stt") return renderCheckBadge(sttCheck);
+    if (!sttCheck || !ttsCheck) return renderCheckBadge(null);
+    if (!sttCheck.ok) return renderCheckBadge(sttCheck);
+    if (!ttsCheck.ok) return renderCheckBadge(ttsCheck);
+    return renderCheckBadge(sttCheck.latencyMs > ttsCheck.latencyMs ? sttCheck : ttsCheck);
+  };
+
+  const unified = Boolean(saved.capabilities?.voiceTranscription);
+  const transcriptionSwitch = unified ? (
+    <SettingsRow
+      title={t("Enable voice transcription")}
+      description={t("Transcribe voice notes with {provider}.", { provider: routeKindLabel(draft.sttKind) })}
+      control={
+        <InteractiveSwitch
+          label={t("Enable voice transcription")}
+          checked={draft.transcribeNotes}
+          onChange={(value) => set("transcribeNotes", value)}
+        />
+      }
+    />
+  ) : null;
+
+  const renderRecognitionSettings = () => (
+    <>
+      <SectionLabel>{t("Speech recognition (STT)")}</SectionLabel>
+      <SettingsGroup>
+        {provider === "custom"
+          ? renderProviderRow(t("STT provider"), draft.sttKind, (kind) => chooseProvider(kind, "stt"))
+          : null}
+        {provider === "custom" ? transcriptionSwitch : null}
+
+        {draft.sttKind === "managed" ? (
+          <SettingsRow
+            title={t("STT model")}
+            stackControl
+            control={
+              <Select
+                value={draft.sttStageModel || DEFAULT_MANAGED_STT_MODEL}
+                onValueChange={(value) => set("sttStageModel", value)}
+              >
+                <SelectTrigger aria-label={t("STT model")} className={`${settingsSelect} w-[330px] max-w-full`}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SettingsSelectContent>
+                  {MANAGED_STT_MODEL_OPTIONS.map((option) => (
+                    <SelectItem key={option.id} value={option.id}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SettingsSelectContent>
+              </Select>
+            }
+          />
+        ) : (
+          <>
+            {draft.sttKind === "compatible" ? (
+              <>
+                <SettingsRow
+                  title={t("STT base URL")}
+                  description={t("Changing the URL clears the saved key.")}
+                  stackControl
+                  control={
+                    <input
+                      className={`${settingsInput} w-[330px] max-w-full`}
+                      aria-label={t("STT base URL")}
+                      value={draft.sttBaseUrl}
+                      placeholder="http://asr:8000/v1"
+                      onChange={(event) => set("sttBaseUrl", event.target.value)}
+                    />
+                  }
+                />
+                <SettingsRow
+                  title={t("STT API key (optional)")}
+                  stackControl
+                  description={
+                    removeSttCompatibleKey ? t("The saved key will be deleted when you save.") : undefined
+                  }
+                  control={
+                    <div className="flex w-[330px] max-w-full flex-wrap items-center gap-2">
+                      <input
+                        className={`${settingsInput} min-w-0 flex-1`}
+                        type={["pass", "word"].join("")}
+                        autoComplete="new-password"
+                        aria-label={t("STT API key (optional)")}
+                        value={draft.sttCompatibleApiKey}
+                        placeholder={
+                          savedSttCompatConfigured
+                            ? `••••${saved.routing?.stt.apiKeySuffix ?? ""}`
+                            : t("Optional API key")
+                        }
+                        onChange={(event) => {
+                          set("sttCompatibleApiKey", event.target.value);
+                          if (event.target.value.trim()) setRemoveSttCompatibleKey(false);
+                        }}
+                      />
+                      {savedSttCompatConfigured ? (
+                        <button
+                          className={`${settingsSecondaryButton} text-destructive`}
+                          onClick={() => setRemoveSttCompatibleKey((v) => !v)}
+                          type="button"
+                        >
+                          {removeSttCompatibleKey ? t("Undo deletion") : t("Delete key")}
+                        </button>
+                      ) : null}
+                    </div>
+                  }
+                />
+              </>
+            ) : keyField(draft.sttKind)}
+            <SettingsRow
+              title={t("STT model")}
+              description={draft.sttKind === "compatible" ? t("Model ID required") : undefined}
+              stackControl
+              control={
+                <input
+                  className={`${settingsInput} w-[330px] max-w-full`}
+                  aria-label={t("STT model")}
+                  value={draft.sttStageModel}
+                  placeholder={
+                    draft.sttKind === "compatible"
+                      ? "whisper-1"
+                      : speechDefaults[draft.sttKind].sttModel || t("Automatic")
+                  }
+                  onChange={(event) => set("sttStageModel", event.target.value)}
+                />
+              }
+            />
+          </>
+        )}
+
+        <SettingsRow
+          title={t("STT language")}
+          stackControl
+          control={
+            <input
+              className={`${settingsInput} w-[330px] max-w-full`}
+              aria-label={t("STT language")}
+              value={draft.sttStageLanguage}
+              placeholder={
+                sttUsesCloud
+                  ? speechDefaults[draft.sttKind as OnlineVoiceProvider].language || t("Automatic")
+                  : "zh"
+              }
+              onChange={(event) => set("sttStageLanguage", event.target.value)}
+            />
+          }
+        />
+
+        <SettingsRow
+          title={t("Test STT connection")}
+          description={renderCheckBadge(sttCheck)}
+          control={
+            <button
+              className={settingsSecondaryButton}
+              disabled={changed || Boolean(busy) || checkingStage !== null}
+              onClick={() => void runStageCheck("stt")}
+              type="button"
+            >
+              {checkingStage === "stt" ? <LoadingOrb aria-hidden size={13} /> : null}
+              {t("Test STT")}
+            </button>
+          }
+        />
+      </SettingsGroup>
+    </>
+  );
+
+  const renderSynthesisSettings = () => (
+    <>
+      {provider === "custom"
+        ? renderProviderRow(t("TTS provider"), draft.ttsKind, (kind) => chooseProvider(kind, "tts"))
+        : null}
+
+      {draft.ttsKind === "managed" ? (
+        <SettingsRow
+          title={t("TTS model")}
+          stackControl
+          control={
+            <Select
+              value={draft.ttsStageModel || DEFAULT_MANAGED_TTS_MODEL}
+              onValueChange={(value) => set("ttsStageModel", value)}
+            >
+              <SelectTrigger aria-label={t("TTS model")} className={`${settingsSelect} w-[330px] max-w-full`}>
+                <SelectValue />
+              </SelectTrigger>
+              <SettingsSelectContent>
+                {MANAGED_TTS_MODEL_OPTIONS.map((option) => (
+                  <SelectItem key={option.id} value={option.id}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SettingsSelectContent>
+            </Select>
+          }
+        />
+      ) : (
+        <>
+          {draft.ttsKind === "compatible" ? (
+            <>
+              <SettingsRow
+                title={t("TTS base URL")}
+                description={t("Changing the URL clears the saved key.")}
+                stackControl
+                control={
+                  <input
+                    className={`${settingsInput} w-[330px] max-w-full`}
+                    aria-label={t("TTS base URL")}
+                    value={draft.ttsBaseUrl}
+                    placeholder="http://tts:8000/v1"
+                    onChange={(event) => set("ttsBaseUrl", event.target.value)}
+                  />
+                }
+              />
+              <SettingsRow
+                title={t("TTS API key (optional)")}
+                stackControl
+                description={
+                  removeTtsCompatibleKey ? t("The saved key will be deleted when you save.") : undefined
+                }
+                control={
+                  <div className="flex w-[330px] max-w-full flex-wrap items-center gap-2">
+                    <input
+                      className={`${settingsInput} min-w-0 flex-1`}
+                      type={["pass", "word"].join("")}
+                      autoComplete="new-password"
+                      aria-label={t("TTS API key (optional)")}
+                      value={draft.ttsCompatibleApiKey}
+                      placeholder={
+                        savedTtsCompatConfigured
+                          ? `••••${saved.routing?.tts.apiKeySuffix ?? ""}`
+                          : t("Optional API key")
+                      }
+                      onChange={(event) => {
+                        set("ttsCompatibleApiKey", event.target.value);
+                        if (event.target.value.trim()) setRemoveTtsCompatibleKey(false);
+                      }}
+                    />
+                    {savedTtsCompatConfigured ? (
+                      <button
+                        className={`${settingsSecondaryButton} text-destructive`}
+                        onClick={() => setRemoveTtsCompatibleKey((v) => !v)}
+                        type="button"
+                      >
+                        {removeTtsCompatibleKey ? t("Undo deletion") : t("Delete key")}
+                      </button>
+                    ) : null}
+                  </div>
+                }
+              />
+              <SettingsRow
+                title={t("Response audio format")}
+                description={t("Raw 24 kHz PCM is lowest latency; WAV supports automatic resampling.")}
+                control={
+                  <Select
+                    value={draft.ttsStageFormat}
+                    onValueChange={(value) =>
+                      set("ttsStageFormat", value as VoiceCompatibleTtsFormat)
+                    }
+                  >
+                    <SelectTrigger aria-label={t("Response audio format")} className={`${settingsSelect} w-[140px]`}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SettingsSelectContent>
+                      <SelectItem value="pcm">PCM (24 kHz)</SelectItem>
+                      <SelectItem value="wav">WAV</SelectItem>
+                    </SettingsSelectContent>
+                  </Select>
+                }
+              />
+            </>
+          ) : draft.ttsKind !== draft.sttKind ? keyField(draft.ttsKind) : null}
+          <SettingsRow
+            title={t("TTS model")}
+            description={draft.ttsKind === "compatible" ? t("Model ID required") : undefined}
+            stackControl
+            control={
+              <input
+                className={`${settingsInput} w-[330px] max-w-full`}
+                aria-label={t("TTS model")}
+                value={draft.ttsStageModel}
+                placeholder={
+                  draft.ttsKind === "compatible"
+                    ? "kokoro"
+                    : speechDefaults[draft.ttsKind].ttsModel || t("Automatic")
+                }
+                onChange={(event) => set("ttsStageModel", event.target.value)}
+              />
+            }
+          />
+        </>
+      )}
+
+      <SettingsRow
+        title={t("TTS language")}
+        stackControl
+        control={
+          <input
+            className={`${settingsInput} w-[330px] max-w-full`}
+            aria-label={t("TTS language")}
+            value={draft.ttsStageLanguage}
+            placeholder={
+              ttsUsesCloud
+                ? speechDefaults[draft.ttsKind as OnlineVoiceProvider].language || t("Automatic")
+                : "zh-CN"
+            }
+            onChange={(event) => set("ttsStageLanguage", event.target.value)}
+          />
+        }
+      />
+    </>
+  );
+
+  const renderServiceStatus = (title: string, description: string, available: boolean) => (
+    <SettingsRow
+      title={title}
+      description={description}
+      control={
+        <span
+          className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+            available
+              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+              : "bg-red-500/15 text-red-700 dark:text-red-300"
+          }`}
+        >
+          {available ? t("Available") : t("Needs setup")}
+        </span>
+      }
+    />
+  );
+
   return (
     <div>
-      <SettingsIntro>
-        {t(
-          "Configure independent speech recognition, voice synthesis, local models, and turn interaction for your personal OutcomeGo server."
-        )}
-      </SettingsIntro>
-      <fieldset disabled={Boolean(busy)} className="min-w-0">
-        {/* 1. Master enable + Local-only + Data location & privacy notice */}
+      {!unified || saved.routing?.transcribeNotes === undefined ? (
+        <VoiceNotesSettings onlyExisting={unified} />
+      ) : null}
+      <fieldset
+        disabled={Boolean(busy)}
+        className="min-w-0 [&_[data-slot=settings-row]]:min-h-11"
+      >
         <SettingsGroup>
           <SettingsRow
-            title={t("Realtime voice")}
-            description={t("Allow clients to open authenticated realtime voice sessions.")}
+            title={t("Enable realtime voice")}
             control={
               <InteractiveSwitch
                 label={t("Enable realtime voice")}
@@ -1302,55 +1663,70 @@ export default function RealtimeVoiceSettings() {
             }
           />
           <SettingsRow
-            title={t("Audio processing & privacy")}
-            descriptionBelow
-            description={
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-foreground">
-                  <span>
-                    {t("STT")}:{" "}
-                    <strong>
-                      {effectiveStt
-                        ? dataLocationLabel(effectiveStt.dataLocation)
-                        : routeKindLabel(draft.sttKind)}
-                    </strong>
-                  </span>
-                  <span>
-                    {t("TTS")}:{" "}
-                    <strong>
-                      {effectiveTts
-                        ? dataLocationLabel(effectiveTts.dataLocation)
-                        : routeKindLabel(draft.ttsKind)}
-                    </strong>
-                  </span>
-                </div>
-                <p className="text-[11.5px] leading-4 text-foreground-secondary">
-                  {t(
-                    "Audio is sent to your OutcomeGo server and routed to the providers above. Local voice does not make LLM chat, narration models, or tool calls offline—transcripts and messages still follow your normal chat and model settings."
-                  )}
-                </p>
-              </div>
-            }
-          />
-          <SettingsRow
-            title={t("Local-only voice mode")}
-            description={
-              draft.localOnly
-                ? t(
-                    "Both STT and TTS are locked to managed local models. Saving this immediately ends any active calls using cloud or external endpoints and blocks all cloud voice requests."
-                  )
-                : t(
-                    "Restrict all speech recognition, synthesis, testing, and narration audio to the managed local voice service."
-                  )
-            }
+            title={t("Voice provider")}
             control={
-              <InteractiveSwitch
-                label={t("Local-only voice mode")}
-                checked={draft.localOnly}
-                onChange={setLocalOnly}
-              />
+              <Select
+                disabled={draft.localOnly}
+                value={provider}
+                onValueChange={(value) => {
+                  if (value === "custom") setEditingCustom(true);
+                  else chooseProvider(value as VoiceRouteKind, "both");
+                }}
+              >
+                <SelectTrigger aria-label={t("Voice provider")} className={`${settingsSelect} w-[200px]`}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SettingsSelectContent>
+                  <SelectItem value="volcengine">Volcengine</SelectItem>
+                  <SelectItem value="deepgram">Deepgram</SelectItem>
+                  {saved.providers.gemini ? <SelectItem value="gemini">{routeKindLabel("gemini")}</SelectItem> : null}
+                  {ui.showLocalModels ? <SelectItem value="managed">{t("Local voice")}</SelectItem> : null}
+                  <SelectItem value="custom">{t("Custom combination")}</SelectItem>
+                </SettingsSelectContent>
+              </Select>
             }
           />
+          {provider !== "custom" ? transcriptionSwitch : null}
+          {online ? keyField(provider) : null}
+          <details className="border-t border-black/[0.065] py-2.5 text-[12px] text-foreground-secondary dark:border-white/[0.07]">
+            <summary className="cursor-pointer">{t("Audio processing & privacy")}</summary>
+            {pairedCloud ? (
+              <p className="mt-2 text-foreground">
+                {routeKindLabel(effectiveStt.kind)} · {dataLocationLabel(effectiveStt.dataLocation)}
+              </p>
+            ) : (
+              <div className="mt-2 flex flex-wrap gap-x-4 text-foreground">
+                <span>
+                  {t("STT")}:{" "}
+                  {effectiveStt
+                    ? dataLocationLabel(effectiveStt.dataLocation)
+                    : routeKindLabel(initialDraft.sttKind)}
+                </span>
+                <span>
+                  {t("TTS")}:{" "}
+                  {effectiveTts
+                    ? dataLocationLabel(effectiveTts.dataLocation)
+                    : routeKindLabel(initialDraft.ttsKind)}
+                </span>
+              </div>
+            )}
+            <p className="mt-1">
+              {t("Audio goes to your OutcomeGo server. Transcripts and messages follow your chat settings and may reach cloud chat or narration models.")}
+            </p>
+          </details>
+          {draft.sttKind === "managed" && draft.ttsKind === "managed" ? (
+            <SettingsRow
+              title={t("Local-only calls")}
+              description={t("Block external voice providers for calls and shared transcription.")}
+              control={
+                <InteractiveSwitch
+                  label={t("Local-only calls")}
+                  checked={draft.localOnly}
+                  onChange={(value) => set("localOnly", value)}
+                />
+              }
+            />
+          ) : null}
           {draft.localOnly && !saved.routing?.localOnly ? (
             <div className="border-t border-black/[0.065] py-2.5 dark:border-white/[0.07]">
               <div
@@ -1359,398 +1735,19 @@ export default function RealtimeVoiceSettings() {
               >
                 <ShieldAlert className="mt-0.5 size-4 shrink-0" />
                 <span>
-                  {t(
-                    "Enabling local-only mode will immediately disconnect active calls that rely on cloud or external compatible voice services."
-                  )}
+                  {t("Saving will end calls using external voice services.")}
                 </span>
               </div>
             </div>
           ) : null}
         </SettingsGroup>
 
-        {/* 2. Independent STT section */}
-        <SectionLabel>{t("Speech recognition (STT)")}</SectionLabel>
+        {online ? null : renderRecognitionSettings()}
+        {online ? null : <SectionLabel>{t("Speech synthesis (TTS)")}</SectionLabel>}
         <SettingsGroup>
-          <SettingsRow
-            title={t("STT provider")}
-            description={
-              draft.localOnly
-                ? t("Locked to managed local models while local-only mode is on.")
-                : t("Choose where user speech is transcribed to text.")
-            }
-            control={
-              <Select
-                disabled={draft.localOnly}
-                value={draft.localOnly ? "managed" : draft.sttKind}
-                onValueChange={(value) => setSttKind(value as VoiceRouteKind)}
-              >
-                <SelectTrigger aria-label={t("STT provider")} className={`${settingsSelect} w-[200px]`}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SettingsSelectContent>
-                  {(["volcengine", "deepgram", "compatible", "managed"] as VoiceRouteKind[]).map(
-                    (kind) => (
-                      <SelectItem key={kind} value={kind}>
-                        {routeKindLabel(kind)}
-                      </SelectItem>
-                    )
-                  )}
-                </SettingsSelectContent>
-              </Select>
-            }
-          />
-
-          {draft.sttKind === "managed" ? (
-            <SettingsRow
-              title={t("STT model")}
-              description={t("Select a pinned model managed by the local voice service.")}
-              stackControl
-              control={
-                <Select
-                  value={draft.sttStageModel || DEFAULT_MANAGED_STT_MODEL}
-                  onValueChange={(value) => set("sttStageModel", value)}
-                >
-                  <SelectTrigger aria-label={t("STT model")} className={`${settingsSelect} w-[330px] max-w-full`}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SettingsSelectContent>
-                    {MANAGED_STT_MODEL_OPTIONS.map((option) => (
-                      <SelectItem key={option.id} value={option.id}>
-                        {option.label}
-                      </SelectItem>
-                    ))}
-                  </SettingsSelectContent>
-                </Select>
-              }
-            />
-          ) : (
-            <>
-              {draft.sttKind === "compatible" ? (
-                <>
-                  <SettingsRow
-                    title={t("STT base URL")}
-                    description={t(
-                      "OpenAI-compatible endpoint base URL (for example http://asr:8000/v1). Changing the URL clears any saved key."
-                    )}
-                    stackControl
-                    control={
-                      <input
-                        className={`${settingsInput} w-[330px] max-w-full`}
-                        aria-label={t("STT base URL")}
-                        value={draft.sttBaseUrl}
-                        placeholder="http://asr:8000/v1"
-                        onChange={(event) => set("sttBaseUrl", event.target.value)}
-                      />
-                    }
-                  />
-                  <SettingsRow
-                    title={t("STT API key (optional)")}
-                    stackControl
-                    description={
-                      removeSttCompatibleKey
-                        ? t("The saved key will be deleted when you save.")
-                        : savedSttCompatConfigured
-                          ? t("Enter a new key to replace the saved key.")
-                          : t("Optional bearer token stored encrypted on the OutcomeGo server.")
-                    }
-                    control={
-                      <div className="flex w-[330px] max-w-full flex-wrap items-center gap-2">
-                        <input
-                          className={`${settingsInput} min-w-0 flex-1`}
-                          type={["pass", "word"].join("")}
-                          autoComplete="new-password"
-                          aria-label={t("STT API key (optional)")}
-                          value={draft.sttCompatibleApiKey}
-                          placeholder={
-                            savedSttCompatConfigured
-                              ? `••••${saved.routing?.stt.apiKeySuffix ?? ""}`
-                              : t("Optional API key")
-                          }
-                          onChange={(event) => {
-                            set("sttCompatibleApiKey", event.target.value);
-                            if (event.target.value.trim()) setRemoveSttCompatibleKey(false);
-                          }}
-                        />
-                        {savedSttCompatConfigured ? (
-                          <button
-                            className={`${settingsSecondaryButton} text-destructive`}
-                            onClick={() => setRemoveSttCompatibleKey((v) => !v)}
-                            type="button"
-                          >
-                            {removeSttCompatibleKey ? t("Undo deletion") : t("Delete key")}
-                          </button>
-                        ) : null}
-                      </div>
-                    }
-                  />
-                </>
-              ) : draft.sttKind === "volcengine" ? (
-                keyField(
-                  "volcengine",
-                  "Volcengine",
-                  saved.providers.volcengine.configured,
-                  draft.volcengineApiKey,
-                  (value) => set("volcengineApiKey", value),
-                  removeVolcengineKey,
-                  () => setRemoveVolcengineKey((value) => !value)
-                )
-              ) : (
-                keyField(
-                  "deepgram",
-                  "Deepgram",
-                  saved.providers.deepgram.configured,
-                  draft.deepgramApiKey,
-                  (value) => set("deepgramApiKey", value),
-                  removeDeepgramKey,
-                  () => setRemoveDeepgramKey((value) => !value)
-                )
-              )}
-              <SettingsRow
-                title={t("STT model")}
-                description={
-                  draft.sttKind === "compatible"
-                    ? t("Required model identifier passed to /audio/transcriptions.")
-                    : t("Leave empty to use the recommended value.")
-                }
-                stackControl
-                control={
-                  <input
-                    className={`${settingsInput} w-[330px] max-w-full`}
-                    aria-label={t("STT model")}
-                    value={draft.sttStageModel}
-                    placeholder={
-                      draft.sttKind === "compatible"
-                        ? "whisper-1"
-                        : speechDefaults[draft.sttKind].sttModel || t("Automatic")
-                    }
-                    onChange={(event) => set("sttStageModel", event.target.value)}
-                  />
-                }
-              />
-            </>
-          )}
-
-          <SettingsRow
-            title={t("STT language")}
-            description={t("Language hint such as zh, zh-CN, or en-US.")}
-            stackControl
-            control={
-              <input
-                className={`${settingsInput} w-[330px] max-w-full`}
-                aria-label={t("STT language")}
-                value={draft.sttStageLanguage}
-                placeholder={
-                  sttUsesCloud
-                    ? speechDefaults[draft.sttKind as VoiceProviderId].language
-                    : "zh"
-                }
-                onChange={(event) => set("sttStageLanguage", event.target.value)}
-              />
-            }
-          />
-
-          <SettingsRow
-            title={t("Test STT connection")}
-            description={renderCheckBadge(sttCheck)}
-            control={
-              <button
-                className={settingsSecondaryButton}
-                disabled={changed || Boolean(busy) || checkingStage !== null}
-                onClick={() => void runStageCheck("stt")}
-                type="button"
-              >
-                {checkingStage === "stt" ? <LoadingOrb aria-hidden size={13} /> : null}
-                {t("Test STT")}
-              </button>
-            }
-          />
-        </SettingsGroup>
-
-        {/* 3. Independent TTS section */}
-        <SectionLabel>{t("Speech synthesis (TTS)")}</SectionLabel>
-        <SettingsGroup>
-          <SettingsRow
-            title={t("TTS provider")}
-            description={
-              draft.localOnly
-                ? t("Locked to managed local models while local-only mode is on.")
-                : t("Choose how assistant replies are synthesized to speech.")
-            }
-            control={
-              <Select
-                disabled={draft.localOnly}
-                value={draft.localOnly ? "managed" : draft.ttsKind}
-                onValueChange={(value) => setTtsKind(value as VoiceRouteKind)}
-              >
-                <SelectTrigger aria-label={t("TTS provider")} className={`${settingsSelect} w-[200px]`}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SettingsSelectContent>
-                  {(["volcengine", "deepgram", "compatible", "managed"] as VoiceRouteKind[]).map(
-                    (kind) => (
-                      <SelectItem key={kind} value={kind}>
-                        {routeKindLabel(kind)}
-                      </SelectItem>
-                    )
-                  )}
-                </SettingsSelectContent>
-              </Select>
-            }
-          />
-
-          {draft.ttsKind === "managed" ? (
-            <SettingsRow
-              title={t("TTS model")}
-              description={t("Select a pinned speech synthesis model managed locally.")}
-              stackControl
-              control={
-                <Select
-                  value={draft.ttsStageModel || DEFAULT_MANAGED_TTS_MODEL}
-                  onValueChange={(value) => set("ttsStageModel", value)}
-                >
-                  <SelectTrigger aria-label={t("TTS model")} className={`${settingsSelect} w-[330px] max-w-full`}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SettingsSelectContent>
-                    {MANAGED_TTS_MODEL_OPTIONS.map((option) => (
-                      <SelectItem key={option.id} value={option.id}>
-                        {option.label}
-                      </SelectItem>
-                    ))}
-                  </SettingsSelectContent>
-                </Select>
-              }
-            />
-          ) : (
-            <>
-              {draft.ttsKind === "compatible" ? (
-                <>
-                  <SettingsRow
-                    title={t("TTS base URL")}
-                    description={t(
-                      "OpenAI-compatible endpoint base URL (for example http://tts:8000/v1). Changing the URL clears any saved key."
-                    )}
-                    stackControl
-                    control={
-                      <input
-                        className={`${settingsInput} w-[330px] max-w-full`}
-                        aria-label={t("TTS base URL")}
-                        value={draft.ttsBaseUrl}
-                        placeholder="http://tts:8000/v1"
-                        onChange={(event) => set("ttsBaseUrl", event.target.value)}
-                      />
-                    }
-                  />
-                  <SettingsRow
-                    title={t("TTS API key (optional)")}
-                    stackControl
-                    description={
-                      removeTtsCompatibleKey
-                        ? t("The saved key will be deleted when you save.")
-                        : savedTtsCompatConfigured
-                          ? t("Enter a new key to replace the saved key.")
-                          : t("Optional bearer token stored encrypted on the OutcomeGo server.")
-                    }
-                    control={
-                      <div className="flex w-[330px] max-w-full flex-wrap items-center gap-2">
-                        <input
-                          className={`${settingsInput} min-w-0 flex-1`}
-                          type={["pass", "word"].join("")}
-                          autoComplete="new-password"
-                          aria-label={t("TTS API key (optional)")}
-                          value={draft.ttsCompatibleApiKey}
-                          placeholder={
-                            savedTtsCompatConfigured
-                              ? `••••${saved.routing?.tts.apiKeySuffix ?? ""}`
-                              : t("Optional API key")
-                          }
-                          onChange={(event) => {
-                            set("ttsCompatibleApiKey", event.target.value);
-                            if (event.target.value.trim()) setRemoveTtsCompatibleKey(false);
-                          }}
-                        />
-                        {savedTtsCompatConfigured ? (
-                          <button
-                            className={`${settingsSecondaryButton} text-destructive`}
-                            onClick={() => setRemoveTtsCompatibleKey((v) => !v)}
-                            type="button"
-                          >
-                            {removeTtsCompatibleKey ? t("Undo deletion") : t("Delete key")}
-                          </button>
-                        ) : null}
-                      </div>
-                    }
-                  />
-                  <SettingsRow
-                    title={t("Response audio format")}
-                    description={t("Raw 24 kHz PCM is lowest latency; WAV supports automatic resampling.")}
-                    control={
-                      <Select
-                        value={draft.ttsStageFormat}
-                        onValueChange={(value) =>
-                          set("ttsStageFormat", value as VoiceCompatibleTtsFormat)
-                        }
-                      >
-                        <SelectTrigger aria-label={t("Response audio format")} className={`${settingsSelect} w-[140px]`}>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SettingsSelectContent>
-                          <SelectItem value="pcm">PCM (24 kHz)</SelectItem>
-                          <SelectItem value="wav">WAV</SelectItem>
-                        </SettingsSelectContent>
-                      </Select>
-                    }
-                  />
-                </>
-              ) : draft.ttsKind === "volcengine" && draft.sttKind !== "volcengine" ? (
-                keyField(
-                  "volcengine",
-                  "Volcengine",
-                  saved.providers.volcengine.configured,
-                  draft.volcengineApiKey,
-                  (value) => set("volcengineApiKey", value),
-                  removeVolcengineKey,
-                  () => setRemoveVolcengineKey((value) => !value)
-                )
-              ) : draft.ttsKind === "deepgram" && draft.sttKind !== "deepgram" ? (
-                keyField(
-                  "deepgram",
-                  "Deepgram",
-                  saved.providers.deepgram.configured,
-                  draft.deepgramApiKey,
-                  (value) => set("deepgramApiKey", value),
-                  removeDeepgramKey,
-                  () => setRemoveDeepgramKey((value) => !value)
-                )
-              ) : null}
-              <SettingsRow
-                title={t("TTS model")}
-                description={
-                  draft.ttsKind === "compatible"
-                    ? t("Required model identifier passed to /audio/speech.")
-                    : t("Leave empty to use the recommended value.")
-                }
-                stackControl
-                control={
-                  <input
-                    className={`${settingsInput} w-[330px] max-w-full`}
-                    aria-label={t("TTS model")}
-                    value={draft.ttsStageModel}
-                    placeholder={
-                      draft.ttsKind === "compatible"
-                        ? "kokoro"
-                        : speechDefaults[draft.ttsKind].ttsModel || t("Automatic")
-                    }
-                    onChange={(event) => set("ttsStageModel", event.target.value)}
-                  />
-                }
-              />
-            </>
-          )}
-
+          {online ? null : renderSynthesisSettings()}
           <SettingsRow
             title={t("Default voice")}
-            description={t("Used when a bot does not specify a compatible voice.")}
             stackControl
             control={
               draft.ttsKind === "volcengine" ? (
@@ -1759,11 +1756,11 @@ export default function RealtimeVoiceSettings() {
                   defaultVoiceId={speechDefaults.volcengine.voice}
                   onChange={(value) => set("ttsStageVoice", value)}
                 />
-              ) : draft.ttsKind === "deepgram" ? (
+              ) : draft.ttsKind === "deepgram" || draft.ttsKind === "gemini" ? (
                 <ProviderVoiceSelect
                   value={draft.ttsStageVoice}
-                  defaultVoiceId={speechDefaults.deepgram.voice}
-                  voices={DEEPGRAM_VOICES}
+                  defaultVoiceId={speechDefaults[draft.ttsKind].voice}
+                  voices={draft.ttsKind === "gemini" ? GEMINI_VOICES : DEEPGRAM_VOICES}
                   onChange={(value) => set("ttsStageVoice", value)}
                 />
               ) : draft.ttsKind === "managed" ? (
@@ -1787,29 +1784,10 @@ export default function RealtimeVoiceSettings() {
           />
 
           <SettingsRow
-            title={t("TTS language")}
-            description={t("Language hint used for synthesis and preview samples.")}
-            stackControl
-            control={
-              <input
-                className={`${settingsInput} w-[330px] max-w-full`}
-                aria-label={t("TTS language")}
-                value={draft.ttsStageLanguage}
-                placeholder={
-                  ttsUsesCloud
-                    ? speechDefaults[draft.ttsKind as VoiceProviderId].language
-                    : "zh-CN"
-                }
-                onChange={(event) => set("ttsStageLanguage", event.target.value)}
-              />
-            }
-          />
-
-          <SettingsRow
-            title={t("Test TTS & preview voice")}
+            title={online ? t("Connection test") : t("Test TTS & preview voice")}
             description={
               <div className="space-y-1">
-                <div>{renderCheckBadge(ttsCheck)}</div>
+                <div>{online ? renderOnlineCheck() : renderCheckBadge(ttsCheck)}</div>
                 {previewError ? (
                   <div className="text-[11px] text-red-600 dark:text-red-400">{previewError}</div>
                 ) : null}
@@ -1820,11 +1798,11 @@ export default function RealtimeVoiceSettings() {
                 <button
                   className={settingsSecondaryButton}
                   disabled={changed || Boolean(busy) || checkingStage !== null}
-                  onClick={() => void runStageCheck("tts")}
+                  onClick={() => void runStageCheck(checkTarget)}
                   type="button"
                 >
-                  {checkingStage === "tts" ? <LoadingOrb aria-hidden size={13} /> : null}
-                  {t("Test TTS")}
+                  {checkingStage === checkTarget ? <LoadingOrb aria-hidden size={13} /> : null}
+                  {online ? t("Test connection") : t("Test TTS")}
                 </button>
                 <button
                   className={settingsSecondaryButton}
@@ -1847,21 +1825,16 @@ export default function RealtimeVoiceSettings() {
         </SettingsGroup>
 
         {/* 4. Local Model Management */}
-        {ui.showLocalModels ? (
+        {showLocalModels ? (
           <>
             <SectionLabel>{t("Local voice models")}</SectionLabel>
             <SettingsGroup>
               <SettingsRow
                 title={t("Local inference service")}
                 description={
-                  modelsView
-                    ? modelsView.available
-                      ? t("Catalog version {version} · Shared by all clients connected to this server.", {
-                          version: modelsView.catalogVersion || "v1",
-                        })
-                      : modelsView.error ||
-                        t("Optional voice-local service is not running. Other voice routes continue to work.")
-                    : t("Checking optional local voice inference service…")
+                  modelsView && !modelsView.available
+                    ? modelsView.error || t("Local voice service is not running.")
+                    : undefined
                 }
                 control={
                   <div className="flex items-center gap-2">
@@ -1875,11 +1848,13 @@ export default function RealtimeVoiceSettings() {
                       }`}
                     >
                       <HardDrive className="size-3" />
-                      {modelsView?.health === "ready"
-                        ? t("Ready")
-                        : modelsView?.health === "degraded"
-                          ? t("Degraded")
-                          : t("Unavailable")}
+                      {modelsLoading
+                        ? t("Loading…")
+                        : modelsView?.health === "ready"
+                          ? t("Ready")
+                          : modelsView?.health === "degraded"
+                            ? t("Degraded")
+                            : t("Unavailable")}
                     </span>
                     <button
                       aria-label={t("Refresh models")}
@@ -1897,9 +1872,6 @@ export default function RealtimeVoiceSettings() {
 
               <SettingsRow
                 title={t("Memory retention policy")}
-                description={t(
-                  "Controls when loaded local models are released from memory after calls finish."
-                )}
                 control={
                   <Select
                     value={draft.retention}
@@ -1923,7 +1895,7 @@ export default function RealtimeVoiceSettings() {
                 </div>
               ) : null}
 
-              {modelsView?.models.map((model) => {
+              {visibleModels?.map((model) => {
                 const progress =
                   model.sizeBytes > 0
                     ? Math.min(100, Math.round((model.downloadedBytes / model.sizeBytes) * 100))
@@ -2064,9 +2036,7 @@ export default function RealtimeVoiceSettings() {
 
           <SettingsRow
             title={t("Pause before sending turn")}
-            description={t(
-              "How long to wait in silence before ending your turn (300–5000 ms). Longer pauses let you think mid-sentence."
-            )}
+            description={endSilenceError}
             descriptionBelow
             control={
               <div className="flex flex-wrap items-center gap-1.5">
@@ -2116,9 +2086,6 @@ export default function RealtimeVoiceSettings() {
 
           <SettingsRow
             title={t("Voice activity detection (VAD)")}
-            description={t(
-              "Silero neural VAD improves noise rejection on servers with the model installed and automatically falls back to energy VAD if unavailable."
-            )}
             control={
               <Select
                 value={draft.vad}
@@ -2137,7 +2104,6 @@ export default function RealtimeVoiceSettings() {
 
           <SettingsRow
             title={t("Allow voice interrupt")}
-            description={t("Let your speech interrupt the assistant while it is speaking.")}
             control={
               <InteractiveSwitch
                 label={t("Allow voice interrupt")}
@@ -2149,9 +2115,6 @@ export default function RealtimeVoiceSettings() {
 
           <SettingsRow
             title={t("Recover from false interrupts")}
-            description={t(
-              "Briefly pause playback on a cough or short noise and resume from the same position if no speech follows."
-            )}
             control={
               <InteractiveSwitch
                 label={t("Recover from false interrupts")}
@@ -2163,16 +2126,66 @@ export default function RealtimeVoiceSettings() {
           />
         </SettingsGroup>
 
-        {/* 6. Advanced Cloud Endpoints & Narration Model */}
-        <details className="group mt-4">
-          <summary className="flex cursor-pointer list-none items-center justify-between rounded-[10px] px-2 py-2 text-[12px] text-foreground-secondary outline-none hover:bg-black/[0.04] focus-visible:ring-2 focus-visible:ring-ring/40 dark:hover:bg-white/[0.06] [&::-webkit-details-marker]:hidden">
-            <span>
-              <span className="block text-[13px] text-foreground">{t("Advanced settings")}</span>
-              <span className="block">
-                {t("Narration model and cloud provider endpoint overrides")}
-              </span>
+        <SectionLabel>{t("Status & diagnostics")}</SectionLabel>
+        <SettingsGroup>
+          {pairedCloud ? (
+            renderServiceStatus(
+              t("Voice provider"),
+              [routeKindLabel(effectiveStt.kind), effectiveStt.reason || effectiveTts.reason]
+                .filter(Boolean)
+                .join(" · "),
+              effectiveStt.available && effectiveTts.available
+            )
+          ) : (
+            <>
+              {effectiveStt && renderServiceStatus(
+                t("Effective STT route"),
+                [routeKindLabel(effectiveStt.kind), effectiveStt.model, effectiveStt.language, effectiveStt.reason]
+                  .filter(Boolean)
+                  .join(" · "),
+                effectiveStt.available
+              )}
+              {effectiveTts && renderServiceStatus(
+                t("Effective TTS route"),
+                [routeKindLabel(effectiveTts.kind), effectiveTts.model, effectiveTts.voice, effectiveTts.reason]
+                  .filter(Boolean)
+                  .join(" · "),
+                effectiveTts.available
+              )}
+            </>
+          )}
+          {renderMicrophoneDiagnostics()}
+        </SettingsGroup>
+
+        {/* Save Bar */}
+        <div className="mt-4 flex flex-wrap items-center justify-end gap-2 px-2">
+          {message ? (
+            <span
+              className={`mr-auto flex items-center gap-1 text-[12px] ${error ? "text-red-600 dark:text-red-400" : "text-emerald-700 dark:text-emerald-400"}`}
+              role={error ? "alert" : "status"}
+            >
+              {!error ? <CheckCircle2 className="size-3.5" /> : <AudioLines className="size-3.5" />}
+              {message}
             </span>
-            <span className="text-[16px] transition-transform group-open:rotate-180">⌄</span>
+          ) : changed ? (
+            <span className="mr-auto text-[12px] text-foreground-secondary">
+              {t("Unsaved changes apply after saving.")}
+            </span>
+          ) : null}
+          <button
+            className={settingsPrimaryButton}
+            disabled={!changed || Boolean(busy) || endSilenceInvalid}
+            onClick={() => void save()}
+            type="button"
+          >
+            {busy === "save" ? <LoadingOrb aria-hidden size={14} /> : null} {t("Save voice settings")}
+          </button>
+        </div>
+
+        {/* 6. Advanced Cloud Endpoints & Narration Model */}
+        <details className="mt-4">
+          <summary className="cursor-pointer px-2 py-2 text-[13px] text-foreground">
+            {t("Advanced settings")}
           </summary>
           <div className="mt-2">
             <SettingsGroup>
@@ -2238,72 +2251,6 @@ export default function RealtimeVoiceSettings() {
             </SettingsGroup>
           </div>
         </details>
-
-        {/* 7. Status & Diagnostics */}
-        <SectionLabel>{t("Status & diagnostics")}</SectionLabel>
-        <SettingsGroup>
-          {effectiveStt ? (
-            <SettingsRow
-              title={t("Effective STT route")}
-              description={`${routeKindLabel(effectiveStt.kind)} · ${effectiveStt.model || t("Automatic")} · ${effectiveStt.language}${effectiveStt.reason ? ` · ${effectiveStt.reason}` : ""}`}
-              control={
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                    effectiveStt.available
-                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                      : "bg-red-500/15 text-red-700 dark:text-red-300"
-                  }`}
-                >
-                  {effectiveStt.available ? t("Available") : t("Needs setup")}
-                </span>
-              }
-            />
-          ) : null}
-          {effectiveTts ? (
-            <SettingsRow
-              title={t("Effective TTS route")}
-              description={`${routeKindLabel(effectiveTts.kind)} · ${effectiveTts.model || t("Automatic")}${effectiveTts.voice ? ` · ${effectiveTts.voice}` : ""}${effectiveTts.reason ? ` · ${effectiveTts.reason}` : ""}`}
-              control={
-                <span
-                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                    effectiveTts.available
-                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                      : "bg-red-500/15 text-red-700 dark:text-red-300"
-                  }`}
-                >
-                  <Volume2 className="size-3" />
-                  {effectiveTts.available ? t("Available") : t("Needs setup")}
-                </span>
-              }
-            />
-          ) : null}
-          {renderMicrophoneDiagnostics()}
-        </SettingsGroup>
-
-        {/* Save Bar */}
-        <div className="mt-4 flex flex-wrap items-center justify-end gap-2 px-2">
-          {message ? (
-            <span
-              className={`mr-auto flex items-center gap-1 text-[12px] ${error ? "text-red-600 dark:text-red-400" : "text-emerald-700 dark:text-emerald-400"}`}
-              role={error ? "alert" : "status"}
-            >
-              {!error ? <CheckCircle2 className="size-3.5" /> : <AudioLines className="size-3.5" />}
-              {message}
-            </span>
-          ) : changed ? (
-            <span className="mr-auto text-[12px] text-foreground-secondary">
-              {t("Unsaved changes apply after saving.")}
-            </span>
-          ) : null}
-          <button
-            className={settingsPrimaryButton}
-            disabled={!changed || Boolean(busy) || endSilenceInvalid}
-            onClick={() => void save()}
-            type="button"
-          >
-            {busy === "save" ? <LoadingOrb aria-hidden size={14} /> : null} {t("Save settings")}
-          </button>
-        </div>
       </fieldset>
     </div>
   );

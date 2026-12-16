@@ -24,8 +24,7 @@ const loadGeneralSettings = () => import("./general");
 const loadKeyboardSettings = () => import("./keyboard");
 const loadModelSettings = () => import("./model");
 const loadGoalsSettings = () => import("./goals");
-const loadVoiceSettings = () => import("./transcription");
-const loadRealtimeVoiceSettings = () => import("./realtime-voice");
+const loadVoiceSettings = () => import("./realtime-voice");
 const loadServerSettings = () => import("./server");
 const loadCloudComputersSettings = () => import("./cloud-computers");
 const loadProvidersSettings = () => import("./providers");
@@ -36,7 +35,6 @@ const KeyboardSettings = lazy(loadKeyboardSettings);
 const ModelSettings = lazy(loadModelSettings);
 const GoalsSettings = lazy(loadGoalsSettings);
 const VoiceSettings = lazy(loadVoiceSettings);
-const RealtimeVoiceSettings = lazy(loadRealtimeVoiceSettings);
 const ServerSettings = lazy(loadServerSettings);
 const CloudComputersSettings = lazy(loadCloudComputersSettings);
 const ProvidersSettings = lazy(loadProvidersSettings);
@@ -48,7 +46,6 @@ const sectionLoaders: Record<SettingsView, () => Promise<unknown>> = {
   model: loadModelSettings,
   goals: loadGoalsSettings,
   voice: loadVoiceSettings,
-  "realtime-voice": loadRealtimeVoiceSettings,
   server: loadServerSettings,
   "cloud-computers": loadCloudComputersSettings,
   providers: loadProvidersSettings,
@@ -61,7 +58,6 @@ const sectionComponents = {
   model: ModelSettings,
   goals: GoalsSettings,
   voice: VoiceSettings,
-  "realtime-voice": RealtimeVoiceSettings,
   server: ServerSettings,
   "cloud-computers": CloudComputersSettings,
   providers: ProvidersSettings,

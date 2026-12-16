@@ -1083,14 +1083,14 @@ export function PromptInput({
                             ? undefined
                             : voice.available
                               ? t("Record voice note")
-                              : t("Set up transcription in Voice notes settings to use voice notes")
+                              : t("Set up transcription in Voice settings to use voice notes")
                         }
                         title={
                           voice.available
                             ? t("Click or hold {shortcut} to dictate", {
                                 shortcut: /Mac/.test(navigator.platform) ? "⌘D" : "Ctrl+D",
                               })
-                            : t("Set up transcription in Voice notes settings")
+                            : t("Set up transcription in Voice settings")
                         }
                         className={cn("composer-dictation-action", VOICE_ACTION_CLASS)}
                         disabled={!hasPayload || !voice.available || blocked}
@@ -1110,11 +1110,11 @@ export function PromptInput({
                           ? t("Send message")
                           : voice.available
                             ? t("Record voice note")
-                            : t("Set up transcription in Voice notes settings to use voice notes")
+                            : t("Set up transcription in Voice settings to use voice notes")
                       }
                       title={
                         !hasPayload && !voice.available
-                          ? t("Set up transcription in Voice notes settings")
+                          ? t("Set up transcription in Voice settings")
                           : !hasPayload
                             ? t("Click or hold {shortcut} to dictate", {
                                 shortcut: /Mac/.test(navigator.platform) ? "⌘D" : "Ctrl+D",

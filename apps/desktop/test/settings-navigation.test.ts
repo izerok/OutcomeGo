@@ -4,15 +4,15 @@ import {
   visibleSettingsNavigation,
 } from "../src/renderer/components/outcomego/settings/navigation";
 
-// Specs/004.10 task 2.9: "Goal management" sits between "Model" and "Voice notes"; every other page keeps its place.
 describe("settings navigation", () => {
-  test("cloud computers sits directly below model and goal management sits before voice notes", () => {
+  test("one Voice page sits directly below Model", () => {
     expect(SETTINGS_NAVIGATION.map((item) => item.id)).toEqual([
-      "general", "keyboard", "model", "cloud-computers", "goals", "voice", "realtime-voice", "server", "providers", "updates",
+      "general", "keyboard", "model", "voice", "cloud-computers", "goals", "server", "providers", "updates",
     ]);
   });
 
   test("the page's label is the English source string the catalog translates", () => {
+    expect(SETTINGS_NAVIGATION.find((item) => item.id === "voice")!.label).toBe("Voice");
     expect(SETTINGS_NAVIGATION.find((item) => item.id === "goals")!.label).toBe("Goal management");
   });
 
@@ -30,7 +30,7 @@ describe("settings navigation", () => {
       SETTINGS_NAVIGATION.map((item) => item.id)
     );
     expect(visibleSettingsNavigation(true).map((item) => item.id)).toEqual([
-      "general", "model", "cloud-computers", "goals", "voice", "realtime-voice", "server", "providers", "updates",
+      "general", "model", "voice", "cloud-computers", "goals", "server", "providers", "updates",
     ]);
   });
 });
