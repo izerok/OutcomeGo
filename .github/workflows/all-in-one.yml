@@ -1,0 +1,129 @@
+name: All-in-one image
+
+# Build, smoke-test and publish the single-container image
+# (deploy/all-in-one). Publishes to GHCR as outcomego-all-in-one with an
+# immutable sha tag plus :edge on the feature branch; no :latest until the
+# form is merged and released deliberately.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/all-in-one-docker]
+    paths:
+      - deploy/all-in-one/**
+      - docker/**
+      - apps/server/**
+      - apps/worker/**
+      - apps/computer/**
+      - packages/**
+      - .github/workflows/all-in-one.yml
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: all-in-one-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-smoke-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build all-in-one image
+        env:
+          TAG: outcomego-all-in-one:smoke
+        run: docker buildx bake -f deploy/all-in-one/docker-bake.hcl --load
+      - name: Image size
+        run: |
+          size=$(docker image inspect outcomego-all-in-one:smoke --format '{{.Size}}')
+          awk -v s="$size" 'BEGIN { printf "image size %.2f GiB (%d bytes)\n", s/1073741824, s }'
+      - name: Smoke test (boot, health, owner login, restart persistence)
+        run: |
+          set -euo pipefail
+          docker volume create outcomego-aio-smoke-data
+          run_container() {
+            docker run -d --name outcomego-aio-smoke \
+              --cap-add ALL \
+              --security-opt seccomp=unconfined \
+              --security-opt apparmor=unconfined \
+              --security-opt label=disable \
+              --security-opt systempaths=unconfined \
+              --device /dev/net/tun:/dev/net/tun \
+              --cgroupns private \
+              -e OUTCOMEGO_OWNER_USERNAME=smoke \
+              -e OUTCOMEGO_OWNER_PASSWORD=smoke-password-123 \
+              -p 127.0.0.1:8787:8787 \
+              -v outcomego-aio-smoke-data:/data \
+              outcomego-all-in-one:smoke
+          }
+          wait_healthy() {
+            for i in $(seq 1 60); do
+              if curl -fsS http://127.0.0.1:8787/api/v0/health | grep -q '"status":"ready"'; then
+                echo "health ready after ${i}0s (approx)"; return 0
+              fi
+              sleep 10
+            done
+            echo "health never became ready" >&2
+            docker logs --tail 200 outcomego-aio-smoke >&2 || true
+            return 1
+          }
+          run_container
+          wait_healthy
+          echo "--- processes under supervisord"
+          docker exec outcomego-aio-smoke supervisorctl -c /etc/supervisor/supervisord.conf status || \
+            docker exec outcomego-aio-smoke sh -c 'ps aux | head -30'
+          echo "--- owner login"
+          code=$(curl -sS -o /tmp/login.json -w '%{http_code}' \
+            -X POST http://127.0.0.1:8787/api/auth/login \
+            -H 'content-type: application/json' \
+            -H 'origin: http://127.0.0.1:8787' \
+            -d '{"username":"smoke","password":"smoke-password-123"}')
+          echo "login HTTP $code"; head -c 300 /tmp/login.json; echo
+          test "$code" = "200"
+          echo "--- backup script"
+          docker exec outcomego-aio-smoke outcomego-backup
+          echo "--- restart persistence (same volume, no owner env)"
+          docker rm -f outcomego-aio-smoke
+          docker run -d --name outcomego-aio-smoke \
+            --cap-add ALL \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=unconfined \
+            --security-opt label=disable \
+            --security-opt systempaths=unconfined \
+            --device /dev/net/tun:/dev/net/tun \
+            --cgroupns private \
+            -p 127.0.0.1:8787:8787 \
+            -v outcomego-aio-smoke-data:/data \
+            outcomego-all-in-one:smoke
+          wait_healthy
+          code=$(curl -sS -o /tmp/login2.json -w '%{http_code}' \
+            -X POST http://127.0.0.1:8787/api/auth/login \
+            -H 'content-type: application/json' \
+            -H 'origin: http://127.0.0.1:8787' \
+            -d '{"username":"smoke","password":"smoke-password-123"}')
+          echo "login after restart HTTP $code"
+          test "$code" = "200"
+          docker logs --tail 50 outcomego-aio-smoke
+      - name: Dump logs on failure
+        if: failure()
+        run: docker logs --tail 300 outcomego-aio-smoke || true
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish to GHCR
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/outcomego-all-in-one"
+          docker tag outcomego-all-in-one:smoke "$image:sha-${GITHUB_SHA::12}"
+          docker tag outcomego-all-in-one:smoke "$image:edge"
+          docker push "$image:sha-${GITHUB_SHA::12}"
+          docker push "$image:edge"
+          echo "published $image:sha-${GITHUB_SHA::12} and :edge"

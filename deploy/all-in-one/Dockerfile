@@ -1,0 +1,76 @@
+# OutcomeGo all-in-one: server + worker + computer + PostgreSQL in one image.
+#
+# Built with docker buildx bake (see docker-bake.hcl in this directory), which
+# feeds the existing computer/server/worker/migrate image targets in as named
+# build contexts. Building this file directly with `docker build` will not
+# work: the `computer`, `server`, `worker` and `migrate` contexts only exist
+# through bake. No upstream Dockerfile is modified.
+#
+# Runtime contract: one volume at /data, one published port (8787). The
+# container needs the same privilege level as the upstream computer service
+# (cap_add ALL, seccomp/apparmor unconfined, /dev/net/tun); see README.md.
+
+FROM computer AS runtime
+
+ARG OUTCOMEGO_VERSION=0.1.9
+ARG TARGETARCH
+
+# PostgreSQL 17 (same major as deploy/compose.yaml's postgres:17-alpine, so
+# pg_dump/restore migration between the two forms stays same-version),
+# supervisord as the in-container process guardian, libopus0 for the server
+# bundle (the only extra library docker/app.Dockerfile adds for it).
+RUN --mount=type=cache,id=apt-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+  --mount=type=cache,id=apt-lists-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+  rm -f /etc/apt/apt.conf.d/docker-clean \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends gnupg \
+  && install -d /usr/share/postgresql-common/pgdg \
+  && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+       | gpg --dearmor -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg \
+  && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+       > /etc/apt/sources.list.d/pgdg.list \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends \
+       postgresql-17 postgresql-client-17 supervisor libopus0 \
+  && rm -rf /var/lib/postgresql/17/main \
+  && mkdir -p /var/run/postgresql \
+  && chown postgres:postgres /var/run/postgresql
+
+# Server bundle + web UI, worker bundle + its Node 22 binary, db migrate tree.
+COPY --from=server /app/main.js /opt/outcomego/server/main.js
+COPY --from=server /app/web /opt/outcomego/server/web
+COPY --from=worker /app/main.js /opt/outcomego/worker/main.js
+COPY --from=worker /app/healthcheck.js /opt/outcomego/worker/healthcheck.js
+COPY --from=worker /usr/local/bin/node /opt/outcomego/bin/node
+COPY --from=migrate /app /opt/outcomego/db
+
+COPY deploy/all-in-one/entrypoint.sh /usr/lib/outcomego/bin/outcomego-aio-entrypoint
+COPY deploy/all-in-one/create-account.sh /usr/local-aio/bin/outcomego-create-account
+COPY deploy/all-in-one/backup.sh /usr/local-aio/bin/outcomego-backup
+COPY deploy/all-in-one/supervisord.conf /etc/supervisor/supervisord.conf
+
+# /data is the single volume. The application hard-codes /home/box, /workspace,
+# /asset-store, /box-store and /usr/local, so those become symlinks into /data
+# at container start (entrypoint); /usr/local is linked here because the image
+# ships it empty by design (bots install into it) and nothing at build time
+# may write there after this point.
+RUN chmod 0755 /usr/lib/outcomego/bin/outcomego-aio-entrypoint \
+      /usr/local-aio/bin/outcomego-create-account \
+      /usr/local-aio/bin/outcomego-backup \
+  && ln -s /usr/local-aio/bin/outcomego-create-account /usr/bin/outcomego-create-account \
+  && ln -s /usr/local-aio/bin/outcomego-backup /usr/bin/outcomego-backup \
+  && rm -rf /usr/local \
+  && ln -s /data/local /usr/local \
+  && chown -R box:box /opt/outcomego
+
+ENV OUTCOMEGO_VERSION=${OUTCOMEGO_VERSION} \
+    OUTCOMEGO_AIO=1 \
+    NODE_ENV=production
+
+VOLUME ["/data"]
+EXPOSE 8787
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=6 \
+  CMD /usr/lib/outcomego/bin/bun -e "const r=await fetch('http://127.0.0.1:8787/api/v0/health');const b=await r.json();process.exit(r.ok&&b.status==='ready'?0:1)"
+
+ENTRYPOINT ["tini", "--", "/usr/lib/outcomego/bin/outcomego-aio-entrypoint"]
