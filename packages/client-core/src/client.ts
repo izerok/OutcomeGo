@@ -39,6 +39,8 @@ import type {
   ScreenClipboardView,
   AssetRef,
   BotStopView,
+  ChannelRoundStopView,
+  RunCancelView,
   BusyBotsView,
   BotTranscriptView,
   BotView,
@@ -866,7 +868,20 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
         }
       ),
     cancelRun: (runId: string) =>
-      transport.request(`/api/v0/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+      transport.request<RunCancelView>(`/api/v0/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+    /**
+     * Stops a group channel's running round chains as a whole; no member
+     * relays after it. `expectedRunIds` names the runs the client saw when
+     * it asked to stop, so a late stop cannot kill a newer reply: the server
+     * answers `stale` and stops nothing when none of them is still running.
+     */
+    stopChannelRound: (channelId: string, expectedRunIds?: readonly string[]) =>
+      transport.request<ChannelRoundStopView>(
+        `/api/v0/channels/${encodeURIComponent(channelId)}/round/stop`,
+        expectedRunIds?.length
+          ? { method: "POST", body: JSON.stringify({ expectedRunIds: [...expectedRunIds] }) }
+          : { method: "POST" }
+      ),
     stopBot: (botId: string) =>
       transport.request<BotStopView>(`/api/v0/bots/${encodeURIComponent(botId)}/stop`, { method: "POST" }),
     busyBots: () => transport.request<BusyBotsView>("/api/v0/system/busy-bots"),

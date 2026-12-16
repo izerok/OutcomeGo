@@ -15130,6 +15130,66 @@
         }
       }
     },
+    "Stop generating" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止生成"
+          }
+        }
+      }
+    },
+    "Stop all replies" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止全部回复"
+          }
+        }
+      }
+    },
+    "Stopping…" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止中…"
+          }
+        }
+      }
+    },
+    "Stopped by you" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已由你停止"
+          }
+        }
+      }
+    },
+    "Stopped by you. Background tasks may still be running." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已由你停止，后台任务可能仍在运行。"
+          }
+        }
+      }
+    },
+    "Couldn't stop the reply. It may still be running — try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法停止回复，它可能仍在运行，请重试。"
+          }
+        }
+      }
+    },
     "Working, In use" : {
       "localizations" : {
         "zh-Hans" : {

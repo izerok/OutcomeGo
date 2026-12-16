@@ -1,4 +1,4 @@
-import { initialTaskProgress, taskProgress, taskScopeUpdates, ensureRequestForTask, stopRequestProgress, requestIsStopped, lockAgentLifecycle } from "@outcomego/messaging";
+import { initialTaskProgress, taskProgress, taskScopeUpdates, ensureRequestForTask, stopRequestProgress, requestIsStopped, lockAgentLifecycle, stopGroupRoundChain } from "@outcomego/messaging";
 import {
   ApiError,
   formatPiModelRef,
@@ -9,6 +9,8 @@ import {
   type StopSubagentInput,
   SubagentType,
   type BusyBotsView,
+  type ChannelRoundStopView,
+  type RunCancelView,
   type TaskInput,
 } from "@outcomego/contracts";
 import { COMPUTER_API_PATHS } from "@outcomego/contracts/service-protocol";
@@ -16,7 +18,7 @@ import { Prisma, type PrismaClient } from "@outcomego/db";
 import { type AgentDataStore, type AgentMessaging, PRIORITY, type ToolContext } from "@outcomego/messaging";
 import { Effect, Schema } from "effect";
 import { fromPrisma } from "pg-boss";
-import type { RunService } from "../run-service";
+import { turnNotActive, type RunService } from "../run-service";
 import { appendEvent, type ComputerFetch, hashRequest, serviceEffect, stopSubagentShells, toJson } from "../service-utils";
 import { taskInference, parseTaskConfiguration } from "@outcomego/contracts/task-configuration";
 import { normalizeSubagentTypeName, parentOnlyDispatchNotice, subagentTitle, withSiteDispatchNotes } from "@outcomego/contracts/subagent-dispatch";
@@ -26,6 +28,14 @@ const OPEN_STATUSES = [...ACTIVE_STATUSES, "waiting"] as const;
 // The sender's copy of a direct agent message, keyed by the call that sent it.
 const A2A_OUTGOING_PREFIX = "a2a:out:";
 const DELEGATED_WORK_WINDOW_MS = 24 * 60 * 60_000;
+
+const roundStopIncomplete = () =>
+  new ApiError(
+    503,
+    "round_stop_incomplete",
+    "The round stopped, but some work could not be stopped. Try Stop again.",
+    { retryable: true }
+  );
 
 // The reference's activity log: a call adds "[pending] Name" when it starts and "[done]" or
 // "[failed]" when it ends, repeats collapse, and only the newest 24 entries are kept.
@@ -295,6 +305,15 @@ export class SubagentService {
     return { delivered: true, subagent_id: botSubagentId(subagent.id), run_id: dispatch.runId };
   }
 
+  /** Advisory background-shell flag; derivation failure reads as unknown, never as clean or as a failed stop. */
+  private async backgroundWorkPending(runId: string): Promise<boolean> {
+    try {
+      return await this.runs.backgroundWorkPendingFor(runId);
+    } catch {
+      return true;
+    }
+  }
+
   /** The worker turn a parent's message superseded stops; its cut-off calls say they were interrupted. */
   private async interruptForMessage(runId: string): Promise<void> {
     const run = await this.prisma.run.findUnique({ where: { id: runId }, select: { status: true } });
@@ -315,7 +334,7 @@ export class SubagentService {
    * stops all its subagents; a finished turn stops workers owned by its original request.
    */
   stopRun = (runId: string) =>
-    serviceEffect(async () => {
+    serviceEffect(async (): Promise<RunCancelView> => {
       const run = await this.prisma.run.findUnique({ where: { id: runId }, select: { botId: true, origin: true, outcomeWorkItemId: true, status: true, error: true, completedAt: true, requestStoppedAt: true,
         inboxEvents: { take: 1, select: { payload: true, type: true } } } });
       if (!run) throw new ApiError(404, "run_not_found", "Run not found");
@@ -325,7 +344,12 @@ export class SubagentService {
         if (!this.runs.cancelOutcomeWorkItems)
           throw new ApiError(503, "outcome_stop_incomplete", "Outcome run-group cancellation is not configured", { retryable: true });
         await Effect.runPromise(this.runs.cancelOutcomeWorkItems([run.outcomeWorkItemId]));
-        return { ok: true, status: (await this.prisma.run.findUnique({ where: { id: runId }, select: { status: true } }))?.status ?? "cancelled" };
+        return {
+          ok: true as const,
+          status: (await this.prisma.run.findUnique({ where: { id: runId }, select: { status: true } }))?.status ?? "cancelled",
+          // Derived for this run; other runs of the group may hold their own.
+          backgroundWorkPending: await this.backgroundWorkPending(runId),
+        };
       }
       const callId = `user-stop:${runId}`;
       const worker = await this.prisma.subagent.findFirst({
@@ -334,7 +358,11 @@ export class SubagentService {
       if (worker) {
         await this.stopOne(worker.parentBotId, callId, worker, 0, true);
         const current = await this.prisma.run.findUnique({ where: { id: runId }, select: { status: true } });
-        return { ok: true, status: current?.status ?? "cancelled" };
+        return {
+          ok: true as const,
+          status: current?.status ?? "cancelled",
+          backgroundWorkPending: await this.backgroundWorkPending(runId),
+        };
       }
       await this.prisma.$transaction(tx => stopRequestProgress(tx, run.botId, ["queued", "running"].includes(run.status) ? undefined : runId));
       const userCancelled = run.error && typeof run.error === "object" && !Array.isArray(run.error) &&
@@ -365,7 +393,11 @@ export class SubagentService {
       if (!cancellation.ok) {
         const current = await this.prisma.run.findUnique({ where: { id: runId }, select: { status: true } });
         if (current && ["completed", "failed", "cancelled", "interrupted"].includes(current.status))
-          return { ok: true, status: current.status };
+          return {
+            ok: true as const,
+            status: current.status,
+            backgroundWorkPending: await this.backgroundWorkPending(runId),
+          };
         throw cancellation.error;
       }
       return cancellation.result;
@@ -410,6 +442,171 @@ export class SubagentService {
         throw new ApiError(503, "bot_stop_incomplete", "Some work could not be stopped. Try Stop again.");
       return { hadActiveRun: runs.length > 0 || outcomeItems.length > 0 || workers.length > 0 || requests > 0 };
     });
+
+  /**
+   * The user stops a group channel's running round chains as a whole: the
+   * durable fence skips every unfinished delivery first, so no member relays
+   * after the stop, then each member run's turn is cancelled on the computer
+   * and its subagents are stopped with it, including members that had
+   * already finished. Concurrent root chains all stop; a root that is only
+   * queued is preserved. When `expectedRunIds` names runs that are no
+   * longer in a running chain, the stop is stale and fences nothing, so a
+   * late stop cannot kill a newer reply. Idempotent: with nothing running
+   * it returns an empty stopped list, after finishing any earlier stop that
+   * only partially landed. A turn cancel the computer does not acknowledge
+   * (other than the turn already being gone there) fails the stop with a
+   * retryable 503 instead of reporting a stop that did not happen; the
+   * fence is already durable, and a repeat stop re-sends the cancel.
+   */
+  stopChannelRound = (channelId: string, expectedRunIds?: readonly string[]) =>
+    serviceEffect(async (): Promise<ChannelRoundStopView> => {
+      const expected = [...new Set((expectedRunIds ?? []).filter((runId) => runId))];
+      const result = await this.prisma.$transaction(async (tx) => {
+        const channel = await tx.channel.findUnique({
+          where: { id: channelId },
+          select: { kind: true, archivedAt: true },
+        });
+        if (!channel || channel.kind !== "group" || channel.archivedAt)
+          throw new ApiError(404, "group_not_found", "Active group not found");
+        return stopGroupRoundChain(tx, channelId, expected.length ? expected : undefined);
+      });
+      if (result.outcome === "stale") {
+        // Finish the earlier stop the client meant, without touching the
+        // newer chain that is running now.
+        const retry = await this.retryStoppedRounds(channelId, new Set(expected));
+        if (retry.failed) throw roundStopIncomplete();
+        return {
+          ok: true,
+          stoppedRunIds: [],
+          backgroundWorkPending: retry.backgroundWorkPending,
+          stale: true,
+        };
+      }
+      if (result.outcome === "none") {
+        const retry = await this.retryStoppedRounds(
+          channelId,
+          expected.length ? new Set(expected) : undefined
+        );
+        if (retry.failed) throw roundStopIncomplete();
+        return {
+          ok: true,
+          stoppedRunIds: [],
+          backgroundWorkPending: retry.backgroundWorkPending,
+          // The runs the client meant are neither running nor in a recent
+          // stopped round: that stop already landed or never applied here.
+          ...(expected.length && !retry.matched ? { stale: true } : {}),
+        };
+      }
+      const { chain } = result;
+      const finished = await this.finishStoppedRuns(chain.memberRunIds);
+      // An earlier stop in this channel may also have landed only partially;
+      // finish it in the same attempt rather than leaving it for a later one.
+      const retry = await this.retryStoppedRounds(channelId, undefined, new Set(chain.roundIds));
+      if (finished.failed || retry.failed) throw roundStopIncomplete();
+      return {
+        ok: true,
+        stoppedRunIds: chain.stoppedRunIds,
+        backgroundWorkPending: finished.backgroundWorkPending || retry.backgroundWorkPending,
+      };
+    });
+
+  /**
+   * Cancels each run's turn on the computer and stops the subagents it owns.
+   * Every run is attempted even when another fails; `failed` reports whether
+   * any turn cancel or subagent stop did not land, so the caller can answer
+   * a retryable 503 instead of a false success.
+   */
+  private async finishStoppedRuns(
+    runIds: readonly string[]
+  ): Promise<{ backgroundWorkPending: boolean; failed: boolean }> {
+    const unique = [...new Set(runIds)];
+    if (!unique.length) return { backgroundWorkPending: false, failed: false };
+    const cancels = await Promise.allSettled(
+      unique.map((runId) => this.cancelTurnOnComputer(runId))
+    );
+    const stops = await Promise.allSettled(
+      unique.map((runId) => Effect.runPromise(this.stopRun(runId)))
+    );
+    return {
+      backgroundWorkPending: stops.some(
+        (stop) => stop.status === "fulfilled" && stop.value.backgroundWorkPending
+      ),
+      failed:
+        cancels.some((cancel) => cancel.status === "rejected") ||
+        stops.some((stop) => stop.status === "rejected"),
+    };
+  }
+
+  /**
+   * One turn cancel on the computer. The computer having no live turn for
+   * the run (never dispatched, or already settled there) counts as stopped;
+   * any other refusal or a transport failure throws, matching the direct
+   * message stop, which also fails instead of fencing a live turn.
+   */
+  private async cancelTurnOnComputer(runId: string): Promise<void> {
+    const response = await this.computerFetch(COMPUTER_API_PATHS.turnCancel(runId), {
+      method: "POST",
+      body: JSON.stringify({ reason: "stop" }),
+    });
+    if (response.ok) return;
+    const body = await response.text().catch(() => "");
+    if (turnNotActive(response.status, body)) return;
+    throw new ApiError(
+      503,
+      "round_stop_incomplete",
+      "The round stopped, but a turn could not be cancelled. Try Stop again.",
+      { retryable: true }
+    );
+  }
+
+  /**
+   * A round stop that fenced the round but failed cancelling a turn or
+   * stopping a subagent leaves no running round to find on retry; the
+   * durable stopped events name the member runs, so a repeat stop finishes
+   * that work instead of reporting success. All recent stopped rounds are
+   * retried, not only the latest, bounded to the newest 20 events within
+   * 24 hours. When `onlyRunIds` is given, only events naming one of those
+   * runs are retried, so a stale stop finishes its own round and no other.
+   */
+  private async retryStoppedRounds(
+    channelId: string,
+    onlyRunIds?: ReadonlySet<string>,
+    excludeRoundIds?: ReadonlySet<string>
+  ): Promise<{ backgroundWorkPending: boolean; failed: boolean; matched: boolean }> {
+    const events = await this.prisma.event.findMany({
+      where: {
+        topic: "channel.round.stopped",
+        payload: { path: ["channelId"], equals: channelId },
+        createdAt: { gte: new Date(Date.now() - 24 * 60 * 60_000) },
+      },
+      orderBy: { sequence: "desc" },
+      take: 20,
+      select: { payload: true },
+    });
+    const runIds = new Set<string>();
+    let matched = false;
+    for (const event of events) {
+      const payload = event.payload as {
+        channelId?: unknown;
+        roundId?: unknown;
+        stoppedRunIds?: unknown;
+        memberRunIds?: unknown;
+      } | null;
+      if (!payload || payload.channelId !== channelId) continue;
+      if (typeof payload.roundId === "string" && excludeRoundIds?.has(payload.roundId)) continue;
+      const named = [payload.memberRunIds, payload.stoppedRunIds].flatMap((value) =>
+        Array.isArray(value)
+          ? value.filter((runId): runId is string => typeof runId === "string")
+          : []
+      );
+      if (onlyRunIds && !named.some((runId) => onlyRunIds.has(runId))) continue;
+      matched = true;
+      for (const runId of named) runIds.add(runId);
+    }
+    if (!runIds.size) return { backgroundWorkPending: false, failed: false, matched };
+    const finished = await this.finishStoppedRuns([...runIds]);
+    return { ...finished, matched };
+  }
 
   /**
    * The bots with work in progress, longest-running first, which an update waits for. A subagent's

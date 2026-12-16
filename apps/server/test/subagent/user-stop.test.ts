@@ -50,8 +50,9 @@ function fixture() {
       runs[id]!.status = "cancelled";
       runs[id]!.error = { code: "cancelled_by_user" };
       runs[id]!.completedAt = new Date();
-      return { ok: true, status: "cancelled" };
+      return { ok: true, status: "cancelled", backgroundWorkPending: false };
     }),
+    backgroundWorkPendingFor: async () => false,
   };
   const computerFetch = async (path: string) => {
     shellStops.push(path);
@@ -64,7 +65,7 @@ function fixture() {
 test("stopping a worker's run stops that worker for good: its shells end and it won't report back", async () => {
   const f = fixture();
   const result = await Effect.runPromise(f.service.stopRun("workerRun"));
-  expect(result).toEqual({ ok: true, status: "cancelled" });
+  expect(result).toEqual({ ok: true, status: "cancelled", backgroundWorkPending: false });
   expect(f.cancelled).toEqual(["workerRun"]);
   expect(f.shellStops).toHaveLength(1);
   expect(f.shellStops[0]).toContain("worker-bot");
@@ -124,7 +125,7 @@ test("a parent cancellation waiting on its transport does not delay stopping its
   const gate = new Promise<void>(resolve => { release = resolve; });
   const workerAttempt = new Promise<boolean>(resolve => { attempted = () => resolve(true); });
   f.service["runs"].cancel = (id: string) => id === "main"
-    ? Effect.promise(async () => { await gate; f.runs.main!.status = "cancelled"; return { ok: true, status: "cancelled" }; })
+    ? Effect.promise(async () => { await gate; f.runs.main!.status = "cancelled"; return { ok: true, status: "cancelled", backgroundWorkPending: false }; })
     : Effect.tap(cancel(id), () => Effect.sync(attempted));
   const stopping = Effect.runPromise(f.service.stopRun("main"));
   try {
@@ -160,7 +161,7 @@ test("a worker the worker process already recorded as stopped still counts as st
     f.runs[id]!.status = "cancelled";
     // The cancelled turn settles first and the worker marks the subagent stopped.
     f.subagents[0]!.status = "stopped";
-    return { ok: true, status: "cancelled" };
+    return { ok: true, status: "cancelled", backgroundWorkPending: false };
   });
   const result = await (f.service as any).stop("bot", "call", { subagent_id: "sand-subagent-worker" });
   expect(result).toMatchObject({ stopped: true, status: "stopped" });
@@ -201,4 +202,17 @@ test("stopping an idle bot changes nothing", async () => {
 test("unknown bots are not found", async () => {
   const f = fixture();
   await expect(Effect.runPromise(f.service.stopBot("missing"))).rejects.toThrow("Bot not found");
+});
+
+test("stopping an outcome run reports its pending background work", async () => {
+  const f = fixture();
+  (f.runs.main as any).outcomeWorkItemId = "work-item";
+  (f.service as any).runs.cancelOutcomeWorkItems = () =>
+    Effect.sync(() => {
+      f.runs.main!.status = "cancelled";
+      return { ok: true };
+    });
+  (f.service as any).runs.backgroundWorkPendingFor = async () => true;
+  const result = await Effect.runPromise(f.service.stopRun("main"));
+  expect(result).toEqual({ ok: true, status: "cancelled", backgroundWorkPending: true });
 });

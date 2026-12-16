@@ -293,6 +293,113 @@ final class AppStore {
   func activeRuns(_ id: String) -> [Run] {
     (state.bootstrap?.activeRuns ?? []).filter { $0.channelId == id && $0.isActive }
   }
+
+  /// Stop requests in flight, by channel, with the runs each one targets.
+  /// The composer disables Stop while a channel is in here, so a second
+  /// tap cannot race the first; the entry clears once the targeted runs
+  /// leave the snapshot, whatever else is queued or running by then.
+  private(set) var stoppingTargets: [String: Set<String>] = [:]
+  /// Local "stopped by you" trace per channel. The snapshot's runs carry no
+  /// timestamps, so a cancelled run there cannot be told apart from an old
+  /// one; this notice is the fallback until the data plane can date it. It
+  /// expires when a run other than the stopped ones appears (or after an
+  /// hour in the footer), so it never resurfaces behind a later reply.
+  struct StoppedNotice {
+    var backgroundWorkPending: Bool
+    var at: Date
+    var targetedRunIds: Set<String>
+  }
+  private(set) var stoppedNotices: [String: StoppedNotice] = [:]
+  @ObservationIgnored private var stoppingTimeouts: [String: Task<Void, Never>] = [:]
+
+  func isStopping(_ channelId: String) -> Bool { stoppingTargets[channelId] != nil }
+
+  /// Stops the generating reply in a direct chat, or the whole round in a
+  /// group. Queued runs behind a direct chat's reply are left alone, and
+  /// bot-to-bot and external chats cannot be stopped from here. Failure
+  /// restores the button and says so; it never claims a stop that the
+  /// server did not confirm.
+  func stopGeneration(_ channel: Channel) async {
+    guard stoppingTargets[channel.id] == nil else { return }
+    let runs = activeRuns(channel.id)
+    let targeted: Set<String>
+    let path: String
+    let body: JSON
+    if channel.isGroup {
+      targeted = Set(runs.map(\.id))
+      guard !targeted.isEmpty else { return }
+      path = StopGeneration.stopRoundPath(channel.id)
+      // Name the round being stopped: if a newer round has started by the
+      // time this lands, the server reports it stale instead of stopping
+      // work the user never saw.
+      body = StopGeneration.stopRoundBody(expectedRunIds: runs.map(\.id))
+    } else if channel.kind == "bot_dm", let target = StopGeneration.directChatTarget(in: runs) {
+      targeted = [target.id]
+      path = StopGeneration.cancelRunPath(target.id)
+      body = .object([:])
+    } else {
+      return
+    }
+    stoppingTargets[channel.id] = targeted
+    stoppedNotices[channel.id] = nil
+    // If the snapshot never drops the targeted runs, do not wedge the
+    // button forever: the stop is idempotent, so re-enabling after a wait
+    // is safe. The request itself times out well before this.
+    stoppingTimeouts[channel.id]?.cancel()
+    stoppingTimeouts[channel.id] = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(30))
+      guard !Task.isCancelled, let self, self.stoppingTargets[channel.id] == targeted else {
+        return
+      }
+      self.stoppingTargets[channel.id] = nil
+      self.stoppingTimeouts[channel.id] = nil
+    }
+    do {
+      // A hung request must not wedge Stop: bound it, and let the failure
+      // path below restore the button.
+      let response = try await request(path, method: "POST", body: body, timeout: 15)
+      let landed =
+        channel.isGroup
+        ? StopGeneration.shouldRecordNotice(roundStopResponse: response)
+        : StopGeneration.shouldRecordNotice(cancelResponse: response)
+      if landed {
+        stoppedNotices[channel.id] = StoppedNotice(
+          backgroundWorkPending: StopGeneration.backgroundWorkPending(in: response),
+          at: Date(), targetedRunIds: targeted)
+      }
+      reconcileStopping(channel.id)
+    } catch {
+      if stoppingTargets[channel.id] == targeted {
+        stoppingTargets[channel.id] = nil
+        stoppingTimeouts[channel.id]?.cancel()
+        stoppingTimeouts[channel.id] = nil
+      }
+      if error is CancellationError { return }
+      NativeHaptics.failure(error, source: "composer.stop")
+      self.error = L10n.text(
+        "Couldn't stop the reply. It may still be running — try again.")
+    }
+  }
+
+  /// Called as snapshots land (and when a chat opens): the stop unlocks
+  /// once its targeted runs are gone, even if a queued or fresh run is
+  /// already active, and any such other run supersedes the stop's trace.
+  func reconcileStopping(_ channelId: String) {
+    let activeRunIds = Set(activeRuns(channelId).map(\.id))
+    if let targeted = stoppingTargets[channelId],
+      StopGeneration.stopSettled(targetedRunIds: targeted, activeRunIds: activeRunIds)
+    {
+      stoppingTargets[channelId] = nil
+      stoppingTimeouts[channelId]?.cancel()
+      stoppingTimeouts[channelId] = nil
+    }
+    if let notice = stoppedNotices[channelId],
+      StopGeneration.noticeSuperseded(
+        targetedRunIds: notice.targetedRunIds, activeRunIds: activeRunIds)
+    {
+      stoppedNotices[channelId] = nil
+    }
+  }
   func start() async {
     SystemDiscovery.shared.clear()
     #if DEBUG
@@ -1778,6 +1885,10 @@ final class AppStore {
     next.drafts[key] = emptyDraft
     do {
       try commit(next)
+      // Sending while a stop is still settling moves the conversation on:
+      // drop the stop's trace now so it cannot resurface behind this
+      // message's reply once that reply ends.
+      if isStopping(channel.id) { stoppedNotices[channel.id] = nil }
       await flush()
     } catch {
       #if canImport(UIKit)
