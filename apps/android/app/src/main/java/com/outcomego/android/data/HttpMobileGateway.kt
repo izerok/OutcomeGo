@@ -419,9 +419,17 @@ class HttpMobileGateway internal constructor(
                     )
                 }
             }
-            // Keep the saved entry (token cleared) for one-tap re-login.
-            if (partitionHash != null) sessions.clearToken(partitionHash)
-            sessions.clearToken(accountKey(current.server, current.userId))
+            if (current.isEnterprise) {
+                // Enterprise sign-out removes the partition outright.
+                if (partitionHash != null) {
+                    sessions.clear(partitionHash)
+                    clearPartitionCacheFiles(partitionHash)
+                }
+            } else {
+                // Keep the saved entry (token cleared) for one-tap re-login.
+                if (partitionHash != null) sessions.clearToken(partitionHash)
+                sessions.clearToken(accountKey(current.server, current.userId))
+            }
         }
         sessions.clearActive()
         clearInMemorySession()
