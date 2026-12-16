@@ -433,6 +433,90 @@ const server = Bun.serve<ServerWebSocketData>({
           return json({ error: { code: "method_not_allowed", message: "Method not allowed" } }, 405);
         return json(await app.webProviders.credentials(path.includes("/web-fetch/") ? "fetch" : "search"));
       }
+      if (path === "/api/internal/models/authorize-step") {
+        if (!authorizedInternal(request))
+          return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
+        if (request.method !== "POST")
+          return json({ error: { code: "method_not_allowed", message: "Method not allowed" } }, 405);
+        const space = getServerSpaceConfig();
+        if (space.spaceKind !== "enterprise" || !space.hubUrl || !space.enterpriseId || !space.enterpriseOwnerUserId) {
+          return json(
+            { error: { code: "enterprise_hub_not_configured", message: "Enterprise Hub model gateway is not configured." } },
+            503,
+          );
+        }
+        const rawBody = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const runId = typeof rawBody.runId === "string" && rawBody.runId.trim() ? rawBody.runId.trim() : "turn";
+        const stepIndex =
+          typeof rawBody.stepIndex === "number" && Number.isFinite(rawBody.stepIndex)
+            ? Math.max(1, Math.trunc(rawBody.stepIndex))
+            : 1;
+        const botId = typeof rawBody.botId === "string" && rawBody.botId.trim() ? rawBody.botId.trim() : null;
+        const capabilitySlot =
+          typeof rawBody.capability === "string" && rawBody.capability.trim()
+            ? rawBody.capability.trim()
+            : "chat";
+        const ownershipEpoch =
+          typeof rawBody.ownershipEpoch === "number" && Number.isFinite(rawBody.ownershipEpoch)
+            ? Math.max(1, Math.trunc(rawBody.ownershipEpoch))
+            : 1;
+        const delegationId =
+          typeof rawBody.delegationId === "string" && rawBody.delegationId.trim()
+            ? rawBody.delegationId.trim()
+            : null;
+        const invocationId = `${runId}:step-${stepIndex}:${crypto.randomUUID().slice(0, 8)}`;
+        const hubToken = space.hubInstanceToken || process.env.OUTCOMEGO_HUB_INTERNAL_TOKEN || "";
+        try {
+          const upstream = await fetch(`${space.hubUrl}/api/v1/models/authorize-invocation`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(hubToken ? { "X-Hub-Internal-Token": hubToken } : {}),
+              "X-OutcomeGo-Enterprise-Id": space.enterpriseId,
+              ...(space.instanceId ? { "X-OutcomeGo-Instance-Id": space.instanceId } : {}),
+              "X-OutcomeGo-Member-Id": space.enterpriseOwnerUserId,
+            },
+            body: JSON.stringify({
+              invocationId,
+              enterpriseId: space.enterpriseId,
+              spaceId: space.enterpriseId,
+              memberId: space.enterpriseOwnerUserId,
+              ownerUserId: space.enterpriseOwnerUserId,
+              botId,
+              ownershipEpoch: botId ? ownershipEpoch : null,
+              taskId: runId,
+              delegationId,
+              capabilitySlot,
+              runtimeType: "pi",
+              acpRuntimeId: null,
+              acpModelSourceMode: null,
+              costBearer: {
+                enterpriseId: space.enterpriseId,
+                departmentId: null,
+                projectId: null,
+                memberId: space.enterpriseOwnerUserId,
+                delegationId,
+                verified: true,
+              },
+              sideEffectPending: false,
+              cancelled: false,
+            }),
+            signal: AbortSignal.timeout(10_000),
+          });
+          const payload = await upstream.json().catch(() => ({}));
+          return json(payload, upstream.status);
+        } catch (err) {
+          return json(
+            {
+              error: {
+                code: "hub_model_authorize_unreachable",
+                message: err instanceof Error ? err.message : "Failed to reach enterprise Hub model authorization.",
+              },
+            },
+            502,
+          );
+        }
+      }
       if (path === "/api/internal/server-settings/notifications")
         return internalNotificationsRoute(request, app.apnsSettings, authorizedInternal);
       if (request.method === "PATCH" && path === "/api/internal/server-settings/inference") {

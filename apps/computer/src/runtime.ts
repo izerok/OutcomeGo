@@ -245,6 +245,7 @@ export class ComputerRuntime {
           modelsPath: null,
           refreshOnCreate: false,
         });
+        await this.modelRuntime.setRuntimeApiKey("hub-managed", "hub-managed-session-lease");
         this.started = true;
         this.authenticated = true;
         this.authentication = undefined;
@@ -1404,13 +1405,16 @@ export class ComputerRuntime {
       contextWindowLimit: active.contextWindowLimit,
       compactionRatio: active.compactionRatio,
     };
-    let model = enterpriseMode
-      ? withAgentOutputBudget(
-          gateway.buildEnterprisePiModel(
-            active.enterprisePolicy,
-            active.subagentType === "computerUse" ? "automation" : "chat"
-          ).model
-        )
+    const enterpriseCapability: ModelCapabilitySlot =
+      active.subagentType === "computerUse" ? "automation" : "chat";
+    if (enterpriseMode) {
+      await modelRuntime.setRuntimeApiKey("hub-managed", "hub-managed-session-lease");
+    }
+    const enterprisePiModel = enterpriseMode
+      ? gateway.buildEnterprisePiModel(active.enterprisePolicy, enterpriseCapability)
+      : null;
+    let model = enterprisePiModel
+      ? withAgentOutputBudget(enterprisePiModel.model)
       : this.resolveModel(modelRef, contextBudget);
     if (!enterpriseMode && personalSlotCredential?.baseUrl) {
       model = { ...model, baseUrl: personalSlotCredential.baseUrl };
@@ -1489,12 +1493,75 @@ export class ComputerRuntime {
       enterpriseMode,
     };
     const deadlines = streamDeadlines(this.streamTimers, deadlineOptions);
+    let enterpriseStepIndex = 0;
+    const serverUrl = this.serverUrl.replace(/\/+$/, "");
+    const controlToken = this.controlToken;
+    const wrapEnterpriseStepLeaseFetch = (baseFetch: typeof fetch): typeof fetch => {
+      if (!enterprisePiModel) return baseFetch;
+      const route = enterprisePiModel.route;
+      return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const currentStep = enterpriseStepIndex++;
+        if (currentStep === 0) {
+          return baseFetch(input, init);
+        }
+        const authRes = await fetch(`${serverUrl}/api/internal/models/authorize-step`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${controlToken}`,
+            "x-outcomego-control-token": controlToken,
+          },
+          body: JSON.stringify({
+            botId: active.botId,
+            runId: active.runId,
+            stepIndex: currentStep + 1,
+            capability: enterpriseCapability,
+            ownershipEpoch: route.ownershipEpoch,
+          }),
+          signal: init?.signal ?? AbortSignal.timeout(10_000),
+        });
+        const authBody = (await authRes.json().catch(() => null)) as Record<string, unknown> | null;
+        const freshLeaseId =
+          typeof authBody?.executionLeaseId === "string" ? authBody.executionLeaseId.trim() : "";
+        const freshInvocationId =
+          typeof authBody?.invocationId === "string" ? authBody.invocationId.trim() : "";
+        if (!authRes.ok || authBody?.allowed === false || !freshLeaseId) {
+          return new Response(
+            JSON.stringify(
+              authBody ?? {
+                error: {
+                  code: "enterprise_step_authorization_failed",
+                  message: `Enterprise Hub rejected step ${currentStep + 1} authorization (HTTP ${authRes.status}).`,
+                },
+              }
+            ),
+            {
+              status: authRes.ok ? 403 : authRes.status,
+              headers: { "content-type": "application/json; charset=utf-8" },
+            }
+          );
+        }
+        const nextHeaders = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+        nextHeaders.set("authorization", `Bearer ${freshLeaseId}`);
+        nextHeaders.set("X-Hub-Execution-Lease", freshLeaseId);
+        if (freshInvocationId) {
+          nextHeaders.set("X-OutcomeGo-Invocation-Id", freshInvocationId);
+        }
+        return baseFetch(input, { ...init, headers: nextHeaders });
+      }) as typeof fetch;
+    };
     session.agent.streamFunction = deadlines.wrap((model, context, options) => {
+      const baseOpenAiFetch =
+        model.api === "openai-completions"
+          ? providerIdleFetch(options?.fetch ?? fetch, settingsManager.getHttpIdleTimeoutMs())
+          : undefined;
       const nextOptions = {
         ...options,
-        ...(hasPersonalSlotCredential && personalSlotCredential?.apiKey
-          ? { apiKey: personalSlotCredential.apiKey }
-          : {}),
+        ...(enterprisePiModel
+          ? { apiKey: enterprisePiModel.route.invocationToken }
+          : hasPersonalSlotCredential && personalSlotCredential?.apiKey
+            ? { apiKey: personalSlotCredential.apiKey }
+            : {}),
         ...(hasPersonalSlotCredential && personalSlotCredential?.headers
           ? {
               headers: {
@@ -1503,8 +1570,8 @@ export class ComputerRuntime {
               },
             }
           : {}),
-        ...(model.api === "openai-completions"
-          ? { fetch: providerIdleFetch(options?.fetch ?? fetch, settingsManager.getHttpIdleTimeoutMs()) }
+        ...(baseOpenAiFetch
+          ? { fetch: wrapEnterpriseStepLeaseFetch(baseOpenAiFetch) }
           : {}),
         ...(model.provider === "opencode" || isOpenCodeUrl(model.baseUrl)
           ? ({ opencodeCwd: cwd } satisfies OpenCodeRequestOptions)
