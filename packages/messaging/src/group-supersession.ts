@@ -18,6 +18,66 @@ export async function lockGroupDelivery(tx: Prisma.TransactionClient, deliveryId
     WHERE d.id = ${deliveryId}::uuid`;
 }
 
+type FenceRound = {
+  id: string;
+  deliveries: Array<{
+    id: string;
+    status: string;
+    run: { id: string; status: string } | null;
+  }>;
+};
+
+/**
+ * Durable fence for one room round: unfinished deliveries are skipped, their
+ * runs and inbox events are settled as cancelled, and the round completes.
+ * Once this commits, advanceRound cannot relay to the next member.
+ * Returns the run ids this fence cancelled (or, when `onlyActiveRuns` is
+ * false, every unfinished delivery's run id, matching supersession).
+ */
+async function fenceGroupRound(
+  tx: Prisma.TransactionClient,
+  round: FenceRound,
+  error: { code: string; message: string; [key: string]: Prisma.InputJsonValue },
+  completedAt: Date,
+  onlyActiveRuns: boolean
+): Promise<string[]> {
+  const runIds: string[] = [];
+  for (const delivery of round.deliveries) {
+    if (!["pending", "queued", "processing"].includes(delivery.status)) continue;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`delivery:${delivery.id}`}))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`group-outbox:${delivery.id}`}))`;
+    await settleGroupOutbox(tx, delivery.id, false);
+    if (delivery.run) {
+      if (onlyActiveRuns) {
+        const cancelled = await tx.run.updateMany({
+          where: { id: delivery.run.id, status: { in: ["queued", "running"] } },
+          data: { status: "cancelled", completedAt, error },
+        });
+        if (cancelled.count) runIds.push(delivery.run.id);
+      } else {
+        await tx.run.update({
+          where: { id: delivery.run.id },
+          data: { status: "cancelled", completedAt, error },
+        });
+        runIds.push(delivery.run.id);
+      }
+      await tx.inboxEvent.updateMany({
+        where: { runId: delivery.run.id, status: { in: ["pending", "processing"] } },
+        data: { status: "completed", completedAt, error },
+      });
+    }
+    await tx.channelDelivery.update({
+      where: { id: delivery.id },
+      data: { status: "skipped", completedAt, error },
+    });
+  }
+  await tx.channelRound.update({
+    where: { id: round.id },
+    data: { status: "completed", completedAt },
+  });
+  return runIds;
+}
+
 /** A newer user message replaces unfinished user turns, retaining their input history. */
 export async function supersedeGroupUserTurns(
   tx: Prisma.TransactionClient,
@@ -53,31 +113,7 @@ export async function supersedeGroupUserTurns(
   };
   for (const round of rounds) {
     if (!replacedRoots.has(round.rootMessageId)) continue;
-    for (const delivery of round.deliveries) {
-      if (!["pending", "queued", "processing"].includes(delivery.status)) continue;
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`delivery:${delivery.id}`}))`;
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`group-outbox:${delivery.id}`}))`;
-      await settleGroupOutbox(tx, delivery.id, false);
-      if (delivery.run) {
-        await tx.run.update({
-          where: { id: delivery.run.id },
-          data: { status: "cancelled", completedAt, error },
-        });
-        await tx.inboxEvent.updateMany({
-          where: { runId: delivery.run.id, status: { in: ["pending", "processing"] } },
-          data: { status: "completed", completedAt, error },
-        });
-        runIds.push(delivery.run.id);
-      }
-      await tx.channelDelivery.update({
-        where: { id: delivery.id },
-        data: { status: "skipped", completedAt, error },
-      });
-    }
-    await tx.channelRound.update({
-      where: { id: round.id },
-      data: { status: "completed", completedAt },
-    });
+    runIds.push(...(await fenceGroupRound(tx, round, error, completedAt, false)));
     await tx.event.create({
       data: {
         topic: "channel.round.superseded",
@@ -87,4 +123,134 @@ export async function supersedeGroupUserTurns(
     });
   }
   return runIds;
+}
+
+export interface StoppedGroupRoundChain {
+  rootMessageIds: string[];
+  roundIds: string[];
+  /** Runs this fence newly cancelled. */
+  stoppedRunIds: string[];
+  /**
+   * Every member run of the stopped chains, including deliveries that had
+   * already completed and rounds of the chain that finished earlier. Their
+   * subagents and background shells are stopped with the chain, but they are
+   * not reported as newly stopped.
+   */
+  memberRunIds: string[];
+}
+
+export type StopGroupRoundResult =
+  | { outcome: "stopped"; chain: StoppedGroupRoundChain }
+  | { outcome: "stale"; targetRunIds: string[] }
+  | { outcome: "none" };
+
+/**
+ * The user stops the room's running turns: every root chain that contains a
+ * running round is fenced as a whole, so concurrent replies all stop and no
+ * member relays after the stop. A root whose rounds are all still queued (a
+ * later message or routine waiting its turn) is left alone, and a routine's
+ * own chain is never a stop target: scheduled work keeps running even when
+ * it is the only thing generating in the room, and stopping the user's
+ * reply alongside it must not kill it. When `expectedRunIds` names the runs
+ * the client saw and none of them belongs to a running chain, the stop is
+ * stale: nothing is fenced, so a late stop cannot kill a newer reply.
+ */
+export async function stopGroupRoundChain(
+  tx: Prisma.TransactionClient,
+  channelId: string,
+  expectedRunIds?: readonly string[]
+): Promise<StopGroupRoundResult> {
+  await lockGroupExecution(tx, channelId);
+  const activeRounds = await tx.channelRound.findMany({
+    where: { channelId, status: { in: ["queued", "running"] } },
+    include: { deliveries: { include: { run: { select: { id: true, status: true } } } } },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
+  const runningRootCandidates = [
+    ...new Set(
+      activeRounds.filter((round) => round.status === "running").map((round) => round.rootMessageId)
+    ),
+  ];
+  if (!runningRootCandidates.length) return { outcome: "none" };
+  // A routine's seed message carries its execution; that chain is scheduled
+  // work, not the reply the user is watching, so it is excluded exactly as
+  // supersession excludes it.
+  const routineRoots = new Set(
+    (
+      await tx.channelMessage.findMany({
+        where: { id: { in: runningRootCandidates }, routineExecution: { isNot: null } },
+        select: { id: true },
+      })
+    ).map((message) => message.id)
+  );
+  const runningRoots = runningRootCandidates.filter((root) => !routineRoots.has(root));
+  if (!runningRoots.length) return { outcome: "none" };
+  const targetRounds = activeRounds.filter((round) => runningRoots.includes(round.rootMessageId));
+  // Members of rounds of these chains that already finished still belong to
+  // the chain: their leftover subagents and background shells stop with it.
+  const finishedRounds = await tx.channelRound.findMany({
+    where: {
+      channelId,
+      rootMessageId: { in: runningRoots },
+      status: { notIn: ["queued", "running"] },
+    },
+    include: { deliveries: { include: { run: { select: { id: true, status: true } } } } },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
+  const memberRunIdsByRoot = new Map<string, string[]>();
+  for (const round of [...finishedRounds, ...targetRounds]) {
+    const members = memberRunIdsByRoot.get(round.rootMessageId) ?? [];
+    for (const delivery of round.deliveries)
+      if (delivery.run && !members.includes(delivery.run.id)) members.push(delivery.run.id);
+    memberRunIdsByRoot.set(round.rootMessageId, members);
+  }
+  const memberRunIds = [
+    ...new Set(runningRoots.flatMap((root) => memberRunIdsByRoot.get(root) ?? [])),
+  ];
+  const expected = [...new Set((expectedRunIds ?? []).filter((runId) => runId))];
+  if (expected.length && !expected.some((runId) => memberRunIds.includes(runId)))
+    return { outcome: "stale", targetRunIds: memberRunIds };
+  const completedAt = new Date();
+  const error = {
+    code: "cancelled_by_user",
+    message: "The user stopped this room turn",
+  };
+  const stoppedRunIds: string[] = [];
+  for (const round of targetRounds) {
+    const runIds = await fenceGroupRound(tx, round, error, completedAt, true);
+    stoppedRunIds.push(...runIds);
+    for (const runId of runIds) {
+      await tx.event.create({
+        data: {
+          topic: "run.cancelled",
+          entityId: runId,
+          payload: { runId, channelId, roundId: round.id, stoppedByUser: true },
+        },
+      });
+    }
+    await tx.event.create({
+      data: {
+        topic: "channel.round.stopped",
+        entityId: round.id,
+        payload: {
+          channelId,
+          roundId: round.id,
+          rootMessageId: round.rootMessageId,
+          stoppedRunIds: runIds,
+          // The whole chain's members, so a retry can finish stopping the
+          // subagents of members that had already completed.
+          memberRunIds: memberRunIdsByRoot.get(round.rootMessageId) ?? [],
+        },
+      },
+    });
+  }
+  return {
+    outcome: "stopped",
+    chain: {
+      rootMessageIds: runningRoots,
+      roundIds: targetRounds.map((round) => round.id),
+      stoppedRunIds,
+      memberRunIds,
+    },
+  };
 }

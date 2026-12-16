@@ -136,6 +136,7 @@ import com.outcomego.features.WebProviderSettingsScreen
 import com.outcomego.features.BotImageGenerationEntry
 import com.outcomego.features.ImageGenerationSettingsScreen
 import com.outcomego.features.localizedText
+import com.outcomego.features.stopTargetFor
 import com.outcomego.platform.AndroidLiveVoiceState
 import com.outcomego.platform.AndroidNetworkProvider
 import com.outcomego.platform.AndroidUpdateState
@@ -848,6 +849,19 @@ fun OutcomeGoApp(
                         onLoadActivityTask = appViewModel::loadActivityTaskDetail,
                         onDecideActivityApproval = appViewModel::decideActivityApproval,
                         onClearActivityPanelNotice = appViewModel::clearActivityPanelNotice,
+                        stopAvailable = conversation != null &&
+                            state.activeConversationId == id &&
+                            stopTargetFor(
+                                channelId = id,
+                                isGroup = conversation.isGroup,
+                                isBotDm = conversation.isBot,
+                                runs = state.activeRuns,
+                            ) != null,
+                        stopping = id in state.stoppingByChannel,
+                        stopIsGroup = conversation?.isGroup == true,
+                        onStop = appViewModel::stopGeneration,
+                        stopWarning = if (state.activeConversationId == id) state.stopWarning else null,
+                        stoppedNotice = state.stoppedNotices[id],
                     )
                 }
                 spatialComposable(ROUTINES) {

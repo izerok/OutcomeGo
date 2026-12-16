@@ -388,6 +388,22 @@ export type SetChannelHiddenInput = typeof SetChannelHiddenInput.Type;
 
 export const SetChannelNotificationMuteInput = Schema.Struct({ muted: Schema.Boolean });
 
+/**
+ * A user's stop of a group channel's running round chains. `expectedRunIds`
+ * names the runs the client saw when it asked to stop; when none of them is
+ * in a chain that is still running, the stop is stale and stops nothing, so
+ * a late stop cannot kill a newer reply. Omitted (or empty) stops whatever
+ * is running now.
+ */
+export const ChannelRoundStopInput = Schema.Struct({
+  expectedRunIds: Schema.optional(
+    Schema.Array(Schema.String.pipe(Schema.minLength(1), Schema.maxLength(120))).pipe(
+      Schema.maxItems(64)
+    )
+  ),
+});
+export type ChannelRoundStopInput = typeof ChannelRoundStopInput.Type;
+
 export const RenameChannelInput = Schema.Struct({
   name: Schema.String.pipe(Schema.minLength(1), Schema.maxLength(80)),
   clientId: Schema.String.pipe(Schema.minLength(8), Schema.maxLength(120)),
@@ -2035,9 +2051,18 @@ export interface RunView {
   runtimeTurnId: string | null;
   origin: RunOrigin;
   isFork?: boolean;
+  /**
+   * This run belongs to a routine's chain. A group routine's member runs
+   * carry origin "group" like any member turn, so clients cannot tell
+   * scheduled work from the reply being watched by origin alone; the
+   * server marks the chain's runs here. Absent on older servers.
+   */
+  routine?: boolean;
   channelId: string | null;
   deliveryId: string | null;
   error: unknown;
+  /** Background shell work this run started has not reported back yet. */
+  backgroundWorkPending?: boolean;
   /** Parent request status; private evidence and scope records are not projected. */
   requestState?: "working" | "waiting" | "blocked" | "complete";
   requestNextCheckAt?: string | null;
@@ -2166,6 +2191,27 @@ export interface ClientRuntimeView {
 /** A user's stop of everything a bot is doing: its turns and the subagents it has running. */
 export interface BotStopView {
   hadActiveRun: boolean;
+}
+
+/** A user's stop of one run; background shells it started may still be running. */
+export interface RunCancelView {
+  ok: true;
+  status: string;
+  backgroundWorkPending: boolean;
+}
+
+/**
+ * A user's stop of a group channel's running round chains. `stoppedRunIds`
+ * holds only the runs this stop newly cancelled; empty when nothing was
+ * active. `backgroundWorkPending` aggregates every member run of the stopped
+ * chains, including members that had already finished. `stale` is set when
+ * the client's expected runs were no longer running and nothing was stopped.
+ */
+export interface ChannelRoundStopView {
+  ok: true;
+  stoppedRunIds: string[];
+  backgroundWorkPending: boolean;
+  stale?: boolean;
 }
 
 /** Bots with turns or subagents in progress, longest-running first; an update waits for none. */

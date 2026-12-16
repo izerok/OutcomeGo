@@ -23,7 +23,22 @@ struct ChatActivityFooter: View {
   var body: some View {
     VStack(spacing: 0) {
       let runs = store.activeRuns(channel.id)
-      if let bot = store.bots.first(where: { $0.id == runs.first?.botId }) ?? store.bot(for: channel) {
+      if runs.isEmpty, let notice = store.stoppedNotices[channel.id],
+        Date().timeIntervalSince(notice.at) < 3600 {
+        // The stop's trace stays in the transcript until the next reply runs;
+        // it expires rather than trailing the chat indefinitely.
+        HStack(spacing: 6) {
+          Image(systemName: "square.fill").font(.system(size: 9))
+          Text(
+            notice.backgroundWorkPending
+              ? L10n.text("Stopped by you. Background tasks may still be running.")
+              : L10n.text("Stopped by you")
+          ).font(.system(size: 13))
+        }.foregroundStyle(NativePalette.muted)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.bottom, 12)
+          .accessibilityIdentifier("stopped-by-you")
+      } else if let bot = store.bots.first(where: { $0.id == runs.first?.botId }) ?? store.bot(for: channel) {
         BotActivityRow(bot: bot, mode: mode, visible: visible, text: activityText)
       } else if activity != nil {
         ProgressView().frame(height: 54).padding(.bottom, 12)

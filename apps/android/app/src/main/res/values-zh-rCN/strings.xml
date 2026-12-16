@@ -107,6 +107,14 @@
     <string name="chat_camera_unavailable">没有可用的相机应用。</string>
     <string name="chat_record_voice">录制语音消息</string>
     <string name="chat_send">发送消息</string>
+    <string name="chat_stop_generating">停止生成</string>
+    <string name="chat_stop_all_replies">停止全部回复</string>
+    <string name="chat_stop">停止</string>
+    <string name="chat_stop_current_bot">停止当前机器人</string>
+    <string name="chat_stop_all">停止全部</string>
+    <string name="chat_stopping">停止中…</string>
+    <string name="chat_stopped_by_you">已由你停止</string>
+    <string name="chat_stopped_background">已由你停止。后台任务可能仍在运行。</string>
     <string name="chat_bot_details">机器人详情</string>
     <string name="chat_load_older">加载更早的消息</string>
     <string name="chat_thread_context">线程上下文</string>

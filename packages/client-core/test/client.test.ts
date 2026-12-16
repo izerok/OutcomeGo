@@ -711,3 +711,23 @@ test("notification settings and test-send use the selected plugin connection", a
   ]);
   expect(JSON.parse(String(calls[1]?.init?.body))).toEqual(update);
 });
+
+test("stopping a group round sends the expected runs so a late stop stays stale", async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(url), init });
+    return Response.json({ ok: true, stoppedRunIds: [], backgroundWorkPending: false, stale: true });
+  }) as unknown as typeof globalThis.fetch;
+  const client = createOutcomeGoClient({ baseUrl: "http://outcomego.test", fetch });
+
+  const stale = await client.stopChannelRound("channel/1", ["run-1", "run-2"]);
+  expect(stale.stale).toBe(true);
+  expect(calls[0]?.url).toBe("http://outcomego.test/api/v0/channels/channel%2F1/round/stop");
+  expect(calls[0]?.init?.method).toBe("POST");
+  expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+    expectedRunIds: ["run-1", "run-2"],
+  });
+
+  await client.stopChannelRound("channel/1");
+  expect(calls[1]?.init?.body).toBeUndefined();
+});

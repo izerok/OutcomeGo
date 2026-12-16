@@ -823,7 +823,9 @@ export class Projection {
               status: finalStatus,
               completedAt: new Date(),
               // Settlement of this turn's last message waits for the command results it still owes.
-              backgroundWorkPending: finalStatus === "completed" && event.backgroundWorkPending === true,
+              backgroundWorkPending:
+                (finalStatus === "completed" || finalStatus === "cancelled") &&
+                event.backgroundWorkPending === true,
               error: current.status === "cancelled" ? undefined : event.error ? json(event.error) : undefined,
               ...(pauseReasonCode ? { pauseReasonCode } : {}),
               ...(event.needsVerification ? { externalSideEffectState: "pending_verify" } : {}),
