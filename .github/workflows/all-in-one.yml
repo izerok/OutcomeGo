@@ -38,7 +38,7 @@ jobs:
       - name: Build all-in-one image
         env:
           TAG: outcomego-all-in-one:smoke
-        run: docker buildx bake -f deploy/all-in-one/docker-bake.hcl --load
+        run: docker buildx bake -f deploy/all-in-one/docker-bake.hcl --load --set '*.cache-from=type=gha' --set '*.cache-to=type=gha,mode=max'
       - name: Image size
         run: |
           size=$(docker image inspect outcomego-all-in-one:smoke --format '{{.Size}}')
@@ -81,8 +81,11 @@ jobs:
           run_container
           wait_healthy
           echo "--- processes under supervisord"
-          docker exec outcomego-aio-smoke supervisorctl -c /etc/supervisor/supervisord.conf status || \
-            docker exec outcomego-aio-smoke sh -c 'ps aux | head -30'
+          docker exec outcomego-aio-smoke supervisorctl -c /etc/supervisor/supervisord.conf status
+          test "$(docker exec outcomego-aio-smoke supervisorctl -c /etc/supervisor/supervisord.conf status | grep -c RUNNING)" = "4"
+          echo "--- computer health (internal 8790)"
+          docker exec outcomego-aio-smoke curl -fsS http://127.0.0.1:8790/health/live || \
+            docker exec outcomego-aio-smoke curl -fsS http://127.0.0.1:8790/health
           echo "--- owner login"
           code=$(curl -sS -o /tmp/login.json -w '%{http_code}' \
             -X POST http://127.0.0.1:8787/api/auth/login \
