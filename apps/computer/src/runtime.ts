@@ -245,7 +245,10 @@ export class ComputerRuntime {
           modelsPath: null,
           refreshOnCreate: false,
         });
-        await this.modelRuntime.setRuntimeApiKey("hub-managed", "hub-managed-session-lease");
+        await this.ensureEnterpriseHubManagedProvider(
+          this.modelRuntime,
+          `${(process.env.OUTCOMEGO_HUB_URL ?? "http://og-hub-server:8785").replace(/\/+$/, "")}/api/v1/models/gateway/v1`
+        );
         this.started = true;
         this.authenticated = true;
         this.authentication = undefined;
@@ -1366,6 +1369,39 @@ export class ComputerRuntime {
     );
   }
 
+  private async ensureEnterpriseHubManagedProvider(
+    modelRuntime: ModelRuntime,
+    baseUrl: string
+  ): Promise<void> {
+    const cleanBaseUrl = baseUrl.trim().replace(/\/+$/, "");
+    modelRuntime.registerProvider("hub-managed", {
+      baseUrl: cleanBaseUrl,
+      apiKey: "hub-managed-session-lease",
+      api: "openai-completions",
+      models: [
+        {
+          id: "chat",
+          name: "Hub Managed (chat)",
+          reasoning: true,
+          input: ["text", "image"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 200_000,
+          maxTokens: 16_384,
+        },
+        {
+          id: "automation",
+          name: "Hub Managed (automation)",
+          reasoning: true,
+          input: ["text", "image"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 200_000,
+          maxTokens: 16_384,
+        },
+      ],
+    });
+    await modelRuntime.setRuntimeApiKey("hub-managed", "hub-managed-session-lease");
+  }
+
   private async createStandaloneSession(
     cwd: string,
     instructions: string,
@@ -1407,12 +1443,15 @@ export class ComputerRuntime {
     };
     const enterpriseCapability: ModelCapabilitySlot =
       active.subagentType === "computerUse" ? "automation" : "chat";
-    if (enterpriseMode) {
-      await modelRuntime.setRuntimeApiKey("hub-managed", "hub-managed-session-lease");
-    }
     const enterprisePiModel = enterpriseMode
       ? gateway.buildEnterprisePiModel(active.enterprisePolicy, enterpriseCapability)
       : null;
+    if (enterpriseMode && enterprisePiModel) {
+      await this.ensureEnterpriseHubManagedProvider(
+        modelRuntime,
+        enterprisePiModel.model.baseUrl
+      );
+    }
     let model = enterprisePiModel
       ? withAgentOutputBudget(enterprisePiModel.model)
       : this.resolveModel(modelRef, contextBudget);
