@@ -431,7 +431,52 @@ const server = Bun.serve<ServerWebSocketData>({
           return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
         if (request.method !== "GET")
           return json({ error: { code: "method_not_allowed", message: "Method not allowed" } }, 405);
+        const space = getServerSpaceConfig();
+        if (space.spaceKind === "enterprise") {
+          return json({ mode: "hub_proxy", strategy: "failover", providers: [], cursor: 0 });
+        }
         return json(await app.webProviders.credentials(path.includes("/web-fetch/") ? "fetch" : "search"));
+      }
+      if (path === "/api/internal/web-tools/search" || path === "/api/internal/web-tools/fetch") {
+        if (!authorizedInternal(request))
+          return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
+        if (request.method !== "POST")
+          return json({ error: { code: "method_not_allowed", message: "Method not allowed" } }, 405);
+        const space = getServerSpaceConfig();
+        if (space.spaceKind !== "enterprise" || !space.hubUrl || !space.enterpriseId || !space.enterpriseOwnerUserId) {
+          return json(
+            { error: { code: "enterprise_hub_not_configured", message: "Enterprise Hub web gateway is not configured." } },
+            503,
+          );
+        }
+        const hubToken = space.hubInstanceToken || process.env.OUTCOMEGO_HUB_INTERNAL_TOKEN || "";
+        const kind = path.endsWith("/fetch") ? "fetch" : "search";
+        const body = await request.text();
+        try {
+          const upstream = await fetch(`${space.hubUrl}/api/v1/models/gateway/v1/web/${kind}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "X-Hub-Internal-Token": hubToken,
+              "X-OutcomeGo-Enterprise-Id": space.enterpriseId,
+              "X-OutcomeGo-Member-Id": space.enterpriseOwnerUserId,
+            },
+            body,
+            signal: AbortSignal.timeout(kind === "fetch" ? 65_000 : 35_000),
+          });
+          const payload = await upstream.json().catch(() => ({}));
+          return json(payload, upstream.status);
+        } catch (err) {
+          return json(
+            {
+              error: {
+                code: "hub_web_gateway_unreachable",
+                message: err instanceof Error ? err.message : "Failed to reach enterprise Hub web gateway.",
+              },
+            },
+            502,
+          );
+        }
       }
       if (path === "/api/internal/models/authorize-step") {
         if (!authorizedInternal(request))

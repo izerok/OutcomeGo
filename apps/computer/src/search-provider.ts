@@ -3,6 +3,9 @@ import { SEARCH_PROVIDERS, type SearchProvider } from "@outcomego/contracts/web-
 import { setTimeout as waitForSearchRetry } from "node:timers/promises";
 export { SEARCH_PROVIDERS, type SearchProvider } from "@outcomego/contracts/web-search";
 export interface SearchConfiguration {
+  mode?: "hub_proxy";
+  proxyUrl?: string;
+  controlToken?: string;
   provider?: SearchProvider | null;
   apiKey?: string;
   cursor?: number;
@@ -224,6 +227,9 @@ export class SearchProviderClient {
     const configuration = await this.configuration(signal);
     signal?.throwIfAborted();
     const query = searchTerm.trim();
+    if (configuration.mode === "hub_proxy" && configuration.proxyUrl) {
+      return this.searchViaHubProxy(configuration.proxyUrl, configuration.controlToken ?? "", query, signal);
+    }
     const entries = configuration.providers?.length
       ? configuration.providers
       : configuration.provider
@@ -253,6 +259,61 @@ export class SearchProviderClient {
       throw new Error(`Web search is not configured: ${first} No search was performed. Tell the user they can finish setting it up or choose another search provider in Settings → Providers. Never ask for API keys in chat.`);
     if (attempts.length === 1 && first) throw new Error(first);
     throw new Error(`Web search failed after trying ${attempts.length} provider${attempts.length === 1 ? "" : "s"}: ${errors.join(" | ")}`);
+  }
+
+  private async searchViaHubProxy(
+    proxyUrl: string,
+    controlToken: string,
+    query: string,
+    signal?: AbortSignal,
+  ) {
+    const timeout = AbortSignal.timeout(35_000);
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let response: Response;
+    try {
+      response = await this.request(proxyUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${controlToken}`,
+        },
+        body: JSON.stringify({ query }),
+        redirect: "error",
+        signal: requestSignal,
+      });
+    } catch {
+      signal?.throwIfAborted();
+      throw new Error("Enterprise Hub web search gateway could not be reached. Retry shortly or contact your administrator.");
+    }
+    const body = await boundedJson(response).catch(() => ({}) as Record<string, unknown>);
+    signal?.throwIfAborted();
+    if (!response.ok) {
+      const msg = providerMessage(body);
+      if (response.status === 403) {
+        throw new Error(
+          msg ||
+            "Web search is disabled for your account or department by your enterprise administrator. Never ask the user for API keys.",
+        );
+      }
+      if (response.status === 503) {
+        throw new Error(
+          msg ||
+            "Enterprise web search is not configured in OutcomeGo Hub yet. Tell the user to contact their enterprise administrator. Never ask for API keys in chat.",
+        );
+      }
+      throw new Error(msg || `Enterprise web search failed (HTTP ${response.status}). Retry later.`);
+    }
+    const providerRaw = string(body.provider);
+    const provider: SearchProvider = (providerRaw in SEARCH_PROVIDERS ? providerRaw : "exa") as SearchProvider;
+    const rawResults = Array.isArray(body.results) ? body.results.map(object) : [];
+    const results: SearchResult[] = rawResults
+      .map((item) => ({
+        title: string(item.title),
+        url: string(item.url),
+        description: string(item.description),
+      }))
+      .filter((item) => item.url || item.title);
+    return this.format(provider, query, results);
   }
 
   private async searchOne(provider: SearchProvider, apiKey: string, query: string, signal?: AbortSignal) {
