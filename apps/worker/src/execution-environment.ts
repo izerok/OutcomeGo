@@ -10,6 +10,7 @@ export const WORKER_BROWSER_PROFILE_MODE_HEADER = "x-outcomego-browser-profile-m
 export const WORKER_DIRECTORY_SCOPE_HEADER = "x-outcomego-directory-scope";
 
 const DEFAULT_HEALTH_FRESHNESS_MS = 60_000;
+const DEFAULT_PERSONAL_COMPUTER_ID = "00000000-0000-0000-0000-000000000001";
 const FROZEN_BOT_STATES = new Set(["frozen", "handover_pending", "transferred"]);
 
 export const isWorkerEnterpriseMode = (env: NodeJS.ProcessEnv = process.env): boolean =>
@@ -529,10 +530,18 @@ export async function resolveWorkerComputerConnection(
       ? "isolated"
       : computer.browserProfileMode;
 
+  const caps = recordObject(computer.capabilities);
+  const useDefaultEnvEndpoint =
+    computer.role === "default" &&
+    computer.id === DEFAULT_PERSONAL_COMPUTER_ID &&
+    caps.userConfigured !== true;
+
   return {
-    endpointUrl: computer.endpointUrl?.trim()
-      ? normalizeUrl(computer.endpointUrl)
-      : normalizeUrl(options.defaultComputerUrl),
+    endpointUrl: useDefaultEnvEndpoint
+      ? normalizeUrl(options.defaultComputerUrl)
+      : computer.endpointUrl?.trim()
+        ? normalizeUrl(computer.endpointUrl)
+        : normalizeUrl(options.defaultComputerUrl),
     controlToken: extractComputerControlToken(computer.capabilities),
     targetContext: {
       computerId: computer.id,

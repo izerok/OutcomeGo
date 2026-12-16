@@ -35,6 +35,7 @@ export async function outcomeThreadFixture() {
         { scope: { endsWith: outcome.id } },
       ] } });
       await db.event.deleteMany({ where: { entityId: { in: [outcome.id, ...runs.map(run => run.id)] } } });
+      await db.outcome.deleteMany({ where: { id: outcome.id } });
       await db.bot.delete({ where: { id: bot.id } });
       await db.channel.delete({ where: { id: channel.id } });
       await db.$disconnect();

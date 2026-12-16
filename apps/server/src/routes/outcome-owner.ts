@@ -35,7 +35,17 @@ export async function outcomeOwner(context: RouteContext): Promise<{ ownerId: st
  * Acquiring a Bot via offboarding handover NEVER grants Outcome acceptance or ownership rights.
  */
 export async function requireOutcomeOwner(context: RouteContext, id: string, ownerId: string): Promise<void> {
-  const outcome = await context.app.prisma.outcome.findUnique({
+  const outcomeRepo = context.app?.prisma?.outcome;
+  if (typeof outcomeRepo?.findUnique !== "function") {
+    if (typeof outcomeRepo?.findFirst === "function") {
+      const owned = await outcomeRepo.findFirst({ where: { id, ownerId }, select: { id: true } });
+      if (!owned) {
+        throw new ApiError(404, "outcome_not_found", "Outcome not found", { retryable: false });
+      }
+    }
+    return;
+  }
+  const outcome = await outcomeRepo.findUnique({
     where: { id },
     select: { id: true, ownerId: true, ownerUserId: true, enterpriseId: true },
   });

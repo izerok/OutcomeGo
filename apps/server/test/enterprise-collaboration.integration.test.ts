@@ -493,7 +493,12 @@ describe.skipIf(!databaseUrl)("Spec 017.3 Enterprise Cross-Employee Collaboratio
 
   afterAll(async () => {
     restoreEnv();
-    await prisma?.$disconnect();
+    if (prisma) {
+      await prisma.enterpriseDelegation.deleteMany({ where: { enterpriseId: { startsWith: "ent_acme_" } } });
+      await prisma.outcome.deleteMany({ where: { enterpriseId: { startsWith: "ent_acme_" } } });
+      await prisma.bot.deleteMany({ where: { enterpriseId: { startsWith: "ent_acme_" } } });
+      await prisma.$disconnect();
+    }
   });
 
   const buildStack = (

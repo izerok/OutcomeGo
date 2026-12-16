@@ -14,7 +14,7 @@ describe.skipIf(!url)("DecisionService transactional state machine", () => {
   const createFixture = async () => { const f = await fixture(db); bots.push(f.bot.id); return f; };
   const request = (expectedContractRevision = 1) => ({ optionId: "cancel", expectedContractRevision, clientRequestId: crypto.randomUUID() });
   beforeAll(() => { db = testDb(); decisions = new DecisionService(db, { createRevision: new OutcomeService(db, undefined, undefined, withdrawSupersededDecisions).createRevisionInTransaction }); });
-  afterAll(async () => { await db.bot.deleteMany({ where: { id: { in: bots } } }); await db.$disconnect(); });
+  afterAll(async () => { await db.outcome.deleteMany({ where: { botId: { in: bots } } }); await db.bot.deleteMany({ where: { id: { in: bots } } }); await db.$disconnect(); });
 
   test("create retains snapshots, defaults to no expiry, truncates extras and replays a Run input", async () => {
     const f = await createFixture();

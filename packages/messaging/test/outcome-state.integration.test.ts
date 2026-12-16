@@ -61,6 +61,7 @@ describe.skipIf(!url)("shared Outcome state", () => {
     if (db) {
       await db.event.deleteMany({ where: { entityId: outcomeId } });
       await db.idempotencyRecord.deleteMany({ where: { scope: { in: Object.values(items).map((id) => `outcome-work-item:${id}`) } } });
+      if (outcomeId) await db.outcome.deleteMany({ where: { id: outcomeId } });
       if (botId) await db.bot.delete({ where: { id: botId } });
       await db.$disconnect();
     }

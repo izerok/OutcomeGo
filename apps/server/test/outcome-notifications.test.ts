@@ -25,6 +25,7 @@ describe.skipIf(!url)("Outcome notification facts and delivery", () => {
     else process.env.OUTCOMEGO_AUTH_MODE = originalAuth;
     await db.outboxDelivery.deleteMany({ where: { target: deviceId } });
     await db.pushDevice.delete({ where: { id: deviceId } });
+    await db.outcome.deleteMany({ where: { botId: { in: bots } } });
     await db.bot.deleteMany({ where: { id: { in: bots } } });
     await db.notificationPreferences.deleteMany({ where: { id: "global" } });
     await db.$disconnect();
