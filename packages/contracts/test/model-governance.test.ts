@@ -86,10 +86,13 @@ describe("model-governance contracts", () => {
     expect(normalizeUsageStatusFromAdapter("not_applicable")).toBe("not_applicable");
 
     expect(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR).toBe("enterprise_model_managed_by_hub");
-    expect(MODEL_CAPABILITY_SLOTS).toContain("stt");
-    expect(MODEL_CAPABILITY_SLOTS).toContain("tts");
+    expect(MODEL_CAPABILITY_SLOTS).toContain("realtime_stt");
+    expect(MODEL_CAPABILITY_SLOTS).toContain("realtime_tts");
     expect(MODEL_CAPABILITY_SLOTS).toContain("transcription");
-    expect(MODEL_CAPABILITY_SLOTS).toContain("image_generate");
+    expect(MODEL_CAPABILITY_SLOTS).toContain("image_gen");
+    expect(MODEL_CAPABILITY_SLOTS).toContain("automation");
+    expect(MODEL_CAPABILITY_SLOTS).toContain("background");
+    expect(MODEL_CAPABILITY_SLOTS).toContain("compression");
     expect(MODEL_ERROR_CATEGORIES).toContain("budget_exhausted");
     expect(MODEL_ERROR_CATEGORIES).toContain("paused_needs_verification");
   });

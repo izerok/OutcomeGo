@@ -56,17 +56,17 @@ export async function resolveTurnImageGeneration(
     const policy = options.enterprisePolicy;
     if (!policy?.policyConfirmed) return null;
     const capabilities = new Set(policy.enabledCapabilities ?? []);
-    const canGenerate = capabilities.has("image_generate");
+    const canGenerate = capabilities.has("image_gen");
     const canEdit = capabilities.has("image_edit");
     if (!canGenerate && !canEdit) return null;
     return {
       generateModel: {
         providerId: "hub-managed",
-        modelId: canGenerate ? "image_generate" : "image_edit",
+        modelId: canGenerate ? "image_gen" : "image_edit",
       },
       editModel: {
         providerId: "hub-managed",
-        modelId: canEdit ? "image_edit" : "image_generate",
+        modelId: canEdit ? "image_edit" : "image_gen",
       },
       maxCallsPerTurn: normalizeMaxCallsPerTurn(policy.maxCallsPerTurn),
     };

@@ -5,16 +5,32 @@ export const ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR = "enterprise_model_managed_b
 export const MODEL_CAPABILITY_SLOTS = [
   "chat",
   "planning",
-  "utility",
-  "compaction",
-  "computer_use",
-  "image_generate",
+  "review",
+  "background",
+  "compression",
+  "automation",
+  "image_gen",
   "image_edit",
-  "stt",
-  "tts",
+  "realtime_stt",
+  "realtime_tts",
+  "voice_narration",
   "transcription",
+  "plugin",
+  "template_import",
+  "acp",
+  "cli",
 ] as const;
 export type ModelCapabilitySlot = (typeof MODEL_CAPABILITY_SLOTS)[number];
+
+export const HUB_INTERNAL_HEADERS = {
+  internalToken: "X-Hub-Internal-Token",
+  enterpriseId: "X-OutcomeGo-Enterprise-Id",
+  memberId: "X-OutcomeGo-Member-Id",
+  capabilitySlot: "X-OutcomeGo-Capability-Slot",
+  executionLease: "X-Hub-Execution-Lease",
+  invocationId: "X-OutcomeGo-Invocation-Id",
+  instanceId: "X-OutcomeGo-Instance-Id",
+} as const;
 
 export const isModelCapabilitySlot = (value: unknown): value is ModelCapabilitySlot =>
   typeof value === "string" && (MODEL_CAPABILITY_SLOTS as readonly string[]).includes(value);
@@ -46,6 +62,148 @@ export type ModelErrorCategory = (typeof MODEL_ERROR_CATEGORIES)[number];
 
 export const isModelErrorCategory = (value: unknown): value is ModelErrorCategory =>
   typeof value === "string" && (MODEL_ERROR_CATEGORIES as readonly string[]).includes(value);
+
+/**
+ * Maps canonical Hub 003 / 003.1 decision, reasonCode, hubErrorCode, and HTTP status
+ * into a single OutcomeGo `ModelErrorCategory`.
+ */
+export const mapHubGatewayErrorCategory = (input: {
+  decision?: string | null;
+  reasonCode?: string | null;
+  errorCode?: string | null;
+  httpStatus?: number | null;
+}): ModelErrorCategory => {
+  const decision = (input.decision ?? "").trim().toLowerCase();
+  const reason = (input.reasonCode ?? "").trim().toUpperCase();
+  const errCode = (input.errorCode ?? "").trim().toUpperCase();
+  const status = input.httpStatus ?? null;
+
+  if (decision === "cancelled" || reason === "CANCELLED" || errCode === "CANCELLED") {
+    return "cancelled";
+  }
+  if (
+    decision === "paused_budget" ||
+    reason.includes("BUDGET") ||
+    errCode.includes("BUDGET") ||
+    reason === "RESERVATION_CONFLICT"
+  ) {
+    return "budget_exhausted";
+  }
+  if (
+    decision === "paused_needs_verification" ||
+    reason.includes("SIDE_EFFECT") ||
+    errCode.includes("SIDE_EFFECT")
+  ) {
+    return "paused_needs_verification";
+  }
+  if (
+    reason.startsWith("ACP_") ||
+    errCode.startsWith("ACP_") ||
+    reason.includes("ACP_ADMISSION") ||
+    reason.includes("ACP_BYOK")
+  ) {
+    return "acp_admission_denied";
+  }
+  if (
+    reason === "MEMBER_ACCESS_BLOCKED" ||
+    errCode === "MEMBER_ACCESS_BLOCKED" ||
+    reason.startsWith("BOT_OWNERSHIP_") ||
+    reason === "BOT_SINGLE_OWNER_VIOLATION"
+  ) {
+    return "owner_revoked";
+  }
+  if (
+    reason.includes("QUOTA_EXHAUSTED") ||
+    reason.includes("ALL_ACCOUNTS_EXHAUSTED") ||
+    reason === "ACCOUNT_EXHAUSTED"
+  ) {
+    return "quota_exhausted";
+  }
+  if (
+    reason.includes("RATE_LIMIT") ||
+    errCode.includes("RATE_LIMIT") ||
+    status === 429
+  ) {
+    return "rate_limited";
+  }
+  if (
+    decision === "capability_unavailable" ||
+    reason === "CAPABILITY_NOT_ENABLED" ||
+    reason === "CAPABILITY_DISABLED"
+  ) {
+    return "capability_disabled";
+  }
+  if (
+    reason === "ROUTE_NOT_CONFIGURED" ||
+    reason.includes("NO_AVAILABLE_ACCOUNT") ||
+    reason.includes("NO_ELIGIBLE_ACCOUNT") ||
+    reason === "NO_AVAILABLE_MODEL"
+  ) {
+    return "no_available_model";
+  }
+  if (
+    errCode === "AUTH_FAILED" ||
+    errCode === "PERMISSION_DENIED" ||
+    errCode === "PERMISSION_DENIED_BOUNDARY" ||
+    reason === "AUTH_FAILED" ||
+    reason === "PERMISSION_DENIED" ||
+    status === 401 ||
+    status === 403
+  ) {
+    return "auth_invalid";
+  }
+  return "policy_unconfirmed";
+};
+
+export interface ParsedHubWorkspacePolicy {
+  enabledCapabilities: ModelCapabilitySlot[];
+  acpEnabled: boolean;
+  acpAllowedAdapters?: AcpRuntimeAdmissionEntry[];
+  updatedAt: string | null;
+}
+
+/**
+ * Parses canonical Hub `GET /api/v1/models/workspace-policy` payload
+ * (`{ capabilities: Record<slot, boolean>, acpAllowed, acpRuntimes }`).
+ */
+export const parseHubWorkspacePolicyResponse = (raw: unknown): ParsedHubWorkspacePolicy => {
+  const obj = raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+
+  const enabledCapabilities: ModelCapabilitySlot[] = [];
+  if (obj.capabilities && typeof obj.capabilities === "object" && !Array.isArray(obj.capabilities)) {
+    for (const [slot, enabled] of Object.entries(obj.capabilities as Record<string, unknown>)) {
+      if (enabled === true && isModelCapabilitySlot(slot)) {
+        enabledCapabilities.push(slot);
+      }
+    }
+  }
+
+  const acpAllowedAdapters = Array.isArray(obj.acpRuntimes)
+    ? obj.acpRuntimes
+        .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object")
+        .filter((entry) => entry.enabled !== false && typeof entry.acpRuntimeId === "string")
+        .map<AcpRuntimeAdmissionEntry>((entry) => ({
+          adapterId: String(entry.acpRuntimeId),
+          displayName:
+            typeof entry.displayName === "string" && entry.displayName.trim()
+              ? entry.displayName.trim()
+              : String(entry.acpRuntimeId),
+          modelSourceMode: "hub_managed",
+          supportsUsageReporting: entry.supportsUsageReporting === true,
+          ...(entry.seatBasedBilling === true ? { seatBasedBilling: true } : {}),
+          ...(entry.requiresHardBudgetGuard === true ? { requiresHardBudgetGuard: true } : {}),
+        }))
+    : undefined;
+
+  return {
+    enabledCapabilities,
+    acpEnabled: obj.acpAllowed === true,
+    ...(acpAllowedAdapters ? { acpAllowedAdapters } : {}),
+    updatedAt: typeof obj.updatedAt === "string" && obj.updatedAt.trim() ? obj.updatedAt.trim() : null,
+  };
+};
 
 export const MODEL_RUN_STATES = [
   "routing",
@@ -215,9 +373,13 @@ const CHAT_RUN_ORIGINS = new Set([
 ]);
 const CHAT_CAPABILITIES = new Set([
   "chat",
+  "image_gen",
   "image_generate",
   "image_edit",
   "image_generation",
+  "realtime_stt",
+  "realtime_tts",
+  "voice_narration",
   "stt",
   "tts",
   "realtime_voice",
@@ -254,6 +416,7 @@ export const classifyUsageTaskType = (
     input.usedCloudComputerTool === true ||
     input.desktopRequired === true ||
     input.hasDedicatedComputerTarget === true ||
+    capability === "automation" ||
     capability === "computer_use"
   ) {
     return "cloud_computer";
