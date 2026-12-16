@@ -106,6 +106,55 @@ class StopGenerationTest {
     }
 
     @Test
+    fun groupStopCurrentCancelsOnlyTheGeneratingMember() {
+        val runs = listOf(
+            run("a"),
+            run("b", status = "queued", createdAt = "2026-12-15T00:02:00Z"),
+            run("routine", origin = "routine", createdAt = "2026-12-15T00:03:00Z"),
+        )
+        // Only the generating member is targeted; the queue behind it is
+        // untouched and relays on, and a running routine is not the target.
+        assertEquals(
+            StopTarget.Run("a"),
+            stopTargetFor(
+                "c1", isGroup = true, isBotDm = false, runs = runs,
+                choice = GroupStopChoice.Current,
+            ),
+        )
+        // Stop all still ends the whole round.
+        assertEquals(
+            StopTarget.ChannelRound(
+                channelId = "c1",
+                expectedRunIds = listOf("a", "b", "routine"),
+                runningRunIds = setOf("a", "routine"),
+            ),
+            stopTargetFor(
+                "c1", isGroup = true, isBotDm = false, runs = runs,
+                choice = GroupStopChoice.All,
+            ),
+        )
+    }
+
+    @Test
+    fun groupStopCurrentWithNobodyGeneratingNeverEscalatesToStopAll() {
+        assertNull(
+            stopTargetFor(
+                "c1", isGroup = true, isBotDm = false,
+                runs = listOf(run("q", status = "queued")),
+                choice = GroupStopChoice.Current,
+            ),
+        )
+        // A running routine alone is not a current bot to stop.
+        assertNull(
+            stopTargetFor(
+                "c1", isGroup = true, isBotDm = false,
+                runs = listOf(run("r", origin = "routine")),
+                choice = GroupStopChoice.Current,
+            ),
+        )
+    }
+
+    @Test
     fun stopRoundBodyDedupesAndDropsBlanks() {
         val body = stopRoundBody(listOf("a", "", "a", "b"))
         assertEquals(

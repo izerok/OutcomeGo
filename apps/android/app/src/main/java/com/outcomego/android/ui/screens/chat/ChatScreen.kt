@@ -103,6 +103,7 @@ import com.outcomego.android.ui.designsystem.spatialGlassBackdropSource
 import com.outcomego.android.ui.screens.directory.ConversationAvatar
 import com.outcomego.features.Attachment
 import com.outcomego.features.FeatureOperationState
+import com.outcomego.features.GroupStopChoice
 import com.outcomego.features.HapticEffect
 import kotlin.math.abs
 import com.outcomego.features.LocalAppHaptics
@@ -178,7 +179,7 @@ internal fun ChatScreen(
     stopAvailable: Boolean = false,
     stopping: Boolean = false,
     stopIsGroup: Boolean = false,
-    onStop: () -> Unit = {},
+    onStop: (GroupStopChoice) -> Unit = {},
     stopWarning: String? = null,
     stoppedNotice: StoppedNotice? = null,
 ) {

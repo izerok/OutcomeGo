@@ -13,10 +13,14 @@ import kotlinx.serialization.json.put
  * Stop-after-send decisions for the chat composer, kept pure so the state
  * machine can be unit-tested without a server or a rendered composer.
  *
- * A direct chat stops its one generating run; a group stops the whole
- * round, because stopping a single member would let the round advance to
- * the next member.
+ * A direct chat stops its one generating run. A group offers a choice:
+ * stop the current bot only (its turn ends, the queued members behind it
+ * are untouched and the round relays on), or stop all (the whole round
+ * ends and nobody relays).
  */
+
+/** The two stops a group composer offers. */
+enum class GroupStopChoice { Current, All }
 
 /** One queued or running run in a channel, as the client-state read reports it. */
 data class ChannelRun(
@@ -84,17 +88,25 @@ fun selectDirectStopRun(runs: List<ChannelRun>): ChannelRun? =
  * Which stop, if any, the composer should offer for this channel right now.
  * Only a bot direct chat with a generating run and a group with a running
  * round can be stopped; a queued-only round has no running chain to stop.
+ * In a group, [choice] resolves the picked option: Current cancels only
+ * the generating member (never the queue behind it, and never escalates
+ * to the whole round when nobody is generating any more); All ends the
+ * whole round.
  */
 fun stopTargetFor(
     channelId: String,
     isGroup: Boolean,
     isBotDm: Boolean,
     runs: List<ChannelRun>,
+    choice: GroupStopChoice = GroupStopChoice.All,
 ): StopTarget? {
     val channelRuns = runs.filter { it.channelId == channelId && it.isActive }
     if (isGroup) {
         val running = channelRuns.filter { it.isRunning }
         if (running.isEmpty()) return null
+        if (choice == GroupStopChoice.Current) {
+            return selectDirectStopRun(channelRuns)?.let { StopTarget.Run(it.id) }
+        }
         return StopTarget.ChannelRound(
             channelId = channelId,
             expectedRunIds = channelRuns.map { it.id }.filter(String::isNotBlank).distinct(),

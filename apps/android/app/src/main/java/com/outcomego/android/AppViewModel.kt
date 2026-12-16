@@ -74,6 +74,7 @@ import com.outcomego.features.RoutineSchedule
 import com.outcomego.features.UnsupportedFeatureGateway
 import com.outcomego.features.VoiceCheckOutcome
 import com.outcomego.features.ChannelRun
+import com.outcomego.features.GroupStopChoice
 import com.outcomego.features.StoppedNotice
 import com.outcomego.features.performStop
 import com.outcomego.features.stopLeavesTrace
@@ -303,6 +304,13 @@ class AppViewModel @JvmOverloads constructor(
      * (trace, warning, unlock) on the new session's chats.
      */
     private var sessionGeneration = 0L
+
+    /** Drops every in-flight stop's right to land on the next session. */
+    private fun invalidateStopSession() {
+        sessionGeneration += 1
+        stoppingTimeoutJobs.values.forEach { it.cancel() }
+        stoppingTimeoutJobs.clear()
+    }
 
     /** Serializes sidebar saves so each one is based on the version the previous one produced. */
     private val sidebarSaveLock = Mutex()
@@ -545,6 +553,7 @@ class AppViewModel @JvmOverloads constructor(
         val current = mutableState.value
         if (current.switchingSpace) return
         if (current.session?.partitionHash == partitionHash) return
+        invalidateStopSession()
         val preservedSettings = current.features.settings
         val preservedVoiceInputMode = current.features.voiceInputModePreference
         val preservedSavedSpaces = current.savedSpaces
@@ -608,6 +617,7 @@ class AppViewModel @JvmOverloads constructor(
 
     /** Explicitly leaves the current space to sign into another space without deleting other saved partitions. */
     fun switchSpaceToSignIn(prefillServer: String? = null, prefillEnterprise: Boolean = false) {
+        invalidateStopSession()
         val preservedSettings = mutableState.value.features.settings
         val preservedVoiceInputMode = mutableState.value.features.voiceInputModePreference
         AndroidLiveVoiceForeground.stop(getApplication())
@@ -968,9 +978,7 @@ class AppViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             target.signIn(server, username, credential, connectToEnterprise, inviteToken).fold(
                 onSuccess = { session ->
-                    sessionGeneration += 1
-                    stoppingTimeoutJobs.values.forEach { it.cancel() }
-                    stoppingTimeoutJobs.clear()
+                    invalidateStopSession()
                     migrateLegacyPersonalData(session)
                     indexedAccount?.takeIf { it != accountScope(session) }?.let { previousAccount ->
                         runLocalIndexUpdate("SQLite search") { systemSearch.clear(previousAccount) }
@@ -1104,12 +1112,13 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     /**
-     * Stops the generating reply in the open direct chat, or the whole
-     * round in a group. Queued runs behind a direct chat's reply are left
-     * alone. Failure restores the button and says so; it never claims a
-     * stop the server did not confirm.
+     * Stops the generating reply in the open direct chat. In a group the
+     * user chose: Current stops only the member generating now (the queue
+     * behind it relays on), All ends the whole round. Queued runs are
+     * left alone either way. Failure restores the button and says so; it
+     * never claims a stop the server did not confirm.
      */
-    fun stopGeneration() {
+    fun stopGeneration(choice: GroupStopChoice = GroupStopChoice.All) {
         val current = mutableState.value
         val channelId = current.activeConversationId ?: return
         if (channelId in current.stoppingByChannel) return
@@ -1121,6 +1130,7 @@ class AppViewModel @JvmOverloads constructor(
             isGroup = conversation.isGroup,
             isBotDm = conversation.isBot,
             runs = current.activeRuns,
+            choice = choice,
         ) ?: return
         val targeted = target.targetedRunIds
         val generation = sessionGeneration
@@ -2313,9 +2323,7 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     fun signOut() {
-        sessionGeneration += 1
-        stoppingTimeoutJobs.values.forEach { it.cancel() }
-        stoppingTimeoutJobs.clear()
+        invalidateStopSession()
         AndroidLiveVoiceForeground.stop(getApplication())
         AndroidNetworkProvider.stop(getApplication())
         mutableState.value.session?.let {
