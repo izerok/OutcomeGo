@@ -737,7 +737,7 @@ model Channel {
   workingDirectory String?
   hiddenFromSidebar Boolean    @default(false)
   archivedAt DateTime?
-  /// specs/020-统筹群模式: relay keeps the baton behaviour; coordinated adds a coordinator.
+  /// specs/021-统筹群模式: relay keeps the baton behaviour; coordinated adds a coordinator.
   groupMode GroupMode @default(relay)
   coordinatorBotId String? @db.Uuid
   wakePolicy String @default("chief_first")
@@ -2860,7 +2860,7 @@ model GroupTaskRequest {
   @@map("outcomego_group_task_request")
 }
 
-/// specs/020-统筹群模式: the one goal a coordinated group works towards. Stages are a JSON list
+/// specs/021-统筹群模式: the one goal a coordinated group works towards. Stages are a JSON list
 /// of { title, status, evidence, reworkReason }; status is drafting/active/paused/complete/stopped.
 model GroupGoal {
   id String @id @default(uuid()) @db.Uuid

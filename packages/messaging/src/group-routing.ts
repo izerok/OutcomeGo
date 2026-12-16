@@ -1,5 +1,5 @@
 export const GROUP_MAX_MEMBERS = 6;
-/** specs/020-统筹群模式: coordinated groups seat more members; relay stays at GROUP_MAX_MEMBERS. */
+/** specs/021-统筹群模式: coordinated groups seat more members; relay stays at GROUP_MAX_MEMBERS. */
 export const COORDINATED_GROUP_MAX_MEMBERS = 24;
 export const groupMaxMembers = (mode: "relay" | "coordinated" | null | undefined): number =>
   mode === "coordinated" ? COORDINATED_GROUP_MAX_MEMBERS : GROUP_MAX_MEMBERS;

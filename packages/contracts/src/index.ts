@@ -137,7 +137,7 @@ export type MessageRole = typeof MessageRole.Type;
 export const ChannelKind = Schema.Literal("bot_dm", "agent_dm", "group", "external_dm");
 export type ChannelKind = typeof ChannelKind.Type;
 
-/** specs/020-统筹群模式: relay is the existing baton group; coordinated adds a coordinator. */
+/** specs/021-统筹群模式: relay is the existing baton group; coordinated adds a coordinator. */
 export const GroupMode = Schema.Literal("relay", "coordinated");
 export type GroupMode = typeof GroupMode.Type;
 export const GroupWakePolicy = Schema.Literal("chief_first", "all_turns");
