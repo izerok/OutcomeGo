@@ -2,6 +2,11 @@ name: iOS unsigned IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the IPA as a prerelease (false = build validation only)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -160,6 +165,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish prerelease
+        if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
