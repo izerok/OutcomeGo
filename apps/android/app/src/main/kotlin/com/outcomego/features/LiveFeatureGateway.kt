@@ -622,8 +622,6 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
     override suspend fun loadAccountMemory(): Result<AccountMemoryState> = runCatching {
         val bootstrap = client.request(HttpMethod.GET, "/api/v0/client-bootstrap")
         val sessionUser = runCatching { client.request(HttpMethod.GET, "/api/auth/get-session").objectAt("user") }.getOrDefault(JsonObject(emptyMap()))
-        val botId = bootstrap.array("bots").firstOrNull()?.jsonObjectOrNull()?.string("id")
-        val memories = botId?.let { client.request(HttpMethod.GET, "/api/v0/bots/${segment(it)}/memories").array("memories") }.orEmpty()
         AccountMemoryState(
             profile = AccountProfile(
                 displayName = sessionUser.string("name", "username", "email").ifBlank { "Account" },
@@ -631,7 +629,7 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
                 connected = true,
                 version = bootstrap.string("version", "serverVersion").ifBlank { "Unavailable" },
             ),
-            memories = memories.mapNotNull { it.jsonObjectOrNull()?.toMemory() },
+            memories = emptyList(),
         )
     }
 
@@ -899,6 +897,15 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
     ): Result<com.outcomego.mobile.core.PersonalEnterpriseTokenUsageView> = runCatching {
         val raw = client.request(HttpMethod.GET, "/api/workspace/token-usage")
         com.outcomego.mobile.core.sanitizePersonalEnterpriseTokenUsageView(raw, fallbackSpaceId)
+    }.onFailure { if (it is CancellationException) throw it }
+
+    override suspend fun loadPersonalTokenUsageDetails(
+        period: com.outcomego.mobile.core.PersonalUsagePeriod,
+        tzOffsetMinutes: Int,
+    ): Result<com.outcomego.mobile.core.PersonalTokenUsageDetailsView> = runCatching {
+        val path = "/api/workspace/token-usage/details?period=${period.wireValue}&tzOffsetMinutes=$tzOffsetMinutes"
+        val raw = client.request(HttpMethod.GET, path)
+        com.outcomego.mobile.core.parsePersonalTokenUsageDetailsView(raw)
     }.onFailure { if (it is CancellationException) throw it }
 
     override suspend fun loadEnterpriseDirectory(

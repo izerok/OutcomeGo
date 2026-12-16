@@ -847,6 +847,11 @@ interface FeatureGateway {
         Result.failure(UnsupportedOperationException("Stopping bots is not available for this session."))
     suspend fun loadEnterpriseTokenUsage(fallbackSpaceId: String = ""): Result<com.outcomego.mobile.core.PersonalEnterpriseTokenUsageView> =
         Result.failure(UnsupportedOperationException("Enterprise token usage is not available for this session."))
+    suspend fun loadPersonalTokenUsageDetails(
+        period: com.outcomego.mobile.core.PersonalUsagePeriod = com.outcomego.mobile.core.PersonalUsagePeriod.LAST_30_DAYS,
+        tzOffsetMinutes: Int = 0,
+    ): Result<com.outcomego.mobile.core.PersonalTokenUsageDetailsView> =
+        Result.failure(UnsupportedOperationException("Personal token usage details are not available for this session."))
     suspend fun loadEnterpriseDirectory(query: String? = null): Result<List<com.outcomego.mobile.core.EnterpriseDirectoryEntry>> =
         Result.failure(UnsupportedOperationException("Enterprise directory is not available for this session."))
     suspend fun loadEnterpriseDelegations(): Result<List<com.outcomego.mobile.core.EnterpriseDelegationSummary>> =

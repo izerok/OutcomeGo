@@ -509,8 +509,8 @@ fun SettingsScreen(
                         )
                         SettingsDivider()
                         SettingsActionRow(
-                            text("Account and memory", "账户与记忆"),
-                            text("Review account data and saved memories", "查看账户数据和已保存的记忆"),
+                            text("Account and spaces", "账户与空间"),
+                            text("View user info and switch spaces", "查看用户信息并切换空间"),
                             onAccount,
                         )
                         SettingsDivider()
@@ -732,6 +732,12 @@ fun ProviderSettingsScreen(
     onAdd: suspend (ProviderPreset?, String, String, ProviderProtocol, String?) -> Result<String>,
     onModelChange: (ProviderConnection, String) -> Unit,
     onReasoningChange: (ProviderConnection, String) -> Unit,
+    usagePeriod: com.outcomego.mobile.core.PersonalUsagePeriod = com.outcomego.mobile.core.PersonalUsagePeriod.LAST_30_DAYS,
+    usageState: FeatureLoadState<com.outcomego.mobile.core.PersonalTokenUsageDetailsView>? = null,
+    usageUnsupported: Boolean = false,
+    onUsagePeriodChange: (com.outcomego.mobile.core.PersonalUsagePeriod) -> Unit = {},
+    onUsageRefresh: () -> Unit = {},
+    onOpenUsageDetails: () -> Unit = {},
 ) {
     var pendingDisconnect by remember { mutableStateOf<ProviderConnection?>(null) }
     var pendingRemove by remember { mutableStateOf<ProviderConnection?>(null) }
@@ -745,6 +751,19 @@ fun ProviderSettingsScreen(
                 contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
             ) {
                 item { SettingsSectionTitle(text("Choose the provider and model used by bots.", "选择 Bot 使用的服务商和模型。")) }
+                if (usageState != null) {
+                    item {
+                        PersonalTokenUsageCard(
+                            period = usagePeriod,
+                            state = usageState,
+                            unsupported = usageUnsupported,
+                            language = language,
+                            onPeriodChange = onUsagePeriodChange,
+                            onRefresh = onUsageRefresh,
+                            onViewDetails = onOpenUsageDetails,
+                        )
+                    }
+                }
                 items(providers, key = { it.id }) { provider ->
                     SettingsGroup {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -24,6 +24,8 @@ import com.outcomego.mobile.core.EnterpriseCompatibilityResult
 import com.outcomego.mobile.core.EnterpriseInviteTarget
 import com.outcomego.mobile.core.OutcomeGoRequestException
 import com.outcomego.mobile.core.PersonalEnterpriseTokenUsageView
+import com.outcomego.mobile.core.PersonalTokenUsageDetailsView
+import com.outcomego.mobile.core.PersonalUsagePeriod
 import com.outcomego.android.data.MobileGateway
 import com.outcomego.android.data.MobileFeatureApi
 import com.outcomego.android.data.MessageAttachment
@@ -224,6 +226,9 @@ data class FeatureState(
     val account: FeatureLoadState<AccountMemoryState> = FeatureLoadState.Loading,
     val providers: FeatureLoadState<List<ProviderConnection>> = FeatureLoadState.Loading,
     val enterpriseTokenUsage: FeatureLoadState<PersonalEnterpriseTokenUsageView> = FeatureLoadState.Loading,
+    val personalTokenUsagePeriod: PersonalUsagePeriod = PersonalUsagePeriod.LAST_30_DAYS,
+    val personalTokenUsageDetails: FeatureLoadState<PersonalTokenUsageDetailsView> = FeatureLoadState.Loading,
+    val personalTokenUsageUnsupported: Boolean = false,
     val webProviders: FeatureLoadState<WebProvidersState> = FeatureLoadState.Loading,
     val voiceSettings: FeatureLoadState<VoiceSettings> = FeatureLoadState.Loading,
     val voiceCheckBusy: String? = null,
@@ -2197,6 +2202,7 @@ class AppViewModel @JvmOverloads constructor(
             loadEnterpriseTokenUsage()
         } else {
             loadProviders()
+            loadPersonalTokenUsageDetails()
         }
         loadWebProviders()
         loadVoiceSettings()
@@ -2219,6 +2225,52 @@ class AppViewModel @JvmOverloads constructor(
                             features = it.features.copy(
                                 enterpriseTokenUsage = FeatureLoadState.Failure(
                                     error.message ?: "Could not load token usage",
+                                ),
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    fun loadPersonalTokenUsageDetails(
+        period: PersonalUsagePeriod = mutableState.value.features.personalTokenUsagePeriod,
+    ) {
+        val currentSession = mutableState.value.session ?: return
+        if (currentSession.isEnterprise) return
+        val tzOffsetMinutes = -(java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000)
+        viewModelScope.launch {
+            mutableState.update {
+                it.copy(
+                    features = it.features.copy(
+                        personalTokenUsagePeriod = period,
+                        personalTokenUsageDetails = FeatureLoadState.Loading,
+                        personalTokenUsageUnsupported = false,
+                    ),
+                )
+            }
+            activeFeatureGateway.loadPersonalTokenUsageDetails(period, tzOffsetMinutes)
+                .onSuccess { details ->
+                    mutableState.update {
+                        it.copy(
+                            features = it.features.copy(
+                                personalTokenUsagePeriod = period,
+                                personalTokenUsageDetails = FeatureLoadState.Ready(details),
+                                personalTokenUsageUnsupported = false,
+                            ),
+                        )
+                    }
+                }
+                .onFailure { error ->
+                    val isNotFound = error.message?.contains("404") == true ||
+                        error.message?.contains("not_found", ignoreCase = true) == true
+                    mutableState.update {
+                        it.copy(
+                            features = it.features.copy(
+                                personalTokenUsagePeriod = period,
+                                personalTokenUsageUnsupported = isNotFound,
+                                personalTokenUsageDetails = FeatureLoadState.Failure(
+                                    error.message ?: "Could not load token usage statistics",
                                 ),
                             ),
                         )

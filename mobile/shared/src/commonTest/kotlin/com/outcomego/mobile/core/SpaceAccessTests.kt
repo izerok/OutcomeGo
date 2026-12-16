@@ -1,5 +1,6 @@
 package com.outcomego.mobile.core
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -271,5 +272,113 @@ class SpaceAccessTests {
             decoded.partitionHash(),
         )
         assertFalse(decoded.toString().contains("secret"))
+    }
+
+    @Test
+    fun parsePersonalTokenUsageDetailsViewParsesFourDimensionsAndRejectsEnterprise() {
+        val raw = buildJsonObject {
+            put("spaceMode", "personal")
+            put("period", "7d")
+            put("bucketGranularity", "day")
+            put("rangeStartAt", "2026-12-10T00:00:00Z")
+            put("rangeEndAt", "2026-12-16T23:59:59Z")
+            put("status", "partial")
+            put(
+                "summary",
+                buildJsonObject {
+                    put("totalTokens", 3000)
+                    put("inputTokens", 2200)
+                    put("cachedInputTokens", 400)
+                    put("outputTokens", 800)
+                    put("reasoningTokens", 150)
+                    put("invocationCount", 4)
+                    put("knownInvocationCount", 3)
+                    put("unknownInvocationCount", 1)
+                    put("notApplicableInvocationCount", 0)
+                },
+            )
+            put(
+                "byPeriod",
+                JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("bucketKey", "2026-12-16")
+                            put("label", "12-16")
+                            put("startAt", "2026-12-16T00:00:00Z")
+                            put("endAt", "2026-12-16T23:59:59Z")
+                            put("totalTokens", 3000)
+                            put("inputTokens", 2200)
+                            put("outputTokens", 800)
+                            put("invocationCount", 4)
+                            put("knownInvocationCount", 3)
+                            put("unknownInvocationCount", 1)
+                        },
+                    ),
+                ),
+            )
+            put(
+                "byModel",
+                JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("key", "magpie01::deepseek-v4.1-flash")
+                            put("providerId", "magpie01")
+                            put("providerName", "magpie01")
+                            put("modelId", "deepseek-v4.1-flash")
+                            put("modelName", "DeepSeek V4.1 Flash")
+                            put("sharePercent", 100.0)
+                            put("totalTokens", 3000)
+                            put("invocationCount", 4)
+                            put("knownInvocationCount", 3)
+                        },
+                    ),
+                ),
+            )
+            put(
+                "byBot",
+                JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("key", "__system__")
+                            put("system", true)
+                            put("deleted", false)
+                            put("sharePercent", 100.0)
+                            put("totalTokens", 3000)
+                            put("invocationCount", 4)
+                            put("knownInvocationCount", 3)
+                        },
+                    ),
+                ),
+            )
+            put(
+                "byTaskType",
+                JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("taskType", "cloud_computer")
+                            put("sharePercent", 100.0)
+                            put("totalTokens", 3000)
+                            put("invocationCount", 4)
+                            put("knownInvocationCount", 3)
+                        },
+                    ),
+                ),
+            )
+            put("updatedAt", "2026-12-16T01:00:00Z")
+        }
+
+        val parsed = parsePersonalTokenUsageDetailsView(raw)
+        assertEquals(PersonalUsagePeriod.LAST_7_DAYS, parsed.period)
+        assertEquals("partial", parsed.status)
+        assertEquals(3000L, parsed.summary.totalTokens)
+        assertEquals(1, parsed.summary.unknownInvocationCount)
+        assertEquals(1, parsed.byPeriod.size)
+        assertEquals("DeepSeek V4.1 Flash", parsed.byModel.first().modelName)
+        assertTrue(parsed.byBot.first().system)
+        assertEquals(UsageTaskType.CLOUD_COMPUTER, parsed.byTaskType.first().taskType)
+
+        assertFailsWith<IllegalArgumentException> {
+            parsePersonalTokenUsageDetailsView(buildJsonObject { put("spaceMode", "enterprise") })
+        }
     }
 }

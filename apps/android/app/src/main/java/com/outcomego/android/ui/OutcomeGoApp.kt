@@ -108,10 +108,12 @@ import com.outcomego.android.ui.screens.directory.MessageSearchScreen
 import com.outcomego.android.ui.screens.directory.SidebarManagementScreen
 import com.outcomego.android.ui.screens.system.OutboxScreen
 import com.outcomego.android.ui.screens.system.ShareTargetScreen
-import com.outcomego.features.AccountMemoryScreen
+import com.outcomego.features.AccountScreen
+import com.outcomego.features.AccountSpaceOption
 import com.outcomego.features.AndroidHaptics
 import com.outcomego.features.AppSettings
 import com.outcomego.features.EnterpriseTokenUsageScreen
+import com.outcomego.features.PersonalTokenUsageDetailScreen
 import com.outcomego.features.FeatureLoadState
 import com.outcomego.features.FeatureOperationState
 import com.outcomego.features.HapticEffect
@@ -162,6 +164,7 @@ private const val UPDATES = "updates"
 private const val NETWORK_SHARING_DETAILS = "network-sharing-details"
 private const val PROVIDERS = "providers"
 private const val TOKEN_USAGE = "token-usage"
+private const val PERSONAL_TOKEN_USAGE_DETAILS = "personal-token-usage-details"
 private const val WEB_PROVIDERS = "web-providers"
 private const val IMAGE_GENERATION = "image-generation"
 private const val CALENDAR_SETTINGS = "calendar-settings"
@@ -305,6 +308,16 @@ fun OutcomeGoApp(
     LaunchedEffect(state.session, state.enterprisePausedOffline, state.enterpriseBlockedUpgrade) {
         if (state.session == null && !state.restoringSession && navController.currentDestination?.route != LOGIN) {
             navController.navigate(LOGIN) { popUpTo(navController.graph.id) { inclusive = true } }
+        }
+    }
+    var activePartitionHash by remember { mutableStateOf(state.session?.partitionHash) }
+    LaunchedEffect(state.session?.partitionHash, state.restoringSession) {
+        val nextHash = state.session?.partitionHash
+        if (!state.restoringSession && activePartitionHash != null && nextHash != null && activePartitionHash != nextHash) {
+            navController.navigate(DIRECTORY) { popUpTo(navController.graph.id) { inclusive = true } }
+        }
+        if (!state.restoringSession) {
+            activePartitionHash = nextHash
         }
     }
 
@@ -503,9 +516,6 @@ fun OutcomeGoApp(
                     }
                     DirectoryScreen(
                         accountName = state.session?.accountName.orEmpty(),
-                        serverDisplay = state.session?.server.orEmpty(),
-                        isEnterpriseSpace = state.session?.isEnterprise == true,
-                        enterpriseName = state.session?.enterpriseName,
                         enterprisePolicyBanner = null,
                         rows = state.conversations,
                         searchResults = state.searchResults,
@@ -982,11 +992,49 @@ fun OutcomeGoApp(
                     )
                 }
                 spatialComposable(ACCOUNT) {
-                    AccountMemoryScreen(
-                        state = state.features.account,
-                        onRetry = appViewModel::loadFeatureData,
-                        onEditMemory = {},
-                        onClearMemory = appViewModel::clearMemory,
+                    LaunchedEffect(Unit) { appViewModel.refreshSavedSpaces() }
+                    val session = state.session
+                    val accountProfile = (state.features.account as? FeatureLoadState.Ready)?.value?.profile
+                    val currentPartitionHash = session?.partitionHash.orEmpty()
+                    val spaceOptions = remember(state.savedSpaces, currentPartitionHash, session?.accountName) {
+                        state.savedSpaces.map { saved ->
+                            val isActive = saved.partitionHash == currentPartitionHash
+                            AccountSpaceOption(
+                                partitionHash = saved.partitionHash,
+                                server = saved.server,
+                                userId = saved.userId,
+                                displayName = if (isActive) session?.accountName else null,
+                                isEnterprise = saved.isEnterprise,
+                                enterpriseName = saved.enterpriseName,
+                                isActive = isActive,
+                            )
+                        }
+                    }
+                    AccountScreen(
+                        accountName = session?.accountName?.takeIf(String::isNotBlank)
+                            ?: accountProfile?.displayName.orEmpty(),
+                        userId = session?.userId.orEmpty(),
+                        server = session?.server?.takeIf(String::isNotBlank)
+                            ?: accountProfile?.server.orEmpty(),
+                        isEnterpriseSpace = session?.isEnterprise == true,
+                        enterpriseName = session?.enterpriseName,
+                        connected = state.enterprisePausedOffline == null && (accountProfile?.connected ?: (session != null)),
+                        pausedOffline = state.enterprisePausedOffline != null,
+                        androidVersion = appViewModel.androidVersionName,
+                        serverVersion = serverUpdateState.release?.releaseVersion ?: accountProfile?.version,
+                        activePartitionHash = currentPartitionHash,
+                        savedSpaces = spaceOptions,
+                        switchingSpace = state.switchingSpace,
+                        onSwitchToSavedSpace = { partitionHash ->
+                            appViewModel.switchToSavedSpace(partitionHash)
+                        },
+                        onConnectOtherSpace = { connectToEnterprise ->
+                            appViewModel.switchSpaceToSignIn(
+                                prefillServer = "",
+                                prefillEnterprise = connectToEnterprise,
+                            )
+                            navController.navigate(LOGIN) { popUpTo(navController.graph.id) { inclusive = true } }
+                        },
                         onReset = appViewModel::resetLocalData,
                         onSignOut = {
                             appViewModel.signOut()
@@ -1039,6 +1087,34 @@ fun OutcomeGoApp(
                             onAdd = appViewModel::addProvider,
                             onModelChange = { provider, model -> appViewModel.connectProvider(provider.copy(selectedModel = model)) },
                             onReasoningChange = { provider, reasoning -> appViewModel.connectProvider(provider.copy(selectedReasoning = reasoning)) },
+                            usagePeriod = state.features.personalTokenUsagePeriod,
+                            usageState = state.features.personalTokenUsageDetails,
+                            usageUnsupported = state.features.personalTokenUsageUnsupported,
+                            onUsagePeriodChange = appViewModel::loadPersonalTokenUsageDetails,
+                            onUsageRefresh = { appViewModel.loadPersonalTokenUsageDetails() },
+                            onOpenUsageDetails = { navController.navigate(PERSONAL_TOKEN_USAGE_DETAILS) },
+                        )
+                    }
+                }
+                spatialComposable(PERSONAL_TOKEN_USAGE_DETAILS) {
+                    if (state.session?.isEnterprise == true) {
+                        LaunchedEffect(Unit) { navController.popBackStack() }
+                    } else {
+                        LaunchedEffect(state.session?.partitionHash) {
+                            if (state.features.personalTokenUsageDetails !is FeatureLoadState.Ready) {
+                                appViewModel.loadPersonalTokenUsageDetails()
+                            }
+                        }
+                        val loadedProviders = (state.features.providers as? FeatureLoadState.Ready)?.value.orEmpty()
+                        PersonalTokenUsageDetailScreen(
+                            period = state.features.personalTokenUsagePeriod,
+                            state = state.features.personalTokenUsageDetails,
+                            providers = loadedProviders,
+                            conversations = state.conversations,
+                            language = state.features.settings.language,
+                            onPeriodChange = appViewModel::loadPersonalTokenUsageDetails,
+                            onRefresh = { appViewModel.loadPersonalTokenUsageDetails() },
+                            onBack = { navController.popBackStack() },
                         )
                     }
                 }

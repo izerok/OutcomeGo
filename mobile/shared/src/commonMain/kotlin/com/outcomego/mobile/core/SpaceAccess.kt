@@ -1,8 +1,10 @@
 package com.outcomego.mobile.core
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
@@ -283,6 +285,209 @@ fun sanitizePersonalEnterpriseTokenUsageView(
         outputTokens = outputTokens,
         windowLabel = windowLabel,
         updatedAt = updatedAt,
+    )
+}
+
+enum class PersonalUsagePeriod(val wireValue: String) {
+    TODAY("today"),
+    LAST_7_DAYS("7d"),
+    LAST_30_DAYS("30d"),
+    CURRENT_MONTH("current_month"),
+    ALL("all"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): PersonalUsagePeriod =
+            entries.firstOrNull { it.wireValue == raw?.trim() } ?: LAST_30_DAYS
+    }
+}
+
+enum class UsageTaskType(val wireValue: String) {
+    CHAT("chat"),
+    ROUTINE("routine"),
+    CLOUD_COMPUTER("cloud_computer"),
+    OTHER("other"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): UsageTaskType? =
+            entries.firstOrNull { it.wireValue == raw?.trim() }
+    }
+}
+
+data class TokenUsageMetrics(
+    val totalTokens: Long? = null,
+    val inputTokens: Long? = null,
+    val cachedInputTokens: Long? = null,
+    val outputTokens: Long? = null,
+    val reasoningTokens: Long? = null,
+    val invocationCount: Int = 0,
+    val knownInvocationCount: Int = 0,
+    val unknownInvocationCount: Int = 0,
+    val notApplicableInvocationCount: Int = 0,
+)
+
+data class PersonalUsagePeriodBucket(
+    val bucketKey: String,
+    val label: String,
+    val startAt: String,
+    val endAt: String,
+    val metrics: TokenUsageMetrics,
+)
+
+data class PersonalUsageModelItem(
+    val key: String,
+    val providerId: String? = null,
+    val providerName: String? = null,
+    val modelId: String? = null,
+    val modelName: String? = null,
+    val sharePercent: Double = 0.0,
+    val metrics: TokenUsageMetrics,
+)
+
+data class PersonalUsageBotItem(
+    val key: String,
+    val botId: String? = null,
+    val botName: String? = null,
+    val botIcon: String? = null,
+    val botColor: String? = null,
+    val hasAvatar: Boolean = false,
+    val botUpdatedAt: String? = null,
+    val deleted: Boolean = false,
+    val system: Boolean = false,
+    val sharePercent: Double = 0.0,
+    val metrics: TokenUsageMetrics,
+)
+
+data class PersonalUsageTaskTypeItem(
+    val taskType: UsageTaskType,
+    val sharePercent: Double = 0.0,
+    val metrics: TokenUsageMetrics,
+)
+
+data class PersonalTokenUsageDetailsView(
+    val spaceMode: String = SpaceKind.PERSONAL.wireValue,
+    val period: PersonalUsagePeriod = PersonalUsagePeriod.LAST_30_DAYS,
+    val bucketGranularity: String = "day",
+    val rangeStartAt: String? = null,
+    val rangeEndAt: String = "",
+    val status: String = "empty",
+    val summary: TokenUsageMetrics = TokenUsageMetrics(),
+    val byPeriod: List<PersonalUsagePeriodBucket> = emptyList(),
+    val byModel: List<PersonalUsageModelItem> = emptyList(),
+    val byBot: List<PersonalUsageBotItem> = emptyList(),
+    val byTaskType: List<PersonalUsageTaskTypeItem> = emptyList(),
+    val updatedAt: String? = null,
+)
+
+private val ALLOWED_PERSONAL_USAGE_DETAIL_STATUSES = setOf("ready", "partial", "empty", "unknown")
+
+private fun nonNegativeInt(raw: JsonPrimitive?): Int =
+    optionalNonNegativeTokenCount(raw)?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt() ?: 0
+
+private fun clampPercent(raw: JsonPrimitive?): Double {
+    val value = raw?.doubleOrNull ?: return 0.0
+    if (!value.isFinite()) return 0.0
+    val clamped = value.coerceIn(0.0, 100.0)
+    return kotlin.math.round(clamped * 10.0) / 10.0
+}
+
+private fun parseTokenUsageMetrics(raw: JsonObject?): TokenUsageMetrics {
+    if (raw == null) return TokenUsageMetrics()
+    return TokenUsageMetrics(
+        totalTokens = optionalNonNegativeTokenCount(raw["totalTokens"] as? JsonPrimitive),
+        inputTokens = optionalNonNegativeTokenCount(raw["inputTokens"] as? JsonPrimitive),
+        cachedInputTokens = optionalNonNegativeTokenCount(raw["cachedInputTokens"] as? JsonPrimitive),
+        outputTokens = optionalNonNegativeTokenCount(raw["outputTokens"] as? JsonPrimitive),
+        reasoningTokens = optionalNonNegativeTokenCount(raw["reasoningTokens"] as? JsonPrimitive),
+        invocationCount = nonNegativeInt(raw["invocationCount"] as? JsonPrimitive),
+        knownInvocationCount = nonNegativeInt(raw["knownInvocationCount"] as? JsonPrimitive),
+        unknownInvocationCount = nonNegativeInt(raw["unknownInvocationCount"] as? JsonPrimitive),
+        notApplicableInvocationCount = nonNegativeInt(raw["notApplicableInvocationCount"] as? JsonPrimitive),
+    )
+}
+
+private fun trimmedStringOrNull(raw: JsonObject, key: String): String? =
+    (raw[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+
+fun parsePersonalTokenUsageDetailsView(raw: JsonObject): PersonalTokenUsageDetailsView {
+    val rawSpaceMode = trimmedStringOrNull(raw, "spaceMode")
+    if (rawSpaceMode != null && rawSpaceMode != SpaceKind.PERSONAL.wireValue) {
+        throw IllegalArgumentException("PersonalTokenUsageDetailsView requires personal spaceMode")
+    }
+    val period = PersonalUsagePeriod.fromWire(trimmedStringOrNull(raw, "period"))
+    val bucketGranularity = trimmedStringOrNull(raw, "bucketGranularity") ?: "day"
+    val rangeStartAt = trimmedStringOrNull(raw, "rangeStartAt")
+    val rangeEndAt = trimmedStringOrNull(raw, "rangeEndAt").orEmpty()
+    val statusCandidate = trimmedStringOrNull(raw, "status")
+    val status = if (statusCandidate in ALLOWED_PERSONAL_USAGE_DETAIL_STATUSES) statusCandidate!! else "unknown"
+    val summary = parseTokenUsageMetrics(raw["summary"] as? JsonObject)
+
+    val byPeriod = (raw["byPeriod"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val obj = el as? JsonObject ?: return@mapNotNull null
+        val key = trimmedStringOrNull(obj, "bucketKey") ?: return@mapNotNull null
+        PersonalUsagePeriodBucket(
+            bucketKey = key,
+            label = trimmedStringOrNull(obj, "label") ?: key,
+            startAt = trimmedStringOrNull(obj, "startAt") ?: rangeEndAt,
+            endAt = trimmedStringOrNull(obj, "endAt") ?: rangeEndAt,
+            metrics = parseTokenUsageMetrics(obj),
+        )
+    }
+
+    val byModel = (raw["byModel"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val obj = el as? JsonObject ?: return@mapNotNull null
+        PersonalUsageModelItem(
+            key = trimmedStringOrNull(obj, "key") ?: "unknown::unknown",
+            providerId = trimmedStringOrNull(obj, "providerId"),
+            providerName = trimmedStringOrNull(obj, "providerName"),
+            modelId = trimmedStringOrNull(obj, "modelId"),
+            modelName = trimmedStringOrNull(obj, "modelName"),
+            sharePercent = clampPercent(obj["sharePercent"] as? JsonPrimitive),
+            metrics = parseTokenUsageMetrics(obj),
+        )
+    }
+
+    val byBot = (raw["byBot"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val obj = el as? JsonObject ?: return@mapNotNull null
+        PersonalUsageBotItem(
+            key = trimmedStringOrNull(obj, "key") ?: "__system__",
+            botId = trimmedStringOrNull(obj, "botId"),
+            botName = trimmedStringOrNull(obj, "botName"),
+            botIcon = trimmedStringOrNull(obj, "botIcon"),
+            botColor = trimmedStringOrNull(obj, "botColor"),
+            hasAvatar = (obj["hasAvatar"] as? JsonPrimitive)?.booleanOrNull == true,
+            botUpdatedAt = trimmedStringOrNull(obj, "botUpdatedAt"),
+            deleted = (obj["deleted"] as? JsonPrimitive)?.booleanOrNull == true,
+            system = (obj["system"] as? JsonPrimitive)?.booleanOrNull == true,
+            sharePercent = clampPercent(obj["sharePercent"] as? JsonPrimitive),
+            metrics = parseTokenUsageMetrics(obj),
+        )
+    }
+
+    val byTaskType = (raw["byTaskType"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val obj = el as? JsonObject ?: return@mapNotNull null
+        val taskType = UsageTaskType.fromWire(trimmedStringOrNull(obj, "taskType")) ?: return@mapNotNull null
+        PersonalUsageTaskTypeItem(
+            taskType = taskType,
+            sharePercent = clampPercent(obj["sharePercent"] as? JsonPrimitive),
+            metrics = parseTokenUsageMetrics(obj),
+        )
+    }
+
+    return PersonalTokenUsageDetailsView(
+        spaceMode = SpaceKind.PERSONAL.wireValue,
+        period = period,
+        bucketGranularity = bucketGranularity,
+        rangeStartAt = rangeStartAt,
+        rangeEndAt = rangeEndAt,
+        status = status,
+        summary = summary,
+        byPeriod = byPeriod,
+        byModel = byModel,
+        byBot = byBot,
+        byTaskType = byTaskType,
+        updatedAt = trimmedStringOrNull(raw, "updatedAt"),
     )
 }
 
