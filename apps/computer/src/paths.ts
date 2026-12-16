@@ -16,6 +16,9 @@ export const resolveWorkspacePath = (input: string, workspaceRoot: string): stri
   return candidate;
 };
 
+/** Symbolic shared-workspace scope minted by Server's `computeDirectoryScope` for default shared computers. */
+const SHARED_DEFAULT_SCOPE_PATTERN = /^default:[a-zA-Z0-9._-]+$/;
+
 /**
  * Resolves a bot/task `directoryScope` and guarantees it remains contained inside `workspaceRoot`.
  */
@@ -25,6 +28,9 @@ export const resolveDirectoryScopeRoot = (directoryScope: string, workspaceRoot:
     throw new PathContainmentError(directoryScope, "Directory scope is empty or invalid");
   }
   const root = resolve(workspaceRoot);
+  if (SHARED_DEFAULT_SCOPE_PATTERN.test(trimmed)) {
+    return root;
+  }
   const candidate = isAbsolute(trimmed) ? resolve(trimmed) : resolve(root, trimmed);
   return resolveWorkspacePath(candidate, root);
 };
