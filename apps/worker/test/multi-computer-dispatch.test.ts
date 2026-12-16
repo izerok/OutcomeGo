@@ -135,20 +135,16 @@ describe("Spec 017.5 · P0-1 Worker multi-computer turn dispatch", () => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url.includes("/api/v1/models/authorize-invocation")) {
           return Response.json({
-            authorized: true,
+            allowed: true,
+            decision: "allow",
+            reasonCode: "OK",
             invocationId: "inv-1",
-            capability: "chat",
-            providerId: "hub-managed",
-            modelId: "chat-primary",
-            reasoning: "medium",
-            hubRouteHandle: "handle-short-1",
-            invocationHandle: "handle-short-1",
-            invocationToken: "tok-short-1",
-            hubGatewayUrl: "https://hub.acme.example/api/v1/models/gateway",
-            costBearer: { enterpriseId: "ent-acme" },
+            capabilitySlot: "chat",
+            executionLeaseId: "lease_short_1",
+            gatewayUrl: "https://hub.acme.example/api/v1/models/gateway",
           });
         }
-        return Response.json({ policyConfirmed: true, enabledCapabilities: [] });
+        return Response.json({ enterpriseId: "ent-acme", capabilities: {}, acpAllowed: false });
       };
       worker.prisma = {
         $executeRaw: async () => 0,

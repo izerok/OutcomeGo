@@ -108,9 +108,9 @@ describe("EnterpriseHubModelResolutionStrategy vs PersonalModelResolutionStrateg
     expect(availabilityChecks).toBe(0);
     expect(runPlan.mode).toBe("enterprise");
     if (runPlan.mode !== "enterprise") throw new Error("expected enterprise plan");
-    expect(runPlan.capability).toBe("computer_use");
+    expect(runPlan.capability).toBe("automation");
     expect(runPlan.settings.providerId).toBe(HUB_MANAGED_PROVIDER_SENTINEL);
-    expect(runPlan.settings.modelId).toBe("computer_use");
+    expect(runPlan.settings.modelId).toBe("automation");
     expect(runPlan.fallback).toBeNull();
     expect(runPlan.retryBudget).toEqual({
       retryOwner: "hub",
@@ -128,7 +128,7 @@ describe("EnterpriseHubModelResolutionStrategy vs PersonalModelResolutionStrateg
       botId: "bot-9",
       ownershipEpoch: 3,
       runId: "run-7",
-      capability: "computer_use",
+      capability: "automation",
       modelSourceMode: "hub_managed",
       retryBudget: runPlan.retryBudget,
     });
@@ -149,7 +149,7 @@ describe("EnterpriseHubModelResolutionStrategy vs PersonalModelResolutionStrateg
       { spaceId: "ent-acme", enterpriseId: "ent-acme", ownerUserId: "emp-42", botId: "bot-9" }
     );
     expect(availabilityChecks).toBe(0);
-    expect(narration.modelRef).toBe("hub-managed/utility");
+    expect(narration.modelRef).toBe("hub-managed/background");
     expect(narration.modelRef).not.toContain("gpt-4.1-mini");
     expect(narration.modelRef).not.toContain("claude-haiku-4");
   });
@@ -421,11 +421,12 @@ describe("Enterprise sanitized projection & idempotent usage.reported persistenc
       const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       authCalls.push({ url: String(url), headers: new Headers(init?.headers), body: parsedBody });
       return Response.json({
-        authorized: true,
+        allowed: true,
+        decision: "allow",
+        reasonCode: "OK",
         invocationId: "hub-inv-9001",
-        handle: "hub-handle-short-lived",
+        executionLeaseId: "lease_short_lived_9001",
         gatewayUrl: "https://gateway.acme.example/api/v1/models/gateway",
-        invocationToken: "hub-tok-short-lived",
         retryBudget: {
           retryOwner: "hub",
           attemptNo: 1,
@@ -469,29 +470,31 @@ describe("Enterprise sanitized projection & idempotent usage.reported persistenc
     if (plan.mode !== "enterprise") throw new Error("expected enterprise plan");
     expect(authCalls).toHaveLength(1);
     expect(authCalls[0]?.url).toBe("https://hub.acme.example/api/v1/models/authorize-invocation");
-    expect(authCalls[0]?.headers.get("authorization")).toBe("Bearer inst-secret-tok");
-    expect(authCalls[0]?.headers.get("x-enterprise-id")).toBe("ent-acme");
-    expect(authCalls[0]?.headers.get("x-enterprise-user-id")).toBe("emp-42");
+    expect(authCalls[0]?.headers.get("x-hub-internal-token")).toBe("inst-secret-tok");
+    expect(authCalls[0]?.headers.get("x-outcomego-enterprise-id")).toBe("ent-acme");
+    expect(authCalls[0]?.headers.get("x-outcomego-member-id")).toBe("emp-42");
+    expect(authCalls[0]?.body.capabilitySlot).toBe("chat");
     expect(plan.enterprisePolicy).toMatchObject({
       hubGatewayUrl: "https://gateway.acme.example/api/v1/models/gateway",
-      hubRouteHandle: "hub-handle-short-lived",
-      invocationHandle: "hub-handle-short-lived",
-      invocationToken: "hub-tok-short-lived",
+      hubRouteHandle: "lease_short_lived_9001",
+      invocationHandle: "lease_short_lived_9001",
+      invocationToken: "lease_short_lived_9001",
       invocationId: "hub-inv-9001",
       ownershipEpoch: 5,
       ownerUserId: "emp-42",
     });
 
-    // Fail-Closed when Hub returns 402 budget_exhausted
+    // Fail-Closed when Hub returns canonical HTTP 200 allowed=false paused_budget
     const budgetStrategy = selectModelResolutionStrategy(
       { spaceType: "enterprise", enterpriseId: "ent-acme" },
       { OUTCOMEGO_HUB_URL: "https://hub.acme.example", OUTCOMEGO_HUB_INSTANCE_TOKEN: "inst-secret-tok" },
       {
         fetchImpl: (async () =>
-          Response.json(
-            { error: { code: "budget_exhausted", message: "Enterprise budget limit reached" } },
-            { status: 402 }
-          )) as unknown as typeof fetch,
+          Response.json({
+            allowed: false,
+            decision: "paused_budget",
+            reasonCode: "BUDGET_EXCEEDED_ENTERPRISE",
+          })) as unknown as typeof fetch,
       }
     );
     await expect(
@@ -526,14 +529,15 @@ describe("Enterprise sanitized projection & idempotent usage.reported persistenc
       },
       fetchImpl: (async () =>
         Response.json({
-          policyConfirmed: true,
-          enabledCapabilities: ["chat", "image_generate"],
+          enterpriseId: "ent-acme",
+          capabilities: { chat: true, image_gen: true, image_edit: false },
+          acpAllowed: false,
           maxCallsPerTurn: 3,
         })) as unknown as typeof fetch,
     });
     expect(confirmed).toEqual({
       policyConfirmed: true,
-      enabledCapabilities: ["chat", "image_generate"],
+      enabledCapabilities: ["chat", "image_gen"],
       maxCallsPerTurn: 3,
     });
 
@@ -726,7 +730,7 @@ describe("Enterprise sanitized projection & idempotent usage.reported persistenc
       spaceId: "personal",
       botId: "parent-bot-1",
       runId: "child-run-1",
-      capability: "computer_use",
+      capability: "automation",
       taskType: "cloud_computer",
       inputTokens: 1500,
       cachedInputTokens: 300,
