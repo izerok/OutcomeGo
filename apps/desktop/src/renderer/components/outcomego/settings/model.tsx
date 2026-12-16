@@ -14,6 +14,7 @@ import { SettingsSelectContent } from "./select-content";
 import { isEnterpriseSpace } from "../../../client/auth";
 import { useModelSetup } from "../../../hooks/use-model-setup";
 import EnterpriseTokenUsageSettings from "./enterprise-token-usage";
+import PersonalTokenUsageCard from "./personal-token-usage";
 import { useFeatureSettings } from "../../../hooks/use-feature-settings";
 import { providerName } from "../../../lib/provider-names";
 import { LoadingOrb } from "../../ui/loading-orb";
@@ -112,6 +113,7 @@ function PersonalModelSettings() {
       <SettingsIntro>
         {t("Choose the AI provider and model for all bots on this server.")}
       </SettingsIntro>
+      <PersonalTokenUsageCard providers={data?.providers} models={data?.models} />
       <SettingsGroup>
         <SettingsRow
           stackControl
