@@ -1,0 +1,160 @@
+name: iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          latest="$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          echo "Selected: $latest"
+          echo "DEVELOPER_DIR=$latest/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$latest/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Generate iOS project resources
+        run: bun --filter @outcomego/ios generate
+
+      - name: Patch for Xcode 26 SDK
+        # Runner Xcode is 26.6 (iOS 26.5 SDK); upstream targets Xcode 27.2.
+        # Adaptations, build-time only:
+        # 1. BarRegions.swift uses iOS 27.1 toolbar environment/layout-region
+        #    APIs absent from this SDK; keep the data type, drop the probes
+        #    (readers become no-ops, matching pre-27.1 behaviour).
+        # 2. SiriMessaging.swift (iOS 27 AssistantSchemas) is excluded via
+        #    EXCLUDED_SOURCE_FILE_NAMES on the xcodebuild line below.
+        run: |
+          grep -rn 'TeamSiri\|SendTeamSiri\|DraftTeamSiri' apps/ios/Sources --include='*.swift' | grep -v SiriMessaging.swift || echo "no external SiriMessaging references"
+          python3 - <<'PYEOF'
+          path = 'apps/ios/Sources/App/BarRegions.swift'
+          src = open(path).read()
+          src = src.replace('content.modifier(VerticalBarEdgeObserver(isVertical: $isVertical))', 'content')
+          src = src.replace('content.modifier(VerticalBarEdgeReader(update: update))', 'content')
+          cut = src.index('@available(iOS 27.1, *)\nprivate struct VerticalBarEdgeObserver')
+          # keep everything before the first 27.1-only observer, but that also
+          # drops BarRegionsReader which sits between the two observers;
+          # re-add a no-op reader.
+          head = src[:cut]
+          head += (
+              'private struct BarRegionsReader: ViewModifier {\n'
+              '  var update: (BarRegions) -> Void\n'
+              '  func body(content: Content) -> some View { content }\n'
+              '}\n'
+          )
+          open(path, 'w').write(head)
+
+          # SystemDiscovery.swift: drop the iOS 27 Siri-schema branch,
+          # keep the pre-27 entity branch.
+          path = 'apps/ios/Sources/App/SystemDiscovery.swift'
+          src = open(path).read()
+          start = src.index('    if #available(iOS 27.0, *) {')
+          else_marker = '    } else {\n'
+          else_at = src.index(else_marker, start)
+          body_start = else_at + len(else_marker)
+          end_marker = '\n    }\n  }\n'
+          end_at = src.index(end_marker, body_start)
+          src = src[:start] + src[body_start:end_at] + '\n  }\n' + src[end_at + len(end_marker):]
+          # appEntityIdentifier/EntityIdentifier do not exist before the Xcode 27
+          # SDK, and #available cannot resolve a symbol the SDK never had. Drop
+          # both availability branches in the two context modifiers instead of
+          # keeping the iOS 18.4 one; entity indexing is simply not attached.
+          for block in (
+              '      if #available(iOS 27.0, *) {\n'
+              '        content.appEntityIdentifier(EntityIdentifier(for: TeamSiriConversation.self, identifier: id))\n'
+              '      } else if #available(iOS 18.4, *) {\n'
+              '        content.appEntityIdentifier(EntityIdentifier(for: TeamConversationEntity.self, identifier: id))\n'
+              '      } else { content }',
+              '      if #available(iOS 27.0, *) {\n'
+              '        content.appEntityIdentifier(EntityIdentifier(for: TeamSiriMessage.self,\n'
+              '          identifier: SystemEntityID(scope: scope, kind: .message,\n'
+              '            channelID: channel.id, localID: message.id).value))\n'
+              '      } else if #available(iOS 18.4, *) {\n'
+              '        content.appEntityIdentifier(EntityIdentifier(for: TeamMessageEntity.self,\n'
+              '          identifier: SystemEntityID(scope: scope, kind: .message,\n'
+              '            channelID: channel.id, localID: message.id).value))\n'
+              '      } else { content }',
+          ):
+              assert block in src, 'appEntityIdentifier block not found'
+              src = src.replace(block, '      content')
+          assert 'appEntityIdentifier' not in src, 'appEntityIdentifier references remain'
+          assert 'TeamSiri' not in src, 'TeamSiri references remain'
+          open(path, 'w').write(src)
+
+          # HomeView fold band: guarded by compiler(>=6.4), but Xcode 26.6
+          # already reports that while its SDK lacks reservedRegions.
+          import pathlib
+          for swift in pathlib.Path('apps/ios/Sources').rglob('*.swift'):
+              text = swift.read_text()
+              if '#if compiler(>=6.4)' in text:
+                  swift.write_text(text.replace('#if compiler(>=6.4)', '#if false // SDK lacks iOS 27 symbols'))
+                  print('compiler guard disabled in', swift)
+          print('patched for Xcode 26 SDK')
+          PYEOF
+
+      - name: Metal toolchain (best effort)
+        run: xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Build unsigned device app
+        run: |
+          set +e
+          xcodebuild \
+            -project apps/ios/OutcomeGoNative.xcodeproj \
+            -scheme OutcomeGoNative \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath apps/ios/.build-device \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            EXCLUDED_SOURCE_FILE_NAMES='Skills.skillsbundle SiriMessaging.swift' \
+            build > build.log 2>&1
+          code=$?
+          echo "xcodebuild exit: $code"
+          grep -E 'error:' build.log | sort -u | head -n 100 || true
+          tail -n 30 build.log
+          exit $code
+
+      - name: Package IPA
+        run: |
+          app="$(find apps/ios/.build-device/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          echo "App: $app"
+          test -n "$app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist" || true
+          ls "$app/PlugIns" || true
+          codesign -dv "$app" || echo "codesign: unsigned (expected)"
+          rm -rf Payload OutcomeGo-unsigned.ipa
+          mkdir Payload
+          cp -R "$app" Payload/
+          zip -qry OutcomeGo-unsigned.ipa Payload
+          ls -lh OutcomeGo-unsigned.ipa
+          shasum -a 256 OutcomeGo-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: outcomego-unsigned-ipa
+          path: OutcomeGo-unsigned.ipa
+          retention-days: 14
+          if-no-files-found: error
