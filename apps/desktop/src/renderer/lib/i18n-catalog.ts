@@ -1340,6 +1340,8 @@ export const sourceTranslations: Record<string, string> = {
   "Connect your server": "连接你的服务器",
   "The one you installed with the terminal": "你通过终端安装的服务器",
   "Choose your bots' AI": "选择机器人的 AI",
+  "Choose the AI you already have": "选择你拥有的 AI",
+  "An AI subscription, an API, or a local model": "AI 订阅、API 或本地模型",
   "Connect ChatGPT, Claude, or your own provider, or start with a free model.":
     "连接 ChatGPT、Claude 或自定义提供方，也可以先试用免费模型。",
   "Add a custom provider": "添加自定义提供方",
@@ -1388,6 +1390,7 @@ export const sourceTranslations: Record<string, string> = {
   "{model} isn't available on this account. Check the provider's dashboard or choose another model.":
     "此账号无法使用 {model}。请查看提供方控制台，或改选其他模型。",
   "ChatGPT, Claude, or an API key": "ChatGPT、Claude 或 API 密钥",
+  "Your data stays on your own server, never on ours.": "数据只保存在你自己的服务器上",
   "Meet your first bot": "认识你的第一个机器人",
   "Give it a name and a job": "为它命名并分配工作",
   "Run this on the computer that will host your bots, then come back here.":
@@ -1920,6 +1923,7 @@ export const sourceTranslations: Record<string, string> = {
     "给它取个名字并分配工作。这些随时可以更改。",
   "Gives bots a browser and files": "为机器人提供浏览器和文件",
   "Hi! Let's get you set up.": "你好！我们来完成设置。",
+  "Hi! I'm your AI teammate. Let's get you set up.": "你好，我是你的 AI 同事，先一起把环境搭好吧！",
   "Hi, I'm {name}. {greeting}": "你好，我是 {name}。{greeting}",
   "I can research, write, and take care of tasks on the web. What's first?":
     "我可以做研究、写作，并在网上处理各种任务。先从什么开始？",

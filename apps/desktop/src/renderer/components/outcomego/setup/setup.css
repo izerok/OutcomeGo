@@ -801,6 +801,7 @@
 }
 .setup-robots {
   position: relative;
+  flex-wrap: wrap;
   padding-top: 76px;
 }
 .setup-robots > span {
@@ -822,7 +823,7 @@
 .setup-hello {
   position: absolute;
   top: 0;
-  left: 50%;
+  left: 10%;
   border-radius: 18px 18px 18px 6px;
   background: var(--setup-card);
   box-shadow: var(--setup-card-shadow);
@@ -839,6 +840,45 @@
 .setup-robots svg {
   width: 100%;
   height: 100%;
+}
+/* The model logos under the robots: which AI the bots can run on (logos only). */
+.setup-models {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin: 44px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.setup-models li {
+  display: grid;
+  width: 40px;
+  height: 40px;
+  place-items: center;
+  border: 1px solid var(--setup-line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--setup-card) 82%, transparent);
+  color: var(--setup-ink);
+  backdrop-filter: blur(8px);
+}
+/* The assurance under the steps on the welcome screen. */
+.setup-assurance {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 22px 0 0;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--setup-success) 9%, transparent);
+  padding: 10px 12px;
+  color: var(--setup-ink);
+  font-size: 13px;
+}
+.setup-assurance svg {
+  flex-shrink: 0;
+  color: var(--setup-success);
 }
 @keyframes setup-float {
   50% {
@@ -2082,6 +2122,9 @@
     opacity: 0;
     transform: scale(0.25);
   }
+}
+.setup-models {
+  animation: setup-fade-in 420ms ease-out calc(700ms + var(--i, 0) * 150ms) both;
 }
 .setup-hello {
   transform-origin: 8% 100%;

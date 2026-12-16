@@ -1,7 +1,7 @@
 import { withDefaultScheme } from "@outcomego/client-core/http";
 import type { SystemVersionView } from "@outcomego/contracts";
 import type { SpaceKind } from "@outcomego/contracts/space-access";
-import { Bot, Check, Copy, Server, Sparkles } from "lucide-react";
+import { Bot, Check, Copy, Server, ShieldCheck, Sparkles } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   canOpenLocalNetworkSettings,
@@ -355,8 +355,8 @@ export default function SignInFlow({
           <li>
             <Sparkles aria-hidden="true" className="size-4" />
             <span>
-              <strong>{t("Choose your bots' AI")}</strong>
-              <small>{t("ChatGPT, Claude, or an API key")}</small>
+              <strong>{t("Choose the AI you already have")}</strong>
+              <small>{t("An AI subscription, an API, or a local model")}</small>
             </span>
           </li>
           <li>
@@ -367,6 +367,10 @@ export default function SignInFlow({
             </span>
           </li>
         </ol>
+        <p className="setup-assurance">
+          <ShieldCheck aria-hidden="true" className="size-4" />
+          {t("Your data stays on your own server, never on ours.")}
+        </p>
         {localServer ? (
           <p className="setup-note" data-tone="success">
             <SetupDrawnCheck />
