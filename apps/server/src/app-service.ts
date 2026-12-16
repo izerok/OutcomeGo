@@ -59,8 +59,10 @@ import {
   AgentMessaging,
   appendAgentTimelineEvent,
   AssetStore,
+  continueRequest,
   enqueueOutcomePrereviewIfNeeded,
   GroupTaskService,
+  PRIORITY,
   readFeatureSettings,
   type RoutineMutationInput,
   MemoryCurationService,
@@ -496,6 +498,56 @@ export class AppService {
       (runId) => Effect.runPromise(this.runs.cancel(runId)).then(() => undefined),
       activityDigests,
       this.pluginWorkSyncer,
+      {
+        // Panel approvals decide through the existing card/goal mechanisms.
+        respondToWidget: (messageId, input) =>
+          Effect.runPromise(this.richMessages.respondToWidget(messageId, input)),
+        dismissWidget: (messageId, input) =>
+          Effect.runPromise(this.richMessages.dismissWidget(messageId, input)),
+        approveOutcome: (outcomeId, revisionNumber, input, actor) =>
+          Effect.runPromise(this.outcomes.approve(outcomeId, revisionNumber, input, actor)),
+        mutateExternalDraft: (messageId, input) =>
+          Effect.runPromise(this.richMessages.externalDrafts.mutate(messageId, input)),
+        // Dismissing a card / discarding a draft does not wake the bot, so a
+        // panel rejection enqueues the wake itself. Keyed by approval id:
+        // repeating a landed rejection finds the wake already there.
+        wakeAfterRejection: async ({ botId, channelId, sourceRunId, approvalId, kind }) => {
+          const clientId = `panel:${approvalId}:reject-wake`;
+          await this.prisma.$transaction(async (tx) => {
+            const existing = await tx.message.findFirst({
+              where: { botId, clientId },
+              select: { id: true },
+            });
+            if (existing) return;
+            const bot = await tx.bot.findUnique({
+              where: { id: botId },
+              select: { status: true },
+            });
+            if (bot?.status !== "active") return;
+            await this.messaging.enqueueWake(tx, {
+              botId,
+              channelId,
+              taskContextRunId: await continueRequest(tx, {
+                botId,
+                channelId,
+                sourceRunId,
+                ownerReplyId: approvalId,
+              }),
+              origin: "user",
+              type: "approval.rejected",
+              content:
+                kind === "credential_read"
+                  ? `[SAND_HIDDEN_PROMPT]BITWARDEN_APPROVAL:${approvalId} The user denied the credential read. Do not read that item; continue without it or ask what to do instead.`
+                  : kind === "network_policy"
+                    ? `[SAND_HIDDEN_PROMPT]COMPUTER_NETWORK_POLICY_APPROVAL:${approvalId} The user denied the proposed computer firewall policy. Do not apply the policy.`
+                    : "[SAND_HIDDEN_PROMPT]The user rejected your external message draft without sending. Do not send that message yourself; only draft or send again if the user explicitly asks.",
+              clientId,
+              priority: PRIORITY.user,
+              wrapUserContent: false,
+            });
+          });
+        },
+      },
     );
     this.schedule = new ScheduleService(this.prisma);
     this.calendarFeeds = new CalendarFeedService(this.prisma, this.schedule);
