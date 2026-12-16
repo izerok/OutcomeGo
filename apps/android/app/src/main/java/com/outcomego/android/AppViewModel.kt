@@ -201,6 +201,9 @@ sealed interface PanelNotice {
     data class Guidance(override val id: Long, val guidance: PanelApprovalGuidance) : PanelNotice
     data class ServerError(override val id: Long, val message: String) : PanelNotice
     data class DecideFailed(override val id: Long, val approve: Boolean) : PanelNotice
+
+    /** Still in the queue after deciding (draft mid-send or reopened). */
+    data class StillPending(override val id: Long, val sending: Boolean) : PanelNotice
 }
 
 /**
@@ -253,7 +256,9 @@ class AppViewModel @JvmOverloads constructor(
     private var directoryRefreshJob: Job? = null
     private var activityJob: Job? = null
     private var panelJob: Job? = null
+    private var panelJobGeneration = -1L
     private var panelPollJob: Job? = null
+    private var panelPollGeneration = -1L
     private var panelQueued = false
     private var panelNoticeSeq = 0L
 
@@ -377,7 +382,7 @@ class AppViewModel @JvmOverloads constructor(
                     outbox = outboxStore.read(accountScope(restored)),
                 )
             }
-            sessionGeneration += 1
+            resetActivityPanelForNewSession()
             loadDirectory()
             loadFeatureData()
             refreshServerUpdate()
@@ -591,7 +596,7 @@ class AppViewModel @JvmOverloads constructor(
                             ),
                         )
                     }
-                    sessionGeneration += 1
+                    resetActivityPanelForNewSession()
                     loadDirectory()
                     loadFeatureData()
                     refreshServerUpdate()
@@ -679,17 +684,42 @@ class AppViewModel @JvmOverloads constructor(
     fun refreshActivityPanel() = scheduleActivityPanelRefresh()
 
     /**
+     * The signed-in session is being replaced or cleared: bump the epoch,
+     * cancel panel work started against the old session (a queued refresh
+     * behind a stale job would otherwise be swallowed when that job exits
+     * on the generation change), and drop the old server's panel data so
+     * it cannot show through under the new session.
+     */
+    private fun resetActivityPanelForNewSession() {
+        sessionGeneration += 1
+        panelJob?.cancel()
+        panelJob = null
+        panelPollJob?.cancel()
+        panelPollJob = null
+        panelQueued = false
+        mutableState.update { state ->
+            state.copy(
+                activityPanel = ActivityPanelUiState(
+                    streamHealthy = state.activityPanel.streamHealthy,
+                ),
+            )
+        }
+    }
+
+    /**
      * Event bursts collapse into one request in flight plus at most one queued
      * re-run after a short debounce, mirroring the desktop panel. Live product
      * events drive this while the event channel is healthy; the 3s poll in
      * [setPanelStreamHealthy] is only the disconnected fallback.
      */
     private fun scheduleActivityPanelRefresh() {
-        if (panelJob?.isActive == true) {
+        if (panelJob?.isActive == true && panelJobGeneration == sessionGeneration) {
             panelQueued = true
             return
         }
+        panelJob?.cancel()
         val generation = sessionGeneration
+        panelJobGeneration = generation
         panelJob = viewModelScope.launch {
             do {
                 panelQueued = false
@@ -751,10 +781,13 @@ class AppViewModel @JvmOverloads constructor(
     suspend fun loadActivityTaskDetail(taskId: String): Result<PanelTaskDetail> {
         val api = activeGateway as? MobileFeatureApi
             ?: return Result.failure(IllegalStateException("Activity needs a connected server."))
+        val generation = sessionGeneration
         return runCatching {
-            parsePanelTaskDetail(
+            val detail = parsePanelTaskDetail(
                 api.request(HttpMethod.GET, "/api/activity/panel/tasks/${panelPathSegment(taskId)}"),
             )
+            check(generation == sessionGeneration) { "Session changed while loading." }
+            detail
         }
     }
 
@@ -786,14 +819,22 @@ class AppViewModel @JvmOverloads constructor(
                     state.copy(
                         activityPanel = panel.copy(
                             // Drop it at once; the reload confirms, and a failed
-                            // reload must not resurrect a decided approval.
-                            data = panel.data?.copy(
+                            // reload must not resurrect a decided approval. An
+                            // object still pending afterwards (draft mid-send
+                            // or reopened after a failed send) stays queued.
+                            data = if (result.pending) panel.data else panel.data?.copy(
                                 approvals = panel.data.approvals.filterNot { it.id == approval.id },
                             ),
-                            notice = if (approve) {
-                                PanelNotice.Approved(++panelNoticeSeq, result.kind.ifEmpty { approval.kind })
-                            } else {
-                                PanelNotice.Rejected(++panelNoticeSeq)
+                            notice = when {
+                                result.pending -> PanelNotice.StillPending(
+                                    ++panelNoticeSeq,
+                                    sending = result.status == "sending",
+                                )
+                                approve -> PanelNotice.Approved(
+                                    ++panelNoticeSeq,
+                                    result.kind.ifEmpty { approval.kind },
+                                )
+                                else -> PanelNotice.Rejected(++panelNoticeSeq)
                             },
                         ),
                     )
@@ -838,9 +879,11 @@ class AppViewModel @JvmOverloads constructor(
             }
             return false
         } finally {
-            mutableState.update { state ->
-                if (state.activityPanel.busyApprovalId != approval.id) state
-                else state.copy(activityPanel = state.activityPanel.copy(busyApprovalId = null))
+            if (generation == sessionGeneration) {
+                mutableState.update { state ->
+                    if (state.activityPanel.busyApprovalId != approval.id) state
+                    else state.copy(activityPanel = state.activityPanel.copy(busyApprovalId = null))
+                }
             }
         }
     }
@@ -859,7 +902,9 @@ class AppViewModel @JvmOverloads constructor(
      */
     private fun setPanelStreamHealthy(healthy: Boolean) {
         val wasHealthy = mutableState.value.activityPanel.streamHealthy
-        if (wasHealthy == healthy && (healthy || panelPollJob?.isActive == true)) return
+        val pollCurrent = panelPollJob?.isActive == true &&
+            panelPollGeneration == sessionGeneration
+        if (wasHealthy == healthy && (healthy || pollCurrent)) return
         mutableState.update {
             it.copy(activityPanel = it.activityPanel.copy(streamHealthy = healthy))
         }
@@ -867,8 +912,10 @@ class AppViewModel @JvmOverloads constructor(
             panelPollJob?.cancel()
             panelPollJob = null
             scheduleActivityPanelRefresh()
-        } else if (panelPollJob?.isActive != true) {
+        } else if (!pollCurrent) {
+            panelPollJob?.cancel()
             val generation = sessionGeneration
+            panelPollGeneration = generation
             panelPollJob = viewModelScope.launch {
                 while (isActive && generation == sessionGeneration &&
                     !mutableState.value.activityPanel.streamHealthy
@@ -1934,12 +1981,9 @@ class AppViewModel @JvmOverloads constructor(
         inFlightLibraryDownloads.clear()
         inFlightChatDownloads.clear()
         runLocalIndexUpdate("launcher shortcuts") { launcherShortcuts.clear() }
-        sessionGeneration += 1
+        resetActivityPanelForNewSession()
         syncJob?.cancel()
         outboxJob?.cancel()
-        panelJob?.cancel()
-        panelPollJob?.cancel()
-        panelQueued = false
         viewModelScope.launch { runCatching { activeGateway.signOut() } }
         activeGateway = gateway
         confirmedSidebarVersion = SidebarVersion()

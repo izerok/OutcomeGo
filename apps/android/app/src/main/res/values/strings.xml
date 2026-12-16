@@ -204,6 +204,8 @@
     <string name="activity_approved_goal">Approved goal</string>
     <string name="activity_approved_decision">Approved decision</string>
     <string name="activity_rejected">Rejected</string>
+    <string name="activity_still_sending">Sending…</string>
+    <string name="activity_send_unfinished">Send didn\'t finish. It\'s still waiting.</string>
     <string name="activity_couldnt_approve">Couldn’t approve. It’s still waiting.</string>
     <string name="activity_couldnt_reject">Couldn’t reject. It’s still waiting.</string>
     <string name="activity_kind_external_send">External send</string>

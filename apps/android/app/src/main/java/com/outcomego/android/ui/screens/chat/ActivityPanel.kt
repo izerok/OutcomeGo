@@ -931,6 +931,10 @@ private fun panelNoticeText(notice: PanelNotice): String = when (notice) {
         },
     )
     is PanelNotice.Rejected -> stringResource(R.string.activity_rejected)
+    is PanelNotice.StillPending -> stringResource(
+        if (notice.sending) R.string.activity_still_sending
+        else R.string.activity_send_unfinished,
+    )
     is PanelNotice.ServerError -> notice.message
     is PanelNotice.DecideFailed -> stringResource(
         if (notice.approve) R.string.activity_couldnt_approve else R.string.activity_couldnt_reject,

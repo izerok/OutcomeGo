@@ -271,7 +271,9 @@ const headlineLine = (
   t: (key: string, values?: Record<string, string | number>) => string,
   options?: { unknown?: boolean; stale?: boolean }
 ): string => {
-  if (!summary) return options?.unknown ? t("Status unknown") : t("Idle");
+  // No summary (not loaded yet, or the bot is absent from the overview
+  // in a create/archive race) is unknown, never a fabricated "Idle".
+  if (!summary) return t("Status unknown");
   const params = summary.headlineParams;
   // Waiting with nothing to approve is "waiting for you", not "approve".
   const label =
@@ -1353,6 +1355,19 @@ export function BotActivityPanel({
       try {
         const result = await activityPanelApi.decideApproval(approval.id, decision);
         setConfirming(null);
+        if (result.pending) {
+          // Still in the queue afterwards (an external draft mid-send, or
+          // reopened after a failed send): keep the entry and say so
+          // instead of reporting a send that has not landed.
+          toast.info(
+            result.status === "sending"
+              ? t("Sending…")
+              : t("Send didn't finish. It's still waiting.")
+          );
+          load();
+          refresh();
+          return;
+        }
         // Drop it from the queue at once; the reload below confirms, and a
         // failed reload must not resurrect a decided approval.
         setData((current) =>

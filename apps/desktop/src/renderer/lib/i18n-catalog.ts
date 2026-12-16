@@ -2501,6 +2501,7 @@ export const sourceTranslations: Record<string, string> = {
   "Send this message?": "发送这条消息？",
   "Send voice note": "发送语音消息",
   "Sending…": "正在发送…",
+  "Send didn't finish. It's still waiting.": "发送未完成，仍在等待处理。",
   Sent: "已发送",
   "Sent to": "发送给",
   "Sent without asking, as allowed on {where}": "未询问即发送，因为 {where} 已允许",

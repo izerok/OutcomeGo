@@ -884,12 +884,23 @@ struct ActivityPanelSheet: View {
         method: "POST", body: .object([:])
       ).decode(ActivityApprovalDecision.self)
       confirming = nil
-      toast = ActivityToast(
-        text: approve
-          ? activityLocalized(
-            activityApprovedToastKey(kind: result.kind.isEmpty ? approval.kind : result.kind))
-          : L10n.text("Rejected"),
-        isError: false)
+      if result.pending {
+        // Still in the queue afterwards (draft mid-send, or reopened after
+        // a failed send): say so instead of reporting a send that has not
+        // landed. The reload below keeps the entry visible.
+        toast = ActivityToast(
+          text: result.status == "sending"
+            ? L10n.text("Sending…")
+            : L10n.text("Send didn't finish. It's still waiting."),
+          isError: false)
+      } else {
+        toast = ActivityToast(
+          text: approve
+            ? activityLocalized(
+              activityApprovedToastKey(kind: result.kind.isEmpty ? approval.kind : result.kind))
+            : L10n.text("Rejected"),
+          isError: false)
+      }
       reloadCounter += 1
     } catch let error as APIError {
       if let guidance = activityApprovalGuidanceKey(code: error.code) {

@@ -11365,6 +11365,16 @@
         }
       }
     },
+    "Send didn't finish. It's still waiting." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "发送未完成，仍在等待处理。"
+          }
+        }
+      }
+    },
     "Sending…" : {
       "localizations" : {
         "zh-Hans" : {

@@ -5,9 +5,8 @@ import type {
 import type { Database } from "bun:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { chmod, chown, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { agentProcessIdentity } from "./agent-process";
 import {
   AgentDirectoryInventory,
   type AgentDirectoryDiscoveryMetrics,
@@ -57,24 +56,10 @@ export const BOT_AGENT_STORE_IDLE_CLOSE_MS = 2 * 60_000;
 // The computer supervisor and server/worker have different UIDs, but share
 // the box group. The server and worker create some of these directories with
 // owner-only modes, and mkdir does not change an existing directory's mode.
-// The supervisor normally runs as root with the box group as its primary
-// group, but a root supervisor started with the root group (bare-metal
-// systemd without Group=) would leave root:root directories the server user
-// cannot even scan (EACCES on automations/). Repair the group to the agent
-// group whenever we are root, which also migrates directories created
-// before this fix on the next open.
-const shareWithAgentGroup = async (path: string): Promise<void> => {
-  const { gid } = agentProcessIdentity();
-  if (gid === undefined) return;
-  const info = await stat(path);
-  if (info.gid !== gid) await chown(path, info.uid, gid);
-};
-
 const ensureSharedAgentDirectory = async (directory: string): Promise<void> => {
   await mkdir(directory, { recursive: true, mode: 0o770 });
   const mode = (await stat(directory)).mode & 0o7777;
   if ((mode & 0o070) !== 0o070) await chmod(directory, mode | 0o070);
-  await shareWithAgentGroup(directory);
 };
 
 /**
@@ -183,7 +168,6 @@ export class BotAgentStore {
         await Promise.all([rm(`${path}-wal`, { force: true }), rm(`${path}-shm`, { force: true })]);
       }
       await chmod(path, SQLITE_MODE);
-      await shareWithAgentGroup(path);
     }
   }
 
@@ -302,7 +286,6 @@ export class BotAgentStore {
         throw error;
       }
       await Promise.all([chmod(storePath, SQLITE_MODE), chmod(blobPath, SQLITE_MODE)]);
-      await Promise.all([shareWithAgentGroup(storePath), shareWithAgentGroup(blobPath)]);
       const rootRow = blobs.query("SELECT data FROM blobs WHERE id = ?").get(LIVE_ROOT_ID) as {
         data: Uint8Array;
       } | null;
@@ -693,16 +676,11 @@ export class BotAgentStore {
     let removed = false;
     if (present) {
       await ensureSharedAgentDirectory(this.orphanRoot);
-      const retired = join(
-        this.orphanRoot,
-        `${agentId}.${this.now().toString(36)}.${randomUUID()}`
-      );
+      const retired = join(this.orphanRoot, `${agentId}.${this.now().toString(36)}.${randomUUID()}`);
       try {
         await rename(directory, retired);
       } catch (error) {
-        console.warn(
-          `agent directory ${agentId} could not be moved out of the roster: ${String(error)}`
-        );
+        console.warn(`agent directory ${agentId} could not be moved out of the roster: ${String(error)}`);
         await rm(directory, { recursive: true, force: true });
       }
       removed = true;

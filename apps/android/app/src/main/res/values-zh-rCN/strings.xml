@@ -204,6 +204,8 @@
     <string name="activity_approved_goal">已批准目标</string>
     <string name="activity_approved_decision">已批准决定</string>
     <string name="activity_rejected">已拒绝</string>
+    <string name="activity_still_sending">正在发送…</string>
+    <string name="activity_send_unfinished">发送未完成，仍在等待处理。</string>
     <string name="activity_couldnt_approve">批准失败，仍在等待。</string>
     <string name="activity_couldnt_reject">拒绝失败，仍在等待。</string>
     <string name="activity_kind_external_send">对外发送</string>
