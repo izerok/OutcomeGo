@@ -111,6 +111,7 @@ import { useOutcomeActionCounts } from "./hooks/use-outcome-action-counts";
 import { useTodayCalendarCount } from "./hooks/use-today-calendar-count";
 import { useOutcomeGo } from "./state/use-outcomego";
 import { MessagesGrantsPrompt } from "./components/outcomego/settings/messages-permissions-dialog";
+import { ScreenGrantsPrompt } from "./components/outcomego/settings/screen-control";
 
 const Onboarding = lazy(() =>
   import("./components/outcomego/onboarding").then((module) => ({ default: module.Onboarding }))
@@ -2168,6 +2169,7 @@ export default function App() {
           </section>
 
           <MessagesGrantsPrompt />
+          <ScreenGrantsPrompt />
           {loadedSurfaces.current.dialogs && (
             <Suspense fallback={null}>
               <DesktopDialogs

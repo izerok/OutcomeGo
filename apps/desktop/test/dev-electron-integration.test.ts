@@ -80,6 +80,8 @@ test("development supervisor builds, reloads every entry and lazy chunk, and shu
     await put("src/preload/index.ts", 'console.log("initial preload");');
     await put("src/preload/screenbot.ts", 'console.log("initial screenbot preload");');
     await put("src/preload/botdock.ts", 'console.log("initial botdock preload");');
+    await put("src/preload/screen-control-overlay.ts", 'console.log("initial screen overlay preload");');
+    await put("src/preload/screen-control-confirm.ts", 'console.log("initial screen confirm preload");');
     await put("../cli/src/main.ts", 'console.log("initial updater");');
 
     child = Bun.spawn([process.execPath, "scripts/dev-electron.ts"], {

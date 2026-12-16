@@ -235,12 +235,24 @@ interface Window {
       update: (request: {
         machineLabel?: string;
         messagesEnabled?: boolean;
+        screenControlEnabled?: boolean;
+        screenConfirmRules?: Partial<OutcomeGoScreenConfirmRules>;
       }) => Promise<OutcomeGoComputerSettings>;
       messagesPermissions: (
         request?: "fullDiskAccess" | "automation" | "contacts"
       ) => Promise<OutcomeGoMessagesPermissions | null>;
       messagesIcon?: () => Promise<string | null>;
       onMessagesGrantsNeeded?: (listener: () => void) => () => void;
+      screenPermissions?: (
+        request?: "screenRecording" | "accessibility"
+      ) => Promise<OutcomeGoScreenPermissions | null>;
+      screenState?: () => Promise<OutcomeGoScreenSessionState>;
+      resumeScreenControl?: () => Promise<OutcomeGoScreenSessionState>;
+      stopScreenControl?: () => Promise<OutcomeGoScreenSessionState>;
+      onScreenStateChanged?: (
+        listener: (state: OutcomeGoScreenSessionState) => void
+      ) => () => void;
+      onScreenGrantsNeeded?: (listener: () => void) => () => void;
     };
     files: {
       downloadAll: (
@@ -340,6 +352,23 @@ interface OutcomeGoComputerSettings {
   };
   messagesEnabled: boolean;
   messagesSupported: boolean;
+  screenControlEnabled?: boolean;
+  screenControlSupported?: boolean;
+  screenConfirmRules?: OutcomeGoScreenConfirmRules;
+}
+
+interface OutcomeGoScreenConfirmRules {
+  enabled: boolean;
+  timeoutMs: number;
+  categories: {
+    send: boolean;
+    delete: boolean;
+    payment: boolean;
+    credentials: boolean;
+  };
+  extraKeywords: Partial<Record<"send" | "delete" | "payment" | "credentials", string[]>>;
+  extraTriggerRoles: string[];
+  ignoredKeywords: string[];
 }
 
 interface OutcomeGoMessagesPermissions {
@@ -347,6 +376,14 @@ interface OutcomeGoMessagesPermissions {
   automation: "granted" | "denied" | "notAsked" | "unknown";
   contacts: "granted" | "denied" | "notAsked" | "unknown";
 }
+
+interface OutcomeGoScreenPermissions {
+  screenRecording: boolean;
+  accessibility: boolean;
+  devTargetApp?: string;
+}
+
+type OutcomeGoScreenSessionState = "idle" | "active" | "stopped";
 
 interface OutcomeGoReleaseNotes {
   version: string;

@@ -101,6 +101,30 @@ const bundleCommands = [
     "--external",
     "electron",
   ],
+  [
+    "build",
+    "src/preload/screen-control-overlay.ts",
+    "--outfile",
+    "dist-electron/screen-control-overlay-preload.cjs",
+    "--target",
+    "node",
+    "--format",
+    "cjs",
+    "--external",
+    "electron",
+  ],
+  [
+    "build",
+    "src/preload/screen-control-confirm.ts",
+    "--outfile",
+    "dist-electron/screen-control-confirm-preload.cjs",
+    "--target",
+    "node",
+    "--format",
+    "cjs",
+    "--external",
+    "electron",
+  ],
 ] as const;
 
 const delay = (milliseconds: number) =>

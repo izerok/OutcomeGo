@@ -290,11 +290,30 @@ contextBridge.exposeInMainWorld("outcomego", {
     network: request("network:get"),
     shareNetwork: request<[boolean]>("network:share"),
     get: request("computer:get"),
-    update: request<[{ machineLabel?: string; messagesEnabled?: boolean }]>("computer:update"),
+    update: request<
+      [
+        {
+          machineLabel?: string;
+          messagesEnabled?: boolean;
+          screenControlEnabled?: boolean;
+          screenConfirmRules?: Record<string, unknown>;
+        },
+      ]
+    >("computer:update"),
     messagesPermissions: (request?: "fullDiskAccess" | "automation" | "contacts") =>
       invoke("computer:messages-permissions", request ?? null),
     messagesIcon: request<[], string | null>("computer:messages-icon"),
     onMessagesGrantsNeeded: (listener: () => void) => subscribe("messages-grants-needed", listener),
+    screenPermissions: (request?: "screenRecording" | "accessibility") =>
+      invoke("computer:screen-permissions", request ?? null),
+    screenState: request<[], "idle" | "active" | "stopped">("computer:screen-state"),
+    resumeScreenControl: request<[], "idle" | "active" | "stopped">("computer:screen-resume"),
+    stopScreenControl: request<[], "idle" | "active" | "stopped">("computer:screen-stop"),
+    onScreenStateChanged: (listener: (state: "idle" | "active" | "stopped") => void) =>
+      subscribe("computer:screen-state-changed", (value) => {
+        if (value === "idle" || value === "active" || value === "stopped") listener(value);
+      }),
+    onScreenGrantsNeeded: (listener: () => void) => subscribe("screen-grants-needed", listener),
   },
   files: {
     downloadAll: (files: Array<{ fileName: string; url: string }>) =>

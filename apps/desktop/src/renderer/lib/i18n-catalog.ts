@@ -4995,6 +4995,27 @@ export const sourceTranslations: Record<string, string> = {
   "Offline": "离线",
   "Bound cloud computer {name} is offline. Tasks will not fall back silently to another computer.":
     "已绑定的云电脑「{name}」当前离线，任务不会静默切换到其他云电脑。",
+  "Screen control": "本机屏幕控制",
+  "Allow bots to control this Mac's screen": "允许机器人操作本机屏幕",
+  "Lets bots view screenshots and operate apps on this Mac. Screenshots are sent to your model and kept in the conversation.":
+    "允许机器人查看本机截图并操作桌面应用。截图会发送给所用模型并保留在对话记录中。",
+  "Screen Recording": "屏幕录制",
+  "Accessibility": "辅助功能",
+  "Lets bots capture screenshots of this Mac": "允许机器人截取这台 Mac 的屏幕画面",
+  "Lets bots click, type, and scroll on this Mac": "允许机器人在这台 Mac 上点击、输入和滚动",
+  "Allow OutcomeGo to Control This Screen": "允许 OutcomeGo 控制本机屏幕",
+  "OutcomeGo needs Screen Recording to capture your screen and Accessibility to click, type, and scroll when asked":
+    "OutcomeGo 需要「屏幕录制」权限来查看屏幕，需要「辅助功能」权限来执行点击、输入与滚动",
+  "Turn on Screen Recording in System Settings, then quit and reopen OutcomeGo for it to take effect.":
+    "请在系统设置中开启「屏幕录制」，然后退出并重新打开 OutcomeGo 使其生效。",
+  "Development mode: grant permissions to {app} (or the terminal running it) in System Settings, not the installed OutcomeGo app.":
+    "开发模式：请在系统设置中为「{app}」（或启动它的终端）授权，而非已安装的 OutcomeGo 应用。",
+  "Screen Recording and Accessibility are allowed": "已授予「屏幕录制」与「辅助功能」权限",
+  "Screen control is stopped": "本机屏幕控制已停止",
+  "You stopped bot control on this Mac. Resume when you want to allow it again.":
+    "你已中止机器人对这台 Mac 的屏幕控制。需要再次允许时请点击「恢复」。",
+  "Bot is controlling this Mac": "机器人正在控制此电脑",
+  "Press Esc twice or click Stop to interrupt immediately": "连按两次 Esc 或点击「停止」可立即中止",
 };
 
 const interpolate = (text: string, values?: TranslationValues): string =>
