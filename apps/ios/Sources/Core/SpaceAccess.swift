@@ -473,6 +473,261 @@ public struct PersonalEnterpriseTokenUsageView: Codable, Equatable, Sendable {
   }
 }
 
+// MARK: - Personal Space Detailed Model Token Usage (Spec 018)
+
+public enum PersonalUsagePeriod: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+  case today = "today"
+  case last7Days = "7d"
+  case last30Days = "30d"
+  case currentMonth = "current_month"
+  case all = "all"
+}
+
+public enum UsageTaskType: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+  case chat = "chat"
+  case routine = "routine"
+  case cloudComputer = "cloud_computer"
+  case other = "other"
+}
+
+public enum PersonalUsageSummaryStatus: String, Codable, Equatable, Hashable, Sendable {
+  case ready
+  case partial
+  case empty
+  case unknown
+}
+
+public struct TokenUsageMetrics: Codable, Equatable, Sendable {
+  public let totalTokens: Int64?
+  public let inputTokens: Int64?
+  public let cachedInputTokens: Int64?
+  public let outputTokens: Int64?
+  public let reasoningTokens: Int64?
+  public let invocationCount: Int
+  public let knownInvocationCount: Int
+  public let unknownInvocationCount: Int
+  public let notApplicableInvocationCount: Int
+
+  public init(
+    totalTokens: Int64?,
+    inputTokens: Int64?,
+    cachedInputTokens: Int64?,
+    outputTokens: Int64?,
+    reasoningTokens: Int64?,
+    invocationCount: Int,
+    knownInvocationCount: Int,
+    unknownInvocationCount: Int,
+    notApplicableInvocationCount: Int
+  ) {
+    self.totalTokens = totalTokens
+    self.inputTokens = inputTokens
+    self.cachedInputTokens = cachedInputTokens
+    self.outputTokens = outputTokens
+    self.reasoningTokens = reasoningTokens
+    self.invocationCount = invocationCount
+    self.knownInvocationCount = knownInvocationCount
+    self.unknownInvocationCount = unknownInvocationCount
+    self.notApplicableInvocationCount = notApplicableInvocationCount
+  }
+
+  static func parse(from dict: [String: JSON]) -> TokenUsageMetrics {
+    func optInt64(_ value: JSON?) -> Int64? {
+      guard case .number(let n) = value, n.isFinite, n >= 0, n <= Double(Int64.max) else {
+        return nil
+      }
+      return Int64(n.rounded(.towardZero))
+    }
+    func nonNegInt(_ value: JSON?) -> Int {
+      guard case .number(let n) = value, n.isFinite, n >= 0 else { return 0 }
+      return Int(n.rounded(.towardZero))
+    }
+    return TokenUsageMetrics(
+      totalTokens: optInt64(dict["totalTokens"]),
+      inputTokens: optInt64(dict["inputTokens"]),
+      cachedInputTokens: optInt64(dict["cachedInputTokens"]),
+      outputTokens: optInt64(dict["outputTokens"]),
+      reasoningTokens: optInt64(dict["reasoningTokens"]),
+      invocationCount: nonNegInt(dict["invocationCount"]),
+      knownInvocationCount: nonNegInt(dict["knownInvocationCount"]),
+      unknownInvocationCount: nonNegInt(dict["unknownInvocationCount"]),
+      notApplicableInvocationCount: nonNegInt(dict["notApplicableInvocationCount"])
+    )
+  }
+}
+
+public struct PersonalUsagePeriodBucket: Codable, Equatable, Identifiable, Sendable {
+  public var id: String { bucketKey }
+  public let bucketKey: String
+  public let label: String
+  public let startAt: String
+  public let endAt: String
+  public let metrics: TokenUsageMetrics
+}
+
+public struct PersonalUsageModelItem: Codable, Equatable, Identifiable, Sendable {
+  public var id: String { key }
+  public let key: String
+  public let providerId: String?
+  public let providerName: String?
+  public let modelId: String?
+  public let modelName: String?
+  public let sharePercent: Double
+  public let metrics: TokenUsageMetrics
+}
+
+public struct PersonalUsageBotItem: Codable, Equatable, Identifiable, Sendable {
+  public var id: String { key }
+  public let key: String
+  public let botId: String?
+  public let botName: String?
+  public let botIcon: String?
+  public let botColor: String?
+  public let hasAvatar: Bool
+  public let botUpdatedAt: String?
+  public let deleted: Bool
+  public let system: Bool
+  public let sharePercent: Double
+  public let metrics: TokenUsageMetrics
+}
+
+public struct PersonalUsageTaskTypeItem: Codable, Equatable, Identifiable, Sendable {
+  public var id: String { taskType.rawValue }
+  public let taskType: UsageTaskType
+  public let sharePercent: Double
+  public let metrics: TokenUsageMetrics
+}
+
+public struct PersonalTokenUsageDetailsView: Codable, Equatable, Sendable {
+  public let spaceMode: SpaceKind
+  public let period: PersonalUsagePeriod
+  public let bucketGranularity: String
+  public let rangeStartAt: String?
+  public let rangeEndAt: String
+  public let status: PersonalUsageSummaryStatus
+  public let summary: TokenUsageMetrics
+  public let byPeriod: [PersonalUsagePeriodBucket]
+  public let byModel: [PersonalUsageModelItem]
+  public let byBot: [PersonalUsageBotItem]
+  public let byTaskType: [PersonalUsageTaskTypeItem]
+  public let updatedAt: String?
+
+  public static func parse(from json: JSON) throws -> PersonalTokenUsageDetailsView {
+    guard case .object(let dict) = json else {
+      throw APIError.invalidResponse
+    }
+    if let rawMode = dict["spaceMode"]?.string, rawMode != "personal" {
+      throw APIError("PersonalTokenUsageDetailsView requires personal spaceMode")
+    }
+    func optString(_ value: JSON?) -> String? {
+      guard case .string(let s) = value else { return nil }
+      let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? nil : trimmed
+    }
+    func clampPercent(_ value: JSON?) -> Double {
+      guard case .number(let n) = value, n.isFinite else { return 0 }
+      return min(100, max(0, (n * 10).rounded() / 10))
+    }
+
+    let period = PersonalUsagePeriod(rawValue: dict["period"]?.string ?? "") ?? .last30Days
+    let granularity = optString(dict["bucketGranularity"]) ?? "day"
+    let rangeStartAt = optString(dict["rangeStartAt"])
+    let rangeEndAt = optString(dict["rangeEndAt"]) ?? ""
+    let status = PersonalUsageSummaryStatus(rawValue: dict["status"]?.string ?? "") ?? .unknown
+    let summaryDict: [String: JSON] = {
+      if case .object(let s) = dict["summary"] { return s }
+      return [:]
+    }()
+    let summary = TokenUsageMetrics.parse(from: summaryDict)
+
+    var byPeriod: [PersonalUsagePeriodBucket] = []
+    if case .array(let items) = dict["byPeriod"] {
+      for item in items {
+        guard case .object(let rec) = item, let key = optString(rec["bucketKey"]) else { continue }
+        byPeriod.append(
+          PersonalUsagePeriodBucket(
+            bucketKey: key,
+            label: optString(rec["label"]) ?? key,
+            startAt: optString(rec["startAt"]) ?? rangeEndAt,
+            endAt: optString(rec["endAt"]) ?? rangeEndAt,
+            metrics: TokenUsageMetrics.parse(from: rec)
+          )
+        )
+      }
+    }
+
+    var byModel: [PersonalUsageModelItem] = []
+    if case .array(let items) = dict["byModel"] {
+      for item in items {
+        guard case .object(let rec) = item else { continue }
+        byModel.append(
+          PersonalUsageModelItem(
+            key: optString(rec["key"]) ?? "unknown::unknown",
+            providerId: optString(rec["providerId"]),
+            providerName: optString(rec["providerName"]),
+            modelId: optString(rec["modelId"]),
+            modelName: optString(rec["modelName"]),
+            sharePercent: clampPercent(rec["sharePercent"]),
+            metrics: TokenUsageMetrics.parse(from: rec)
+          )
+        )
+      }
+    }
+
+    var byBot: [PersonalUsageBotItem] = []
+    if case .array(let items) = dict["byBot"] {
+      for item in items {
+        guard case .object(let rec) = item else { continue }
+        byBot.append(
+          PersonalUsageBotItem(
+            key: optString(rec["key"]) ?? "__system__",
+            botId: optString(rec["botId"]),
+            botName: optString(rec["botName"]),
+            botIcon: optString(rec["botIcon"]),
+            botColor: optString(rec["botColor"]),
+            hasAvatar: rec["hasAvatar"]?.bool == true,
+            botUpdatedAt: optString(rec["botUpdatedAt"]),
+            deleted: rec["deleted"]?.bool == true,
+            system: rec["system"]?.bool == true,
+            sharePercent: clampPercent(rec["sharePercent"]),
+            metrics: TokenUsageMetrics.parse(from: rec)
+          )
+        )
+      }
+    }
+
+    var byTaskType: [PersonalUsageTaskTypeItem] = []
+    if case .array(let items) = dict["byTaskType"] {
+      for item in items {
+        guard case .object(let rec) = item,
+          let taskType = UsageTaskType(rawValue: rec["taskType"]?.string ?? "")
+        else { continue }
+        byTaskType.append(
+          PersonalUsageTaskTypeItem(
+            taskType: taskType,
+            sharePercent: clampPercent(rec["sharePercent"]),
+            metrics: TokenUsageMetrics.parse(from: rec)
+          )
+        )
+      }
+    }
+
+    return PersonalTokenUsageDetailsView(
+      spaceMode: .personal,
+      period: period,
+      bucketGranularity: granularity,
+      rangeStartAt: rangeStartAt,
+      rangeEndAt: rangeEndAt,
+      status: status,
+      summary: summary,
+      byPeriod: byPeriod,
+      byModel: byModel,
+      byBot: byBot,
+      byTaskType: byTaskType,
+      updatedAt: optString(dict["updatedAt"])
+    )
+  }
+}
+
 // MARK: - Deterministic Cross-Platform Space Partition Key
 
 public enum SpacePartitionKeyError: Error, LocalizedError, Equatable, Sendable {

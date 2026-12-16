@@ -768,4 +768,99 @@ final class SpaceAccessTests: XCTestCase {
       XCTAssertFalse(source.contains("SystemEntityID.scope(server:"))
     }
   }
+
+  func testPersonalTokenUsageDetailsParsesFourDimensionsAndRejectsEnterpriseMode() throws {
+    let payload: JSON = .object([
+      "spaceMode": .string("personal"),
+      "period": .string("7d"),
+      "bucketGranularity": .string("day"),
+      "rangeStartAt": .string("2026-12-10T00:00:00Z"),
+      "rangeEndAt": .string("2026-12-16T23:59:59Z"),
+      "status": .string("partial"),
+      "summary": .object([
+        "totalTokens": .number(2500),
+        "inputTokens": .number(2000),
+        "cachedInputTokens": .number(300),
+        "outputTokens": .number(500),
+        "reasoningTokens": .number(100),
+        "invocationCount": .number(3),
+        "knownInvocationCount": .number(2),
+        "unknownInvocationCount": .number(1),
+        "notApplicableInvocationCount": .number(0),
+      ]),
+      "byPeriod": .array([
+        .object([
+          "bucketKey": .string("2026-12-16"),
+          "label": .string("12-16"),
+          "startAt": .string("2026-12-16T00:00:00Z"),
+          "endAt": .string("2026-12-16T23:59:59Z"),
+          "totalTokens": .number(2500),
+          "inputTokens": .number(2000),
+          "cachedInputTokens": .number(300),
+          "outputTokens": .number(500),
+          "reasoningTokens": .number(100),
+          "invocationCount": .number(3),
+          "knownInvocationCount": .number(2),
+          "unknownInvocationCount": .number(1),
+          "notApplicableInvocationCount": .number(0),
+        ])
+      ]),
+      "byModel": .array([
+        .object([
+          "key": .string("magpie01::deepseek-v4.1-flash"),
+          "providerId": .string("magpie01"),
+          "providerName": .string("magpie01"),
+          "modelId": .string("deepseek-v4.1-flash"),
+          "modelName": .string("DeepSeek V4.1 Flash"),
+          "sharePercent": .number(100),
+          "totalTokens": .number(2500),
+          "inputTokens": .number(2000),
+          "outputTokens": .number(500),
+          "invocationCount": .number(3),
+          "knownInvocationCount": .number(2),
+          "unknownInvocationCount": .number(1),
+          "notApplicableInvocationCount": .number(0),
+        ])
+      ]),
+      "byBot": .array([
+        .object([
+          "key": .string("__system__"),
+          "system": .bool(true),
+          "deleted": .bool(false),
+          "sharePercent": .number(100),
+          "totalTokens": .number(2500),
+          "invocationCount": .number(3),
+          "knownInvocationCount": .number(2),
+          "unknownInvocationCount": .number(1),
+          "notApplicableInvocationCount": .number(0),
+        ])
+      ]),
+      "byTaskType": .array([
+        .object([
+          "taskType": .string("cloud_computer"),
+          "sharePercent": .number(100),
+          "totalTokens": .number(2500),
+          "invocationCount": .number(3),
+          "knownInvocationCount": .number(2),
+          "unknownInvocationCount": .number(1),
+          "notApplicableInvocationCount": .number(0),
+        ])
+      ]),
+      "updatedAt": .string("2026-12-16T01:00:00Z"),
+    ])
+
+    let parsed = try PersonalTokenUsageDetailsView.parse(from: payload)
+    XCTAssertEqual(parsed.period, .last7Days)
+    XCTAssertEqual(parsed.status, .partial)
+    XCTAssertEqual(parsed.summary.totalTokens, 2500)
+    XCTAssertEqual(parsed.summary.unknownInvocationCount, 1)
+    XCTAssertEqual(parsed.byPeriod.count, 1)
+    XCTAssertEqual(parsed.byModel.first?.modelName, "DeepSeek V4.1 Flash")
+    XCTAssertEqual(parsed.byBot.first?.system, true)
+    XCTAssertEqual(parsed.byTaskType.first?.taskType, .cloudComputer)
+
+    XCTAssertThrowsError(
+      try PersonalTokenUsageDetailsView.parse(from: .object(["spaceMode": .string("enterprise")]))
+    )
+  }
 }

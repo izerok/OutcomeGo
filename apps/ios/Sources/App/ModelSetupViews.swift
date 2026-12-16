@@ -414,6 +414,10 @@ private struct ModelSettingsForm: View {
     let provider = setup.provider
     let busy = setup.busy != nil || setup.test == .running
     NativeForm {
+      PersonalTokenUsageCardSection(
+        providers: data?.providers ?? [],
+        models: data?.models ?? []
+      )
       Section {
         // The list of providers ends with the way to add one.
         Menu {

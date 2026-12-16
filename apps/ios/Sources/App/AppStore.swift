@@ -1555,6 +1555,31 @@ final class AppStore {
     }
   }
 
+  /// Fetches detailed personal-space Token usage breakdown (blocked in enterprise spaces).
+  func fetchPersonalTokenUsageDetails(
+    period: PersonalUsagePeriod = .last30Days
+  ) async throws -> PersonalTokenUsageDetailsView {
+    guard !isEnterpriseSpace else {
+      throw APIError("企业空间不支持查看模型明细统计。", status: 403)
+    }
+    guard let api else { throw APIError(L10n.text("Sign in to continue."), status: 401) }
+    let epoch = generation
+    let tzOffsetMinutes = -(TimeZone.current.secondsFromGMT() / 60)
+    do {
+      let view = try await api.fetchPersonalTokenUsageDetails(
+        period: period,
+        tzOffsetMinutes: tzOffsetMinutes,
+        timeout: 15
+      )
+      guard epoch == generation, !Task.isCancelled else { throw CancellationError() }
+      return view
+    } catch {
+      guard epoch == generation else { throw CancellationError() }
+      if (error as? APIError)?.unauthorized == true { handle(error) }
+      throw error
+    }
+  }
+
   private func requireEnterpriseCollabAPI() throws -> API {
     guard isEnterpriseSpace else {
       throw APIError("当前非企业空间。", status: 403)
@@ -2643,6 +2668,7 @@ final class AppStore {
       throw error
     }
   }
+
   func outcomeInbox(category: String? = nil, cursor: String? = nil) async throws -> OutcomeInboxPage? {
     try await fetchOutcomeInbox(query: API.outcomeInboxQuery(category: category, cursor: cursor))
   }
@@ -2669,6 +2695,7 @@ final class AppStore {
       throw error
     }
   }
+
   func hasPendingOutcomes() async throws -> Bool {
     try await fetchOutcomeInbox(query: ["status": "pending", "limit": "1"])?.hasPendingActions ?? false
   }

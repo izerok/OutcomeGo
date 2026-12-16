@@ -376,6 +376,21 @@ public struct API: Sendable {
     let raw = try await request("/api/workspace/token-usage", timeout: timeout)
     return try PersonalEnterpriseTokenUsageView.sanitize(from: raw)
   }
+
+  /// Fetches `/api/workspace/token-usage/details` for personal spaces (period, model, bot, task type breakdown).
+  public func fetchPersonalTokenUsageDetails(
+    period: PersonalUsagePeriod = .last30Days,
+    tzOffsetMinutes: Int? = nil,
+    timeout: TimeInterval? = nil
+  ) async throws -> PersonalTokenUsageDetailsView {
+    var queryItems = ["period=\(period.rawValue)"]
+    if let tzOffsetMinutes {
+      queryItems.append("tzOffsetMinutes=\(tzOffsetMinutes)")
+    }
+    let path = "/api/workspace/token-usage/details?\(queryItems.joined(separator: "&"))"
+    let raw = try await request(path, timeout: timeout)
+    return try PersonalTokenUsageDetailsView.parse(from: raw)
+  }
   public func send(
     channel: Channel, bot: Bot?, input: SendInput, timeout: TimeInterval? = nil
   ) async throws -> Message {
