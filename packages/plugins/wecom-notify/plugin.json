@@ -33,7 +33,7 @@
   ],
   "key": "wecom-notify",
   "name": "WeCom Group Notifications",
-  "publisher": "OutcomeGo",
+  "publisher": "izerok",
   "schemaVersion": 1,
   "setup": {
     "connectionKey": "wecom",

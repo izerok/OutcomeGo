@@ -33,7 +33,7 @@
   ],
   "key": "serverchan-notify",
   "name": "ServerChan Notifications",
-  "publisher": "OutcomeGo",
+  "publisher": "izerok",
   "schemaVersion": 1,
   "setup": {
     "connectionKey": "serverchan",
