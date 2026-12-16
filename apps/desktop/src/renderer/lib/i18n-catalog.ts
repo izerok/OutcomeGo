@@ -1338,6 +1338,8 @@ export const sourceTranslations: Record<string, string> = {
   "Send message": "发送消息",
   "Stop generating": "停止生成",
   "Stop all replies": "停止全部回复",
+  "Stop current bot": "停止当前机器人",
+  "Stop all": "停止全部",
   "Stopping…": "停止中…",
   "Stopped by you": "已由你停止",
   "Background tasks may still be running.": "后台任务可能仍在运行。",

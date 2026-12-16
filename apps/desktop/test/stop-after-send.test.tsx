@@ -8,9 +8,11 @@ import {
   channelActiveRunIds,
   composerTrailingAction,
   groupRoundStoppable,
+  groupStopTargetFor,
   isUserStoppedRun,
   mergeStoppedTraces,
   performStop,
+  selectCurrentGroupRun,
   selectStoppableRun,
   stopLeavesTrace,
   stopSettled,
@@ -88,7 +90,7 @@ describe("stop target", () => {
     ).toBeNull();
   });
 
-  test("a group chat stops the whole round, never one member", () => {
+  test("a group chat's default target is the whole round", () => {
     expect(
       stopTargetFor({
         channelKind: "group",
@@ -124,6 +126,68 @@ describe("stop target", () => {
         groupRunning: true,
       })
     ).toBeNull();
+  });
+});
+
+describe("group stop choices", () => {
+  test("stop current bot cancels only the generating member, never the queue", () => {
+    const runs = [
+      runFixture({ id: "run-1", channelId: "group-1", status: "running", error: null }),
+      runFixture({
+        id: "run-2",
+        channelId: "group-1",
+        status: "queued",
+        error: null,
+        createdAt: "2026-12-15T10:02:00.000Z",
+      }),
+      runFixture({
+        id: "run-routine",
+        channelId: "group-1",
+        status: "running",
+        origin: "routine",
+        error: null,
+        createdAt: "2026-12-15T10:03:00.000Z",
+      }),
+    ];
+    expect(selectCurrentGroupRun(runs, "group-1")?.id).toBe("run-1");
+    expect(
+      groupStopTargetFor({
+        choice: "current",
+        channelId: "group-1",
+        currentRunId: selectCurrentGroupRun(runs, "group-1")?.id,
+        groupActiveRunIds: ["run-1", "run-2"],
+      })
+    ).toEqual({ kind: "run", runId: "run-1" });
+  });
+
+  test("stop all ends the whole round with the click-time run ids", () => {
+    expect(
+      groupStopTargetFor({
+        choice: "all",
+        channelId: "group-1",
+        currentRunId: "run-1",
+        groupActiveRunIds: ["run-1", "run-2"],
+      })
+    ).toEqual({
+      kind: "channel-round",
+      channelId: "group-1",
+      expectedRunIds: ["run-1", "run-2"],
+    });
+  });
+
+  test("stop current with nobody generating resolves to nothing, never to stop all", () => {
+    expect(
+      groupStopTargetFor({
+        choice: "current",
+        channelId: "group-1",
+        currentRunId: undefined,
+        groupActiveRunIds: ["run-2"],
+      })
+    ).toBeNull();
+    const queuedOnly = [
+      runFixture({ id: "run-2", channelId: "group-1", status: "queued", error: null }),
+    ];
+    expect(selectCurrentGroupRun(queuedOnly, "group-1")).toBeUndefined();
   });
 });
 
@@ -648,6 +712,27 @@ const chatPane = (channel: ChannelView, runs: RunView[], activeRun?: RunView) =>
   </TooltipProvider>
 );
 
+// Opens the group stop menu and picks one option, as a user would.
+const pickGroupStopOption = async (choice: "current" | "all") => {
+  const button = host.querySelector("[data-composer-stop]") as HTMLButtonElement;
+  expect(button).not.toBeNull();
+  // Radix menus open on pointerdown, not click.
+  await act(async () => {
+    const event = new dom.window.Event("pointerdown", { bubbles: true, cancelable: true });
+    Object.assign(event, { button: 0, ctrlKey: false, metaKey: false, pointerType: "mouse", pointerId: 1 });
+    button.dispatchEvent(event);
+  });
+  await settle();
+  const option = dom.window.document.querySelector(
+    `[data-stop-option="${choice}"]`
+  ) as HTMLElement | null;
+  expect(option).not.toBeNull();
+  await act(async () => {
+    option!.click();
+  });
+  await settle();
+};
+
 describe("chat pane stop wiring", () => {
   test("direct chat: stop cancels the active run and leaves a stopped trace", async () => {
     const cancelled: string[] = [];
@@ -687,7 +772,7 @@ describe("chat pane stop wiring", () => {
     }
   });
 
-  test("group chat: stop ends the whole round via stopChannelRound", async () => {
+  test("group chat: stop all ends the whole round via stopChannelRound", async () => {
     const rounds: Array<[string, readonly string[]]> = [];
     const cancelled: string[] = [];
     const originalRound = api.stopChannelRound;
@@ -708,11 +793,8 @@ describe("chat pane stop wiring", () => {
 
       const button = host.querySelector("[data-composer-stop]") as HTMLButtonElement;
       expect(button).not.toBeNull();
-      expect(button.getAttribute("aria-label")).toBe("Stop all replies");
-      await act(async () => {
-        button.click();
-      });
-      await settle();
+      expect(button.getAttribute("aria-label")).toBe("Stop");
+      await pickGroupStopOption("all");
 
       // The click-time active run ids travel with the request, so a newer
       // round can never be stopped by this click.
@@ -721,6 +803,48 @@ describe("chat pane stop wiring", () => {
       expect(host.querySelector("[data-stopped-trace]")?.textContent).toContain("Stopped by you");
       // A group stop warns about background work exactly like a direct one.
       expect(toastWarnings).toContain("Background tasks may still be running.");
+    } finally {
+      api.stopChannelRound = originalRound;
+      api.cancelRun = originalCancel;
+    }
+  });
+
+  test("group chat: stop current bot cancels only that member, queue untouched", async () => {
+    const rounds: string[] = [];
+    const cancelled: string[] = [];
+    const originalRound = api.stopChannelRound;
+    const originalCancel = api.cancelRun;
+    api.stopChannelRound = async (channelId: string) => {
+      rounds.push(channelId);
+      return { ok: true, stoppedRunIds: [], backgroundWorkPending: false };
+    };
+    api.cancelRun = async (runId: string) => {
+      cancelled.push(runId);
+      return { ok: true, status: "cancelled", backgroundWorkPending: false };
+    };
+    try {
+      const channel = channelFixture("group");
+      const runs = [
+        runningRun("run-1", channel.id),
+        runFixture({
+          id: "run-2",
+          channelId: channel.id,
+          status: "queued",
+          error: null,
+          createdAt: "2026-12-15T10:02:00.000Z",
+        }),
+      ];
+      await mount(chatPane(channel, runs, runs[0]));
+      await settle();
+      await pickGroupStopOption("current");
+
+      // Only the generating member is cancelled; the whole-round API is
+      // never called, so the queued member relays on.
+      expect(cancelled).toEqual(["run-1"]);
+      expect(rounds).toEqual([]);
+      expect(host.querySelector("[data-stopped-trace]")?.textContent).toContain(
+        "Stopped by you"
+      );
     } finally {
       api.stopChannelRound = originalRound;
       api.cancelRun = originalCancel;
@@ -765,11 +889,7 @@ describe("chat pane stop wiring", () => {
       const runs = [runningRun("run-1", channel.id)];
       await mount(chatPane(channel, runs, runs[0]));
       await settle();
-      const button = host.querySelector("[data-composer-stop]") as HTMLButtonElement;
-      await act(async () => {
-        button.click();
-      });
-      await settle();
+      await pickGroupStopOption("all");
       // Nothing was stopped, so no "Stopped by you" claim — and the button
       // is usable again even though the run is still in the snapshot.
       expect(host.querySelector("[data-stopped-trace]")).toBeNull();
@@ -794,11 +914,7 @@ describe("chat pane stop wiring", () => {
       const runs = [runningRun("run-1", channel.id)];
       await mount(chatPane(channel, runs, runs[0]));
       await settle();
-      const button = host.querySelector("[data-composer-stop]") as HTMLButtonElement;
-      await act(async () => {
-        button.click();
-      });
-      await settle();
+      await pickGroupStopOption("all");
       expect(host.querySelector("[data-stopped-trace]")).toBeNull();
       const retry = host.querySelector("[data-composer-stop]") as HTMLButtonElement;
       expect(retry.getAttribute("data-composer-stop")).toBe("stop");

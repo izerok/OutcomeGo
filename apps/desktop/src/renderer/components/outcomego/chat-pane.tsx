@@ -114,6 +114,8 @@ import { useI18n } from "../../lib/i18n";
 import {
   channelActiveRunIds,
   groupRoundStoppable,
+  groupStopTargetFor,
+  selectCurrentGroupRun,
   mergeStoppedTraces,
   performStop,
   selectStoppableRun,
@@ -1774,8 +1776,9 @@ export const ChatPane = memo(function ChatPane({
     committedGroupRuns.current = retained;
     return groupChatActivity(activeRuns, botById, itemsByRun, retained);
   }, [botById, channel.id, channel.kind, itemsByRun, runs]);
-  // Stop-after-send. A direct chat stops its active run; a group stops the
-  // whole round. The stopping state lasts until the targeted runs leave
+  // Stop-after-send. A direct chat stops its active run; a group offers
+  // stopping the current bot only or the whole round. The stopping state
+  // lasts until the targeted runs leave
   // the snapshot, the request fails, or it takes implausibly long, so the
   // button can never wedge disabled. It is keyed by channel: switching
   // chats mid-stop neither overwrites nor clears another channel's stop.
@@ -1833,17 +1836,17 @@ export const ChatPane = memo(function ChatPane({
       ),
     [channel.id, localStoppedTraces, mainMessages, runs]
   );
-  const stopGenerating = useCallback(() => {
-    if (!stopTarget || stoppingHere) return;
-    const runIds =
-      stopTarget.kind === "run" ? [stopTarget.runId] : [...stopTarget.expectedRunIds];
-    setStopping((current) => withStopping(current, channel.id, runIds));
-    void performStop(stopTarget, api)
+  const stopGenerating = useCallback(
+    (target = stopTarget) => {
+      if (!target || stoppingHere) return;
+      const runIds = target.kind === "run" ? [target.runId] : [...target.expectedRunIds];
+      setStopping((current) => withStopping(current, channel.id, runIds));
+      void performStop(target, api)
       .then((outcome) => {
         // Only a stop the server confirms leaves a trace: a stale round,
         // an empty group stop, or a run that finished on its own in the
         // race was not stopped by the user.
-        if (stopLeavesTrace(stopTarget, outcome)) {
+        if (stopLeavesTrace(target, outcome)) {
           const trace: StoppedTrace = {
             id: `stopped:local:${channel.id}:${Date.now()}`,
             createdAt: new Date().toISOString(),
@@ -1862,12 +1865,31 @@ export const ChatPane = memo(function ChatPane({
         if (outcome.backgroundWorkPending)
           toast.warning(t("Background tasks may still be running."));
       })
-      .catch(() => {
-        // Never claim it stopped: re-enable the button and say so.
-        setStopping((current) => withoutStopping(current, channel.id));
-        toast.error(t("Couldn’t stop. Try again."));
+        .catch(() => {
+          // Never claim it stopped: re-enable the button and say so.
+          setStopping((current) => withoutStopping(current, channel.id));
+          toast.error(t("Couldn’t stop. Try again."));
+        });
+    },
+    [channel.id, stopTarget, stoppingHere, t]
+  );
+  // Group stop choices, resolved from the runs visible when the option is
+  // picked: "current" cancels only the member generating now (the queue
+  // behind it relays on), "all" ends the whole round. A current-bot pick
+  // after that member already finished resolves to nothing instead of
+  // escalating to a whole-round stop the user did not choose.
+  const stopGroupChoice = useCallback(
+    (choice: "current" | "all") => {
+      const target = groupStopTargetFor({
+        choice,
+        channelId: channel.id,
+        currentRunId: selectCurrentGroupRun(runs, channel.id)?.id,
+        groupActiveRunIds: channelActiveIds,
       });
-  }, [channel.id, stopTarget, stoppingHere, t]);
+      if (target) stopGenerating(target);
+    },
+    [channel.id, channelActiveIds, runs, stopGenerating]
+  );
   const lastImageRun = useRef<string | null>(null);
   const imageActivity = (() => {
     for (const run of runs) {
@@ -2390,11 +2412,20 @@ export const ChatPane = memo(function ChatPane({
                 ? {
                     label:
                       stopTarget.kind === "channel-round"
-                        ? t("Stop all replies")
+                        ? t("Stop")
                         : t("Stop generating"),
                     stoppingLabel: t("Stopping…"),
                     stopping: Boolean(stoppingHere),
-                    onStop: stopGenerating,
+                    onStop: () => stopGenerating(),
+                    options:
+                      stopTarget.kind === "channel-round"
+                        ? {
+                            currentLabel: t("Stop current bot"),
+                            allLabel: t("Stop all"),
+                            onStopCurrent: () => stopGroupChoice("current"),
+                            onStopAll: () => stopGroupChoice("all"),
+                          }
+                        : undefined,
                   }
                 : null
             }

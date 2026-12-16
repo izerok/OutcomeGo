@@ -104,6 +104,17 @@ export interface PromptStopAction {
   stoppingLabel: string;
   stopping: boolean;
   onStop: () => void;
+  /**
+   * Group chats choose what Stop means: the current bot only, or all.
+   * When present, tapping Stop opens these two options instead of stopping
+   * immediately; a direct chat leaves this unset and stops at once.
+   */
+  options?: {
+    currentLabel: string;
+    allLabel: string;
+    onStopCurrent: () => void;
+    onStopAll: () => void;
+  };
 }
 
 export function PromptInput({
@@ -354,6 +365,32 @@ export function PromptInput({
     Boolean(attachmentError) ||
     Boolean(voice.error || voice.notice);
   const maxAttachments = uploadCapabilities.maxAttachmentsPerMessage;
+  const renderStopButton = (onClick?: () => void) =>
+    stopAction ? (
+      <Button
+        aria-label={
+          trailingAction === "stopping" ? stopAction.stoppingLabel : stopAction.label
+        }
+        title={trailingAction === "stopping" ? stopAction.stoppingLabel : stopAction.label}
+        className={cn("composer-primary-action composer-stop-action relative", SEND_ACTION_CLASS)}
+        data-composer-stop={trailingAction}
+        // Stopping stays available even when sending is disabled
+        // (for example inference dropped mid-run); only an
+        // in-flight send or staging blocks it.
+        disabled={trailingAction === "stopping" || submitting || staging}
+        onClick={onClick}
+        onMouseDown={(event) => event.preventDefault()}
+        size="icon"
+        type="button"
+        variant="default"
+      >
+        {trailingAction === "stopping" ? (
+          <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" />
+        ) : (
+          <Square className="size-3 fill-current" strokeWidth={0} />
+        )}
+      </Button>
+    ) : null;
 
   useEffect(() => {
     if (!recovery || appliedRecoveryId.current === recovery.id) return;
@@ -1126,35 +1163,34 @@ export function PromptInput({
                       </Button>
                     </span>
                     {stopAction && (trailingAction === "stop" || trailingAction === "stopping") ? (
-                      <Button
-                        aria-label={
-                          trailingAction === "stopping"
-                            ? stopAction.stoppingLabel
-                            : stopAction.label
-                        }
-                        title={
-                          trailingAction === "stopping"
-                            ? stopAction.stoppingLabel
-                            : stopAction.label
-                        }
-                        className={cn("composer-primary-action composer-stop-action relative", SEND_ACTION_CLASS)}
-                        data-composer-stop={trailingAction}
-                        // Stopping stays available even when sending is disabled
-                        // (for example inference dropped mid-run); only an
-                        // in-flight send or staging blocks it.
-                        disabled={trailingAction === "stopping" || submitting || staging}
-                        onClick={stopAction.onStop}
-                        onMouseDown={(event) => event.preventDefault()}
-                        size="icon"
-                        type="button"
-                        variant="default"
-                      >
-                        {trailingAction === "stopping" ? (
-                          <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" />
-                        ) : (
-                          <Square className="size-3 fill-current" strokeWidth={0} />
-                        )}
-                      </Button>
+                      stopAction.options && trailingAction === "stop" ? (
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>{renderStopButton()}</DropdownMenuTrigger>
+                          <DropdownMenuContent
+                            align="end"
+                            className="w-[200px] rounded-[12px] border-input bg-popover p-1.5 text-[13px] leading-[18px] shadow-[0_8px_24px_rgba(0,0,0,0.14)]"
+                            side="top"
+                            sideOffset={8}
+                          >
+                            <DropdownMenuItem
+                              className="h-[30px] gap-1 rounded-[6px] px-2 py-1.5 text-[13px] leading-[18px]"
+                              data-stop-option="current"
+                              onSelect={stopAction.options.onStopCurrent}
+                            >
+                              {stopAction.options.currentLabel}
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              className="h-[30px] gap-1 rounded-[6px] px-2 py-1.5 text-[13px] leading-[18px]"
+                              data-stop-option="all"
+                              onSelect={stopAction.options.onStopAll}
+                            >
+                              {stopAction.options.allLabel}
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      ) : (
+                        renderStopButton(stopAction.onStop)
+                      )
                     ) : (
                     <Button
                       aria-label={

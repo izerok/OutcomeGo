@@ -3,10 +3,11 @@ import type { ChannelKind, RunView } from "@outcomego/contracts";
 /**
  * Stop-after-send wiring for the composer.
  *
- * A direct chat stops its one active run; a group chat stops the whole
- * round, because stopping a single member would let the round advance to
- * the next member. Everything here is pure so the state machine can be
- * unit-tested without rendering the composer.
+ * A direct chat stops its one active run. A group chat offers a choice:
+ * stop the current bot only (its turn ends, the queued members behind it
+ * are untouched and the round relays on), or stop all (the whole round
+ * ends and nobody relays). Everything here is pure so the state machine
+ * can be unit-tested without rendering the composer.
  */
 
 export type StopTarget =
@@ -97,6 +98,56 @@ export const stopTargetFor = (input: {
   if (input.channelKind === "bot_dm" && input.activeRunId)
     return { kind: "run", runId: input.activeRunId };
   return null;
+};
+
+/**
+ * The two stops a group composer offers. `current` cancels only the member
+ * generating right now; the queue behind it survives and the round relays
+ * to the next member. `all` ends the whole round with no relay.
+ */
+export type GroupStopChoice = "current" | "all";
+
+/**
+ * The group member a "stop current bot" should cancel: the newest running
+ * run in the channel. Queued members have not started generating and are
+ * never the target — stopping the current bot must not discard them — and
+ * a routine running alongside is scheduled work, not the reply being
+ * watched. With concurrent rounds the newest running member is the one
+ * most recently seen generating.
+ */
+export const selectCurrentGroupRun = (
+  runs: readonly RunView[],
+  channelId: string
+): RunView | undefined =>
+  runs
+    .filter(
+      (run) =>
+        run.channelId === channelId && run.status === "running" && run.origin !== "routine"
+    )
+    .sort(
+      (left, right) =>
+        right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id)
+    )[0];
+
+/**
+ * Resolves a group stop choice to its target at click time. `current`
+ * needs a running member to cancel; without one (the round ended while
+ * the menu was open) it resolves to null rather than falling back to
+ * stopping everything the user did not choose.
+ */
+export const groupStopTargetFor = (input: {
+  choice: GroupStopChoice;
+  channelId: string;
+  currentRunId?: string | null;
+  groupActiveRunIds?: readonly string[];
+}): StopTarget | null => {
+  if (input.choice === "current")
+    return input.currentRunId ? { kind: "run", runId: input.currentRunId } : null;
+  return {
+    kind: "channel-round",
+    channelId: input.channelId,
+    expectedRunIds: input.groupActiveRunIds ?? [],
+  };
 };
 
 export type ComposerTrailingAction = "send" | "stop" | "stopping" | "voice";
