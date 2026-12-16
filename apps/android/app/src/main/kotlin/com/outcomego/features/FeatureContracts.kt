@@ -422,11 +422,17 @@ data class ProviderConnection(
     /** External runtime supplying this provider (e.g. "pi"), not OutcomeGo itself. */
     val poweredBy: String? = null,
     val authNotices: List<ProviderAuthNotice> = emptyList(),
+    val authSource: String? = null,
     val modelStatus: String? = null,
     val modelMessage: String? = null,
 ) {
     val isPoweredByPi: Boolean
         get() = poweredBy == "pi" || id == "google-ai-ultra"
+}
+
+sealed interface InferenceTestResult {
+    data class Passed(val latencyMs: Double) : InferenceTestResult
+    data class Failed(val error: String) : InferenceTestResult
 }
 
 enum class AuthMode { None, OAuth, ApiKey }
@@ -781,6 +787,8 @@ interface FeatureGateway {
     /** Adds an endpoint and proves its key; a key the provider turns down leaves nothing behind. Resolves to the new provider's id. */
     suspend fun addProvider(preset: ProviderPreset?, name: String, baseUrl: String, protocol: ProviderProtocol, apiKey: String?): Result<String>
     suspend fun removeProvider(providerId: String): Result<Unit>
+    suspend fun testInferenceModel(): Result<InferenceTestResult> =
+        Result.failure(UnsupportedOperationException("Model test is not available for this session."))
     suspend fun loadWebProviders(): Result<WebProvidersState>
     suspend fun saveWebProvider(tool: String, providerId: String, apiKey: String?, selected: Boolean): Result<WebProvidersState>
     suspend fun checkWebProvider(tool: String, providerId: String): Result<WebProviderCheck>

@@ -2590,6 +2590,60 @@ class AppViewModel @JvmOverloads constructor(
         runFeatureOperation { activeFeatureGateway.removeProvider(provider.id).onSuccess { loadProviders() }.onFailure(::reportFeatureFailure) }
     }
 
+    suspend fun loadServerInferenceCatalog(providerId: String? = null): Result<com.outcomego.features.ServerInferenceCatalog> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.loadServerInferenceSettings(providerId)
+    }
+
+    suspend fun connectProviderDirect(provider: ProviderConnection, apiKey: String? = null): Result<ProviderConnection> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.saveProvider(provider, apiKey).onSuccess { saved ->
+            saved.authorizationUrl?.takeIf(String::isNotBlank)?.let { url ->
+                mutableState.update { it.copy(pendingExternalUrl = url) }
+            }
+            loadProviders()
+        }
+    }
+
+    suspend fun applyInferenceSelection(
+        provider: ProviderConnection,
+        modelId: String,
+        reasoning: String?,
+    ): Result<Unit> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.saveProvider(
+            provider.copy(selectedModel = modelId, selectedReasoning = reasoning),
+            null,
+        ).map { Unit }.onSuccess { loadProviders() }
+    }
+
+    suspend fun disconnectProviderDirect(providerId: String): Result<Unit> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.disconnectProvider(providerId).onSuccess { loadProviders() }
+    }
+
+    suspend fun removeProviderDirect(providerId: String): Result<Unit> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.removeProvider(providerId).onSuccess { loadProviders() }
+    }
+
+    suspend fun testInferenceModel(): Result<com.outcomego.features.InferenceTestResult> {
+        if (isEnterpriseSession()) {
+            return Result.failure(IllegalStateException(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR))
+        }
+        return activeFeatureGateway.testInferenceModel()
+    }
+
     fun saveWebProvider(tool: String, provider: WebProvider, apiKey: String? = null) {
         runFeatureOperation {
             activeFeatureGateway.saveWebProvider(tool, provider.id, apiKey, provider.selected).onSuccess { value ->

@@ -706,11 +706,7 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
                 authNotices = started.providerAuthNotices(),
             )
         } else if (!apiKey.isNullOrBlank()) {
-            val auth = client.request(HttpMethod.POST, "/api/v0/inference-providers/${segment(provider.id)}/auth-sessions", buildJsonObject { put("authType", "api_key") })
-            val sessionId = auth.string("id")
-            val promptId = auth.objectAt("prompt").string("id")
-            require(sessionId.isNotBlank() && promptId.isNotBlank()) { "The provider did not request an API key" }
-            client.request(HttpMethod.POST, "/api/v0/inference-provider-auth-sessions/${segment(sessionId)}/respond", buildJsonObject { put("promptId", promptId); put("value", apiKey) })
+            connectApiKey(provider.id, apiKey)
             provider
         } else {
             client.request(HttpMethod.PATCH, "/api/v0/server-settings/inference", provider.toJson())
@@ -749,6 +745,21 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
     override suspend fun removeProvider(providerId: String): Result<Unit> = runCatching {
         client.request(HttpMethod.DELETE, "/api/v0/inference-custom-providers/${segment(providerId)}")
         Unit
+    }
+
+    override suspend fun testInferenceModel(): Result<InferenceTestResult> = runCatching {
+        val response = client.request(
+            HttpMethod.POST,
+            "/api/v0/server-settings/inference/test",
+            JsonObject(emptyMap()),
+        )
+        if (response.boolean("ok")) {
+            val latencyMs = (response["latencyMs"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
+            InferenceTestResult.Passed(latencyMs)
+        } else {
+            val err = response.string("error").ifBlank { "Model test failed." }
+            InferenceTestResult.Failed(err)
+        }
     }
 
     /** Starts an API-key sign-in, answers its key prompt and waits for the provider to accept or refuse the key. */
@@ -1562,6 +1573,7 @@ private fun JsonObject.serverInferenceCatalog(): ServerInferenceCatalog {
             custom = row.boolean("custom"),
             icon = row.string("icon").ifBlank { null },
             poweredBy = row.string("poweredBy").ifBlank { null },
+            authSource = row.string("authSource").ifBlank { null },
             modelStatus = row.string("modelStatus").ifBlank { null },
             modelMessage = row.string("modelMessage").ifBlank { null },
         )
