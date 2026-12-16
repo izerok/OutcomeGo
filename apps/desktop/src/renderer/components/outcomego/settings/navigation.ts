@@ -6,7 +6,6 @@ import {
   Globe,
   Keyboard,
   Mic,
-  Monitor,
   Server,
   Settings,
   Target,
@@ -23,18 +22,17 @@ import { isHostedWebMode } from "../../../client/runtime-url";
 export const SETTINGS_NAVIGATION: ReadonlyArray<{ id: SettingsView; label: string; icon: typeof Settings }> = [
   { id: "general", label: "General", icon: Settings },
   { id: "keyboard", label: "Keyboard", icon: Keyboard },
-  { id: "computer", label: "Computer", icon: Monitor },
   { id: "model", label: "Model", icon: BrainCircuit },
+  { id: "cloud-computers", label: "Cloud computers", icon: Cpu },
   { id: "goals", label: "Goal management", icon: Target },
   { id: "voice", label: "Voice notes", icon: Mic },
   { id: "realtime-voice", label: "Realtime voice", icon: AudioLines },
   { id: "server", label: "Server", icon: Server },
-  { id: "cloud-computers", label: "Cloud computers", icon: Cpu },
   { id: "providers", label: "Providers", icon: Globe },
   { id: "updates", label: "Updates", icon: CloudDownload },
 ];
 
-const ELECTRON_ONLY_SETTINGS_VIEWS = new Set<SettingsView>(["keyboard", "computer"]);
+const ELECTRON_ONLY_SETTINGS_VIEWS = new Set<SettingsView>(["keyboard"]);
 
 export function visibleSettingsNavigation(
   hostedWeb: boolean = isHostedWebMode(),

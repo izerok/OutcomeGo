@@ -6,9 +6,9 @@ import {
 
 // Specs/004.10 task 2.9: "Goal management" sits between "Model" and "Voice notes"; every other page keeps its place.
 describe("settings navigation", () => {
-  test("goal management is between model and voice notes, and nothing else moved", () => {
+  test("cloud computers sits directly below model and goal management sits before voice notes", () => {
     expect(SETTINGS_NAVIGATION.map((item) => item.id)).toEqual([
-      "general", "keyboard", "computer", "model", "goals", "voice", "realtime-voice", "server", "cloud-computers", "providers", "updates",
+      "general", "keyboard", "model", "cloud-computers", "goals", "voice", "realtime-voice", "server", "providers", "updates",
     ]);
   });
 
@@ -30,7 +30,7 @@ describe("settings navigation", () => {
       SETTINGS_NAVIGATION.map((item) => item.id)
     );
     expect(visibleSettingsNavigation(true).map((item) => item.id)).toEqual([
-      "general", "model", "goals", "voice", "realtime-voice", "server", "cloud-computers", "providers", "updates",
+      "general", "model", "cloud-computers", "goals", "voice", "realtime-voice", "server", "providers", "updates",
     ]);
   });
 });

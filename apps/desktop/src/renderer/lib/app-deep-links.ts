@@ -11,7 +11,6 @@ export type SettingsAnchor = (typeof SETTINGS_ANCHORS)[number];
 export type SettingsView =
   | "general"
   | "keyboard"
-  | "computer"
   | "model"
   | "goals"
   | "voice"
@@ -36,8 +35,8 @@ const viewByAnchor: Record<SettingsAnchor, SettingsView> = {
   language: "general",
   theme: "general",
   microphone: "general",
-  computers: "computer",
-  "browser-network": "server",
+  computers: "cloud-computers",
+  "browser-network": "cloud-computers",
   "plugin-webhook-base-url": "server",
   "inference-provider": "model",
   "inference-model": "model",

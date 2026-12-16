@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import type { EnterpriseComputerImageUpdateItem } from "@outcomego/contracts";
-import { createExecutionEnvironmentClient, createJsonTransport } from "@outcomego/client-core";
-import { getEnterpriseImageUpgradeUiState } from "../src/renderer/components/outcomego/settings/cloud-computers";
+import type { CloudComputerTelemetryItem, EnterpriseComputerImageUpdateItem } from "@outcomego/contracts";
+import {
+  createExecutionEnvironmentClient,
+  createJsonTransport,
+  createOutcomeGoClient,
+} from "@outcomego/client-core";
+import {
+  getEnterpriseImageUpgradeUiState,
+  resolveCloudComputerOsPresentation,
+} from "../src/renderer/components/outcomego/settings/cloud-computers";
 
 describe("017.5.1 Cloud computers client & enterprise self-upgrade UI (AC-2 & AC-3)", () => {
   test("client-core scrubs leaked sensitive fields from enterprise image update responses", async () => {
@@ -148,5 +155,77 @@ describe("017.5.1 Cloud computers client & enterprise self-upgrade UI (AC-2 & AC
       upgradeStatus: "ROLLED_BACK",
     });
     expect(rolledBackUi.statusLabel).toBe("Upgrade failed and rolled back safely");
+  });
+
+  test("resolves monitor card OS display from telemetry, capabilities, and Linux desktop fallback", () => {
+    const telemetry: CloudComputerTelemetryItem = {
+      computerId: "cmp-1",
+      reachable: true,
+      os: {
+        platform: "linux",
+        name: "Debian GNU/Linux 12 (bookworm)",
+        family: "debian",
+        arch: "x64",
+      },
+      resources: {
+        cpuPercent: 18.4,
+        memoryPercent: 42.1,
+        memoryUsedBytes: 3 * 1024 ** 3,
+        memoryTotalBytes: 8 * 1024 ** 3,
+        diskPercent: 31.5,
+        diskUsedBytes: 15 * 1024 ** 3,
+        diskTotalBytes: 50 * 1024 ** 3,
+        sampledAt: "2026-12-16T00:00:00.000Z",
+      },
+      source: "computer",
+    };
+
+    expect(resolveCloudComputerOsPresentation({ capabilities: {} }, telemetry)).toEqual({
+      name: "Debian GNU/Linux 12 (bookworm)",
+      family: "debian",
+      archLabel: "x86_64",
+    });
+
+    expect(
+      resolveCloudComputerOsPresentation({ capabilities: { os: "Ubuntu 24.04 LTS", arch: "arm64" } }, null)
+    ).toEqual({
+      name: "Ubuntu 24.04 LTS",
+      family: "ubuntu",
+      archLabel: "ARM64",
+    });
+
+    expect(
+      resolveCloudComputerOsPresentation({ capabilities: { graphical: true, fileManager: "thunar" } }, null)
+    ).toEqual({
+      name: "Linux Desktop",
+      family: "linux",
+      archLabel: null,
+    });
+  });
+
+  test("client-core scopes browser-network, firewall policy, and display requests to computerId", async () => {
+    const requestedUrls: string[] = [];
+    const client = createOutcomeGoClient({
+      baseUrl: "https://server.example.test",
+      fetch: (async (url: string | URL | Request) => {
+        requestedUrls.push(String(url));
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+
+    await client.browserNetwork("cmp-a");
+    await client.computerNetworkPolicy("cmp-b");
+    await client.computerDisplay("cmp-c");
+    await client.browserNetwork();
+
+    expect(requestedUrls).toEqual([
+      "https://server.example.test/api/v0/server-settings/browser-network?computerId=cmp-a",
+      "https://server.example.test/api/v0/server-settings/computer-network-policy?computerId=cmp-b",
+      "https://server.example.test/api/v0/server-settings/computer-display?computerId=cmp-c",
+      "https://server.example.test/api/v0/server-settings/browser-network",
+    ]);
   });
 });

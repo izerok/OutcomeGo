@@ -1709,7 +1709,7 @@ export const sourceTranslations: Record<string, string> = {
   "The update server refused the request. Update service returned {status}":
     "更新服务器拒绝了请求。更新服务返回 {status}",
   "Your server matches desktop {version}.": "你的服务器与桌面端 {version} 匹配。",
-  "Computer network": "电脑网络",
+  "Computer network": "云电脑网络",
   "Using the server connection": "使用服务器连接",
   "Share this computer's connection": "共享此电脑的网络连接",
   "Live activity": "实时活动",
@@ -2930,12 +2930,12 @@ export const sourceTranslations: Record<string, string> = {
   "{name}’s memories": "{name} 的记忆",
   "{shape} bot avatar": "{shape} 机器人头像",
   "server endpoint": "服务器端点",
-  "Could not load computer networking": "无法加载电脑网络设置",
+  "Could not load computer networking": "无法加载云电脑网络设置",
   "Cloud computer firewall": "云端电脑防火墙",
   "Private network access": "专用网络访问",
   "Choose whether the cloud computer can reach LAN services and manage TCP exceptions.":
     "选择云端电脑是否可以访问局域网服务并管理 TCP 例外规则。",
-  "Computer network policy": "电脑网络策略",
+  "Computer network policy": "云电脑网络策略",
   "Manage the cloud computer’s private LAN firewall policy. Public traffic continues to use the managed exit.":
     "管理云端电脑的专用局域网防火墙策略。公网流量仍使用托管出口。",
   "Private network mode": "专用网络模式",
@@ -3579,7 +3579,7 @@ export const sourceTranslations: Record<string, string> = {
   "Checking for Updates…": "正在检查更新…",
   "Computer connection unavailable; update or reconnect the computer runtime":
     "电脑连接不可用；请更新或重新连接电脑运行时",
-  "Computer network unavailable": "电脑网络不可用",
+  "Computer network unavailable": "云电脑网络不可用",
   "Could not delete memories. Check your connection and try again.":
     "无法删除记忆。请检查网络连接后重试。",
   "Could not load earlier message context": "无法加载更早的消息内容",
@@ -3669,7 +3669,7 @@ export const sourceTranslations: Record<string, string> = {
   "Voice connection closed ({code})": "语音连接已断开（{code}）",
   "Voice connection failed": "语音连接失败",
   "Voice note was too short. Try speaking for longer.": "语音消息太短。请多说一会儿。",
-  "Waiting for {name}; computer networking is paused": "正在等待 {name}；电脑网络已暂停",
+  "Waiting for {name}; computer networking is paused": "正在等待 {name}；云电脑网络已暂停",
   "Waiting on a command": "正在等待命令完成",
   "Waiting on another Bot": "正在等待其他机器人",
   "Your server stopped this sign-in, for example by restarting. Try again.":
@@ -4833,7 +4833,15 @@ export const sourceTranslations: Record<string, string> = {
   "Sanitized delivery summary (allow-listed only)": "脱敏交付摘要（仅白名单业务内容）",
   "Uncovered gaps (optional, comma-separated)": "未覆盖项说明（可选，逗号分隔）",
   "Submit sanitized delivery": "提交脱敏交付",
-  "Cloud computers": "云电脑管理",
+  "Cloud computers": "云电脑",
+  "Space name": "空间名称",
+  "Shown in the space switcher and saved spaces list.": "将显示在空间切换器和已保存的空间列表中。",
+  "Resource usage": "资源使用情况",
+  "Linux Desktop": "Linux 桌面",
+  Provisioning: "准备中",
+  Draining: "排空中",
+  Frozen: "已冻结",
+  Live: "实时",
   "Cloud computer": "运行云电脑",
   "Bot cloud computer": "机器人运行云电脑",
   "Standard": "标准镜像",

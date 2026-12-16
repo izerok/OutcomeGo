@@ -22,7 +22,6 @@ import {
 
 const loadGeneralSettings = () => import("./general");
 const loadKeyboardSettings = () => import("./keyboard");
-const loadComputerSettings = () => import("./computer");
 const loadModelSettings = () => import("./model");
 const loadGoalsSettings = () => import("./goals");
 const loadVoiceSettings = () => import("./transcription");
@@ -34,7 +33,6 @@ const loadUpdatesSettings = () => import("./updates");
 
 const GeneralSettings = lazy(loadGeneralSettings);
 const KeyboardSettings = lazy(loadKeyboardSettings);
-const ComputerSettings = lazy(loadComputerSettings);
 const ModelSettings = lazy(loadModelSettings);
 const GoalsSettings = lazy(loadGoalsSettings);
 const VoiceSettings = lazy(loadVoiceSettings);
@@ -47,7 +45,6 @@ const UpdatesSettings = lazy(loadUpdatesSettings);
 const sectionLoaders: Record<SettingsView, () => Promise<unknown>> = {
   general: loadGeneralSettings,
   keyboard: loadKeyboardSettings,
-  computer: loadComputerSettings,
   model: loadModelSettings,
   goals: loadGoalsSettings,
   voice: loadVoiceSettings,
@@ -61,7 +58,6 @@ const sectionLoaders: Record<SettingsView, () => Promise<unknown>> = {
 const sectionComponents = {
   general: GeneralSettings,
   keyboard: KeyboardSettings,
-  computer: ComputerSettings,
   model: ModelSettings,
   goals: GoalsSettings,
   voice: VoiceSettings,
