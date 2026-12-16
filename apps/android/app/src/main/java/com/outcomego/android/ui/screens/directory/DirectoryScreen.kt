@@ -97,9 +97,6 @@ import com.outcomego.platform.UpdateIndicatorState
 @Composable
 internal fun DirectoryScreen(
     accountName: String,
-    serverDisplay: String = "",
-    isEnterpriseSpace: Boolean = false,
-    enterpriseName: String? = null,
     enterprisePolicyBanner: String? = null,
     rows: List<Conversation>,
     searchResults: List<SearchResult>,
@@ -421,49 +418,7 @@ internal fun DirectoryScreen(
                             contentDescription = localizedText("Create conversation", "创建对话"),
                             onClick = onRoutines,
                         )
-                        val spaceBadgeTitle = if (isEnterpriseSpace) {
-                            val org = enterpriseName?.takeIf(String::isNotBlank) ?: localizedText("Enterprise", "企业空间")
-                            "${localizedText("Enterprise", "企业")} · $org"
-                        } else {
-                            localizedText("Personal", "个人空间")
-                        }
-                        val hostText = serverDisplay.removePrefix("https://").removePrefix("http://").trimEnd('/')
-                        val identitySubtitle = listOfNotNull(
-                            accountName.takeIf(String::isNotBlank),
-                            hostText.takeIf(String::isNotBlank),
-                        ).joinToString(" · ")
-                        SpatialGlassSurface(
-                            tier = GlassTier.Floating,
-                            shape = RoundedCornerShape(SpatialRadii.pill),
-                            shadowElevation = 4.dp,
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable(onClick = onSettings)
-                                .testTag("active-space-badge"),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Text(
-                                    text = spaceBadgeTitle,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isEnterpriseSpace) colors.accent else colors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                )
-                                if (identitySubtitle.isNotBlank()) {
-                                    Text(
-                                        text = identitySubtitle,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.textTertiary,
-                                        maxLines = 1,
-                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
+                        Spacer(Modifier.weight(1f))
                         onOutcomes?.let { open ->
                             BadgedBox(badge = { if (hasPendingOutcomes) Badge() }) {
                                 SpatialIconOrb(
