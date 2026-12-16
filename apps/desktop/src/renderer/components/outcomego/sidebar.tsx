@@ -41,6 +41,7 @@ import {
   Smartphone,
   Trash2,
   UserRound,
+  X,
 } from "lucide-react";
 import { Collapsible } from "radix-ui";
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -55,6 +56,7 @@ import {
   getSavedSpaces,
   getSpaceDisplayName,
   isEnterpriseSpace,
+  removeSavedSpace,
   signOut,
   switchToSpace,
 } from "../../client/auth";
@@ -68,6 +70,7 @@ import type {
 import { PINNED_GROUP_ID, UNASSIGNED_GROUP_ID } from "../../hooks/use-sidebar-preferences";
 import { useVirtualWindow } from "../../hooks/use-virtual-window";
 import { accountPresentation } from "../../lib/account";
+import type { SavedSpaceRecord } from "../../lib/space-partition";
 import { channelMessageSummary } from "../../lib/channel-events";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
@@ -291,6 +294,7 @@ export function AccountMenu({
   const { t } = useI18n();
   const auth = useAuthSession();
   const [signOutOpen, setSignOutOpen] = useState(false);
+  const [removeTarget, setRemoveTarget] = useState<SavedSpaceRecord | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const openingUpdateDialog = useRef(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -504,7 +508,7 @@ export function AccountMenu({
                 return (
                   <DropdownMenuItem
                     key={space.partitionHash}
-                    className={menuItem}
+                    className={`${menuItem} group`}
                     onSelect={() => {
                       if (!isCurrent) switchToSpace(space);
                     }}
@@ -517,7 +521,29 @@ export function AccountMenu({
                     <span className="min-w-0 flex-1 truncate">
                       {getSpaceDisplayName(space, t)}
                     </span>
-                    {isCurrent ? <Check className="size-3.5 shrink-0 text-primary" /> : null}
+                    {isCurrent ? (
+                      <Check className="size-3.5 shrink-0 text-primary" />
+                    ) : (
+                      // Shown on hover or keyboard highlight. The pointer events are stopped so the
+                      // menu item underneath doesn't also switch to this space.
+                      <button
+                        aria-label={t("Remove saved space")}
+                        className="-mr-1 grid size-5 shrink-0 place-items-center rounded-md text-foreground-secondary opacity-0 transition-opacity hover:bg-black/10 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-data-[highlighted]:opacity-100 dark:hover:bg-white/15"
+                        onClick={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          // Close the menu first so the dialog doesn't open over it.
+                          setMenuOpen(false);
+                          setRemoveTarget(space);
+                        }}
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onPointerUp={(event) => event.stopPropagation()}
+                        title={t("Remove saved space")}
+                        type="button"
+                      >
+                        <X className="size-3.5" strokeWidth={2} />
+                      </button>
+                    )}
                   </DropdownMenuItem>
                 );
               })}
@@ -536,6 +562,39 @@ export function AccountMenu({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+
+      <AlertDialog
+        onOpenChange={(open) => {
+          if (!open) setRemoveTarget(null);
+        }}
+        open={removeTarget !== null}
+      >
+        <AlertDialogContent className="max-w-[430px] rounded-[16px]">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("Remove {name}?", {
+                name: removeTarget ? getSpaceDisplayName(removeTarget, t) : "",
+              })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t(
+                "This removes the saved space and its sign-in from this device. Your Bots and chats stay on the server, and you can connect again later."
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (removeTarget) removeSavedSpace(removeTarget);
+                setRemoveTarget(null);
+              }}
+            >
+              {t("Remove")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog onOpenChange={setSignOutOpen} open={signOutOpen}>
         <AlertDialogContent className="max-w-[430px] rounded-[16px]">

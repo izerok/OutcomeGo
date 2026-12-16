@@ -4574,6 +4574,10 @@ export const sourceTranslations: Record<string, string> = {
   "Personal space": "个人空间",
   "Space type": "空间类型",
   "Connected spaces": "已连接的空间",
+  "Remove saved space": "移除保存的空间",
+  "Remove": "移除",
+  "This removes the saved space and its sign-in from this device. Your Bots and chats stay on the server, and you can connect again later.":
+    "这会从本设备移除已保存的空间及其登录状态。你的机器人和对话仍保留在服务器上，之后可以重新连接。",
   "Read-only usage for your account in the current enterprise space.":
     "仅展示您本人在当前企业空间的只读用量。",
   "Reload latest version": "刷新加载最新版本",

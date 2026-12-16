@@ -108,6 +108,21 @@ export const getActivePartitionHash = (): string => activeSpace.partitionHash;
 export const isEnterpriseSpace = (): boolean => getActiveSpaceKind() === "enterprise";
 export const getSavedSpaces = (): SavedSpaceRecord[] => readSavedSpaces(safeLocalStorage());
 
+/**
+ * Forgets a saved space that is not the active one: the record leaves the list and its
+ * stored sign-in goes with it, so connecting again asks for the account. The active
+ * space is never removed here (signing out is the way to leave it).
+ */
+export const removeSavedSpace = (space: SavedSpaceRecord): boolean => {
+  if (space.partitionHash === activeSpace.partitionHash) return false;
+  removeSavedSpaceRecord(safeLocalStorage(), space.partitionHash);
+  const bridge = authBridge();
+  if (bridge) void bridge.clearToken(space.partitionHash).catch(() => undefined);
+  else writeWebAuthToken(null, space);
+  emitActiveSpaceChanged();
+  return true;
+};
+
 export const updateActiveSpaceName = (customName: string | null): ActiveSpaceDescriptor => {
   const normalized = customName?.trim() || null;
   const next: ActiveSpaceDescriptor = {
