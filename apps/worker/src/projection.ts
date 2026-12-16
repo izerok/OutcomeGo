@@ -90,6 +90,23 @@ export async function persistUsageReportedEvent(
         runtimeEngine: true,
         runtimeAdapterId: true,
         environmentMode: true,
+        subagentIdentity: {
+          select: {
+            subagentType: true,
+            parentBotId: true,
+            parentBot: {
+              select: {
+                spaceType: true,
+                enterpriseId: true,
+                ownerUserId: true,
+                ownershipEpoch: true,
+                runtimeEngine: true,
+                runtimeAdapterId: true,
+                environmentMode: true,
+              },
+            },
+          },
+        },
       },
     }),
     tx.run.findUnique({
@@ -112,6 +129,11 @@ export async function persistUsageReportedEvent(
     }),
   ]);
 
+  const subagentIdentity = bot?.subagentIdentity ?? null;
+  const ownerBot = subagentIdentity?.parentBot ?? bot;
+  const effectiveBotId = subagentIdentity?.parentBotId ?? botId;
+  const isComputerUseSubagent = subagentIdentity?.subagentType === "computerUse";
+
   const isKnown = event.usageStatus === "known";
   const inputTokens = isKnown ? optionalNonNegativeCount(event.inputTokens) : null;
   const cachedInputTokens = isKnown ? optionalNonNegativeCount(event.cachedInputTokens) : null;
@@ -130,15 +152,17 @@ export async function persistUsageReportedEvent(
         : "unknown";
 
   const enterprise = isEnterpriseWorkerSpace({
-    spaceType: bot?.spaceType,
-    enterpriseId: bot?.enterpriseId,
+    spaceType: ownerBot?.spaceType,
+    enterpriseId: ownerBot?.enterpriseId,
   });
   const capability =
     run?.origin === "routine" || run?.origin === "event"
       ? "routine"
       : run?.origin === "outcome_thread"
         ? "planning"
-        : "chat";
+        : isComputerUseSubagent
+          ? "computer_use"
+          : "chat";
   const providerId = enterprise
     ? null
     : event.providerId?.trim() || run?.inferenceProvider?.trim() || null;
@@ -153,7 +177,7 @@ export async function persistUsageReportedEvent(
         desktopRequired: run?.desktopRequired === true,
         usedCloudComputerTool: event.usedCloudComputerTool === true,
         hasDedicatedComputerTarget: Boolean(
-          run?.targetComputerId && bot?.environmentMode !== "headless_only"
+          run?.targetComputerId && ownerBot?.environmentMode !== "headless_only"
         ),
       });
 
@@ -183,11 +207,13 @@ export async function persistUsageReportedEvent(
 
   const spaceMode = enterprise ? "enterprise" : "personal";
   const spaceId = enterprise
-    ? bot?.enterpriseId?.trim() || process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() || "enterprise"
+    ? ownerBot?.enterpriseId?.trim() || process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() || "enterprise"
     : "personal";
   const ownerUserId =
-    bot?.ownerUserId?.trim() || process.env.OUTCOMEGO_OWNER_USER_ID?.trim() || "local-owner";
-  const ownershipEpoch = run?.ownershipEpoch ?? bot?.ownershipEpoch ?? 1;
+    ownerBot?.ownerUserId?.trim() || process.env.OUTCOMEGO_OWNER_USER_ID?.trim() || "local-owner";
+  const ownershipEpoch = subagentIdentity
+    ? (ownerBot?.ownershipEpoch ?? run?.ownershipEpoch ?? 1)
+    : (run?.ownershipEpoch ?? ownerBot?.ownershipEpoch ?? 1);
   const occurredAt = Number.isNaN(Date.parse(event.occurredAt))
     ? new Date()
     : new Date(event.occurredAt);
@@ -198,12 +224,12 @@ export async function persistUsageReportedEvent(
       spaceMode,
       spaceId,
       ownerUserId,
-      botId,
+      botId: effectiveBotId,
       ownershipEpoch,
       runId,
       capability,
-      runtimeEngine: event.runtimeEngine ?? run?.runtimeEngine ?? bot?.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE,
-      adapterId: event.adapterId ?? run?.runtimeAdapterId ?? bot?.runtimeAdapterId ?? null,
+      runtimeEngine: event.runtimeEngine ?? run?.runtimeEngine ?? ownerBot?.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE,
+      adapterId: event.adapterId ?? run?.runtimeAdapterId ?? ownerBot?.runtimeAdapterId ?? null,
       providerId,
       modelId,
       taskType,

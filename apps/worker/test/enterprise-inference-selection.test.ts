@@ -650,4 +650,160 @@ describe("Enterprise sanitized projection & idempotent usage.reported persistenc
     });
     expect(flushTriggers).toBe(1);
   });
+
+  test("persistUsageReportedEvent attributes subagent usage (including computerUse) to its parent bot", async () => {
+    const createdRows: Array<Record<string, unknown>> = [];
+
+    // Personal space computerUse subagent -> parentBotId + capability=computer_use + taskType=cloud_computer
+    const personalChildTx = {
+      bot: {
+        findUnique: async () => ({
+          spaceType: "personal",
+          enterpriseId: null,
+          ownerUserId: null,
+          ownershipEpoch: 1,
+          runtimeEngine: "pi",
+          runtimeAdapterId: null,
+          environmentMode: "default_shared",
+          subagentIdentity: {
+            subagentType: "computerUse",
+            parentBotId: "parent-bot-1",
+            parentBot: {
+              spaceType: "personal",
+              enterpriseId: null,
+              ownerUserId: "local-owner",
+              ownershipEpoch: 1,
+              runtimeEngine: "pi",
+              runtimeAdapterId: null,
+              environmentMode: "default_shared",
+            },
+          },
+        }),
+      },
+      run: {
+        findUnique: async () => ({
+          origin: "agent",
+          ownershipEpoch: 1,
+          runtimeEngine: "pi",
+          runtimeAdapterId: null,
+          externalSideEffectState: "none",
+          inferenceProvider: "openai",
+          inferenceModel: "gpt-5",
+          desktopRequired: false,
+          targetComputerId: null,
+        }),
+      },
+      modelUsageRecord: {
+        findUnique: async () => null,
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          createdRows.push(data);
+          return data;
+        },
+      },
+    };
+
+    const personalResult = await persistUsageReportedEvent(personalChildTx as never, {
+      runId: "child-run-1",
+      botId: "child-bot-computer-use",
+      event: {
+        type: "usage.reported",
+        invocationId: "inv-subagent-personal-1",
+        runtimeEngine: "pi",
+        providerId: "openai",
+        modelId: "gpt-5",
+        usageStatus: "known",
+        inputTokens: 1500,
+        cachedInputTokens: 300,
+        outputTokens: 200,
+        reasoningTokens: 0,
+        occurredAt: "2026-12-16T02:00:00.000Z",
+      },
+    });
+    expect(personalResult).toEqual({ created: true, updated: false });
+    expect(createdRows[0]).toMatchObject({
+      invocationId: "inv-subagent-personal-1",
+      spaceMode: "personal",
+      spaceId: "personal",
+      botId: "parent-bot-1",
+      runId: "child-run-1",
+      capability: "computer_use",
+      taskType: "cloud_computer",
+      inputTokens: 1500,
+      cachedInputTokens: 300,
+      outputTokens: 200,
+    });
+
+    // Enterprise space subagent -> inherits parentBotId, enterprise space, ownerUserId, and ownershipEpoch
+    const enterpriseChildTx = {
+      bot: {
+        findUnique: async () => ({
+          spaceType: "personal",
+          enterpriseId: null,
+          ownerUserId: null,
+          ownershipEpoch: 1,
+          runtimeEngine: "pi",
+          runtimeAdapterId: null,
+          environmentMode: "default_shared",
+          subagentIdentity: {
+            subagentType: "executor",
+            parentBotId: "ent-parent-bot-1",
+            parentBot: {
+              spaceType: "enterprise",
+              enterpriseId: "ent-acme",
+              ownerUserId: "emp-77",
+              ownershipEpoch: 5,
+              runtimeEngine: "pi",
+              runtimeAdapterId: null,
+              environmentMode: "default_shared",
+            },
+          },
+        }),
+      },
+      run: {
+        findUnique: async () => ({
+          origin: "agent",
+          ownershipEpoch: 1,
+          runtimeEngine: "pi",
+          runtimeAdapterId: null,
+          externalSideEffectState: "none",
+          inferenceProvider: null,
+          inferenceModel: null,
+          desktopRequired: false,
+          targetComputerId: null,
+        }),
+      },
+      modelUsageRecord: {
+        findUnique: async () => null,
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          createdRows.push(data);
+          return data;
+        },
+      },
+    };
+
+    const entResult = await persistUsageReportedEvent(enterpriseChildTx as never, {
+      runId: "child-run-2",
+      botId: "child-bot-executor",
+      event: {
+        type: "usage.reported",
+        invocationId: "inv-subagent-ent-1",
+        runtimeEngine: "pi",
+        usageStatus: "known",
+        inputTokens: 500,
+        outputTokens: 100,
+        occurredAt: "2026-12-16T02:05:00.000Z",
+      },
+    });
+    expect(entResult).toEqual({ created: true, updated: false });
+    expect(createdRows[1]).toMatchObject({
+      invocationId: "inv-subagent-ent-1",
+      spaceMode: "enterprise",
+      spaceId: "ent-acme",
+      ownerUserId: "emp-77",
+      botId: "ent-parent-bot-1",
+      ownershipEpoch: 5,
+      capability: "chat",
+      taskType: null,
+    });
+  });
 });
