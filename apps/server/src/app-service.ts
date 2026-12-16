@@ -1241,6 +1241,8 @@ export class AppService {
 
   stopBot = forwardServiceMethod(() => this.subagents.stopBot);
 
+  stopChannelRound = forwardServiceMethod(() => this.subagents.stopChannelRound);
+
   busyBots = forwardServiceMethod(() => this.subagents.busyBots);
 
 

@@ -6,6 +6,7 @@ import { Schema } from "effect";
 import {
   AdminBroadcastInput,
   CALL_DYNAMIC_TOOL_TOOL,
+  ChannelRoundStopInput,
   COMPUTER_TOOL,
   COMPUTER_USE_TOOL,
   ComputerTurnRequest,
@@ -1030,5 +1031,22 @@ describe("in-chat form results", () => {
       .toStartWith("No requested fields are reachable on the page. The form was not shown and nothing was asked of the user. The host did not ask the user for these fields because their controls are unavailable: cc (hidden_target).");
     expect(userFormPreparationRefusal(form, { error: "form_driver_unavailable" })).toStartWith(
       'The form "Pay" was NOT shown and nothing was asked of the user: the host could not reach the box browser at request time');
+  });
+});
+
+describe("group round stop input", () => {
+  test("expected runs are optional and bounded", () => {
+    expect(Schema.decodeUnknownSync(ChannelRoundStopInput)({})).toEqual({});
+    expect(
+      Schema.decodeUnknownSync(ChannelRoundStopInput)({ expectedRunIds: ["run-1"] })
+    ).toEqual({ expectedRunIds: ["run-1"] });
+    expect(() =>
+      Schema.decodeUnknownSync(ChannelRoundStopInput)({ expectedRunIds: [""] })
+    ).toThrow();
+    expect(() =>
+      Schema.decodeUnknownSync(ChannelRoundStopInput)({
+        expectedRunIds: Array.from({ length: 65 }, (_, index) => `run-${index}`),
+      })
+    ).toThrow();
   });
 });

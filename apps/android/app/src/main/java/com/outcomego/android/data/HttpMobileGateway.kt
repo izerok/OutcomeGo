@@ -121,6 +121,10 @@ interface LiveMessagingApi {
 
     /** The bot's current activity in [channelId], or null when nothing is running there. */
     suspend fun channelActivity(channelId: String): ChannelActivity? = null
+
+    /** Activity plus the channel's queued/running runs, so Stop can name its target. */
+    suspend fun channelRunState(channelId: String): ChannelRunState =
+        ChannelRunState(activity = channelActivity(channelId))
     suspend fun deliveryStatus(channelId: String, clientId: String): DeliveryLookup
     fun toChatMessage(message: MobileMessage): ChatMessage
     suspend fun syncEvents(applyEvent: suspend (ProductEvent) -> Unit): Int
@@ -916,6 +920,19 @@ class HttpMobileGateway internal constructor(
             token = token,
         ).body
         return channelActivityFrom(channelId, state)
+    }
+
+    override suspend fun channelRunState(channelId: String): ChannelRunState {
+        val activeServer = ensureConnected()
+        val state = jsonRequest(
+            activeServer,
+            "/api/v0/channels/${pathSegment(channelId)}/client-state",
+            token = token,
+        ).body
+        return ChannelRunState(
+            activity = channelActivityFrom(channelId, state),
+            activeRuns = channelRunsFrom(channelId, state),
+        )
     }
 
     override suspend fun deliveryStatus(channelId: String, clientId: String): DeliveryLookup {
@@ -1842,6 +1859,33 @@ internal fun workingChannelIds(bootstrap: JsonObject): Set<String> {
     val runs = rows("activeRuns").filter { it.field("status") in ACTIVE_RUN_STATUSES }.map { it.field("channelId") }
     val tasks = rows("subagents").filter { it.field("status") in EXECUTING_TASK_STATUSES }.map { it.field("parentChannelId") }
     return (runs + tasks).filter(String::isNotBlank).toSet()
+}
+
+/**
+ * The channel's queued/running runs from a client-state read, in snapshot
+ * order. Finished runs the state also carries are dropped: Stop only ever
+ * targets work still in flight, and a stale id must not settle or
+ * supersede a stop recorded against newer work.
+ */
+internal fun channelRunsFrom(
+    channelId: String,
+    state: JsonObject,
+): List<com.outcomego.features.ChannelRun> {
+    fun JsonObject.text(name: String) = this[name]?.jsonPrimitive?.contentOrNull.orEmpty()
+    return (state["runs"] as? kotlinx.serialization.json.JsonArray).orEmpty()
+        .mapNotNull { it as? JsonObject }
+        .filter { it.text("channelId") == channelId && it.text("status") in ACTIVE_RUN_STATUSES }
+        .map {
+            com.outcomego.features.ChannelRun(
+                id = it.text("id"),
+                channelId = channelId,
+                status = it.text("status"),
+                origin = it.text("origin"),
+                createdAt = it.text("createdAt"),
+                routine = it["routine"]?.jsonPrimitive?.booleanOrNull == true,
+            )
+        }
+        .filter { it.id.isNotBlank() }
 }
 
 /**

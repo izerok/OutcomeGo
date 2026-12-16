@@ -34,6 +34,8 @@ struct ComposerView: View {
   @State private var pillHeight: CGFloat = 44
   @State private var pluginMentions: [JSON] = []
   @State private var resumeEditingAfterVoice = false
+  /// Group Stop asks first: current bot only, or all.
+  @State private var showStopOptions = false
   @FocusState private var focused: Bool
   /// The reference's margin from the screen edges, at the sides and the bottom.
   static let edgeInset: CGFloat = 24
@@ -72,9 +74,21 @@ struct ComposerView: View {
     }
     return channel.isGroup ? L10n.text("Message \(channel.name)") : L10n.text("Ask \(channel.name)")
   }
-  /// The trailing slot shows Send once there is something to send, the mic otherwise.
+  /// The trailing slot shows Send once there is something to send, Stop while
+  /// a reply runs on an empty draft, and the mic otherwise.
   private var hasContent: Bool {
     !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachmentCount > 0
+  }
+  private var trailingActionKind: ComposerTrailingAction {
+    .resolve(
+      hasContent: hasContent,
+      // Stop is offered only where a stop can land: a generating run in a
+      // bot direct chat, or an active group round. Bot-to-bot and
+      // external chats, and a direct chat with only queued runs, keep
+      // the microphone.
+      stopAvailable: !focusedReply
+        && StopGeneration.offersStop(
+          channelKind: channel.kind, activeRuns: store.activeRuns(channel.id)))
   }
   init(channel: Channel, draftKey: String? = nil, threadRootID: String? = nil,
     replyRootID: String? = nil, focusOnAppear: Bool = false, focusRequest: UUID? = nil,
@@ -145,6 +159,12 @@ struct ComposerView: View {
           } catch { pluginMentions = [] }
         }
       }
+      .onChange(of: store.activeRuns(channel.id).map(\.id)) { _, _ in
+        store.reconcileStopping(channel.id)
+      }
+      // A stop may have settled, or a fresh run superseded its trace,
+      // while this chat was closed and no change was observed here.
+      .onAppear { store.reconcileStopping(channel.id) }
       .onChange(of: draft.replyTo) { _, id in if id != nil && !focusOnAppear { focused = true } }
       .onChange(of: focusRequest) { _, _ in focused = true }
       .onChange(of: dismissFocusRequest) { _, _ in focused = false }
@@ -333,7 +353,7 @@ struct ComposerView: View {
           // Artwork keeps the original inset. The separate microphone overlay
           // owns a larger invisible target, including the surrounding padding.
           trailingAction.padding(.trailing, 5)
-            .animation(contentAnimation, value: hasContent)
+            .animation(contentAnimation, value: trailingActionKind)
         }
         if uploading && pending.isEmpty {
           HStack {
@@ -398,8 +418,10 @@ struct ComposerView: View {
       .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8), value: memo.lockFlash)
     }
     .overlay(alignment: .bottomTrailing) {
-      VoiceKnob(memo: memo, available: !hasContent, enabled: transcriptionConfigured && !uploading)
-        .animation(contentAnimation, value: hasContent)
+      VoiceKnob(
+        memo: memo, available: trailingActionKind == .microphone,
+        enabled: transcriptionConfigured && !uploading)
+        .animation(contentAnimation, value: trailingActionKind)
     }
     .overlay(alignment: .topTrailing) {
       ZStack {
@@ -463,7 +485,41 @@ struct ComposerView: View {
     focused = true
   }
   @ViewBuilder var trailingAction: some View {
-    if hasContent {
+    if trailingActionKind == .stop {
+      let stopping = store.isStopping(channel.id)
+      Button {
+        NativeHaptics.play(.light, source: "composer.stop")
+        // A group chooses what Stop means; a direct chat stops at once.
+        if channel.isGroup {
+          showStopOptions = true
+        } else {
+          Task { await store.stopGeneration(channel) }
+        }
+      } label: {
+        Image(systemName: "square.fill").font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(NativePalette.onPrimary).frame(width: 36, height: 28).background(
+            NativePalette.text, in: Capsule()
+          )
+          .opacity(stopping ? 0.45 : 1)
+          .frame(width: 44, height: 44).contentShape(Rectangle())
+      }.buttonStyle(ComposerSendStyle()).disabled(stopping)
+        .accessibilityLabel(
+          stopping
+            ? L10n.text("Stopping…")
+            : channel.isGroup ? L10n.text("Stop") : L10n.text("Stop generating"))
+        .accessibilityIdentifier("stop-button")
+        .confirmationDialog(
+          L10n.text("Stop"), isPresented: $showStopOptions, titleVisibility: .visible
+        ) {
+          Button(L10n.text("Stop current bot")) {
+            Task { await store.stopGeneration(channel, choice: .current) }
+          }
+          Button(L10n.text("Stop all"), role: .destructive) {
+            Task { await store.stopGeneration(channel, choice: .all) }
+          }
+          Button(L10n.text("Cancel"), role: .cancel) {}
+        }
+    } else if hasContent {
       Button {
         Task { await store.enqueue(channel, draftKey: key, threadRootID: threadRootID, replyRootID: replyRootID) }
       } label: {

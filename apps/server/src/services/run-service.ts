@@ -14,6 +14,48 @@ const runCancellation = async <A>(effect: Effect.Effect<A, Error>): Promise<A> =
   return result.right;
 };
 
+const recordOf = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+
+/**
+ * Background shells a run started that have not reported back, derived from
+ * its projected tool items: a Shell call that returned still running, minus
+ * the ones a later AwaitShell observed finished. The run row's own flag only
+ * settles at turn completion, so a mid-turn stop reads the items instead.
+ */
+export function backgroundWorkPendingFromItems(
+  items: ReadonlyArray<{ content: unknown }>
+): boolean {
+  const pending = new Set<string>();
+  for (const item of items) {
+    const content = recordOf(item.content);
+    if (!content) continue;
+    const result = recordOf(content.result);
+    const details = recordOf(result?.details);
+    if (content.type === "commandExecution" && content.shellKind === "background") {
+      const shellId = details?.shell_id ?? details?.shellId;
+      if (details?.status === "running" && typeof shellId === "string" && shellId)
+        pending.add(shellId);
+    } else if (content.type === "dynamicToolCall" && content.tool === "AwaitShell") {
+      const args = recordOf(content.arguments);
+      const shellId = args?.shell_id ?? args?.shellId;
+      if (
+        typeof shellId === "string" &&
+        (details?.status === "completed" || details?.status === "failed")
+      )
+        pending.delete(shellId);
+    }
+  }
+  return pending.size > 0;
+}
+
+/** The computer has no live turn for this run: it was never dispatched, or already settled there. */
+export const turnNotActive = (status: number, body: string): boolean =>
+  (status === 409 && body.includes("run_not_dispatched")) ||
+  (status === 400 && body.includes("Run is not actively executing"));
+
 export class RunService {
   constructor(
     private readonly prisma: PrismaClient,
@@ -189,9 +231,89 @@ export class RunService {
     return { ok: true };
   }
 
+  private async backgroundWorkPending(
+    runId: string,
+    run: { backgroundWorkPending?: boolean } | null
+  ): Promise<boolean> {
+    if (run?.backgroundWorkPending) return true;
+    try {
+      const items = await this.prisma.runItem.findMany({
+        where: { runId },
+        select: { content: true },
+        orderBy: { createdAt: "asc" },
+      });
+      return backgroundWorkPendingFromItems(items);
+    } catch {
+      // Advisory only: a failed derivation must not fail the cancellation
+      // itself. Unknown reads as "may still be running", never as clean.
+      return true;
+    }
+  }
+
+  /**
+   * Cancels one run's turn on the computer that owns it, routed by the
+   * run's target computer (or its bot's computer) exactly like the direct
+   * cancel below — never the default computer, which a member running on
+   * another computer or behind a relay would never hear. The computer
+   * having no live turn for the run (never dispatched, or already settled
+   * there) counts as stopped; any other refusal or a transport failure
+   * throws a retryable 503, so a caller finishing a durable stop fence
+   * reports the stop as incomplete instead of claiming success.
+   */
+  async cancelTurnForRun(runId: string): Promise<void> {
+    const run = await this.prisma.run.findUnique({
+      where: { id: runId },
+      select: { botId: true, targetComputerId: true },
+    });
+    if (!run)
+      throw new ApiError(503, "turn_cancel_incomplete", "The run to cancel no longer exists", {
+        retryable: true,
+      });
+    const response = await this.fetchForRunTarget(
+      run.botId,
+      run.targetComputerId,
+      COMPUTER_API_PATHS.turnCancel(runId),
+      {
+        method: "POST",
+        body: JSON.stringify({ reason: "stop" }),
+      }
+    );
+    if (response.ok) return;
+    const body = await response.text().catch(() => "");
+    if (turnNotActive(response.status, body)) return;
+    throw new ApiError(
+      503,
+      "turn_cancel_incomplete",
+      "The turn could not be cancelled on its computer. Try Stop again.",
+      { retryable: true }
+    );
+  }
+
+  /** Whether background shells this run started have not reported back yet. */
+  async backgroundWorkPendingFor(runId: string): Promise<boolean> {
+    return this.backgroundWorkPending(
+      runId,
+      await this.prisma.run.findUnique({
+        where: { id: runId },
+        select: { backgroundWorkPending: true },
+      })
+    );
+  }
+
   /** Stops one turn. The user's stop goes through SubagentService.stopRun, which also stops the subagents. */
   cancel = (runId: string) =>
     serviceEffect(async () => {
+      const result = async (status: string) => ({
+        ok: true as const,
+        status,
+        backgroundWorkPending: await this.backgroundWorkPending(
+          runId,
+          await this.prisma.run.findUnique({
+            where: { id: runId },
+            select: { backgroundWorkPending: true },
+          })
+        ),
+      });
       let run = await this.prisma.run.findUnique({ where: { id: runId } });
       if (!run) throw new ApiError(404, "run_not_found", "Run not found");
       if (run.status === "queued") {
@@ -220,14 +342,38 @@ export class RunService {
           await appendEvent(tx, "run.cancelled", runId, { runId, beforeExecution: true });
           return true;
         });
-        if (cancelled) return { ok: true, status: "cancelled" };
+        if (cancelled) return result("cancelled");
         // A worker may have claimed the queued run before the conditional write.
         run = await this.prisma.run.findUnique({ where: { id: runId } });
         if (!run) throw new ApiError(404, "run_not_found", "Run not found");
       }
       if (["completed", "failed", "cancelled", "interrupted"].includes(run.status)) {
-        return { ok: true, status: run.status };
+        return result(run.status);
       }
+      const fenceCancelled = async (beforeDispatch: boolean) => {
+        await this.prisma.$transaction(async (tx) => {
+          const completedAt = new Date();
+          const error = { code: "cancelled_by_user", message: "The user stopped this turn" };
+          const updated = await tx.run.updateMany({
+            where: { id: runId, status: { in: ["queued", "running"] } },
+            data: { status: "cancelled", completedAt, error },
+          });
+          if (!updated.count) return;
+          // Before dispatch nobody else settles the inbox; a live turn's
+          // worker still owns that settlement, so only fence it here.
+          if (beforeDispatch)
+            await tx.inboxEvent.updateMany({
+              where: { runId, status: { in: ["pending", "processing"] } },
+              data: { status: "completed", completedAt, error },
+            });
+          await appendEvent(tx, beforeDispatch ? "run.cancelled" : "run.cancel_requested", runId, {
+            runId,
+            stoppedByUser: true,
+            ...(beforeDispatch ? { beforeDispatch: true } : {}),
+          });
+        });
+      };
+      let notActive = false;
       try {
         const response = await this.fetchForRunTarget(
           run.botId,
@@ -238,7 +384,12 @@ export class RunService {
             body: JSON.stringify({ reason: "stop" }),
           }
         );
-        if (!response.ok) throw new ApiError(409, "run_not_active", await response.text());
+        if (!response.ok) {
+          const body = await response.text();
+          if (!turnNotActive(response.status, body))
+            throw new ApiError(409, "run_not_active", body);
+          notActive = true;
+        }
       } catch (error) {
         const current = await this.prisma.run.findUnique({ where: { id: runId } });
         if (
@@ -246,16 +397,26 @@ export class RunService {
           !["completed", "failed", "cancelled", "interrupted"].includes(current.status)
         )
           throw error;
-        return { ok: true, status: current.status };
+        return result(current.status);
       }
-      await this.prisma.$transaction(async (tx) => {
-        const updated = await tx.run.updateMany({
-          where: { id: runId, status: { in: ["queued", "running"] } },
-          data: { status: "cancelled", completedAt: new Date(), error: { code: "cancelled_by_user", message: "The user stopped this turn" } },
-        });
-        if (updated.count) await appendEvent(tx, "run.cancel_requested", runId, { runId });
-      });
+      if (notActive) {
+        // The run is marked running but the computer never accepted it (the
+        // worker is still preparing dispatch, or the turn already settled
+        // there). Land the durable cancelled fence first: dispatch rechecks
+        // the run status under its row lock, so a cancelled run is never
+        // sent, and the worker heartbeat re-sends the cancel if dispatch
+        // raced ahead of this fence. One immediate retry covers that race
+        // without waiting for the heartbeat.
+        await fenceCancelled(true);
+        await this.fetchForRunTarget(run.botId, run.targetComputerId, COMPUTER_API_PATHS.turnCancel(runId), {
+          method: "POST",
+          body: JSON.stringify({ reason: "stop" }),
+        }).catch(() => undefined);
+        const current = await this.prisma.run.findUnique({ where: { id: runId } });
+        return result(current?.status ?? "cancelled");
+      }
+      await fenceCancelled(false);
       const current = await this.prisma.run.findUnique({ where: { id: runId } });
-      return { ok: true, status: current?.status ?? "cancelled" };
+      return result(current?.status ?? "cancelled");
     });
 }
