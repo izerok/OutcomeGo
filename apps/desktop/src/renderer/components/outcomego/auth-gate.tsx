@@ -214,6 +214,7 @@ function EnterpriseBlockingGate({
     ? []
     : getSavedSpaces().filter((entry) => entry.partitionHash !== activeSpace.partitionHash);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
 
   const isHostedUnknown = auth.errorCode === "hosted_space_unknown";
   const isPausedOffline = auth.status === "enterprise_paused_offline";
@@ -354,13 +355,27 @@ function EnterpriseBlockingGate({
                 <button
                   className="rounded-lg border border-border/80 px-2.5 py-1 text-[12px] hover:bg-hover"
                   key={space.partitionHash}
-                  onClick={() => void switchToSpace(space)}
+                  onClick={() =>
+                    void switchToSpace(space, { allowExpiredSignIn: true }).catch(
+                      (cause: unknown) =>
+                        setSwitchError(
+                          cause instanceof Error
+                            ? cause.message
+                            : t("Could not verify that space. Please try again.")
+                        )
+                    )
+                  }
                   type="button"
                 >
                   {getSpaceDisplayName(space, t)}
                 </button>
               ))}
             </div>
+            {switchError ? (
+              <p className="mt-2 text-[12px] text-destructive" role="alert">
+                {switchError}
+              </p>
+            ) : null}
           </div>
         ) : null}
       </div>

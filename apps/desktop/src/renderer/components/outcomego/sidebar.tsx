@@ -298,6 +298,7 @@ export function AccountMenu({
   const [menuOpen, setMenuOpen] = useState(false);
   const openingUpdateDialog = useRef(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [switchError, setSwitchError] = useState<string | null>(null);
   const [update, setUpdate] = useState<OutcomeGoUpdateStatus | null>(null);
   const [startingDownload, setStartingDownload] = useState(false);
   const startingDownloadRef = useRef(false);
@@ -482,6 +483,11 @@ export function AccountMenu({
               {updateError}
             </p>
           ) : null}
+          {switchError ? (
+            <p className="px-2 py-1 text-[12px] text-destructive" role="alert">
+              {switchError}
+            </p>
+          ) : null}
           <DropdownMenuItem
             className={menuItem}
             onSelect={() =>
@@ -509,8 +515,18 @@ export function AccountMenu({
                   <DropdownMenuItem
                     key={space.partitionHash}
                     className={`${menuItem} group`}
-                    onSelect={() => {
-                      if (!isCurrent) switchToSpace(space);
+                    onSelect={(event) => {
+                      if (isCurrent) return;
+                      // Keep the menu open while verifying so a refusal can be shown.
+                      event.preventDefault();
+                      setSwitchError(null);
+                      void switchToSpace(space).catch((cause: unknown) =>
+                        setSwitchError(
+                          cause instanceof Error
+                            ? cause.message
+                            : t("Could not verify that space. Please try again.")
+                        )
+                      );
                     }}
                   >
                     {space.spaceKind === "enterprise" ? (

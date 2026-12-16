@@ -3721,6 +3721,8 @@ export const sourceTranslations: Record<string, string> = {
   Roleplay: "角色扮演",
   "Video voiceover": "视频配音",
   "You were signed out. Sign in again to continue.": "你的登录状态已失效，请重新登录以继续。",
+  "Your saved sign-in for that space expired. Sign in again to continue.": "该空间保存的登录状态已失效，请重新登录以继续。",
+  "Could not verify that space. Please try again.": "无法验证该空间，请重试。",
   "Choose an image no larger than 10 MB.": "请选择不超过 10 MB 的图片。",
   "Could not generate the avatar.": "无法生成头像。",
   Connecting: "正在连接",

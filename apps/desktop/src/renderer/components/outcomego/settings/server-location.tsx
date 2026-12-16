@@ -372,7 +372,16 @@ export default function ServerLocationSettings() {
                   <button
                     className={settingsSecondaryButton}
                     key={space.partitionHash}
-                    onClick={() => void switchToSpace(space)}
+                    onClick={() =>
+                      void switchToSpace(space).catch((cause: unknown) => {
+                        setIssue(true);
+                        setIssueMessage(
+                          cause instanceof Error
+                            ? cause.message
+                            : t("Could not verify that space. Please try again.")
+                        );
+                      })
+                    }
                     type="button"
                   >
                     {getSpaceDisplayName(space, t)}
