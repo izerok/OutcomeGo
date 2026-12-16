@@ -134,6 +134,7 @@ import {
 import { Input } from "../ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
+import { ActivityPendingEntry } from "./activity-panel";
 import { BotName, BotRenameContext } from "./bot-name";
 import { DesktopUpdateCard } from "./desktop-update-card";
 import { SidebarCollapseMotion, SidebarMotion } from "./sidebar-motion";
@@ -2452,6 +2453,7 @@ function CompactSidebarContent({
   return (
     <>
       <div className="electron-drag h-11 shrink-0" />
+      <ActivityPendingEntry compact />
       {(onOpenOutcomes || onOpenCalendar) && (
         <div className="flex flex-col items-center gap-1">
           {onOpenOutcomes && (
@@ -3299,6 +3301,7 @@ export const Sidebar = memo(function Sidebar({
                   {t("Search")}
                 </button>
               </div>
+              <ActivityPendingEntry />
               <DragDropProvider
                 sensors={sidebarSensors}
                 onDragStart={(event) => {
