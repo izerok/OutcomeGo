@@ -954,7 +954,14 @@ describe("panel approval decisions", () => {
     const response = await route(post(`/api/activity/panel/approvals/${credId}/approve`));
     expect(response?.status).toBe(200);
     expect(response?.headers.get("cache-control")).toBe("no-store");
-    expect(decided).toEqual([[credId, "approve", undefined]]);
+    expect(decided).toHaveLength(1);
+    expect(decided[0]).toEqual([
+      credId,
+      "approve",
+      undefined,
+      expect.any(Date),
+      { userId: null, requestedEpoch: null, enterpriseId: null, role: null },
+    ]);
     // GET on a decision path is not a decision.
     const get = {
       request: new Request(`http://localhost/api/activity/panel/approvals/${credId}/approve`),
