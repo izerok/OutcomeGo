@@ -1,4 +1,5 @@
 import type { Prisma } from "@outcomego/db";
+import { delegationTrigger, lockChannel, settleStoppedDelegations } from "./group-coordination";
 import { settleGroupOutbox } from "./group-outbox";
 
 // Use the same lock before advancing, publishing, or accepting a new room turn.
@@ -148,10 +149,17 @@ export type StopGroupRoundResult =
  * The user stops the room's running turns: every root chain that contains a
  * running round is fenced as a whole, so concurrent replies all stop and no
  * member relays after the stop. A root whose rounds are all still queued (a
- * later message or routine waiting its turn) is left alone. When
+ * later message or routine waiting its turn) is left alone — except queued
+ * coordinated delegation/summary rounds (specs/020): those are system roots
+ * of work already handed out, so leaving them would let a member start (or
+ * the coordinator summarise and delegate again) right after the stop. They
+ * are fenced with the running chains, and every delegation a fenced round
+ * belongs to is terminated in the same transaction (subtasks and parent
+ * cancelled, no summary wake), because a skipped delivery never reaches the
+ * unreported settlement that would otherwise close the fence. When
  * `expectedRunIds` names the runs the client saw and none of them belongs to
- * a running chain, the stop is stale: nothing is fenced, so a late stop
- * cannot kill a newer reply.
+ * a running chain or a queued delegation/summary round, the stop is stale:
+ * nothing is fenced, so a late stop cannot kill a newer reply.
  */
 export async function stopGroupRoundChain(
   tx: Prisma.TransactionClient,
@@ -159,9 +167,17 @@ export async function stopGroupRoundChain(
   expectedRunIds?: readonly string[]
 ): Promise<StopGroupRoundResult> {
   await lockGroupExecution(tx, channelId);
+  // Hold the task-board lock from the snapshot to the settlement, so a
+  // delegation or report cannot slip a queued delegation/summary round in
+  // between the fence and the settlement (a report landing after the stop
+  // then finds its subtask cancelled and is refused).
+  await lockChannel(tx, channelId);
   const activeRounds = await tx.channelRound.findMany({
     where: { channelId, status: { in: ["queued", "running"] } },
-    include: { deliveries: { include: { run: { select: { id: true, status: true } } } } },
+    include: {
+      deliveries: { include: { run: { select: { id: true, status: true } } } },
+      triggerMessage: { select: { metadata: true } },
+    },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }],
   });
   const runningRoots = [
@@ -169,14 +185,23 @@ export async function stopGroupRoundChain(
       activeRounds.filter((round) => round.status === "running").map((round) => round.rootMessageId)
     ),
   ];
-  if (!runningRoots.length) return { outcome: "none" };
-  const targetRounds = activeRounds.filter((round) => runningRoots.includes(round.rootMessageId));
+  const queuedDelegationRounds = activeRounds.filter(
+    (round) => round.status === "queued" && delegationTrigger(round.triggerMessage.metadata)
+  );
+  const targetRoots = [
+    ...new Set([...runningRoots, ...queuedDelegationRounds.map((round) => round.rootMessageId)]),
+  ];
+  if (!targetRoots.length) return { outcome: "none" };
+  const queuedDelegationIds = new Set(queuedDelegationRounds.map((round) => round.id));
+  const targetRounds = activeRounds.filter(
+    (round) => runningRoots.includes(round.rootMessageId) || queuedDelegationIds.has(round.id)
+  );
   // Members of rounds of these chains that already finished still belong to
   // the chain: their leftover subagents and background shells stop with it.
   const finishedRounds = await tx.channelRound.findMany({
     where: {
       channelId,
-      rootMessageId: { in: runningRoots },
+      rootMessageId: { in: targetRoots },
       status: { notIn: ["queued", "running"] },
     },
     include: { deliveries: { include: { run: { select: { id: true, status: true } } } } },
@@ -189,8 +214,10 @@ export async function stopGroupRoundChain(
       if (delivery.run && !members.includes(delivery.run.id)) members.push(delivery.run.id);
     memberRunIdsByRoot.set(round.rootMessageId, members);
   }
+  // Queued delegation/summary members count for the stale check too: a stop
+  // naming their run is this work's stop, not a late stop for an older reply.
   const memberRunIds = [
-    ...new Set(runningRoots.flatMap((root) => memberRunIdsByRoot.get(root) ?? [])),
+    ...new Set(targetRoots.flatMap((root) => memberRunIdsByRoot.get(root) ?? [])),
   ];
   const expected = [...new Set((expectedRunIds ?? []).filter((runId) => runId))];
   if (expected.length && !expected.some((runId) => memberRunIds.includes(runId)))
@@ -229,10 +256,22 @@ export async function stopGroupRoundChain(
       },
     });
   }
+  // Terminate the delegations the fenced rounds belonged to in this same
+  // transaction: their deliveries are skipped now, so no later settlement
+  // would ever close their subtasks, parent or fence.
+  await settleStoppedDelegations(
+    tx,
+    channelId,
+    targetRounds.flatMap((round) => {
+      const trigger = delegationTrigger(round.triggerMessage.metadata);
+      return trigger ? [trigger.taskId] : [];
+    }),
+    completedAt
+  );
   return {
     outcome: "stopped",
     chain: {
-      rootMessageIds: runningRoots,
+      rootMessageIds: targetRoots,
       roundIds: targetRounds.map((round) => round.id),
       stoppedRunIds,
       memberRunIds,

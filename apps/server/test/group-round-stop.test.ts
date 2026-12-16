@@ -32,6 +32,7 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
   const deliveries: Row[] = [];
   const runs: Record<string, Row> = {};
   const subagents: Row[] = [];
+  const tasks: Row[] = [];
   const events: Row[] = [];
   const inbox: Record<string, Row> = {};
   const items: Record<string, Row[]> = {};
@@ -67,7 +68,8 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
       runStatus: string;
       deliveryStatus: string;
       backgroundWorkPending?: boolean;
-    }>
+    }>,
+    triggerMetadata: Row = {}
   ) => {
     roundCount += 1;
     const round: Row = {
@@ -75,6 +77,7 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
       channelId: "chan",
       rootMessageId,
       status,
+      triggerMetadata,
       createdAt: new Date(roundCount * 1000),
     };
     rounds.push(round);
@@ -131,8 +134,24 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
     });
   };
 
+  const addTask = (row: Row) => {
+    const task: Row = {
+      channelId: "chan",
+      parentId: null,
+      status: "in_progress",
+      note: null,
+      summaryWokenAt: null,
+      revision: 1,
+      completedAt: null,
+      ...row,
+    };
+    tasks.push(task);
+    return task;
+  };
+
   const expandRound = (round: Row) => ({
     ...round,
+    triggerMessage: { metadata: round.triggerMetadata ?? {} },
     deliveries: deliveries
       .filter((delivery) => delivery.roundId === round.id)
       .map((delivery) => ({
@@ -172,8 +191,23 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
         Object.assign(delivery, data);
         return delivery;
       },
+      count: async ({ where }: any) =>
+        deliveries.filter((delivery) => matches(delivery, where)).length,
     },
     channelMessage: { count: async () => 0 },
+    groupTask: {
+      findMany: async ({ where }: any) =>
+        tasks.filter((task) => matches(task, where)).map((task) => ({ ...task })),
+      update: async ({ where, data }: any) => {
+        const task = tasks.find((candidate) => candidate.id === where.id)!;
+        for (const [key, value] of Object.entries(data))
+          task[key] =
+            value && typeof value === "object" && "increment" in (value as Row)
+              ? task[key] + (value as Row).increment
+              : value;
+        return { ...task };
+      },
+    },
     idempotencyRecord: { findMany: async () => [] },
     automationResult: { findUnique: async () => null, findMany: async () => [] },
     run: {
@@ -258,6 +292,8 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
     addRun,
     addRound,
     addSubagent,
+    addTask,
+    tasks,
     seedStoppedEvent,
   };
 }
@@ -440,4 +476,146 @@ test("stopping with nothing running is an empty success, unknown expected runs a
   await expect(Effect.runPromise(f.service.stopChannelRound("missing"))).rejects.toThrow(
     "Active group not found"
   );
+});
+
+test("stopping running delegation rounds terminates the delegation instead of wedging its fence", async () => {
+  const f = fixture();
+  const parent = f.addTask({ id: "parent", number: 1 });
+  const subtask = f.addTask({ id: "sub-1", number: 2, parentId: "parent" });
+  const blocked = f.addTask({
+    id: "sub-2",
+    number: 3,
+    parentId: "parent",
+    status: "blocked",
+    note: "waiting on access",
+  });
+  f.addRound(
+    "delegation-1",
+    "running",
+    [
+      {
+        runId: "run-member",
+        botId: "bot-member",
+        runStatus: "running",
+        deliveryStatus: "processing",
+      },
+    ],
+    { kind: "group-delegation", taskId: "sub-1" }
+  );
+
+  const result = await stop(f, ["run-member"]);
+
+  expect(result.stoppedRunIds).toEqual(["run-member"]);
+  expect(f.runs["run-member"]!.status).toBe("cancelled");
+  // Subtasks and parent are terminal, so the board, duplicate guard and relay
+  // switch are free again; the fence is claimed so no summary can follow.
+  for (const task of [subtask, blocked, parent]) {
+    expect(task.status).toBe("cancelled");
+    expect(task.note).toContain("用户停止");
+    expect(task.completedAt).toBeInstanceOf(Date);
+  }
+  expect(parent.summaryWokenAt).toBeInstanceOf(Date);
+  expect(f.events.some((event) => event.topic === "channel.round.created")).toBe(false);
+  expect(f.events.some((event) => event.topic === "channel.group_tasks.changed")).toBe(true);
+});
+
+test("queued delegation and summary rounds fence with the stop; a queued user root survives", async () => {
+  const f = fixture();
+  const parent = f.addTask({ id: "parent", number: 1 });
+  const subtask = f.addTask({ id: "sub-1", number: 2, parentId: "parent" });
+  const summaryParent = f.addTask({
+    id: "summary-parent",
+    number: 3,
+    summaryWokenAt: new Date(),
+  });
+  const summarySubtask = f.addTask({
+    id: "sub-2",
+    number: 4,
+    parentId: "summary-parent",
+    status: "blocked",
+    note: "no access",
+  });
+  // The coordinator's running turn is what the user saw and stopped.
+  f.addRound("root-user", "running", [
+    { runId: "run-chief", botId: "bot-chief", runStatus: "running", deliveryStatus: "processing" },
+  ]);
+  // Handed-out work still queued behind it must not start after the stop.
+  const queuedDelegation = f.addRound(
+    "delegation-1",
+    "queued",
+    [
+      {
+        runId: "run-queued-member",
+        botId: "bot-member",
+        runStatus: "queued",
+        deliveryStatus: "pending",
+      },
+    ],
+    { kind: "group-delegation", taskId: "sub-1" }
+  );
+  const queuedSummary = f.addRound(
+    "summary-1",
+    "queued",
+    [{ runId: "run-summary", botId: "bot-chief", runStatus: "queued", deliveryStatus: "pending" }],
+    { kind: "group-delegation-summary", taskId: "summary-parent" }
+  );
+  // A queued user message keeps the relay-group semantics: it waits its turn.
+  const queuedUser = f.addRound("root-queued-user", "queued", [
+    {
+      runId: "run-queued-user",
+      botId: "bot-member",
+      runStatus: "queued",
+      deliveryStatus: "pending",
+    },
+  ]);
+
+  const result = await stop(f, ["run-chief"]);
+
+  expect([...result.stoppedRunIds].sort()).toEqual(
+    ["run-chief", "run-queued-member", "run-summary"].sort()
+  );
+  expect(queuedDelegation.status).toBe("completed");
+  expect(queuedSummary.status).toBe("completed");
+  expect(f.deliveries.find((delivery) => delivery.runId === "run-queued-member")!.status).toBe(
+    "skipped"
+  );
+  expect(f.deliveries.find((delivery) => delivery.runId === "run-summary")!.status).toBe("skipped");
+  for (const task of [subtask, parent, summarySubtask, summaryParent]) {
+    expect(task.status).toBe("cancelled");
+    expect(task.note).toContain("用户停止");
+  }
+  expect(parent.summaryWokenAt).toBeInstanceOf(Date);
+  // The queued user root is untouched and can still advance afterwards.
+  expect(queuedUser.status).toBe("queued");
+  expect(f.runs["run-queued-user"]!.status).toBe("queued");
+  expect(f.deliveries.find((delivery) => delivery.runId === "run-queued-user")!.status).toBe(
+    "pending"
+  );
+});
+
+test("a stop naming a queued delegation member run is not stale", async () => {
+  const f = fixture();
+  const parent = f.addTask({ id: "parent", number: 1 });
+  const subtask = f.addTask({ id: "sub-1", number: 2, parentId: "parent" });
+  const queuedDelegation = f.addRound(
+    "delegation-1",
+    "queued",
+    [
+      {
+        runId: "run-queued-member",
+        botId: "bot-member",
+        runStatus: "queued",
+        deliveryStatus: "pending",
+      },
+    ],
+    { kind: "group-delegation", taskId: "sub-1" }
+  );
+
+  const result = await stop(f, ["run-queued-member"]);
+
+  expect(result.stale).toBeUndefined();
+  expect(result.stoppedRunIds).toEqual(["run-queued-member"]);
+  expect(queuedDelegation.status).toBe("completed");
+  expect(subtask.status).toBe("cancelled");
+  expect(parent.status).toBe("cancelled");
 });

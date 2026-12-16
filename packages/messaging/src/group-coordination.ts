@@ -38,6 +38,9 @@ export const UNREPORTED_NOTE =
 /** Note written when the delegated member left the group or was archived mid-delegation. */
 export const LEFT_MEMBER_NOTE =
   "成员离开：被派成员已离开本群或被归档，无法完成，按 blocked 结清，避免栅栏卡死";
+/** Note written when the user stops a coordinated round chain mid-delegation. */
+export const STOPPED_DELEGATION_NOTE =
+  "用户停止：用户停止了本轮统筹工作，按 cancelled 结清，不再唤醒管理员汇总";
 
 const taskInclude = {
   creator: { select: { id: true, name: true } },
@@ -374,7 +377,13 @@ interface CoordinatedGroup {
   members: Member[];
 }
 
-const lockChannel = (tx: Prisma.TransactionClient, channelId: string) =>
+/**
+ * The per-group task-board lock. Lock order: group-execution before this
+ * (stop fence, delivery completion), never the reverse inside one
+ * transaction — delegation/report transactions take only this lock and
+ * advance rounds after commit.
+ */
+export const lockChannel = (tx: Prisma.TransactionClient, channelId: string) =>
   tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`channel:${channelId}`}))`;
 
 const notifyBoard = (tx: Prisma.TransactionClient, channelId: string) =>
@@ -695,6 +704,100 @@ export async function resendSettledDelegationSummaries(
     );
   }
   return roundIds;
+}
+
+export type DelegationTriggerKind = "group-delegation" | "group-delegation-summary";
+
+/**
+ * The delegation a round trigger binds to (specs/020): a member's delegation
+ * round carries the subtask id, the coordinator's summary round the parent id.
+ * Null for every other trigger (user messages, routines, bot replies).
+ */
+export const delegationTrigger = (
+  metadata: unknown
+): { kind: DelegationTriggerKind; taskId: string } | null => {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
+  const record = metadata as Record<string, unknown>;
+  if (record.kind !== "group-delegation" && record.kind !== "group-delegation-summary") return null;
+  return typeof record.taskId === "string" && record.taskId
+    ? { kind: record.kind, taskId: record.taskId }
+    : null;
+};
+
+const stoppedNote = (existing: string | null): string =>
+  (existing?.trim()
+    ? `${STOPPED_DELEGATION_NOTE}\n${existing.trim()}`
+    : STOPPED_DELEGATION_NOTE
+  ).slice(0, GROUP_TASK_LIMITS.note);
+
+/**
+ * The user stopped the room mid-delegation, inside the stop fence's
+ * transaction: every delegation named by a fenced round (by subtask id or by
+ * parent id) is terminated instead of being left for a fence that can no
+ * longer fire — the fenced deliveries are skipped, so completeDelivery's
+ * unreported settlement never runs for them. Unfinished subtasks (including
+ * already-blocked reports, which still occupy the board) and the parent are
+ * cancelled with the stop noted; a subtask already reported done keeps its
+ * result. Unlike member-removal settlement this is terminal, not blocked:
+ * blocked is still an active board status the user cannot cancel directly,
+ * and stopping must not wake the coordinator to summarise work the user just
+ * called off. The parent's summaryWokenAt is claimed in the same write so no
+ * later fence check or summary resend can resurrect a summary for it, and
+ * cancelling the parent frees the board, the duplicate-title guard and the
+ * switch back to relay mode. Returns the parent ids terminated.
+ */
+export async function settleStoppedDelegations(
+  tx: Prisma.TransactionClient,
+  channelId: string,
+  taskIds: readonly string[],
+  completedAt: Date
+): Promise<string[]> {
+  const unique = [...new Set(taskIds.filter((taskId) => taskId))];
+  if (unique.length === 0) return [];
+  await lockChannel(tx, channelId);
+  const named = await tx.groupTask.findMany({
+    where: { id: { in: unique }, channelId },
+    select: { id: true, parentId: true },
+  });
+  const parentIds = [...new Set(named.map((task) => task.parentId ?? task.id))];
+  if (parentIds.length === 0) return [];
+  const parents = await tx.groupTask.findMany({
+    where: { id: { in: parentIds }, channelId, parentId: null },
+  });
+  const openParents = parents.filter(
+    (parent) =>
+      parent.status === "open" || parent.status === "in_progress" || parent.status === "blocked"
+  );
+  if (openParents.length === 0) return [];
+  const subtasks = await tx.groupTask.findMany({
+    where: { parentId: { in: openParents.map((parent) => parent.id) } },
+  });
+  for (const subtask of subtasks) {
+    if (subtask.status === "done" || subtask.status === "cancelled") continue;
+    await tx.groupTask.update({
+      where: { id: subtask.id },
+      data: {
+        status: "cancelled",
+        note: stoppedNote(subtask.note),
+        completedAt,
+        revision: { increment: 1 },
+      },
+    });
+  }
+  for (const parent of openParents) {
+    await tx.groupTask.update({
+      where: { id: parent.id },
+      data: {
+        status: "cancelled",
+        note: stoppedNote(parent.note),
+        completedAt,
+        summaryWokenAt: parent.summaryWokenAt ?? completedAt,
+        revision: { increment: 1 },
+      },
+    });
+  }
+  await notifyBoard(tx, channelId);
+  return openParents.map((parent) => parent.id);
 }
 
 /** Advance summary/delegation rounds after commit; a failed advance is logged, never fatal. */

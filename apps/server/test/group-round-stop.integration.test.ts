@@ -13,9 +13,9 @@ const db = process.env.OUTCOMEGO_TEST_DATABASE_URL
   : null;
 afterAll(() => db?.$disconnect());
 
-async function fixture() {
+async function fixture(options: { coordinated?: boolean } = {}) {
   const bots = await Promise.all(
-    ["Alpha", "Beta"].map((name) =>
+    (options.coordinated ? ["Alpha", "Beta", "Gamma"] : ["Alpha", "Beta"]).map((name) =>
       db!.bot.create({
         data: {
           name,
@@ -32,6 +32,9 @@ async function fixture() {
     data: {
       kind: "group",
       name: "Round stop QA",
+      ...(options.coordinated
+        ? { groupMode: "coordinated" as const, coordinatorBotId: bots[0]!.id }
+        : {}),
       members: { create: bots.map((bot, ordinal) => ({ botId: bot.id, ordinal })) },
     },
   });
@@ -71,6 +74,7 @@ async function fixture() {
       where: {
         OR: [
           { scope: `channel:${channel.id}:message` },
+          { scope: `channel:${channel.id}:coordination` },
           ...deliveries.map((delivery) => ({
             scope: { startsWith: `group-outbox:${delivery.id}:` },
           })),
@@ -383,3 +387,213 @@ test.skipIf(!db)("a failed turn cancel answers 503 and a repeat stop finishes it
     await f.cleanup();
   }
 });
+
+test.skipIf(!db)(
+  "stopping a coordinated delegation terminates subtasks and parent, wakes no summary, frees relay",
+  async () => {
+    const f = await fixture({ coordinated: true });
+    try {
+      const [chief, beta, gamma] = f.bots as [
+        (typeof f.bots)[0],
+        (typeof f.bots)[0],
+        (typeof f.bots)[0],
+      ];
+      const delegate = () =>
+        f.messaging.groupCoordination.delegate(f.channel.id, chief.id, {
+          title: "Launch plan",
+          assignments: [
+            { botId: beta.id, title: "Research the market" },
+            { botId: gamma.id, title: "Build the prototype" },
+          ],
+        });
+      const delegated = await delegate();
+      const memberRuns = await db!.run.findMany({
+        where: { delivery: { roundId: { in: delegated.roundIds } } },
+      });
+      expect(memberRuns).toHaveLength(2);
+
+      const stopped = await Effect.runPromise(
+        f.subagents.stopChannelRound(
+          f.channel.id,
+          memberRuns.map((run) => run.id)
+        )
+      );
+      expect([...stopped.stoppedRunIds].sort()).toEqual(memberRuns.map((run) => run.id).sort());
+
+      // The whole delegation is terminal: nothing stays in_progress on the
+      // board, and the parent's fence is claimed so no summary follows.
+      const tasks = await db!.groupTask.findMany({
+        where: { channelId: f.channel.id },
+        orderBy: { number: "asc" },
+      });
+      expect(tasks).toHaveLength(3);
+      for (const task of tasks) {
+        expect(task.status).toBe("cancelled");
+        expect(task.note).toContain("用户停止");
+        expect(task.completedAt).not.toBeNull();
+      }
+      expect(tasks[0]!.summaryWokenAt).not.toBeNull();
+      const summaries = await db!.channelMessage.findMany({
+        where: {
+          channelId: f.channel.id,
+          metadata: { path: ["kind"], equals: "group-delegation-summary" },
+        },
+      });
+      expect(summaries).toHaveLength(0);
+
+      // Advancing the fenced rounds starts nobody.
+      for (const roundId of delegated.roundIds) await f.messaging.advanceRound(roundId);
+      expect(await db!.run.count({ where: { channelId: f.channel.id } })).toBe(2);
+
+      // The same delegation title is free again (no duplicate refusal), and
+      // after stopping that one too the group can switch back to relay.
+      const again = await delegate();
+      expect(again.created).toBe(true);
+      const againRuns = await db!.run.findMany({
+        where: { delivery: { roundId: { in: again.roundIds } } },
+      });
+      await Effect.runPromise(
+        f.subagents.stopChannelRound(
+          f.channel.id,
+          againRuns.map((run) => run.id)
+        )
+      );
+      const switched = await Effect.runPromise(
+        f.channels.updateGroupCoordination(f.channel.id, {
+          groupMode: "relay",
+          clientId: randomUUID(),
+        })
+      );
+      expect(switched.groupMode).toBe("relay");
+    } finally {
+      await f.cleanup();
+    }
+  }
+);
+
+test.skipIf(!db)(
+  "queued delegation and summary rounds fence with the stop and never start; queued user root survives",
+  async () => {
+    const f = await fixture({ coordinated: true });
+    try {
+      const [chief, beta] = f.bots as [(typeof f.bots)[0], (typeof f.bots)[0]];
+      // The coordinator's running turn is what the user stops.
+      const accepted = await f.post("Coordinate the launch");
+      await f.messaging.advanceRound(accepted.round.id);
+      const chiefRun = await db!.run.findFirstOrThrow({
+        where: { delivery: { roundId: accepted.round.id } },
+      });
+
+      const task = (data: Record<string, unknown>) =>
+        db!.groupTask.create({
+          data: {
+            channelId: f.channel.id,
+            titleKey: String(data.title).toLowerCase(),
+            status: "in_progress",
+            creatorBotId: chief.id,
+            ...data,
+          } as never,
+        });
+      const parent = await task({ number: 1, title: "Launch", assigneeBotId: chief.id });
+      const subtask = await task({
+        number: 2,
+        title: "Research",
+        parentId: parent.id,
+        assigneeBotId: beta.id,
+      });
+      const summaryParent = await task({
+        number: 3,
+        title: "Pricing",
+        assigneeBotId: chief.id,
+        summaryWokenAt: new Date(),
+      });
+      const summarySubtask = await task({
+        number: 4,
+        title: "Survey",
+        parentId: summaryParent.id,
+        assigneeBotId: beta.id,
+        status: "blocked",
+        note: "no access",
+      });
+      const queuedRound = async (metadata: Record<string, string>, botId: string) => {
+        const message = await db!.channelMessage.create({
+          data: {
+            channelId: f.channel.id,
+            sender: "system",
+            clientId: randomUUID(),
+            content: "queued coordinated work",
+            metadata: { type: "text", ...metadata },
+          },
+        });
+        return db!.channelRound.create({
+          data: {
+            channelId: f.channel.id,
+            triggerMessageId: message.id,
+            rootMessageId: message.id,
+            status: "queued",
+            deliveries: { create: [{ botId, ordinal: 0 }] },
+          },
+          include: { deliveries: true },
+        });
+      };
+      const delegationRound = await queuedRound(
+        { kind: "group-delegation", taskId: subtask.id, batchId: parent.id },
+        beta.id
+      );
+      const summaryRound = await queuedRound(
+        { kind: "group-delegation-summary", taskId: summaryParent.id, batchId: summaryParent.id },
+        chief.id
+      );
+      // A queued user message keeps waiting its turn, as in a relay group.
+      const queuedMessage = await db!.channelMessage.create({
+        data: { channelId: f.channel.id, sender: "user", content: "Queued topic" },
+      });
+      const queuedUserRound = await db!.$transaction((tx) =>
+        f.messaging.createGroupRound(tx, {
+          channelId: f.channel.id,
+          triggerMessageId: queuedMessage.id,
+          initiatorBotId: null,
+        })
+      );
+
+      const stopped = await Effect.runPromise(
+        f.subagents.stopChannelRound(f.channel.id, [chiefRun.id])
+      );
+      expect(stopped.stoppedRunIds).toEqual([chiefRun.id]);
+
+      for (const round of [delegationRound, summaryRound]) {
+        const fenced = await db!.channelRound.findUniqueOrThrow({
+          where: { id: round.id },
+          include: { deliveries: true },
+        });
+        expect(fenced.status).toBe("completed");
+        expect(fenced.deliveries.every((delivery) => delivery.status === "skipped")).toBe(true);
+        // Advancing a fenced queued round starts nobody.
+        await f.messaging.advanceRound(round.id);
+        expect(await db!.run.count({ where: { delivery: { roundId: round.id } } })).toBe(0);
+      }
+      const tasks = await db!.groupTask.findMany({ where: { channelId: f.channel.id } });
+      expect(tasks).toHaveLength(4);
+      for (const row of tasks) {
+        expect(row.status).toBe("cancelled");
+        expect(row.note).toContain("用户停止");
+      }
+      expect(tasks.find((row) => row.id === parent.id)!.summaryWokenAt).not.toBeNull();
+
+      const surviving = await db!.channelRound.findUniqueOrThrow({
+        where: { id: queuedUserRound.id },
+        include: { deliveries: true },
+      });
+      expect(surviving.status).toBe("queued");
+      expect(surviving.deliveries.every((delivery) => delivery.status === "pending")).toBe(true);
+      await f.messaging.advanceRound(queuedUserRound.id);
+      expect(
+        await db!.channelDelivery.count({
+          where: { roundId: queuedUserRound.id, status: "queued" },
+        })
+      ).toBe(1);
+    } finally {
+      await f.cleanup();
+    }
+  }
+);

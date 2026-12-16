@@ -449,9 +449,14 @@ export class SubagentService {
    * after the stop, then each member run's turn is cancelled on the computer
    * and its subagents are stopped with it, including members that had
    * already finished. Concurrent root chains all stop; a root that is only
-   * queued is preserved. When `expectedRunIds` names runs that are no
-   * longer in a running chain, the stop is stale and fences nothing, so a
-   * late stop cannot kill a newer reply. Idempotent: with nothing running
+   * queued is preserved, except queued coordinated delegation/summary
+   * rounds, which fence with the running chains so handed-out work cannot
+   * start (or be summarised) after the stop — and the fence terminates
+   * those delegations' subtasks and parent in the same transaction instead
+   * of waking the coordinator. When `expectedRunIds` names runs that are no
+   * longer in a running chain or queued delegation, the stop is stale and
+   * fences nothing, so a late stop cannot kill a newer reply. Idempotent:
+   * with nothing running
    * it returns an empty stopped list, after finishing any earlier stop that
    * only partially landed. A turn cancel the computer does not acknowledge
    * (other than the turn already being gone there) fails the stop with a

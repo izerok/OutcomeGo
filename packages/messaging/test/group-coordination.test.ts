@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  STOPPED_DELEGATION_NOTE,
+  delegationTrigger,
   fenceReady,
   isFenceSettledStatus,
   nextGoalStatus,
@@ -7,6 +9,7 @@ import {
   parseGroupGoalStages,
   planGoalStageReview,
   renderGroupCoordinationAmbient,
+  settleStoppedDelegations,
   toGroupGoalView,
 } from "../src/group-coordination";
 import { delegationTriggerTaskId } from "../src/group-tasks";
@@ -238,5 +241,176 @@ describe("delegation trigger binding (specs/020)", () => {
     expect(delegationTriggerTaskId({ kind: "group-delegation" })).toBeNull();
     expect(delegationTriggerTaskId(null)).toBeNull();
     expect(delegationTriggerTaskId("group-delegation")).toBeNull();
+  });
+});
+
+describe("stopping a delegation settles it without a summary wake (specs/020)", () => {
+  type Row = Record<string, any>;
+  const matches = (row: Row, where: Row): boolean =>
+    Object.entries(where ?? {}).every(([key, value]: [string, any]) => {
+      if (value && typeof value === "object" && "in" in value) return value.in.includes(row[key]);
+      return (row[key] ?? null) === value;
+    });
+
+  function fakeTx(rows: Row[]) {
+    const events: Row[] = [];
+    const tx: any = {
+      $executeRaw: async () => 1,
+      groupTask: {
+        findMany: async ({ where }: any) =>
+          rows.filter((row) => matches(row, where)).map((row) => ({ ...row })),
+        update: async ({ where, data }: any) => {
+          const row = rows.find((candidate) => candidate.id === where.id)!;
+          for (const [key, value] of Object.entries(data))
+            row[key] =
+              value && typeof value === "object" && "increment" in (value as Row)
+                ? row[key] + (value as Row).increment
+                : value;
+          return { ...row };
+        },
+      },
+      event: {
+        create: async ({ data }: any) => {
+          events.push(data);
+          return data;
+        },
+      },
+      // A summary wake would need these; settlement must never touch them.
+      channelMessage: {
+        create: async () => {
+          throw new Error("stopping must not create a summary message");
+        },
+      },
+      channelRound: {
+        create: async () => {
+          throw new Error("stopping must not create a summary round");
+        },
+      },
+    };
+    return { tx, events };
+  }
+
+  const task = (row: Row): Row => ({
+    channelId: "chan",
+    parentId: null,
+    status: "in_progress",
+    note: null,
+    evidence: null,
+    summaryWokenAt: null,
+    revision: 1,
+    completedAt: null,
+    ...row,
+  });
+  const stoppedAt = new Date("2026-12-16T01:00:00.000Z");
+
+  test("trigger parsing names the delegation kind and task", () => {
+    expect(delegationTrigger({ kind: "group-delegation", taskId: "sub-1" })).toEqual({
+      kind: "group-delegation",
+      taskId: "sub-1",
+    });
+    expect(delegationTrigger({ kind: "group-delegation-summary", taskId: "parent-1" })).toEqual({
+      kind: "group-delegation-summary",
+      taskId: "parent-1",
+    });
+    expect(delegationTrigger({ kind: "text", taskId: "x" })).toBeNull();
+    expect(delegationTrigger({ kind: "group-delegation", taskId: "" })).toBeNull();
+    expect(delegationTrigger(null)).toBeNull();
+  });
+
+  test("a fenced subtask terminates its whole delegation: unfinished subtasks and parent cancelled", async () => {
+    const rows = [
+      task({ id: "parent", number: 1 }),
+      task({ id: "sub-live", number: 2, parentId: "parent" }),
+      task({
+        id: "sub-blocked",
+        number: 3,
+        parentId: "parent",
+        status: "blocked",
+        note: "waiting on API",
+      }),
+      task({
+        id: "sub-done",
+        number: 4,
+        parentId: "parent",
+        status: "done",
+        note: "shipped",
+        evidence: "tests green",
+        completedAt: new Date("2026-12-16T00:30:00.000Z"),
+      }),
+      task({ id: "other-parent", number: 5 }),
+      task({ id: "other-sub", number: 6, parentId: "other-parent" }),
+    ];
+    const { tx, events } = fakeTx(rows);
+
+    const settled = await settleStoppedDelegations(tx, "chan", ["sub-live"], stoppedAt);
+
+    expect(settled).toEqual(["parent"]);
+    const byId = Object.fromEntries(rows.map((row) => [row.id, row]));
+    // The live subtask is terminal, with the user stop noted.
+    expect(byId["sub-live"]).toMatchObject({
+      status: "cancelled",
+      note: STOPPED_DELEGATION_NOTE,
+      completedAt: stoppedAt,
+      revision: 2,
+    });
+    // A blocked report still occupied the board; it is cancelled too, keeping its report.
+    expect(byId["sub-blocked"].status).toBe("cancelled");
+    expect(byId["sub-blocked"].note).toContain("用户停止");
+    expect(byId["sub-blocked"].note).toContain("waiting on API");
+    expect(byId["sub-blocked"].completedAt).toEqual(stoppedAt);
+    // Reported-done work keeps its result untouched.
+    expect(byId["sub-done"]).toMatchObject({ status: "done", note: "shipped", revision: 1 });
+    // The parent closes and its fence is claimed, so no summary can be woken later.
+    expect(byId.parent).toMatchObject({
+      status: "cancelled",
+      completedAt: stoppedAt,
+      summaryWokenAt: stoppedAt,
+      revision: 2,
+    });
+    expect(byId.parent.note).toContain("用户停止");
+    // An unrelated delegation is untouched, and only the board change is announced.
+    expect(byId["other-parent"].status).toBe("in_progress");
+    expect(byId["other-sub"].status).toBe("in_progress");
+    expect(events).toEqual([
+      { topic: "channel.group_tasks.changed", entityId: "chan", payload: { channelId: "chan" } },
+    ]);
+  });
+
+  test("a fenced summary round terminates the parent and keeps the original wake time", async () => {
+    const wokenAt = new Date("2026-12-16T00:45:00.000Z");
+    const rows = [
+      task({ id: "parent", number: 1, summaryWokenAt: wokenAt }),
+      task({
+        id: "sub-blocked",
+        number: 2,
+        parentId: "parent",
+        status: "blocked",
+        note: "no access",
+      }),
+    ];
+    const { tx } = fakeTx(rows);
+
+    expect(await settleStoppedDelegations(tx, "chan", ["parent"], stoppedAt)).toEqual(["parent"]);
+
+    expect(rows[0]).toMatchObject({ status: "cancelled", summaryWokenAt: wokenAt });
+    expect(rows[1].status).toBe("cancelled");
+  });
+
+  test("terminal parents, other channels and empty input settle nothing", async () => {
+    const rows = [
+      task({ id: "parent-done", number: 1, status: "done", summaryWokenAt: stoppedAt }),
+      task({ id: "sub-blocked", number: 2, parentId: "parent-done", status: "blocked" }),
+      task({ id: "foreign", number: 1, channelId: "elsewhere" }),
+    ];
+    const { tx, events } = fakeTx(rows);
+
+    expect(await settleStoppedDelegations(tx, "chan", [], stoppedAt)).toEqual([]);
+    expect(
+      await settleStoppedDelegations(tx, "chan", ["parent-done", "foreign", "missing"], stoppedAt)
+    ).toEqual([]);
+    expect(rows[0].status).toBe("done");
+    expect(rows[1].status).toBe("blocked");
+    expect(rows[2].status).toBe("in_progress");
+    expect(events).toEqual([]);
   });
 });
