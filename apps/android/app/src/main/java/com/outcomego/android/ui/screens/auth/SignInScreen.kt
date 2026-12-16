@@ -351,7 +351,6 @@ internal fun SignInScreen(
                                     WizardFootnote(stringResource(R.string.login_install_detail))
                                 }
                             }
-                        }
                         if (savedServers.isNotEmpty()) {
                             Text(
                                 text = localizedText("Saved servers", "已保存的服务器"),
