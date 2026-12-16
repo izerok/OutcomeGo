@@ -5,6 +5,7 @@ import bmp, { msBmp } from "@jimp/js-bmp";
 import gif from "@jimp/js-gif";
 import tiff from "@jimp/js-tiff";
 import { methods as resize } from "@jimp/plugin-resize";
+import { HOST_SCREEN_TOOL_NAME } from "@outcomego/contracts/desktop-capability-names";
 import type { RuntimeImage } from "./types";
 import { graphicalTimingEnabled } from "../graphical-timing";
 
@@ -169,7 +170,7 @@ export async function repairImageHistory<T extends { role: string }>(messages: r
     if (!cached) {
       const toolName = (message as T & { toolName?: string }).toolName;
       const preserveCoordinates = message.role === "toolResult" &&
-        (toolName === "Computer" || toolName === "Screenshot" || toolName?.startsWith("browser_") === true);
+        (toolName === "Computer" || toolName === "Screenshot" || toolName === HOST_SCREEN_TOOL_NAME || toolName?.startsWith("browser_") === true);
       cached = Promise.all(content.map(part => part?.type === "image"
         ? boundHistoryImage(part, preserveCoordinates)
         : part)).then(content => ({ ...message, content }));

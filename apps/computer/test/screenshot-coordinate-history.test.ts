@@ -6,7 +6,7 @@ const Jimp = createJimp({ formats: [png] });
 
 test('model history preserves graphical screenshot coordinates but still bounds ordinary images', async () => {
   const bytes = await new Jimp({width:1280,height:800,color:0xffffffff}).getBuffer('image/png');
-  for (const toolName of ['Computer', 'Screenshot', 'browser_snapshot', 'browser_click', 'Read']) {
+  for (const toolName of ['Computer', 'Screenshot', 'HostScreen', 'browser_snapshot', 'browser_click', 'Read']) {
     const message = { role:'toolResult',toolName,content:[{type:'image',data:bytes.toString('base64'),mimeType:'image/png'}] };
     const [result] = await repairImageHistory([message]);
     const image = await Jimp.read(Buffer.from(result!.content[0]!.data,'base64'));
@@ -14,6 +14,21 @@ test('model history preserves graphical screenshot coordinates but still bounds 
     expect(message.content[0]!.data).toBe(bytes.toString('base64'));
     expect((await repairImageHistory([message]))[0]).toBe(result);
   }
+});
+
+test('HostScreen 1280x720 JPEG frames keep exact pixel dimensions through repairImageHistory', async () => {
+  const { createJimp: factory } = await import('@jimp/core');
+  const { default: jpeg } = await import('@jimp/js-jpeg');
+  const JpegJimp = factory({ formats: [jpeg] });
+  const bytes = await new JpegJimp({ width: 1280, height: 720, color: 0x336699ff }).getBuffer('image/jpeg', { quality: 70 });
+  const [hostResult, readResult] = await repairImageHistory([
+    { role: 'toolResult', toolName: 'HostScreen', content: [{ type: 'image', data: bytes.toString('base64'), mimeType: 'image/jpeg' }] },
+    { role: 'toolResult', toolName: 'Read', content: [{ type: 'image', data: bytes.toString('base64'), mimeType: 'image/jpeg' }] },
+  ]);
+  const hostImage = await JpegJimp.read(Buffer.from(hostResult!.content[0]!.data, 'base64'));
+  const readImage = await JpegJimp.read(Buffer.from(readResult!.content[0]!.data, 'base64'));
+  expect([hostImage.width, hostImage.height]).toEqual([1280, 720]);
+  expect([readImage.width, readImage.height]).toEqual([1024, 576]);
 });
 
 test('large graphical screenshots reduce encoding size without moving coordinates', async () => {

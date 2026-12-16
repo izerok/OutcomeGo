@@ -784,11 +784,18 @@ export class ComputerRuntime {
       }
       // Routine runs can't message the user, so they neither own forms nor use up the low-disk reminder.
       if (!active.subagentType && active.requestSource !== "automation") {
-        active.messagesAvailable = await this.tools.messagesAvailable();
+        const [messagesAvailable, screenAvailable] = await Promise.all([
+          this.tools.messagesAvailable(),
+          this.tools.screenAvailable ? this.tools.screenAvailable() : Promise.resolve(false),
+        ]);
+        active.messagesAvailable = messagesAvailable;
+        active.screenAvailable = screenAvailable;
         await this.tools.userForms.beginTurn(active.botId, active.runId);
         active.diskPressureEpisode = await this.diskPressure.claim(active.botId).catch(() => null);
         active.installNotice = await this.installNotice.claim(active.botId).catch(() => null);
         active.processNotice = await this.processNotice.claim(active.botId).catch(() => null);
+      } else if (active.subagentType === "computerUse" && active.accessMode !== "research_readonly") {
+        active.screenAvailable = this.tools.screenAvailable ? await this.tools.screenAvailable() : false;
       }
       await this.botStore?.openForWake(active.botId);
       await this.botStore?.recordRequestId(active.botId, active.runId);
