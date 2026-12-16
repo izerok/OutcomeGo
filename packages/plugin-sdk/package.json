@@ -23,7 +23,8 @@
     "./browser-network/diagnostics": "./src/browser-network/diagnostics.ts",
     "./public-http": "./src/public-http.ts",
     "./messaging": "./src/messaging.ts",
-    "./notifications": "./src/notifications.ts"
+    "./notifications": "./src/notifications.ts",
+    "./mcp-json": "./src/mcp-json.ts"
   },
   "scripts": {
     "build": "bun build src/index.ts --outdir dist --target browser",
