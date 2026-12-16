@@ -196,6 +196,24 @@ class OutcomeOverviewTest {
     }
 
     @Test
+    fun needsMeTabIsHiddenWhenCountIsZeroAndSelectionFallsBackCleanly() {
+        val withActivity = overviewSections(hasActivity = true, hasNeedsMe = false)
+        assertEquals(
+            listOf(OverviewSection.InProgress, OverviewSection.Upcoming, OverviewSection.Completed),
+            withActivity,
+        )
+        assertFalse(OverviewSection.NeedsMe in withActivity)
+
+        val withoutActivity = overviewSections(hasActivity = false, hasNeedsMe = false)
+        assertEquals(listOf(OverviewSection.InProgress, OverviewSection.Upcoming), withoutActivity)
+
+        assertEquals(OverviewSection.InProgress, resolveOverviewSection(OverviewSection.NeedsMe, withActivity))
+        assertEquals(OverviewSection.Upcoming, resolveOverviewSection(OverviewSection.Upcoming, withActivity))
+        assertEquals(OverviewSection.Completed, resolveOverviewSection(OverviewSection.Completed, withActivity))
+        assertEquals(OverviewSection.InProgress, resolveOverviewSection(OverviewSection.Completed, withoutActivity))
+    }
+
+    @Test
     fun theTabCountsComeFromTheSameListsTheirPagesShow() {
         val goals = listOf(goal("g1", "running"), goal("g2", "accepted"), goal("g3", "draft"))
         val queue = buildAttentionQueue(listOf(step("s", "g9")), goals, listOf(attention("t", "today")))

@@ -76,7 +76,7 @@ fun OutcomeWorkspaceScreen(
     }
     var activeTab by rememberSaveable { mutableStateOf(WorkspaceTab.Overview) }
     // Kept here, not in the overview/library/calendar tabs, which leave the screen while a goal is open.
-    var overviewSection by rememberSaveable { mutableIntStateOf(0) }
+    var overviewSection by rememberSaveable { mutableStateOf(OverviewSection.NeedsMe) }
     var libraryScope by rememberSaveable { mutableStateOf(LibraryScope.All) }
     var calendarViewMode by rememberSaveable { mutableStateOf(CalendarViewMode.Month) }
     var calendarSelectedDateIso by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
