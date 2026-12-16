@@ -10,9 +10,15 @@ import { AppService } from "./app-service";
 import { assetResponse } from "./asset-http";
 import { auth, authPrisma } from "./auth";
 import { parseAuthMode } from "./auth-mode";
-import { authRequestWithClientIp, loginOriginAllowed, resolveRequestOrigin } from "./auth-request";
+import {
+  authRequestWithClientIp,
+  loginOriginAllowed,
+  resolveClientIp,
+  resolveRequestOrigin,
+} from "./auth-request";
 import { corsHeaders, errorResponse, json, parseBody, withCors } from "./http";
-import { runOwnerCredentialCommand } from "./owner-credentials";
+import { ownerExists, runOwnerCredentialCommand, setupOwnerIfNone } from "./owner-credentials";
+import { createSetupOwnerHandler } from "./setup-route";
 import { botRoutes } from "./routes/bot";
 import { channelRoutes } from "./routes/channel";
 import { clientRoutes } from "./routes/client";
@@ -51,6 +57,18 @@ const proxySecret = process.env.OUTCOMEGO_PROXY_SECRET ?? "";
 const trustPrivateForwarder = ["proxy", "tailscale"].includes(process.env.OUTCOMEGO_ACCESS_MODE ?? "");
 
 const authMode = parseAuthMode(process.env.OUTCOMEGO_AUTH_MODE);
+
+// First-boot owner setup over HTTP exists only while a one-time setup token
+// is provisioned (bare-metal first boot generates it and shows it on the
+// console). Without the token the route is absent; with an owner already
+// created it permanently answers 409. See setup-route.ts.
+const setupOwnerHandler =
+  authMode === "required"
+    ? createSetupOwnerHandler({
+        token: process.env.OUTCOMEGO_SETUP_TOKEN,
+        setupOwner: setupOwnerIfNone,
+      })
+    : null;
 
 const webStatic = createWebStaticHandler(process.env.OUTCOMEGO_WEB_ROOT);
 
@@ -196,7 +214,32 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       const publicTemplate = path.match(/^\/api\/templates\/([a-f0-9-]{36})$/i);
       if (request.method === "GET" && publicTemplate?.[1]) return json(await app.sharedTemplateRecipe(publicTemplate[1], true));
       if (request.method === "GET" && path === "/api/auth/config") {
-        return json({ mode: authMode });
+        // setupRequired tells first-boot clients to offer owner creation
+        // instead of sign-in. It is only ever true while a setup token is
+        // provisioned and no owner exists yet; older clients ignore it.
+        let setupRequired = false;
+        if (setupOwnerHandler) {
+          try {
+            setupRequired = !(await ownerExists());
+          } catch {
+            setupRequired = false;
+          }
+        }
+        return json({ mode: authMode, setupRequired });
+      }
+      if (path === "/api/auth/setup-owner" && setupOwnerHandler) {
+        const effectiveOrigin = resolveRequestOrigin(request, requestIpServer, proxySecret, {
+          trustPrivateForwarder,
+        });
+        return withCors(
+          await setupOwnerHandler(request, {
+            clientIp:
+              resolveClientIp(request, requestIpServer, proxySecret, {
+                trustPrivateForwarder,
+              }) || "unknown",
+            effectiveOrigin,
+          })
+        );
       }
       if (request.method === "GET" && path === "/api/system/version") {
         return json({ ...release, updateChannel: serverUpdates.updateChannel });

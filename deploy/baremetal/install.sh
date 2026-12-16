@@ -7,16 +7,23 @@
 set -euo pipefail
 
 OG_VERSION="${OUTCOMEGO_VERSION:-0.1.9}"
+# Build from the fork, not upstream: bare-metal, first-boot and fork
+# plugin changes live there. The default is a pinned fork commit
+# (server switching + custom MCP JSON + 8 notify channels + Bark);
+# OUTCOMEGO_REPO_REF, or OUTCOMEGO_REF (the qcow2 workflow passes the
+# exact commit it is building from, so branch images contain the
+# branch's changes), overrides the pin. SOURCE_REF_OK below verifies
+# the baked source really is the requested commit.
 REPO_URL="${OUTCOMEGO_REPO_URL:-https://github.com/izerok/OutcomeGo.git}"
-# Pinned fork commit: server switching + custom MCP JSON + 8 notify channels + Bark.
-REPO_REF="${OUTCOMEGO_REPO_REF:-dd7175f0cd19c31f0589c814b72b983222b9a050}"
+REPO_REF="${OUTCOMEGO_REPO_REF:-${OUTCOMEGO_REF:-dd7175f0cd19c31f0589c814b72b983222b9a050}}"
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 BUN_VERSION="1.4.2"          # packageManager in upstream package.json
 NODE_VERSION="22.14.0"       # worker image is node:22-bookworm-slim
 PREFIX=/opt/outcomego
 ETC=/etc/outcomego
 ENV_FILE="$ETC/outcomego.env"
 RELEASE_DIR="$PREFIX/releases/$OG_VERSION"
-SRC_DIR="$PREFIX/src-$OG_VERSION-${REPO_REF:0:7}"
+SRC_DIR="$PREFIX/src-$OG_VERSION-$(printf '%s' "${REPO_REF:0:7}" | tr '/' '-')"
 PUBLIC_HOST="${OUTCOMEGO_PUBLIC_HOST:-}"
 WITH_OFFICE=0
 RESET_ACCOUNT=0
@@ -113,19 +120,24 @@ if [ ! -x /usr/lib/outcomego/bin/node ] || \
 fi
 
 # ------------------------------------------------------------------ source
+log "Fetching OutcomeGo $OG_VERSION source ($REPO_URL @ $REPO_REF)"
 if [ ! -d "$SRC_DIR/.git" ]; then
-  log "Cloning OutcomeGo v$OG_VERSION at $REPO_REF from $REPO_URL"
   git init -q "$SRC_DIR"
   git -C "$SRC_DIR" remote add origin "$REPO_URL"
-  git -C "$SRC_DIR" fetch -q --depth 1 origin "$REPO_REF"
-  git -C "$SRC_DIR" checkout -q FETCH_HEAD
 else
-  log "Source tree for v$OG_VERSION ($REPO_REF) already present"
+  git -C "$SRC_DIR" remote set-url origin "$REPO_URL"
 fi
+git -C "$SRC_DIR" fetch -q --depth 1 origin "$REPO_REF"
+git -C "$SRC_DIR" checkout -q FETCH_HEAD
 # Fail loud if the baked source is not the pinned fork commit (a wrong
-# source silently ships without fork plugins such as Bark).
+# source silently ships without fork plugins such as Bark). A full
+# commit SHA (the default pin, and what the qcow2 workflow passes)
+# must match exactly; a tag/branch override resolves to the commit
+# logged here.
 ACTUAL_REF=$(git -C "$SRC_DIR" rev-parse HEAD)
-[ "$ACTUAL_REF" = "$REPO_REF" ] || { echo "source ref mismatch: $ACTUAL_REF != $REPO_REF" >&2; exit 1; }
+if [[ "$REPO_REF" =~ ^[0-9a-f]{40}$ ]]; then
+  [ "$ACTUAL_REF" = "$REPO_REF" ] || { echo "source ref mismatch: $ACTUAL_REF != $REPO_REF" >&2; exit 1; }
+fi
 for plugin in bark-notify ntfy-notify telegram-notify wecom-notify gotify-notify pushplus-notify serverchan-notify discord-notify smtp-notify; do
   [ -f "$SRC_DIR/packages/plugins/$plugin/plugin.json" ] || { echo "missing plugin $plugin in source tree" >&2; exit 1; }
 done
@@ -238,6 +250,19 @@ PG_PASSWORD=$(get_env OUTCOMEGO_POSTGRES_PASSWORD); [ -n "$PG_PASSWORD" ] || PG_
 CONTROL_TOKEN=$(get_env OUTCOMEGO_CONTROL_TOKEN);   [ -n "$CONTROL_TOKEN" ] || CONTROL_TOKEN=$(gen_secret)
 AUTH_SECRET=$(get_env OUTCOMEGO_AUTH_SECRET);       [ -n "$AUTH_SECRET" ] || AUTH_SECRET=$(gen_secret)
 PROXY_SECRET=$(get_env OUTCOMEGO_PROXY_SECRET);     [ -n "$PROXY_SECRET" ] || PROXY_SECRET=$(gen_secret)
+# One-time first-boot setup code for browser owner creation. Kept while no
+# owner exists (banner.sh also generates/clears it per boot); never written
+# once the account-created marker is present.
+# shellcheck source=/dev/null
+. "$SCRIPT_DIR/common.sh"
+SETUP_TOKEN=$(get_env OUTCOMEGO_SETUP_TOKEN)
+if [ -f "$ETC/.account-created" ]; then
+  SETUP_TOKEN=""
+elif [ -z "$SETUP_TOKEN" ]; then
+  SETUP_TOKEN=$(og_gen_setup_token)
+fi
+SETUP_TOKEN_LINE=""
+[ -n "$SETUP_TOKEN" ] && SETUP_TOKEN_LINE="OUTCOMEGO_SETUP_TOKEN=$SETUP_TOKEN"
 
 umask 077
 cat > "$ENV_FILE" <<EOF
@@ -248,6 +273,7 @@ OUTCOMEGO_CONTROL_TOKEN=$CONTROL_TOKEN
 OUTCOMEGO_AUTH_SECRET=$AUTH_SECRET
 OUTCOMEGO_PROXY_SECRET=$PROXY_SECRET
 OUTCOMEGO_AUTH_MODE=required
+$SETUP_TOKEN_LINE
 OUTCOMEGO_ACCESS_MODE=local
 OUTCOMEGO_PUBLIC_HOST=$PUBLIC_HOST
 OUTCOMEGO_PUBLIC_URL=http://$PUBLIC_HOST:8787
@@ -293,14 +319,17 @@ fi
 
 # ----------------------------------------------------------------- systemd
 log "Installing systemd units"
-SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-for unit in outcomego-firstboot outcomego-computer outcomego-server outcomego-worker; do
+for unit in outcomego-firstboot outcomego-banner outcomego-computer outcomego-server outcomego-worker; do
   install -m 0644 "$SCRIPT_DIR/systemd/$unit.service" "/etc/systemd/system/$unit.service"
 done
+install -m 0755 "$SCRIPT_DIR/common.sh" /usr/lib/outcomego/bin/outcomego-common.sh
 install -m 0755 "$SCRIPT_DIR/firstboot.sh" /usr/lib/outcomego/bin/outcomego-firstboot
+install -m 0755 "$SCRIPT_DIR/banner.sh" /usr/lib/outcomego/bin/outcomego-banner
 install -m 0755 "$SCRIPT_DIR/create-account.sh" /usr/local/bin/outcomego-create-account
+install -m 0755 "$SCRIPT_DIR/reset-password.sh" /usr/local/bin/outcomego-reset-password
+install -m 0755 "$SCRIPT_DIR/setup-token.sh" /usr/local/bin/outcomego-setup-token
 systemctl daemon-reload
-systemctl enable outcomego-firstboot outcomego-computer outcomego-server outcomego-worker
+systemctl enable outcomego-firstboot outcomego-banner outcomego-computer outcomego-server outcomego-worker
 if [ "$DEFER_PROVISION" -eq 1 ]; then
   log "Deferred provisioning: services enabled, first boot will provision"
 else
@@ -344,17 +373,24 @@ if [ "$NO_ACCOUNT" -eq 0 ] && { [ "$RESET_ACCOUNT" -eq 1 ] || [ ! -f "$ETC/.acco
     bun "$PREFIX/current/server/main.js" owner-credentials
   unset OWNER_PASSWORD OWNER_PASSWORD2
   touch "$ETC/.account-created"
+  # The setup code is spent once an owner exists.
+  og_unset_env OUTCOMEGO_SETUP_TOKEN
+  og_refresh_banner
 fi
 
 log "Done"
 if [ "$DEFER_PROVISION" -eq 1 ]; then
   echo "Image mode: no secrets, database or account baked in."
-  echo "First boot runs outcomego-firstboot, then: sudo outcomego-create-account"
+  echo "First boot runs outcomego-firstboot; the console banner then shows"
+  echo "the web UI address and a one-time setup code for browser owner creation."
   exit 0
 fi
 cat <<EOF
 OutcomeGo $OG_VERSION is running bare-metal (no Docker).
   App server : http://$PUBLIC_HOST:8787
+  First boot : if no owner account exists yet, open the address above and
+               create it with the setup code on the console banner
+               (re-issue with: sudo outcomego-setup-token)
   Bot screens: http://$PUBLIC_HOST:6200-6299 (per-bot noVNC, password protected)
   Services   : systemctl status outcomego-{computer,server,worker}
   Logs       : journalctl -u outcomego-server -f

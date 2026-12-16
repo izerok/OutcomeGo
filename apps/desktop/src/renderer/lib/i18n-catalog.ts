@@ -3241,6 +3241,23 @@ export const sourceTranslations: Record<string, string> = {
   "Where's your server?": "你的服务器在哪里？",
   "Use the account you created in the terminal.": "使用你在终端中创建的账户。",
   "Sign in to your server": "登录你的服务器",
+  "Checking this server…": "正在检查此服务器…",
+  "This server has no owner account yet. Create it here with the one-time setup code shown on the VM console.":
+    "此服务器还没有 owner 账号。用 VM 控制台上显示的一次性 setup 码在这里创建。",
+  "Create account": "创建账号",
+  "Create your owner account": "创建你的 owner 账号",
+  "At least 8 characters": "至少 8 个字符",
+  "Confirm password": "确认密码",
+  "Setup code": "Setup 码",
+  "Lost the code? Log in on the VM console and run": "找不到 setup 码？登录 VM 控制台运行",
+  "Passwords do not match.": "两次输入的密码不一致。",
+  "This server already has an owner account. Sign in instead.":
+    "此服务器已有 owner 账号，请直接登录。",
+  "The setup code is incorrect. Check the VM console and try again.":
+    "Setup 码不正确。核对 VM 控制台上显示的码后重试。",
+  "Too many setup attempts. Wait a few minutes and try again.":
+    "Setup 尝试次数过多。等几分钟再试。",
+  "Could not create the owner account": "无法创建 owner 账号",
   "This message could not be loaded.": "无法加载此消息。",
   "Couldn’t open this message.": "无法打开此消息。",
   "A bot is already being created.": "已在创建机器人。",

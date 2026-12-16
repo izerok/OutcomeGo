@@ -75,6 +75,27 @@ export const resolveRequestOrigin = (
   }
 };
 
+/**
+ * The client address to attribute a request to: the last forwarded hop only
+ * when the direct peer is an authenticated/trusted proxy, else the direct
+ * peer. Used for rate limiting; never trust a bare X-Forwarded-For.
+ */
+export const resolveClientIp = (
+  request: Request,
+  requestServer: RequestIpSource,
+  proxySecret: string,
+  options: { trustPrivateForwarder?: boolean } = {}
+): string => {
+  const { direct, trusted } = forwarderTrust(
+    request,
+    requestServer,
+    proxySecret,
+    options.trustPrivateForwarder
+  );
+  const forwarded = request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() ?? "";
+  return trusted && isIP(forwarded) ? forwarded : direct;
+};
+
 export const loginOriginAllowed = (request: Request, expectedOrigin: string): boolean => {
   const supplied = request.headers.get("origin")?.trim();
   if (!supplied || supplied === "null") return true;
@@ -94,19 +115,10 @@ export const authRequestWithClientIp = (
   options: { trustPrivateForwarder?: boolean; fallbackOrigin?: string; stripCookies?: boolean } = {}
 ): Request => {
   const headers = new Headers(request.headers);
-  const { direct, trusted: trustedForwarder } = forwarderTrust(
-    request,
-    requestServer,
-    proxySecret,
-    options.trustPrivateForwarder
-  );
   const effectiveOrigin = resolveRequestOrigin(request, requestServer, proxySecret, {
     trustPrivateForwarder: options.trustPrivateForwarder,
   });
-  // Trust only the hop nearest the directly connected proxy. A client can prepend
-  // arbitrary X-Forwarded-For values when a custom proxy appends instead of replaces.
-  const forwarded = request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() ?? "";
-  const clientIp = trustedForwarder && isIP(forwarded) ? forwarded : direct;
+  const clientIp = resolveClientIp(request, requestServer, proxySecret, options);
   headers.delete("x-outcomego-proxy");
   headers.delete("x-forwarded-for");
   headers.delete("x-forwarded-host");
