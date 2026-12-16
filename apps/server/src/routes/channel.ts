@@ -11,6 +11,7 @@ import {
   SetChannelMembersInput,
   SetChannelNotificationMuteInput,
   UpdateChannelProfileInput,
+  UpdateGroupCoordinationInput,
   WidgetDismissInput,
   WidgetResponseInput,
 } from "@outcomego/contracts";
@@ -212,6 +213,12 @@ const routes = [
     /^\/api\/channels\/([^/]+)\/members$/,
     SetChannelMembersInput,
     ({ app }, id, input) => app.setChannelMembers(id, input)
+  ),
+  bodyRoute(
+    "PATCH",
+    /^\/api\/channels\/([^/]+)\/coordination$/,
+    UpdateGroupCoordinationInput,
+    ({ app }, id, input) => app.updateGroupCoordination(decodeURIComponent(id), input)
   ),
   bodyRoute(
     "PATCH",

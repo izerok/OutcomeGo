@@ -18,6 +18,7 @@ import { measureUntilNextPaint } from "../../lib/performance";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
+import { CoordinatedBadge } from "./group-coordination";
 import type { ReactNode } from "react";
 
 const BotMemoryButton = lazy(() =>
@@ -172,6 +173,9 @@ export function DesktopHeader({
                     <MessageCircle className="size-4 text-violet-500" />
                   )}
                   <span className="truncate text-[13px] font-medium">{selected.name}</span>
+                  {selected.kind === "group" && selected.groupMode === "coordinated" && (
+                    <CoordinatedBadge />
+                  )}
                 </button>
               )}
             </h2>

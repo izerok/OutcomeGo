@@ -1,6 +1,10 @@
 import type { BotView, CreateBotInput } from "@outcomego/contracts";
 import { clientErrorMessage } from "@outcomego/product-core/redaction";
-import { GROUP_MEMBER_LIMIT, toggleBoundedSelection } from "@outcomego/product-core/selection";
+import {
+  groupMemberLimit,
+  toggleBoundedSelection,
+  type GroupCoordinationInput,
+} from "@outcomego/product-core/selection";
 import { ChevronDown, Search } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualWindow } from "../../hooks/use-virtual-window";
@@ -13,6 +17,7 @@ import { Label } from "../ui/label";
 import { LoadingOrb } from "../ui/loading-orb";
 import { Textarea } from "../ui/textarea";
 import { BotAvatar } from "./avatar";
+import { GroupCoordinationFields } from "./group-coordination";
 
 const COLORS = ["#ff7a1a", "#2f8cff", "#8b5cf6", "#14b8a6", "#ec4899", "#22c55e"];
 
@@ -229,12 +234,18 @@ export function GroupForm({
   onSubmit,
 }: {
   bots: BotView[];
-  onSubmit: (name: string, botIds: string[]) => Promise<void>;
+  onSubmit: (name: string, botIds: string[], coordination: GroupCoordinationInput) => Promise<void>;
 }) {
   const { t } = useI18n();
   const [name, setName] = useState("");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
+  const [coordination, setCoordination] = useState<GroupCoordinationInput>({
+    groupMode: "relay",
+    coordinatorBotId: null,
+    wakePolicy: "chief_first",
+  });
+  const memberLimit = groupMemberLimit(coordination.groupMode);
   const [busy, setBusy] = useState(false);
   const nameRef = useRef<HTMLInputElement>(null);
   const botListRef = useRef<HTMLDivElement>(null);
@@ -247,9 +258,12 @@ export function GroupForm({
     const normalized = query.trim().toLowerCase();
     return normalized ? bots.filter((bot) => bot.name.toLowerCase().includes(normalized)) : bots;
   }, [bots, query]);
-  const toggle = useCallback((id: string) => {
-    setSelected((current) => [...toggleBoundedSelection(current, id, { max: GROUP_MEMBER_LIMIT })]);
-  }, []);
+  const toggle = useCallback(
+    (id: string) => {
+      setSelected((current) => [...toggleBoundedSelection(current, id, { max: memberLimit })]);
+    },
+    [memberLimit]
+  );
   const estimateBotSize = useCallback(() => 40, []);
   const botKey = useCallback(
     (index: number) => filteredBots[index]?.id ?? `missing:${index}`,
@@ -266,10 +280,18 @@ export function GroupForm({
   });
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!name.trim() || selected.length < 1 || selected.length > GROUP_MEMBER_LIMIT || busy) return;
+    if (!name.trim() || selected.length < 1 || selected.length > memberLimit || busy) return;
     setBusy(true);
     try {
-      await onSubmit(name.trim(), selected);
+      await onSubmit(name.trim(), selected, {
+        ...coordination,
+        coordinatorBotId:
+          coordination.groupMode === "coordinated"
+            ? coordination.coordinatorBotId && selected.includes(coordination.coordinatorBotId)
+              ? coordination.coordinatorBotId
+              : (selected[0] ?? null)
+            : null,
+      });
     } finally {
       setBusy(false);
     }
@@ -279,7 +301,7 @@ export function GroupForm({
       <DialogHeader className="border-b px-5 py-4">
         <DialogTitle className="text-[15px] font-semibold">{t("New channel")}</DialogTitle>
         <DialogDescription className="sr-only">
-          {t("Name a shared project room and choose one to six bots.")}
+          {t("Name a shared project room and choose its member bots.")}
         </DialogDescription>
       </DialogHeader>
       <div className="grid gap-3 px-5 py-5">
@@ -297,8 +319,18 @@ export function GroupForm({
             value={name}
           />
         </div>
+        <GroupCoordinationFields
+          disabled={busy}
+          members={selected
+            .map((id) => bots.find((bot) => bot.id === id))
+            .filter((bot): bot is BotView => Boolean(bot))}
+          onChange={setCoordination}
+          value={coordination}
+        />
         <div className="grid gap-2">
-          <Label className="text-[12px] font-normal text-muted-foreground">{t("Add Bots")}</Label>
+          <Label className="text-[12px] font-normal text-muted-foreground">
+            {t("Add Bots")} ({selected.length}/{memberLimit})
+          </Label>
           <div className="overflow-hidden rounded-[9px] border border-input">
             <div className="relative border-b">
               <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -333,7 +365,7 @@ export function GroupForm({
                     >
                       <Checkbox
                         checked={checked}
-                        disabled={!checked && selected.length >= GROUP_MEMBER_LIMIT}
+                        disabled={!checked && selected.length >= memberLimit}
                         id={checkboxId}
                         onCheckedChange={() => toggle(bot.id)}
                       />
@@ -361,7 +393,7 @@ export function GroupForm({
         <Button
           className="min-w-[78px]"
           disabled={
-            !name.trim() || selected.length < 1 || selected.length > GROUP_MEMBER_LIMIT || busy
+            !name.trim() || selected.length < 1 || selected.length > memberLimit || busy
           }
           type="submit"
         >

@@ -1,6 +1,6 @@
 import type { GroupTaskBoard, GroupTaskStatus, GroupTaskView } from "@outcomego/contracts";
 import { clientErrorMessage } from "@outcomego/product-core/redaction";
-import { CheckCircle2, Circle, Clock, MoreHorizontal, Pause, UserCircle2, XCircle } from "lucide-react";
+import { CheckCircle2, Circle, Clock, MoreHorizontal, Pause, RotateCcw, Target, UserCircle2, XCircle } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../../client/outcomego-api";
 import { useI18n } from "../../lib/i18n";
@@ -72,6 +72,90 @@ const STATUS_CONFIG: Record<
   },
 };
 
+const GOAL_STATUS_LABEL: Record<string, string> = {
+  drafting: "Drafting",
+  active: "In progress",
+  paused: "Paused",
+  complete: "Complete",
+  stopped: "Stopped",
+};
+
+const STAGE_STATUS_LABEL: Record<string, string> = {
+  pending: "Pending",
+  passed: "Passed",
+  rework: "Needs rework",
+};
+
+function GoalSection({ goal }: { goal: NonNullable<GroupTaskBoard["goal"]> }) {
+  const { t } = useI18n();
+  return (
+    <section
+      aria-label={t("Goal")}
+      className="rounded-lg border border-border bg-card p-3"
+      data-group-goal=""
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <Target aria-hidden="true" className="size-4 shrink-0 text-primary" />
+        <h3 className="min-w-0 flex-1 text-sm font-medium text-foreground" dir="auto">
+          {goal.title || t("Goal")}
+        </h3>
+        <span className="inline-flex shrink-0 items-center rounded-md bg-subtle px-2 py-0.5 text-xs font-medium text-foreground-secondary">
+          {t(GOAL_STATUS_LABEL[goal.status] ?? goal.status)}
+        </span>
+      </div>
+      {goal.criteria && (
+        <p className="mt-1.5 whitespace-pre-wrap text-xs leading-5 text-muted-foreground" dir="auto">
+          {goal.criteria}
+        </p>
+      )}
+      {goal.stages.length > 0 && (
+        <ol className="mt-3 space-y-2">
+          {goal.stages.map((stage, index) => {
+            const passed = stage.status === "passed";
+            const rework = stage.status === "rework";
+            const StageIcon = passed ? CheckCircle2 : rework ? RotateCcw : Circle;
+            return (
+              <li className="flex items-start gap-2.5" key={`${index}-${stage.title}`}>
+                <StageIcon
+                  aria-hidden="true"
+                  className={cn(
+                    "mt-0.5 size-4 shrink-0",
+                    passed
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : rework
+                        ? "text-amber-600 dark:text-amber-400"
+                        : "text-muted-foreground"
+                  )}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="min-w-0 text-[13px] font-medium text-foreground" dir="auto">
+                      {stage.title}
+                    </span>
+                    <span className="shrink-0 rounded-md bg-subtle px-1.5 py-px text-[11px] text-foreground-secondary">
+                      {t(STAGE_STATUS_LABEL[stage.status] ?? stage.status)}
+                    </span>
+                  </div>
+                  {passed && stage.evidence && (
+                    <p className="mt-0.5 whitespace-pre-wrap text-xs leading-5 text-muted-foreground" dir="auto">
+                      {t("Evidence: {evidence}", { evidence: stage.evidence })}
+                    </p>
+                  )}
+                  {stage.reworkReason && (
+                    <p className="mt-0.5 whitespace-pre-wrap rounded-md bg-amber-50 px-2 py-1 text-xs leading-5 text-amber-900 dark:bg-amber-900/20 dark:text-amber-200" dir="auto">
+                      {t("Rework: {reason}", { reason: stage.reworkReason })}
+                    </p>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+    </section>
+  );
+}
+
 export function GroupTasks({ channelId, active }: { channelId: string; active: boolean }) {
   const { t } = useI18n();
   // Kept with its channel so switching groups never shows the previous group's tasks.
@@ -129,6 +213,7 @@ export function GroupTasks({ channelId, active }: { channelId: string; active: b
 
   return (
     <div className="space-y-3">
+      {board?.goal && <GoalSection goal={board.goal} />}
       {/* Stats and controls */}
       <div className="flex items-center justify-between">
         {board && (

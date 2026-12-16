@@ -59,6 +59,7 @@ import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { desktopUpdateProgress, requestDesktopUpdateRestart } from "../../lib/desktop-update";
 import { showsGroupLabel } from "../../lib/group-chat-presentation";
+import { CoordinatedBadge } from "./group-coordination";
 import {
   COMPACT_SIDEBAR_WIDTH,
   MIN_EXPANDED_SIDEBAR_WIDTH,
@@ -934,7 +935,9 @@ const ChannelRow = memo(function ChannelRow({
             <span className="min-w-0 truncate text-[14px] font-medium">
               <BotName name={channel.name} />
             </span>
-            {bot?.title || showsGroupLabel(channel) ? (
+            {channel.kind === "group" && channel.groupMode === "coordinated" ? (
+              <CoordinatedBadge />
+            ) : bot?.title || showsGroupLabel(channel) ? (
               <span className="max-w-24 shrink-0 truncate rounded-[4px] bg-black/[0.07] px-1.5 py-px text-[11px] font-normal leading-[15px] text-foreground-secondary dark:bg-white/[0.1] dark:text-[#ababab]">
                 {bot?.title || t("Group")}
               </span>

@@ -1833,14 +1833,15 @@ export default function App() {
                     }
                     onDraftApplied={consumeTransferredDraft}
                     onCreateBot={(name, draft) => void createNewBot(name, draft)}
-                    onCreateGroup={(botIds) =>
+                    onCreateGroup={(botIds, coordination) =>
                       mutate(() =>
                         api.createGroup({
                           name: botIds
                             .map((id) => index.botById.get(id)?.name ?? t("Bot"))
                             .join(", ")
-                            .slice(0, 120),
+                            .slice(0, 80),
                           botIds,
+                          ...coordination,
                         })
                       )
                     }
@@ -2204,8 +2205,10 @@ export default function App() {
                 newGroupOpen={newGroupDialog}
                 onConfirmDeleteBot={confirmDeleteBot}
                 onConfirmDeleteGroup={confirmDeleteGroup}
-                onCreateGroup={async (name, botIds) => {
-                  const channel = await mutate(() => api.createGroup({ name, botIds }));
+                onCreateGroup={async (name, botIds, coordination) => {
+                  const channel = await mutate(() =>
+                    api.createGroup({ name, botIds, ...coordination })
+                  );
                   setSelectedId(channel.id);
                   setNewBotPicker(false);
                   setNewGroupDialog(false);

@@ -57,6 +57,8 @@ import { OUTCOME_THREAD_TOOL_NAMES } from "@outcomego/contracts/outcomes";
 import { OUTCOME_CHAT_TOOL_NAMES } from "@outcomego/contracts/outcome-chat";
 import { CHECK_GROUP_TASK_WORK, isGroupTaskTool, requiresGroupTaskClaim } from "@outcomego/contracts/group-tasks";
 import type { GroupTaskTools } from "./group-task-tools";
+import { isGroupCoordinationTool } from "@outcomego/contracts/group-coordination";
+import { assertGroupCoordinationAccess, type GroupCoordinationTools } from "./group-coordination-tools";
 import type { OutcomeChatTools } from "./outcome-chat-tools";
 import { isOutcomeThreadTool, type OutcomeThreadTools } from "./outcome-thread-tools";
 import { findOutcomeCredentialGrant } from "./outcome-credential-approval";
@@ -145,6 +147,7 @@ export class InternalToolService {
     private readonly goalThreadTools?: OutcomeThreadTools,
     private readonly groupTaskTools?: Pick<GroupTaskTools, "assertWorkClaim" | "execute">,
     private readonly replyPreviews?: ReplyPreviews,
+    private readonly groupCoordinationTools?: Pick<GroupCoordinationTools, "execute">,
   ) {}
 
   /**
@@ -184,7 +187,7 @@ export class InternalToolService {
             take: 1,
           },
           outcomeThreadTurn: { select: researchTurnSelect },
-          channel: { select: { kind: true } },
+          channel: { select: { kind: true, groupMode: true, coordinatorBotId: true } },
           delivery: { select: { round: { select: { rootMessageId: true } } } },
         },
       });
@@ -303,6 +306,22 @@ export class InternalToolService {
           throw new ApiError(503, "group_task_unavailable", "Group task tools are not available");
         return this.groupTaskTools.execute(request, context, {
           runId: run.id,
+          requestId: run.delivery?.round.rootMessageId ?? run.id,
+        });
+      }
+      if (isGroupCoordinationTool(request.tool)) {
+        // Coordinated groups only, never a subagent or background run, and the coordinator
+        // tools only for the coordinator; the service re-checks membership and ownership.
+        assertGroupCoordinationAccess(request.tool, {
+          groupRun,
+          channelKind: run.channel?.kind,
+          groupMode: run.channel?.groupMode,
+          coordinatorBotId: run.channel?.coordinatorBotId,
+          botId: context.botId,
+        });
+        if (!this.groupCoordinationTools)
+          throw new ApiError(503, "group_coordination_unavailable", "Group coordination tools are not available");
+        return this.groupCoordinationTools.execute(request, context, {
           requestId: run.delivery?.round.rootMessageId ?? run.id,
         });
       }
