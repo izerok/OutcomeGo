@@ -487,6 +487,19 @@ fun OutcomeGoApp(
                 popExitTransition = { if (isSettingsClosing()) spatialDrawerExit() else spatialPopExit() },
             ) {
                 spatialComposable(LOGIN) {
+                    LaunchedEffect(Unit) { appViewModel.refreshSavedSpaces() }
+                    val loginSavedSpaces = remember(state.savedSpaces) {
+                        state.savedSpaces.map { saved ->
+                            AccountSpaceOption(
+                                partitionHash = saved.partitionHash,
+                                server = saved.server,
+                                userId = saved.userId,
+                                isEnterprise = saved.isEnterprise,
+                                enterpriseName = saved.enterpriseName,
+                                isActive = false,
+                            )
+                        }
+                    }
                     SignInScreen(
                         loading = state.loading,
                         checkingServer = state.authChecking,
@@ -496,6 +509,9 @@ fun OutcomeGoApp(
                         prefillServer = state.signInPrefillServer,
                         prefillEnterprise = state.signInPrefillEnterprise,
                         error = state.error,
+                        savedSpaces = loginSavedSpaces,
+                        switchingSpace = state.switchingSpace,
+                        onSwitchToSavedSpace = appViewModel::switchToSavedSpace,
                         onCheckServer = appViewModel::checkServer,
                         onClearValidation = appViewModel::clearServerValidation,
                         onContinue = { srv, user, cred, isEnterprise ->

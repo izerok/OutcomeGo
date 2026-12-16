@@ -368,7 +368,15 @@ class AppViewModel @JvmOverloads constructor(
         val savedVoiceInputMode = settingsPreferences.getString("voice_input_mode", VOICE_INPUT_MODE_OPEN)
             ?.takeIf { it == VOICE_INPUT_MODE_HOLD || it == VOICE_INPUT_MODE_OPEN }
             ?: VOICE_INPUT_MODE_OPEN
-        mutableState.update { it.copy(features = it.features.copy(voiceInputModePreference = savedVoiceInputMode)) }
+        val initialSettings = readLocalSettings()
+        mutableState.update {
+            it.copy(
+                features = it.features.copy(
+                    settings = initialSettings,
+                    voiceInputModePreference = savedVoiceInputMode,
+                ),
+            )
+        }
         viewModelScope.launch {
             AndroidLiveVoiceForeground.snapshot.collect { snapshot ->
                 mutableState.update { current ->
@@ -3250,40 +3258,47 @@ class AppViewModel @JvmOverloads constructor(
         }
     }
 
+    private fun readLocalSettings(base: AppSettings = AppSettings()): AppSettings {
+        val appearance = when (settingsPreferences.getString("appearance", null)) {
+            AppSettings.Appearance.Light.name -> AppSettings.Appearance.Light
+            AppSettings.Appearance.Dark.name -> AppSettings.Appearance.Dark
+            else -> AppSettings.Appearance.System
+        }
+        val accent = runCatching {
+            AppSettings.Accent.valueOf(settingsPreferences.getString("accent", null).orEmpty())
+        }.getOrDefault(base.accent)
+        val language = when (settingsPreferences.getString("language", null)) {
+            AppSettings.Language.Chinese.name -> AppSettings.Language.Chinese
+            AppSettings.Language.English.name -> AppSettings.Language.English
+            // No explicit choice yet: follow the system language so localizedText() agrees
+            // with the system-locale string resources.
+            else -> if (java.util.Locale.getDefault().language == "zh") {
+                AppSettings.Language.Chinese
+            } else {
+                AppSettings.Language.English
+            }
+        }
+        val notifications = base.notifications.copy(
+            messages = settingsPreferences.getBoolean("notifications.messages", base.notifications.messages),
+            mentions = settingsPreferences.getBoolean("notifications.mentions", base.notifications.mentions),
+            routineRuns = settingsPreferences.getBoolean("notifications.routineRuns", base.notifications.routineRuns),
+        )
+        return base.copy(
+            appearance = appearance,
+            accent = accent,
+            language = language,
+            timeZone = base.timeZone.ifBlank { settingsPreferences.getString("timeZone", null) ?: "UTC" },
+            haptics = settingsPreferences.getBoolean("haptics", base.haptics),
+            notifications = notifications,
+        )
+    }
+
     private fun loadSettings() {
         viewModelScope.launch {
             activeFeatureGateway.loadSettings().onSuccess { value ->
-                val appearance = when (settingsPreferences.getString("appearance", null)) {
-                    AppSettings.Appearance.Light.name -> AppSettings.Appearance.Light
-                    AppSettings.Appearance.Dark.name -> AppSettings.Appearance.Dark
-                    else -> AppSettings.Appearance.System
-                }
-                val accent = runCatching { AppSettings.Accent.valueOf(settingsPreferences.getString("accent", null).orEmpty()) }.getOrDefault(value.accent)
-                val language = when (settingsPreferences.getString("language", null)) {
-                    AppSettings.Language.Chinese.name -> AppSettings.Language.Chinese
-                    AppSettings.Language.English.name -> AppSettings.Language.English
-                    // No explicit choice yet: follow the system language so localizedText() agrees
-                    // with the system-locale string resources.
-                    else -> if (java.util.Locale.getDefault().language == "zh") {
-                        AppSettings.Language.Chinese
-                    } else {
-                        AppSettings.Language.English
-                    }
-                }
-                val notifications = value.notifications.copy(
-                    messages = settingsPreferences.getBoolean("notifications.messages", value.notifications.messages),
-                    mentions = settingsPreferences.getBoolean("notifications.mentions", value.notifications.mentions),
-                    routineRuns = settingsPreferences.getBoolean("notifications.routineRuns", value.notifications.routineRuns),
-                )
+                val merged = readLocalSettings(value)
                 mutableState.update {
-                    it.copy(features = it.features.copy(settings = value.copy(
-                        appearance = appearance,
-                        accent = accent,
-                        language = language,
-                        timeZone = value.timeZone.ifBlank { settingsPreferences.getString("timeZone", null) ?: "UTC" },
-                        haptics = settingsPreferences.getBoolean("haptics", value.haptics),
-                        notifications = notifications,
-                    )))
+                    it.copy(features = it.features.copy(settings = merged))
                 }
             }
         }
