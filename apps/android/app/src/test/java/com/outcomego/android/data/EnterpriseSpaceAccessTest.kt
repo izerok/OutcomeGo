@@ -230,7 +230,8 @@ class EnterpriseSpaceAccessTest {
         assertTrue(personalRestored is SessionRestoreResult.Restored)
         assertEquals("personal", (personalRestored as SessionRestoreResult.Restored).session.spaceKind)
 
-        // Enterprise space 401 -> clears ONLY enterprise partition & returns EnterpriseRevoked
+        // Enterprise space 401 -> expires ONLY the enterprise entry (kept for prefilled
+        // re-login) & returns EnterpriseRevoked
         val sharedPrefs = InMemorySharedPreferences()
         val sharedStore = AndroidSecureSessionStore(sharedPrefs)
         sharedStore.write(
@@ -268,8 +269,8 @@ class EnterpriseSpaceAccessTest {
         )
         val revokedResult = revokedGateway.restoreSessionState()
         assertTrue(revokedResult is SessionRestoreResult.EnterpriseRevoked)
-        assertNull(sharedStore.read(entHash))
-        assertNotNull(sharedStore.read(personalHash))
+        assertEquals("", sharedStore.read(entHash)?.token)
+        assertEquals("personal-token", sharedStore.read(personalHash)?.token)
 
         // Enterprise space network failure -> EnterprisePausedOffline & blocks write operations without falling back
         sharedStore.write(
