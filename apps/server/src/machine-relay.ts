@@ -167,7 +167,10 @@ export class MachineRelay {
           request.signal.removeEventListener("abort", abort);
           if (error) { pending.cancelResponse?.(error); reject(error); }
           complete();
-          connection.wake?.();
+          // Only a failed or cancelled request must reach the desktop, so it can stop the local work.
+          // A normal completion keeps the parked poll in place; waking it would make the desktop
+          // re-poll, and a request arriving in that gap would wait one extra round trip.
+          if (error) connection.wake?.();
         },
       };
       connection.pending.set(id, pending);
