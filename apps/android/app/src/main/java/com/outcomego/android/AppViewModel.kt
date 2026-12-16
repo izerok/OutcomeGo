@@ -335,8 +335,9 @@ class AppViewModel @JvmOverloads constructor(
 
     /**
      * Bumped whenever the signed-in session is replaced or cleared, so
-     * activity-panel loaders started against the previous session drop
-     * their results instead of painting another server's panel.
+     * activity-panel loaders and in-flight stops started against the
+     * previous session drop their results instead of painting another
+     * server's panel or landing a stop trace on the new session's chats.
      */
     private var sessionGeneration = 0L
     private var syncJob: Job? = null
@@ -351,13 +352,6 @@ class AppViewModel @JvmOverloads constructor(
 
     /** Unlock timers for in-flight stops, by channel. */
     private val stoppingTimeoutJobs = mutableMapOf<String, Job>()
-
-    /**
-     * Epoch bumped whenever the signed-in session changes, so a stop or run
-     * snapshot started against the previous server cannot land its result
-     * (trace, warning, unlock) on the new session's chats.
-     */
-    private var sessionGeneration = 0L
 
     /** Drops every in-flight stop's right to land on the next session. */
     private fun invalidateStopSession() {
