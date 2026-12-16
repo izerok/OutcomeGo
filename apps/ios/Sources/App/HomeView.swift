@@ -78,9 +78,10 @@ struct HomeView: View {
   private var visible: [Channel] { store.channels.filter { $0.kind != "agent_dm" } }
   private var sections: [JSON] { store.sidebar["sections"].array }
   var body: some View {
-    let outcomeBadgeRefresh = OutcomeProbeKey(generation: store.api?.resourceGeneration,
-      active: scenePhase == .active && outcomesSupported && !outcomes
-        && (store.navigation.isEmpty || splitAvailable))
+    let badgeActive: Bool = scenePhase == .active && outcomesSupported && !outcomes
+      && (store.navigation.isEmpty || splitAvailable)
+    let outcomeBadgeRefresh = OutcomeProbeKey(
+      generation: store.api?.resourceGeneration, active: badgeActive)
     GeometryReader { geometry in
       // System background snapshots can temporarily report another size class.
       // Keep the active navigation tree, including its presented media, intact.
