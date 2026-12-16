@@ -90,10 +90,12 @@ export async function processEnvironment(
     select: { parentBotId: true },
   });
   const root = child?.parentBotId ?? botId;
-  const rootBot = await db.bot.findUnique({
-    where: { id: root },
-    select: { spaceType: true, enterpriseLifecycleStatus: true },
-  });
+  const rootBot = db.bot?.findUnique
+    ? await db.bot.findUnique({
+        where: { id: root },
+        select: { spaceType: true, enterpriseLifecycleStatus: true },
+      })
+    : null;
   if (rootBot?.spaceType === "enterprise" && rootBot.enterpriseLifecycleStatus !== "active") {
     throw new ApiError(
       403,

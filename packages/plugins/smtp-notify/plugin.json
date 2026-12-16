@@ -41,7 +41,7 @@
   ],
   "key": "smtp-notify",
   "name": "SMTP Email Notifications",
-  "publisher": "OutcomeGo",
+  "publisher": "izerok",
   "schemaVersion": 1,
   "setup": {
     "connectionKey": "smtp",

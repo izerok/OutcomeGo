@@ -21,6 +21,8 @@ const makeContext = (
     request,
     url,
     path: url.pathname,
+    authMode: "disabled",
+    authenticatedSessionId: null,
     authenticatedUserId: "local-owner",
   };
 };

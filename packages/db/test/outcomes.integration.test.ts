@@ -15,12 +15,14 @@ const refused = async (write: PromiseLike<unknown>): Promise<string> => {
 describe.skipIf(!url)("outcome tables (specs/004.2 task 1.2)", () => {
   let prisma!: ReturnType<typeof createPrismaClient>;
   const bots: string[] = [];
+  const outcomes: string[] = [];
 
   beforeAll(async () => {
     prisma = createPrismaClient(url!);
     await prisma.$connect();
   });
   afterAll(async () => {
+    await prisma.outcome.deleteMany({ where: { id: { in: outcomes } } });
     await prisma.bot.deleteMany({ where: { id: { in: bots } } });
     await prisma.$disconnect();
   });
@@ -35,6 +37,7 @@ describe.skipIf(!url)("outcome tables (specs/004.2 task 1.2)", () => {
   const outcomeWithRevision = async () => {
     const owner = await bot();
     const outcome = await prisma.outcome.create({ data: { botId: owner.id, title: "备份方案选型建议" } });
+    outcomes.push(outcome.id);
     const revision = await prisma.outcomeContractRevision.create({
       data: {
         outcomeId: outcome.id,
@@ -116,9 +119,14 @@ describe.skipIf(!url)("outcome tables (specs/004.2 task 1.2)", () => {
     expect((await prisma.outcomeReview.findMany({ where: { criterionId }, orderBy: { sequence: "asc" } })).map((row) => row.result)).toEqual(["FAIL", "PASS"]);
   });
 
-  test("deleting the executing bot removes its Outcomes; deleting a run only unlinks it", async () => {
+  test("deleting the executing bot unlinks its Outcomes (SetNull); deleting the Outcome cascades revisions", async () => {
     const { outcome, owner } = await outcomeWithRevision();
     await prisma.bot.delete({ where: { id: owner.id } });
+    const remaining = await prisma.outcome.findUnique({ where: { id: outcome.id } });
+    expect(remaining).not.toBeNull();
+    expect(remaining!.botId).toBeNull();
+    expect(await prisma.outcomeContractRevision.count({ where: { outcomeId: outcome.id } })).toBe(1);
+    await prisma.outcome.delete({ where: { id: outcome.id } });
     expect(await prisma.outcome.findUnique({ where: { id: outcome.id } })).toBeNull();
     expect(await prisma.outcomeContractRevision.count({ where: { outcomeId: outcome.id } })).toBe(0);
   });

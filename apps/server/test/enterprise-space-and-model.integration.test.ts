@@ -918,6 +918,8 @@ describe("017.2 enterprise model lock across all 10 bypass surfaces, Hub meterin
         expect(storedRecipeText).not.toContain("claude-opus");
         expect(storedRecipeText).not.toContain("sk-leaked-secret");
       } finally {
+        await prisma.featureSettings.deleteMany({ where: { id: "global" } });
+        await prisma.voiceSettings.deleteMany({ where: { id: "global" } });
         await prisma.modelUsageRecord.deleteMany({ where: { spaceId: "ent_acme_01" } });
         await prisma.voiceSession.deleteMany({ where: { botId: { in: createdBotIds } } });
         await prisma.bot.deleteMany({ where: { id: { in: createdBotIds } } });

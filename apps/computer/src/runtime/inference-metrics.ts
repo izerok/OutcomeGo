@@ -290,11 +290,8 @@ export function inferenceMetricsExtension(
           provider?: unknown;
           model?: unknown;
         };
-        const toolCallParts = message.content.filter(
-          (part): part is { type: "toolCall"; name?: string } => part.type === "toolCall"
-        );
-        const usedCloudComputerTool = toolCallParts.some((part) =>
-          isCloudComputerToolName(part.name)
+        const usedCloudComputerTool = message.content.some(
+          (part) => part.type === "toolCall" && isCloudComputerToolName(part.name)
         );
         const resolvedProviderId =
           typeof message.provider === "string" && message.provider.trim()

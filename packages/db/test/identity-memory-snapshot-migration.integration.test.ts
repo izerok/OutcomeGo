@@ -5,6 +5,10 @@ import { Client } from "pg";
 const url = process.env.OUTCOMEGO_TEST_DATABASE_URL;
 const dbDirectory = join(import.meta.dir, "..");
 const migrationDirectory = join(dbDirectory, "prisma/migrations/202612040001_add_identity_revision_and_memory_snapshot");
+const enterpriseFoundationMigration = join(
+  dbDirectory,
+  "prisma/migrations/202612150002_enterprise_foundation/migration.sql"
+);
 const newTables = new Set(["outcomego_bot_identity_revision", "outcomego_bot_memory_snapshot"]);
 
 async function deploy(databaseUrl: string) {
@@ -59,6 +63,9 @@ test.skipIf(!url)("identity and memory tables upgrade and roll back without chan
 
     await database.query(migration);
     await database.query(migration);
+    // Re-apply the additive 017.4 columns on these two tables after rolling back and recreating them.
+    const enterpriseMigration = await Bun.file(enterpriseFoundationMigration).text();
+    await database.query(enterpriseMigration);
     expect(await publicColumns(database)).toEqual(currentColumns);
     expect(await readBot()).toEqual([existingBot]);
 

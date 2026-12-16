@@ -10,7 +10,7 @@ describe.skipIf(!url)("OutcomeInboxService live projection", () => {
   let db: ReturnType<typeof testDb>; const bots: string[] = [];
   const create = async () => { const f = await fixture(db); bots.push(f.bot.id); return f; };
   beforeAll(() => { db = testDb(); });
-  afterAll(async () => { await db.bot.deleteMany({ where: { id: { in: bots } } }); await db.$disconnect(); });
+  afterAll(async () => { await db.outcome.deleteMany({ where: { botId: { in: bots } } }); await db.bot.deleteMany({ where: { id: { in: bots } } }); await db.$disconnect(); });
   const query = (params: Record<string, string> = {}) => parseOutcomeInboxQuery(new URLSearchParams(params));
   test("four categories, acceptance merge, separate decisions and no read side effect", async () => {
     const f = await create(); const decisions = new DecisionService(db); const service = new OutcomeInboxService(db);

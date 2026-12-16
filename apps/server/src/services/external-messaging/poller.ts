@@ -161,7 +161,6 @@ export class ExternalInboundPoller {
     // Stop when disabled, paused, enterprise bot frozen/transferred, no longer ready, or the connector was restarted or replaced.
     if (
       !binding || !messaging || !binding.enabled || binding.status !== "active" ||
-      binding.bot.status !== "active" ||
       (binding.bot.spaceType === "enterprise" && binding.bot.enterpriseLifecycleStatus !== "active") ||
       binding.connection.status !== "ready" || binding.connection.installation.status !== "installed" ||
       binding.connection.runtimeGeneration !== generation

@@ -37,7 +37,7 @@
   ],
   "key": "telegram-notify",
   "name": "Telegram Notifications",
-  "publisher": "OutcomeGo",
+  "publisher": "izerok",
   "schemaVersion": 1,
   "setup": {
     "connectionKey": "telegram",
