@@ -393,7 +393,7 @@ describe("stopping a delegation settles it without a summary wake (specs/020)", 
     expect(await settleStoppedDelegations(tx, "chan", ["parent"], stoppedAt)).toEqual(["parent"]);
 
     expect(rows[0]).toMatchObject({ status: "cancelled", summaryWokenAt: wokenAt });
-    expect(rows[1].status).toBe("cancelled");
+    expect(rows[1]?.status).toBe("cancelled");
   });
 
   test("terminal parents, other channels and empty input settle nothing", async () => {
@@ -408,9 +408,9 @@ describe("stopping a delegation settles it without a summary wake (specs/020)", 
     expect(
       await settleStoppedDelegations(tx, "chan", ["parent-done", "foreign", "missing"], stoppedAt)
     ).toEqual([]);
-    expect(rows[0].status).toBe("done");
-    expect(rows[1].status).toBe("blocked");
-    expect(rows[2].status).toBe("in_progress");
+    expect(rows[0]?.status).toBe("done");
+    expect(rows[1]?.status).toBe("blocked");
+    expect(rows[2]?.status).toBe("in_progress");
     expect(events).toEqual([]);
   });
 });
