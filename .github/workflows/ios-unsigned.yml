@@ -100,6 +100,18 @@ jobs:
 
           # HomeView fold band: guarded by compiler(>=6.4), but Xcode 26.6
           # already reports that while its SDK lacks reservedRegions.
+          # Upstream 0.2.0 also calls reservedRegions behind a runtime
+          # #available(iOS 27.1) check, which still needs the symbol at
+          # compile time; stub the fold probe out for this SDK.
+          import pathlib
+          home = pathlib.Path('apps/ios/Sources/App/HomeView.swift')
+          hsrc = home.read_text()
+          fold_old = """    guard #available(iOS 27.1, *) else { return nil }
+              return geometry.reservedRegions(kind: .division)
+                .first { $0.isActive && $0.frame.height > $0.frame.width }?.frame"""
+          assert fold_old in hsrc, 'HomeView fold probe not found'
+          home.write_text(hsrc.replace(fold_old, '    return nil // SDK lacks reservedRegions'))
+          print('HomeView fold probe stubbed')
           import pathlib
           for swift in pathlib.Path('apps/ios/Sources').rglob('*.swift'):
               text = swift.read_text()
