@@ -702,7 +702,7 @@ describe("API contracts", () => {
     ).toThrow();
     expect(() =>
       Schema.decodeUnknownSync(TodoWriteInput)({
-        todos: Array.from({ length: 65 }, (_, index) => ({
+        todos: Array.from({ length: 257 }, (_, index) => ({
           id: `todo-${index}`,
           content: "bounded",
           status: "pending" as const,
@@ -1045,7 +1045,7 @@ describe("group round stop input", () => {
     ).toThrow();
     expect(() =>
       Schema.decodeUnknownSync(ChannelRoundStopInput)({
-        expectedRunIds: Array.from({ length: 65 }, (_, index) => `run-${index}`),
+        expectedRunIds: Array.from({ length: 257 }, (_, index) => `run-${index}`),
       })
     ).toThrow();
   });
