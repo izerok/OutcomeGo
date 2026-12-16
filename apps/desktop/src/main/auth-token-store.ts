@@ -279,6 +279,13 @@ export class DesktopAuthTokenStore {
   private activeToken(state: StoreState): string | null {
     const active = state.servers.find((server) => server.id === state.activeServerId);
     if (active) return active.token;
+    // No saved server is active: an explicitly selected partition is the
+    // current sign-in (e.g. switching back to an enterprise space whose
+    // saved-server mirror was never the active entry).
+    const selected = state.activePartitionKey
+      ? state.partitions[state.activePartitionKey]
+      : undefined;
+    if (selected) return selected.token;
     // A legacy token only stands in before any server is saved; once entries
     // exist it must never be sent as some other server's sign-in. The active
     // partition token is the same unattributed sign-in in the other view.
@@ -303,6 +310,14 @@ export class DesktopAuthTokenStore {
     }
     // Malformed files and old encrypted bytes must never become bearer tokens.
     this.state = parseState(bytes);
+    // A v1 file migrates to the v2 dual-view shape on first load, on disk.
+    try {
+      if ((JSON.parse(bytes.toString("utf8")) as { version?: unknown })?.version === 1) {
+        await this.persist(this.state);
+      }
+    } catch {
+      // Unparseable bytes already yielded the empty state above.
+    }
     return this.state;
   }
 
@@ -368,8 +383,9 @@ export class DesktopAuthTokenStore {
     return this.run(async () => {
       this.checkGeneration(generation);
       const state = structuredClone(await this.load());
-      const savedMeta: SavedServerMeta | undefined = combined?.baseUrl
-        ? combined
+      const savedMeta: SavedServerMeta | undefined =
+        combined && "baseUrl" in combined
+          ? combined
         : combined?.serverUrl
           ? {
               baseUrl: combined.serverUrl,
@@ -432,6 +448,19 @@ export class DesktopAuthTokenStore {
       this.checkGeneration(generation);
       const state = structuredClone(await this.load());
       state.activePartitionKey = normalized;
+      // Keep the saved-server pointer on the same sign-in: a bare read must
+      // never return the previously active server's token for this space.
+      const partition = normalized ? state.partitions[normalized] : undefined;
+      if (partition) {
+        const match = partition.serverUrl
+          ? state.servers.find(
+              (server) =>
+                server.baseUrl === normalizeSavedServerBaseUrl(partition.serverUrl) &&
+                (!partition.userId || server.userId === partition.userId)
+            )
+          : undefined;
+        state.activeServerId = match?.id ?? null;
+      }
       if (
         state.servers.length > 0 ||
         state.legacyToken ||
@@ -538,6 +567,18 @@ export class DesktopAuthTokenStore {
       state.servers.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
       state.activeServerId = entry.id;
       state.legacyToken = null;
+      // Mirror the switch into the partition view when a partition clearly
+      // describes this same sign-in (same server, compatible user, and the
+      // same token when several spaces share one hub).
+      const candidates = Object.entries(state.partitions).filter(
+        ([, partition]) =>
+          partition.serverUrl &&
+          normalizeSavedServerBaseUrl(partition.serverUrl) === entry.baseUrl &&
+          (!partition.userId || partition.userId === entry.userId)
+      );
+      const sameToken = candidates.filter(([, partition]) => partition.token === entry.token);
+      const chosen = sameToken.length === 1 ? sameToken[0] : candidates.length === 1 ? candidates[0] : undefined;
+      if (chosen) state.activePartitionKey = chosen[0];
       await this.persist(state);
       return this.views(state).find((server) => server.id === id)!;
     });
