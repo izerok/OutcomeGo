@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Prisma } from "@outcomego/db";
 import { MachineService } from "../src/services/machine-service";
 
 /**
@@ -766,7 +767,7 @@ describe("audit detail holds metadata only", () => {
     blocked.expiresAt = new Date(Date.now() - 1000);
     await service.expireJobs();
     expect(blocked.payload).toEqual({});
-    expect(blocked.result == null || blocked.result?.constructor?.name === "DbNullClass").toBe(true);
+    expect(blocked.result == null || blocked.result === Prisma.DbNull).toBe(true);
     expect(blocked.clearedAt).toBeInstanceOf(Date);
     const mismatch = (await service.devices(null)).mismatches[0]!;
     expect(mismatch.redispatchable).toBe(false);
@@ -787,7 +788,7 @@ describe("audit detail holds metadata only", () => {
     done.expiresAt = new Date(Date.now() - 1000);
     await service.expireJobs();
     expect(done.payload).toEqual({});
-    expect(done.result == null || done.result?.constructor?.name === "DbNullClass").toBe(true);
+    expect(done.result == null || done.result === Prisma.DbNull).toBe(true);
     expect(done.clearedAt).toBeInstanceOf(Date);
   });
 });
