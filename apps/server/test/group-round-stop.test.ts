@@ -80,6 +80,7 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
     rounds.push(round);
     for (const member of members) {
       addRun(member.runId, member.botId, member.runStatus, {
+        deliveryId: `delivery-${member.runId}`,
         backgroundWorkPending: member.backgroundWorkPending ?? false,
         completedAt: ["completed", "failed"].includes(member.runStatus) ? new Date() : null,
       });
@@ -178,7 +179,14 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
     automationResult: { findUnique: async () => null, findMany: async () => [] },
     run: {
       findUnique: async ({ where }: any) =>
-        runs[where.id] ? { ...runs[where.id], inboxEvents: [] } : null,
+        runs[where.id]
+          ? {
+              ...runs[where.id],
+              inboxEvents: inbox[where.id]
+                ? [{ payload: {}, type: "group.message", status: inbox[where.id].status }]
+                : [],
+            }
+          : null,
       findMany: async ({ where }: any) =>
         Object.values(runs)
           .filter((row) => matches({ ...row, requestRun: runs[row.id] }, where))
@@ -236,9 +244,22 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
     calls.push(path);
     return fetchImpl(path);
   };
+  const completedDeliveries: Array<{ deliveryId: string; status: string; runId?: string }> = [];
+  const messaging = {
+    // Mirrors AgentMessaging.completeDelivery's observable contract: the
+    // delivery settles (once) and the round advances past it.
+    completeDelivery: async (deliveryId: string, status: string, _error?: unknown, runId?: string) => {
+      completedDeliveries.push({ deliveryId, status, runId });
+      const delivery = deliveries.find((candidate) => candidate.id === deliveryId);
+      if (delivery && !["completed", "failed", "skipped"].includes(delivery.status)) {
+        delivery.status = status;
+        delivery.completedAt = new Date();
+      }
+    },
+  };
   const service = new SubagentService(
     db,
-    {} as never,
+    messaging as never,
     new RunService(db, recordingFetch as never),
     "/workspace",
     recordingFetch as never,
@@ -259,6 +280,8 @@ function fixture(computerFetch?: (path: string) => Promise<Response>) {
     addRound,
     addSubagent,
     seedStoppedEvent,
+    completedDeliveries,
+    inbox,
   };
 }
 
@@ -440,4 +463,65 @@ test("stopping with nothing running is an empty success, unknown expected runs a
   await expect(Effect.runPromise(f.service.stopChannelRound("missing"))).rejects.toThrow(
     "Active group not found"
   );
+});
+
+const stopCurrent = (f: ReturnType<typeof fixture>, runId: string) =>
+  Effect.runPromise(f.service.stopRun(runId));
+
+test("stopping the current group member before dispatch settles its delivery so the round relays", async () => {
+  // The computer never accepted the turn: cancel fences the run and its
+  // inbox, and no worker remains to settle the delivery or advance.
+  const f = fixture(async () =>
+    Response.json({ ok: false, error: "run_not_dispatched" }, { status: 409 })
+  );
+  f.addRound("root-a", "running", [
+    { runId: "run-a", botId: "bot-a", runStatus: "running", deliveryStatus: "processing" },
+    { runId: "run-b", botId: "bot-b", runStatus: "queued", deliveryStatus: "pending" },
+  ]);
+
+  const result = await stopCurrent(f, "run-a");
+  expect(result.status).toBe("cancelled");
+  expect(f.completedDeliveries).toEqual([
+    { deliveryId: "delivery-run-a", status: "failed", runId: "run-a" },
+  ]);
+  // Only the current member stopped: the queued next member is untouched
+  // and no round fence skipped it.
+  expect(f.runs["run-b"]!.status).toBe("queued");
+  expect(f.deliveries.find((d) => d.id === "delivery-run-b")!.status).toBe("pending");
+  expect(f.rounds[0]!.status).toBe("running");
+});
+
+test("stopping the current group member mid-turn leaves delivery settlement to its worker", async () => {
+  const f = fixture();
+  f.addRound("root-a", "running", [
+    { runId: "run-a", botId: "bot-a", runStatus: "running", deliveryStatus: "processing" },
+    { runId: "run-b", botId: "bot-b", runStatus: "queued", deliveryStatus: "pending" },
+  ]);
+
+  const result = await stopCurrent(f, "run-a");
+  expect(result.status).toBe("cancelled");
+  // The inbox is still processing: the worker owns settlement and the
+  // advance, so the next member must not start over the winding-down turn.
+  expect(f.inbox["run-a"]!.status).toBe("processing");
+  expect(f.completedDeliveries).toEqual([]);
+  expect(f.deliveries.find((d) => d.id === "delivery-run-a")!.status).toBe("processing");
+  expect(f.runs["run-b"]!.status).toBe("queued");
+});
+
+test("a repeat stop-current after the fence settles a delivery the first stop missed", async () => {
+  const f = fixture();
+  f.addRound("root-a", "running", [
+    { runId: "run-a", botId: "bot-a", runStatus: "cancelled", deliveryStatus: "processing" },
+    { runId: "run-b", botId: "bot-b", runStatus: "queued", deliveryStatus: "pending" },
+  ]);
+  f.runs["run-a"]!.error = { code: "cancelled_by_user", message: "The user stopped this turn" };
+  f.runs["run-a"]!.completedAt = new Date();
+  f.inbox["run-a"]!.status = "completed";
+
+  const result = await stopCurrent(f, "run-a");
+  expect(result.status).toBe("cancelled");
+  expect(f.completedDeliveries).toEqual([
+    { deliveryId: "delivery-run-a", status: "failed", runId: "run-a" },
+  ]);
+  expect(f.runs["run-b"]!.status).toBe("queued");
 });
