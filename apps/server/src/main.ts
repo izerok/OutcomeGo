@@ -55,6 +55,7 @@ import { buildAuthConfigResponse, getServerSpaceConfig, resolveEffectiveAuthMode
 import { systemVersion, systemVersionEndpointPayload } from "./system-version";
 import { ScreenVncProxy, type VncConnection } from "./screen-vnc";
 import { BrowserNetworkService, networkStore, type NetworkConnection } from "./services/browser-network-service";
+import { ScreenFrameStreamService, type ScreenStreamConnection } from "./services/screen-frame-stream-service";
 import { isVoiceStreamPath, voiceRoutes } from "./routes/voice";
 import type { VoiceConnectionData } from "./services/voice-session";
 import { PluginWebhookReceiver } from "./services/plugin/work-webhook";
@@ -167,20 +168,32 @@ const browserNetwork = new BrowserNetworkService(
       app.hostMachineGrants.canUseAsBrowserEgress(machineId, computerId),
   }
 );
+const screenFrameStream = new ScreenFrameStreamService(app.machines, authorizedInternal, Date.now, {
+  isSessionValid: async (sessionId) => {
+    if (authMode === "disabled") return true;
+    const session = await authPrisma.session.findFirst({
+      where: { id: sessionId, expiresAt: { gt: new Date() } },
+      select: { id: true },
+    });
+    return Boolean(session);
+  },
+});
 app.setVncBotRevoker((botId) => vnc.revokeBot(botId));
 const voiceWebsocket = app.voice.websocket();
-const isNetwork = (data: VncConnection | NetworkConnection | VoiceConnectionData): data is NetworkConnection => "kind" in data && data.kind === "browser-network";
-const isVoice = (data: VncConnection | NetworkConnection | VoiceConnectionData): data is VoiceConnectionData => "connection" in data && "sessionId" in data;
-const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData>({
+type ServerWebSocketData = VncConnection | NetworkConnection | VoiceConnectionData | ScreenStreamConnection;
+const isNetwork = (data: ServerWebSocketData): data is NetworkConnection => "kind" in data && data.kind === "browser-network";
+const isScreenStream = (data: ServerWebSocketData): data is ScreenStreamConnection => "kind" in data && data.kind === "screen-stream";
+const isVoice = (data: ServerWebSocketData): data is VoiceConnectionData => "connection" in data && "sessionId" in data;
+const server = Bun.serve<ServerWebSocketData>({
   hostname: process.env.OUTCOMEGO_SERVER_HOST ?? "0.0.0.0",
   port,
   idleTimeout: 255,
   maxRequestBodySize: Number.MAX_SAFE_INTEGER,
   websocket: {
     maxPayloadLength: 1024 * 1024, backpressureLimit: 4 * 1024 * 1024, closeOnBackpressureLimit: true, idleTimeout: 60, sendPings: true,
-    open: socket => isNetwork(socket.data) ? browserNetwork.websocket.open?.(socket as any) : isVoice(socket.data) ? voiceWebsocket.open?.(socket as any) : vnc.websocket.open?.(socket as any),
-    message: (socket, message) => isNetwork(socket.data) ? browserNetwork.websocket.message(socket as any, message) : isVoice(socket.data) ? voiceWebsocket.message(socket as any, message) : vnc.websocket.message(socket as any, message),
-    close: (socket, code, reason) => isNetwork(socket.data) ? browserNetwork.websocket.close?.(socket as any, code, reason) : isVoice(socket.data) ? voiceWebsocket.close?.(socket as any, code, reason) : vnc.websocket.close?.(socket as any, code, reason),
+    open: socket => isNetwork(socket.data) ? browserNetwork.websocket.open?.(socket as any) : isScreenStream(socket.data) ? screenFrameStream.websocket.open(socket as any) : isVoice(socket.data) ? voiceWebsocket.open?.(socket as any) : vnc.websocket.open?.(socket as any),
+    message: (socket, message) => isNetwork(socket.data) ? browserNetwork.websocket.message(socket as any, message) : isScreenStream(socket.data) ? screenFrameStream.websocket.message(socket as any, message) : isVoice(socket.data) ? voiceWebsocket.message(socket as any, message) : vnc.websocket.message(socket as any, message),
+    close: (socket, code, reason) => isNetwork(socket.data) ? browserNetwork.websocket.close?.(socket as any, code, reason) : isScreenStream(socket.data) ? screenFrameStream.websocket.close(socket as any) : isVoice(socket.data) ? voiceWebsocket.close?.(socket as any, code, reason) : vnc.websocket.close?.(socket as any, code, reason),
   },
   async fetch(request, requestServer) {
     const url = new URL(request.url);
@@ -203,6 +216,8 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       }
       if (request.method === "GET" && path === "/api/machines/channel/browser-network") return await browserNetwork.upgrade(request, requestServer, "device");
       if (request.method === "GET" && path === "/api/internal/browser-network/channel") return await browserNetwork.upgrade(request, requestServer, "computer");
+      if (request.method === "GET" && path === "/api/machines/channel/screen-stream") return await screenFrameStream.upgrade(request, requestServer, "device");
+      if (request.method === "GET" && path === "/api/internal/machines/screen-stream") return await screenFrameStream.upgrade(request, requestServer, "internal-viewer", url.searchParams.get("machineId") ?? undefined);
       if(path==="/api/internal/connector-transfer" && request.method==="POST") {
         if(!authorizedInternal(request))return json({error:{code:"unauthorized",message:"Unauthorized"}},401);
         requestServer.timeout(networkRequest,0);
@@ -303,6 +318,7 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         const response = await auth.handler(authRequest);
         if (response.ok && signingOutSession) {
           vnc.revokeSession(signingOutSession.session.id);
+          screenFrameStream.revokeSession(signingOutSession.session.id);
           try {
             await app.userLocations.revokeOwner(signingOutSession.user.id);
           } finally {
@@ -398,6 +414,9 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         if(path === "/api/internal/machines" && request.method === "GET")return json(await app.machines.list());
         if(path === "/api/internal/machines/preferred" && request.method === "GET")return json(await app.machines.preferred(url.searchParams.get("botId") ?? "", url.searchParams.get("channelId") ?? undefined));
         if(path === "/api/internal/machines/messages" && request.method === "GET")return json(await app.machines.messagesMachine(url.searchParams.get("botId") ?? "", url.searchParams.get("channelId") ?? undefined, url.searchParams.get("machineId") ?? undefined));
+        if(path === "/api/internal/machines/screen" && request.method === "GET")return json(await app.machines.screenMachine(url.searchParams.get("botId") ?? "", url.searchParams.get("channelId") ?? undefined, url.searchParams.get("machineId") ?? undefined));
+        const screenFrameMatch = path.match(/^\/api\/internal\/machines\/([\da-f-]{36})\/screen-frame$/i);
+        if(screenFrameMatch && request.method === "GET")return json(screenFrameStream.latestFrameJson(screenFrameMatch[1]!));
         if(path === "/api/internal/machines/register" && request.method === "POST")return json(await app.machines.save(await request.json()));
         if(path === "/api/internal/machines/observe" && request.method === "POST")return json(await app.machines.observe(await request.json()));
         return json({error:{code:"not_found",message:"Not found"}},404);
@@ -511,6 +530,19 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         const response = json(await vnc.issue(vncMatch[1]!, authenticatedSessionId, request.headers.get("origin")));
         response.headers.set("cache-control", "no-store");
         return response;
+      }
+      const machineScreenStreamMatch = path.match(/^\/api\/machines\/([\da-f-]{36})\/screen-stream$/i);
+      if (request.method === "GET" && machineScreenStreamMatch) {
+        const expectedOrigin = resolveRequestOrigin(networkRequest, requestIpServer, proxySecret, {
+          trustPrivateForwarder,
+        });
+        return await screenFrameStream.upgrade(
+          networkRequest,
+          requestServer,
+          "viewer",
+          machineScreenStreamMatch[1]!,
+          { expectedOrigin, sessionId: authenticatedSessionId }
+        );
       }
       // Attachments follow the account's authentication mode just like messages.
       // Knowing a content hash does not grant access to a private conversation.
@@ -640,6 +672,7 @@ const shutdown = async () => {
   if (enterpriseUsageFlushTimer) clearInterval(enterpriseUsageFlushTimer);
   vnc.stop();
   browserNetwork.close();
+  screenFrameStream.close();
   app.machines.relay.close();
   server.stop();
   await Effect.runPromise(app.close());

@@ -2108,6 +2108,10 @@ model HostMachine {
   // Skips the approval card for every SendIMessage on this Mac.
   messagesSendWithoutAsking Boolean @default(false)
   messagesAllowedRecipients MessagesAllowedRecipient[]
+  // Screen control as the desktop reports it; null permissions mean no report (not a Mac,
+  // or an older app). Ignored in enterprise spaces.
+  screenEnabled Boolean @default(false)
+  screenPermissions Json?
   grants HostMachineGrant[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
