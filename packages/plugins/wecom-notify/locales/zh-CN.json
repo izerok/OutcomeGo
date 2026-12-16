@@ -1,0 +1,13 @@
+{
+  "Anyone who has the key can post to the group, so keep it secret and reset the robot if it leaks.": "拿到 key 的人都能往群里发消息，请保密，泄露后重置群机器人。",
+  "Connect WeCom": "连接企业微信",
+  "Copy the key parameter from the robot webhook address (the part after key=).": "复制机器人 Webhook 地址里的 key 参数（key= 后面的部分）。",
+  "In a WeCom group, open group settings and add a group robot.": "在企业微信群聊里打开群设置，添加群机器人。",
+  "Inbox & Collaboration": "收件箱与协作",
+  "Paste the key here, then connect. Notifications are posted to that group only.": "把 key 粘贴到这里后连接。通知只会发送到该群。",
+  "Send OutcomeGo notifications to a WeCom group through a group robot.": "通过企业微信群机器人将 OutcomeGo 通知发到群聊。",
+  "The key parameter of the group robot webhook address, after key=.": "群机器人 Webhook 地址里 key= 后面的参数。",
+  "Use one connection per WeCom group. Notification text is posted to that group.": "每个企业微信群使用一个连接。通知文本将发送到该群。",
+  "WeCom Group Notifications": "企业微信群通知",
+  "Webhook key": "Webhook key"
+}

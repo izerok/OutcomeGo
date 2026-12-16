@@ -125,6 +125,18 @@
       "running": "运行中",
       "open": "待处理"
     },
+    "discord-notify": {
+      "Anyone who has the webhook URL can post to the channel, so keep it secret and delete the webhook if it leaks.": "拿到 Webhook 地址的人都能往频道发消息，请保密，泄露后删除该 Webhook。",
+      "Connect Discord": "连接 Discord",
+      "Create a webhook for the channel and copy its URL.": "为该频道创建一个 Webhook 并复制其地址。",
+      "Discord Notifications": "Discord 通知",
+      "In Discord, open the channel settings and go to Integrations, then Webhooks.": "在 Discord 里打开频道设置，进入「整合」再进入「Webhook」。",
+      "Inbox & Collaboration": "收件箱与协作",
+      "Paste the webhook URL here, then connect. Notifications are posted to that channel only.": "把 Webhook 地址粘贴到这里后连接。通知只会发送到该频道。",
+      "Send OutcomeGo notifications to a Discord channel through a webhook.": "通过 Webhook 将 OutcomeGo 通知发到 Discord 频道。",
+      "Use one connection per Discord channel. Notification text is posted to that channel.": "每个 Discord 频道使用一个连接。通知文本将发送到该频道。",
+      "Webhook URL": "Webhook 地址"
+    },
     "dingtalk-bot": {
       "DingTalk App Bot": "钉钉应用机器人",
       "Connect a DingTalk app bot": "连接钉钉应用机器人",
@@ -397,6 +409,21 @@
       "Paste the client secret": "粘贴客户端密钥",
       "skills": "技能"
     },
+    "gotify-notify": {
+      "Anyone who has the application token can push to your devices, so keep it secret.": "拿到应用令牌的人都能往你的设备推送，请保密。",
+      "Application token": "应用令牌",
+      "Connect Gotify": "连接 Gotify",
+      "Create an application on the Apps page and copy its token.": "在 Apps 页面创建一个应用并复制它的令牌。",
+      "Enter the server address and application token here, then connect. Notification text is sent to your Gotify server.": "在这里填入服务器地址和应用令牌后连接。通知文本将发送到你的 Gotify 服务器。",
+      "Gotify Notifications": "Gotify 通知",
+      "Gotify is self-hosted. Notification text is sent to your Gotify server.": "Gotify 为自建服务。通知文本将发送到你的 Gotify 服务器。",
+      "Inbox & Collaboration": "收件箱与协作",
+      "Run a Gotify server and sign in to its web interface.": "运行 Gotify 服务器并登录其 Web 界面。",
+      "Send OutcomeGo notifications through your self-hosted Gotify server.": "通过自建 Gotify 服务器推送 OutcomeGo 通知。",
+      "Server address": "服务器地址",
+      "Token from the Gotify Apps page": "Gotify Apps 页面里的令牌",
+      "Your self-hosted Gotify server address. Plain HTTP is only accepted for local-network addresses.": "你的自建 Gotify 服务器地址。明文 HTTP 只接受局域网地址。"
+    },
     "granola": {
       "Productivity": "效率",
       "Bring meeting notes, decisions, and action items into your work.": "将会议记录、决策和行动项带入你的工作流程。",
@@ -476,6 +503,23 @@
       "Set up or connect a Notion task board with a usable schema and verified sample workflow.": "设置或连接具有可用结构并经过示例工作流验证的 Notion 任务看板。",
       "skills": "技能"
     },
+    "ntfy-notify": {
+      "Access token": "访问令牌",
+      "Connect ntfy": "连接 ntfy",
+      "Enter the same topic here, then connect. Notification text is sent through the ntfy server to every device subscribed to the topic.": "在这里填入同一个 topic 后连接。通知文本经 ntfy 服务器发送到订阅了该 topic 的所有设备。",
+      "Inbox & Collaboration": "收件箱与协作",
+      "Install the ntfy app and subscribe to a topic with a hard-to-guess name.": "安装 ntfy App，订阅一个不易猜中的 topic。",
+      "Leave the server address empty to use the official https://ntfy.sh, or enter your self-hosted ntfy server address.": "服务器地址留空使用官方 https://ntfy.sh，或填写自建 ntfy 服务器地址。",
+      "Letters, digits, underscores and hyphens, up to 64 characters. On a public server the topic name works like a password, so make it hard to guess.": "只能包含字母、数字、下划线和连字符，最长 64 个字符。在公共服务器上 topic 名相当于密码，请取不易猜中的名字。",
+      "On a public server anyone who knows the topic name can read and post to it, so treat the topic like a password.": "在公共服务器上，知道 topic 名的人都能读取和发布，请把 topic 当作密码保管。",
+      "Optional. Leave empty for the official server, or enter your self-hosted ntfy server address. Plain HTTP is only accepted for local-network addresses.": "可选。留空使用官方服务器，或填写自建 ntfy 服务器地址。明文 HTTP 只接受局域网地址。",
+      "Optional. Only needed when your ntfy server requires login to publish.": "可选。仅当你的 ntfy 服务器要求登录后才能发布时需要填写。",
+      "Send OutcomeGo notifications to your phone with the ntfy app.": "通过 ntfy App 将 OutcomeGo 通知推送到你的手机。",
+      "Server address": "服务器地址",
+      "Subscribe to the same topic in the ntfy app. Notification text is sent to the ntfy server.": "在 ntfy App 里订阅同一个 topic。通知文本将发送到 ntfy 服务器。",
+      "Topic": "Topic",
+      "ntfy Notifications": "ntfy 通知"
+    },
     "openstreetmap": {
       "Productivity": "效率",
       "Find places and nearby spots with opening hours, and plan walking, cycling and driving routes, from free OpenStreetMap services with no account.": "使用免费的 OpenStreetMap 服务查找地点和附近去处、查看营业时间，并规划步行、骑行和驾车路线，无需账户。",
@@ -502,6 +546,19 @@
       "Query balances, transactions, recurring payments, investments, or liabilities for connected accounts.": "查询已连接账户的余额、交易、周期性付款、投资或负债。",
       "Diagnose Plaid CLI setup, credential, product-access, or bank connection errors.": "诊断 Plaid CLI 设置、凭据、产品访问或银行连接错误。",
       "skills": "技能"
+    },
+    "pushplus-notify": {
+      "Anyone who has the token can push messages to you, so keep it secret and reset it if it leaks.": "拿到 token 的人都能给你推送消息，请保密，泄露后重置。",
+      "Connect PushPlus": "连接 PushPlus",
+      "Copy your token from the PushPlus personal center.": "从 PushPlus 个人中心复制你的 token。",
+      "Inbox & Collaboration": "收件箱与协作",
+      "Notification text passes through PushPlus servers before reaching WeChat.": "通知文本会先经过 PushPlus 服务器，再到达微信。",
+      "Paste the token here, then connect. Notification text passes through PushPlus servers before reaching WeChat.": "把 token 粘贴到这里后连接。通知文本会先经过 PushPlus 服务器，再到达微信。",
+      "PushPlus Notifications": "PushPlus 通知",
+      "Send OutcomeGo notifications to WeChat through PushPlus.": "通过 PushPlus 将 OutcomeGo 通知推送到微信。",
+      "Sign in to PushPlus and follow its WeChat official account to receive messages.": "登录 PushPlus 并关注其微信公众号以接收消息。",
+      "Token": "Token",
+      "Token from the PushPlus personal center": "PushPlus 个人中心里的 token"
     },
     "ramp": {
       "Finance and Legal": "财务与法律",
@@ -539,6 +596,18 @@
       "Review Ramp spend for possible duplicate software, fragmented vendor payments,\nunused funds, oversized limits, and recurring-spend controls.\nThis skill identifies opportunities; it does not cancel subscriptions or change\nvendor-side payment settings.": "审查 Ramp 支出中的重复软件、分散的供应商付款、未使用资金、过高限额和周期性支出控制。此技能只识别改进机会，不会取消订阅或修改供应商侧的付款设置。",
       "Submit an out-of-pocket reimbursement from a receipt. Use when: 'submit reimbursement',\n'reimburse me', 'I paid out of pocket', 'expense a receipt', 'file reimbursement',\n'OOP expense', 'I bought something for work'. Do NOT use for: approving reimbursements\n(use ramp-approval-dashboard), uploading receipts to card transactions (use ramp-complete-expenses),\nor editing existing reimbursements.": "根据收据提交个人垫付报销。适用于“提交报销”“报销给我”“我先垫付了”“报销一张收据”“提交报销单”“个人垫付费用”“我为工作买了东西”。不适用于审批报销（使用 ramp-approval-dashboard）、向卡片交易上传收据（使用 ramp-complete-expenses）或编辑已有报销。",
       "skills": "技能"
+    },
+    "serverchan-notify": {
+      "Anyone who has the SendKey can push messages to you, so keep it secret and reset it if it leaks.": "拿到 SendKey 的人都能给你推送消息，请保密，泄露后重置。",
+      "Connect ServerChan": "连接 Server酱",
+      "Copy your SendKey from the ServerChan console.": "从 Server酱控制台复制你的 SendKey。",
+      "Inbox & Collaboration": "收件箱与协作",
+      "Notification text passes through ServerChan servers before reaching WeChat.": "通知文本会先经过 Server酱服务器，再到达微信。",
+      "Paste the SendKey here, then connect. Notification text passes through ServerChan servers before reaching WeChat.": "把 SendKey 粘贴到这里后连接。通知文本会先经过 Server酱服务器，再到达微信。",
+      "Send OutcomeGo notifications to WeChat through ServerChan.": "通过 Server酱将 OutcomeGo 通知推送到微信。",
+      "SendKey": "SendKey",
+      "ServerChan Notifications": "Server酱通知",
+      "Sign in to ServerChan and bind a WeChat account to receive messages.": "登录 Server酱并绑定微信以接收消息。"
     },
     "signal": {
       "Inbox & Collaboration": "收件箱与协作",
@@ -633,6 +702,27 @@
       "Paste the client secret": "粘贴客户端密钥",
       "skills": "技能"
     },
+    "smtp-notify": {
+      "App password or authorization code": "应用专用密码或授权码",
+      "Connect SMTP Email": "连接 SMTP 邮件",
+      "Encryption": "加密方式",
+      "Fill in the server and addresses here, then connect. Notifications are sent as plain-text email.": "在这里填入服务器和邮箱地址后连接。通知以纯文本邮件发送。",
+      "From address": "发件人地址",
+      "Get the SMTP host, port and encryption settings from your mail provider.": "从邮件服务商处获取 SMTP 主机、端口和加密方式。",
+      "Inbox & Collaboration": "收件箱与协作",
+      "Most providers require an app password or authorization code instead of your account password.": "多数服务商要求使用应用专用密码或授权码，而不是账号密码。",
+      "Notifications are sent as plain-text email. This connection does not read your inbox.": "通知以纯文本邮件发送。此连接不会读取你的收件箱。",
+      "Optional. Leave empty for 587, or 465 with SSL encryption.": "可选。留空为 587，SSL 加密时为 465。",
+      "Optional. STARTTLS on port 587 fits most providers; SSL usually uses port 465.": "可选。多数服务商用 587 端口加 STARTTLS；SSL 通常用 465 端口。",
+      "Password": "密码",
+      "Port": "端口",
+      "SMTP Email Notifications": "SMTP 邮件通知",
+      "SMTP host": "SMTP 主机",
+      "Send OutcomeGo notifications as email through an SMTP server.": "通过 SMTP 服务器将 OutcomeGo 通知以邮件形式发送。",
+      "This connection only sends notification email; it does not read your inbox. Use the Email plugin for a full mailbox.": "此连接只发送通知邮件，不读取收件箱。需要完整邮箱功能请使用 Email 插件。",
+      "To address": "收件人地址",
+      "Username": "用户名"
+    },
     "t3-code": {
       "Agent Orchestration": "智能体编排",
       "Start coding tasks in your T3 Code projects, follow progress, and continue existing threads from OpenTeam.": "在 T3 Code 项目中发起编码任务、跟踪进度，并从 OpenTeam 继续已有线程。",
@@ -650,6 +740,22 @@
       "Connect T3 Code or diagnose its MCP URL, sign-in, Auto access, offline host, or missing project/provider.": "连接 T3 Code，或诊断其 MCP 地址、登录、自动访问、离线主机或缺少项目/服务商的问题。",
       "skills": "技能"
     },
+    "telegram-notify": {
+      "Bot token": "Bot token",
+      "Chat ID": "Chat ID",
+      "Connect Telegram": "连接 Telegram",
+      "Create a bot with @BotFather in Telegram and copy its token.": "在 Telegram 里通过 @BotFather 创建一个 bot 并复制它的 token。",
+      "Enter the bot token and chat ID here, then connect. This connection only sends notifications; it does not read your messages.": "在这里填入 bot token 和 chat ID 后连接。此连接只发送通知，不会读取你的消息。",
+      "If this server cannot reach Telegram directly, fill in a proxy address. Keep the bot token secret; anyone who has it controls the bot.": "如果这台服务器无法直连 Telegram，请填写代理地址。bot token 请保密，拿到它的人就能控制这个 bot。",
+      "Inbox & Collaboration": "收件箱与协作",
+      "Notifications are sent by your bot to one chat. This connection does not read messages.": "通知由你的 bot 发送到一个会话。此连接不会读取你的消息。",
+      "Numeric chat ID (group IDs are negative) or a public channel name like @mychannel. Message the bot once before connecting.": "数字 chat ID（群聊为负数）或 @频道名。连接前先给 bot 发一条消息。",
+      "Optional. http, https or socks5 proxy used to reach api.telegram.org, for example http://127.0.0.1:7890.": "可选。用于访问 api.telegram.org 的 http、https 或 socks5 代理，例如 http://127.0.0.1:7890。",
+      "Proxy address": "代理地址",
+      "Send OutcomeGo notifications to a Telegram chat through your own bot.": "通过你自己的 Telegram bot 将 OutcomeGo 通知发到指定会话。",
+      "Send the bot a message first (or add it to a group), then find the chat ID, for example from @userinfobot or the getUpdates API.": "先给 bot 发一条消息（或把 bot 拉进群聊），再获取 chat ID，例如通过 @userinfobot 或 getUpdates 接口。",
+      "Telegram Notifications": "Telegram 通知"
+    },
     "wechat": {
       "WeChat Claw": "微信Claw",
       "Inbox & Collaboration": "收件箱与协作",
@@ -666,6 +772,19 @@
       "Reply to the account owner in WeChat from a conversation that came from WeChat, check the WeChat connection, and see who has written. Use when a message arrived through WeChat or the user asks about the WeChat connection.": "在来自微信的会话中回复账户所有者、检查微信连接状态、查看谁发来过消息。消息来自微信或用户询问微信连接时使用。",
       "skills": "技能",
       "WeChat": "微信"
+    },
+    "wecom-notify": {
+      "Anyone who has the key can post to the group, so keep it secret and reset the robot if it leaks.": "拿到 key 的人都能往群里发消息，请保密，泄露后重置群机器人。",
+      "Connect WeCom": "连接企业微信",
+      "Copy the key parameter from the robot webhook address (the part after key=).": "复制机器人 Webhook 地址里的 key 参数（key= 后面的部分）。",
+      "In a WeCom group, open group settings and add a group robot.": "在企业微信群聊里打开群设置，添加群机器人。",
+      "Inbox & Collaboration": "收件箱与协作",
+      "Paste the key here, then connect. Notifications are posted to that group only.": "把 key 粘贴到这里后连接。通知只会发送到该群。",
+      "Send OutcomeGo notifications to a WeCom group through a group robot.": "通过企业微信群机器人将 OutcomeGo 通知发到群聊。",
+      "The key parameter of the group robot webhook address, after key=.": "群机器人 Webhook 地址里 key= 后面的参数。",
+      "Use one connection per WeCom group. Notification text is posted to that group.": "每个企业微信群使用一个连接。通知文本将发送到该群。",
+      "WeCom Group Notifications": "企业微信群通知",
+      "Webhook key": "Webhook key"
     },
     "whatsapp": {
       "Inbox & Collaboration": "收件箱与协作",

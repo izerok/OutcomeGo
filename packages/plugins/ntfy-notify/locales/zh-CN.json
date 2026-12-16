@@ -1,0 +1,17 @@
+{
+  "Access token": "访问令牌",
+  "Connect ntfy": "连接 ntfy",
+  "Enter the same topic here, then connect. Notification text is sent through the ntfy server to every device subscribed to the topic.": "在这里填入同一个 topic 后连接。通知文本经 ntfy 服务器发送到订阅了该 topic 的所有设备。",
+  "Inbox & Collaboration": "收件箱与协作",
+  "Install the ntfy app and subscribe to a topic with a hard-to-guess name.": "安装 ntfy App，订阅一个不易猜中的 topic。",
+  "Leave the server address empty to use the official https://ntfy.sh, or enter your self-hosted ntfy server address.": "服务器地址留空使用官方 https://ntfy.sh，或填写自建 ntfy 服务器地址。",
+  "Letters, digits, underscores and hyphens, up to 64 characters. On a public server the topic name works like a password, so make it hard to guess.": "只能包含字母、数字、下划线和连字符，最长 64 个字符。在公共服务器上 topic 名相当于密码，请取不易猜中的名字。",
+  "On a public server anyone who knows the topic name can read and post to it, so treat the topic like a password.": "在公共服务器上，知道 topic 名的人都能读取和发布，请把 topic 当作密码保管。",
+  "Optional. Leave empty for the official server, or enter your self-hosted ntfy server address. Plain HTTP is only accepted for local-network addresses.": "可选。留空使用官方服务器，或填写自建 ntfy 服务器地址。明文 HTTP 只接受局域网地址。",
+  "Optional. Only needed when your ntfy server requires login to publish.": "可选。仅当你的 ntfy 服务器要求登录后才能发布时需要填写。",
+  "Send OutcomeGo notifications to your phone with the ntfy app.": "通过 ntfy App 将 OutcomeGo 通知推送到你的手机。",
+  "Server address": "服务器地址",
+  "Subscribe to the same topic in the ntfy app. Notification text is sent to the ntfy server.": "在 ntfy App 里订阅同一个 topic。通知文本将发送到 ntfy 服务器。",
+  "Topic": "Topic",
+  "ntfy Notifications": "ntfy 通知"
+}

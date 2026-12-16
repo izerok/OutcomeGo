@@ -1,0 +1,65 @@
+{
+  "category": "Inbox & Collaboration",
+  "components": ["mcp"],
+  "connections": [
+    {
+      "auth": "none",
+      "configuration": {
+        "args": ["${PLUGIN_ROOT}/connector/server.mjs"],
+        "command": "bun",
+        "env": { "WECOM_WEBHOOK_KEY": "${WECOM_WEBHOOK_KEY}" }
+      },
+      "endpoint": "",
+      "key": "wecom",
+      "name": "WeCom Group Notifications",
+      "notifications": {
+        "deliverTool": "deliver_notification",
+        "maxTextChars": 2000,
+        "platform": "wecom"
+      },
+      "tools": [],
+      "transport": "stdio"
+    }
+  ],
+  "description": "Send OutcomeGo notifications to a WeCom group through a group robot.",
+  "featured": false,
+  "homepageUrl": "https://developer.work.weixin.qq.com/document/path/91770",
+  "icon": "assets/icon.png",
+  "installationSteps": [
+    "In a WeCom group, open group settings and add a group robot.",
+    "Copy the key parameter from the robot webhook address (the part after key=).",
+    "Paste the key here, then connect. Notifications are posted to that group only.",
+    "Anyone who has the key can post to the group, so keep it secret and reset the robot if it leaks."
+  ],
+  "key": "wecom-notify",
+  "name": "WeCom Group Notifications",
+  "publisher": "OutcomeGo",
+  "schemaVersion": 1,
+  "setup": {
+    "connectionKey": "wecom",
+    "description": "Use one connection per WeCom group. Notification text is posted to that group.",
+    "documentationUrl": "https://developer.work.weixin.qq.com/document/path/91770",
+    "fields": [
+      {
+        "helpText": "The key parameter of the group robot webhook address, after key=.",
+        "key": "WECOM_WEBHOOK_KEY",
+        "label": "Webhook key",
+        "placeholder": "693a91f6-7xxx-4bc4-97a0-0ec2sifa5aaa",
+        "required": true,
+        "secret": true,
+        "type": "string"
+      }
+    ],
+    "kind": "none",
+    "requiredScopes": [],
+    "steps": [
+      "In a WeCom group, open group settings and add a group robot.",
+      "Copy the key parameter from the robot webhook address (the part after key=).",
+      "Paste the key here, then connect. Notifications are posted to that group only.",
+      "Anyone who has the key can post to the group, so keep it secret and reset the robot if it leaks."
+    ],
+    "title": "Connect WeCom"
+  },
+  "skills": [],
+  "version": "0.1.0"
+}
