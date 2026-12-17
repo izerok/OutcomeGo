@@ -60,7 +60,7 @@ import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
-import { type ActivitySection, SectionHeader, sectionClass } from "./section-accordion";
+import { SectionHeader, SectionTitle, sectionClass } from "./section-accordion";
 
 /* ------------------------------------------------------------------ */
 /* Shared summary state: one poll feeds the floating card, the sidebar */
@@ -1007,13 +1007,13 @@ const PENDING_PREVIEW = 3;
  */
 export function BotPendingSection({
   bot,
-  openSection,
-  onSectionChange,
+  logOpen,
+  onLogOpenChange,
 }: {
   bot: BotView;
-  /** The section currently open on the page; the pending list and run log share it with the routines. */
-  openSection: ActivitySection | null;
-  onSectionChange: (section: ActivitySection | null) => void;
+  /** The run log is open: it takes the page and the pending list folds away. */
+  logOpen: boolean;
+  onLogOpenChange: (open: boolean) => void;
 }) {
   const { locale, t } = useI18n();
   const { refresh } = useActivityPanel();
@@ -1151,14 +1151,6 @@ export function BotPendingSection({
     });
   };
 
-  // New things needing the owner open their section, so they are not hidden
-  // behind another one the owner left open.
-  const lastTotal = useRef(0);
-  useEffect(() => {
-    if (total > lastTotal.current) onSectionChange("pending");
-    lastTotal.current = total;
-  }, [onSectionChange, total]);
-
   if (!data || (total === 0 && runs.length === 0)) return null;
 
   // Only the approval anchored to this exact task may ride in its dialog.
@@ -1184,17 +1176,12 @@ export function BotPendingSection({
       {total > 0 && (
         <section
           aria-label={t("{count} need you", { count: total })}
-          className={sectionClass(openSection === "pending")}
+          className="flex shrink-0 flex-col"
           data-bot-pending=""
         >
-          <SectionHeader
-            count={total}
-            onToggle={() => onSectionChange(openSection === "pending" ? null : "pending")}
-            open={openSection === "pending"}
-            title={t("Pending items")}
-          />
-          {openSection === "pending" && (
-            <div className="min-h-0 flex-1 overflow-y-auto">
+          <SectionTitle title={t("{count} need you", { count: total })} />
+          {!logOpen && (
+            <div className="max-h-[220px] overflow-y-auto">
               <div className="grid gap-1">
                 {visible.map((entry) => {
                   if (entry.kind === "task") {
@@ -1274,16 +1261,16 @@ export function BotPendingSection({
       {runs.length > 0 && (
         <section
           aria-label={t("Run log")}
-          className={sectionClass(openSection === "log", "order-last mt-auto")}
+          className={sectionClass(logOpen, "order-last mt-auto")}
           data-bot-run-log=""
         >
           <SectionHeader
             count={runs.length}
-            onToggle={() => onSectionChange(openSection === "log" ? null : "log")}
-            open={openSection === "log"}
+            onToggle={() => onLogOpenChange(!logOpen)}
+            open={logOpen}
             title={t("Run log")}
           />
-          {openSection === "log" && (
+          {logOpen && (
             <div className="grid min-h-0 flex-1 content-start gap-0.5 overflow-y-auto">
               {runs.map((task) => (
                 <TaskRow

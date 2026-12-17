@@ -16,7 +16,7 @@ import {
   routineSummaryProjectionEqual,
 } from "../../lib/routines";
 import { LoadingOrb } from "../ui/loading-orb";
-import { SectionHeader, sectionClass } from "./section-accordion";
+import { SectionTitle, sectionClass } from "./section-accordion";
 
 const cloneDefaultSchedule = (): RoutineScheduleDraft => ({
   ...DEFAULT_ROUTINE_SCHEDULE,
@@ -48,8 +48,8 @@ export function RoutinesSummary({
   onOpen: (routineId: string | null) => void;
   /** Inside a scrolling settings page: no scroller of its own, a heading even when empty, and Add routine. */
   embedded?: boolean;
-  /** One collapsible section of the bot activity page; the open one scrolls on its own. */
-  section?: { open: boolean; onToggle: () => void };
+  /** The bot activity page's routines block: a plain title, its list hidden while `collapsed`. */
+  section?: { collapsed: boolean };
 }) {
   const { t } = useI18n();
   const [routines, setRoutines] = useState<RoutineView[] | null>(null);
@@ -132,16 +132,11 @@ export function RoutinesSummary({
     return (
       <section
         aria-label={t("Routines")}
-        className={sectionClass(section.open)}
+        className={sectionClass(!section.collapsed)}
         data-routines-list=""
       >
-        <SectionHeader
-          count={routines === null ? undefined : sorted.length + checks.length}
-          onToggle={section.onToggle}
-          open={section.open}
-          title={t("Routines")}
-        />
-        {section.open && (
+        <SectionTitle title={t("Routines")} />
+        {!section.collapsed && (
           <div className="min-h-0 flex-1 overflow-y-auto">
             {routines === null ? (
               <div className="grid h-10 place-items-center">

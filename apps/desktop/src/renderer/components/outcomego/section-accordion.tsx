@@ -1,10 +1,16 @@
 import { ChevronRight } from "lucide-react";
 import { cn } from "../../lib/cn";
 
-/** The bot activity page's collapsible sections: at most one is open at a time. */
-export type ActivitySection = "pending" | "routines" | "log";
+/** Plain title of a section that has no fold control of its own. */
+export function SectionTitle({ title }: { title: string }) {
+  return (
+    <div className="flex h-9 shrink-0 items-center px-2 text-[13px] font-medium">
+      <span className="truncate">{title}</span>
+    </div>
+  );
+}
 
-/** Header of one section; the open one takes the remaining height and scrolls on its own. */
+/** Header of the collapsible run log; open, it takes the remaining height and scrolls on its own. */
 export function SectionHeader({
   title,
   count,

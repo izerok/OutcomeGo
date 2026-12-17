@@ -48,7 +48,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotPendingSection } from "./activity-panel";
 import { BotAvatar } from "./avatar";
 import { CoordinatedBadge, CoordinatorBadge, GroupCoordinationFields } from "./group-coordination";
-import type { ActivitySection } from "./section-accordion";
 import { BotComputerSetting } from "./settings/bot-computer-select";
 import { BotImageGenerationSetting } from "./settings/bot-image-generation-setting";
 import { ModelOverrideSelect } from "./settings/model-override-select";
@@ -1031,21 +1030,8 @@ export const Inspector = memo(function Inspector({
   const bot = channel.kind === "bot_dm" ? members[0] : undefined;
   const [selectedRoutineId, setSelectedRoutineId] = useState<string | null>(null);
   const [summaryTab, setSummaryTab] = useState<"summary" | "library">("summary");
-  // Which of 待处理 / 例程 / 运行日志 is open; they fold against each other.
-  // Closing the run log puts the page back the way it was before it opened.
-  const [activity, setActivity] = useState<{
-    open: ActivitySection | null;
-    beforeLog: ActivitySection | null;
-  }>({ open: "routines", beforeLog: "routines" });
-  const activitySection = activity.open;
-  const setActivitySection = useCallback((next: ActivitySection | null) => {
-    setActivity((current) => {
-      if (next === "log" && current.open !== "log") return { open: "log", beforeLog: current.open };
-      if (next === null && current.open === "log")
-        return { open: current.beforeLog, beforeLog: current.beforeLog };
-      return { open: next, beforeLog: current.beforeLog };
-    });
-  }, []);
+  // The run log and the pending/routines blocks take turns: open, the log folds the others away.
+  const [logOpen, setLogOpen] = useState(false);
   const [memberMutationPending, setMemberMutationPending] = useState(false);
   const [memberMutationError, setMemberMutationError] = useState<string | null>(null);
   const [removeMemberTarget, setRemoveMemberTarget] = useState<BotView | null>(null);
@@ -1079,13 +1065,13 @@ export const Inspector = memo(function Inspector({
     setMemberMutationError(null);
     setRemoveMemberTarget(null);
     setSummaryTab("summary");
-    setActivity({ open: "routines", beforeLog: "routines" });
+    setLogOpen(false);
   }, [channel.id]);
   useEffect(() => {
     if (!pendingFocusNonce) return;
     setSummaryTab("summary");
-    setActivitySection("pending");
-  }, [pendingFocusNonce, setActivitySection]);
+    setLogOpen(false);
+  }, [pendingFocusNonce]);
   useEffect(() => {
     if (routineOpenRequest) setSelectedRoutineId(routineOpenRequest.routineId);
   }, [routineOpenRequest]);
@@ -1210,11 +1196,7 @@ export const Inspector = memo(function Inspector({
             </Suspense>
           ) : (
             <div className="mt-3 flex min-h-[200px] flex-1 flex-col gap-1">
-              <BotPendingSection
-                bot={bot}
-                onSectionChange={setActivitySection}
-                openSection={activitySection}
-              />
+              <BotPendingSection bot={bot} logOpen={logOpen} onLogOpenChange={setLogOpen} />
               <RoutinesSummary
                 active={active}
                 ownerId={bot.id}
@@ -1223,11 +1205,7 @@ export const Inspector = memo(function Inspector({
                   setSelectedRoutineId(routineId);
                   onModeChange("routine");
                 }}
-                section={{
-                  open: activitySection === "routines",
-                  onToggle: () =>
-                    setActivitySection(activitySection === "routines" ? null : "routines"),
-                }}
+                section={{ collapsed: logOpen }}
               />
             </div>
           )}
