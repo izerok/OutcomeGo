@@ -53,6 +53,7 @@ import {
 } from "./stability";
 
 export type ScreenSessionState = "idle" | "active" | "stopped";
+export type ScreenSessionStateReason = "resumed" | "ended";
 
 export interface ScreenControlOverlay {
   update(state: ScreenSessionState): void;
@@ -84,7 +85,7 @@ export interface ScreenControllerOptions {
   confirmer?: ScreenActionConfirmer;
   /** Supplies user-configurable high-risk rules (defaults to DEFAULT_HIGH_RISK_RULE_CONFIG). */
   getRiskRules?: () => HighRiskRuleConfig | Promise<HighRiskRuleConfig>;
-  onStateChange?: (state: ScreenSessionState) => void;
+  onStateChange?: (state: ScreenSessionState, reason?: ScreenSessionStateReason) => void;
   logger?: HostScreenLogger;
   /** Session ends after this many ms with no new HostScreen call (default 30_000). */
   sessionIdleMs?: number;
@@ -97,7 +98,7 @@ export interface ScreenControllerOptions {
   stability?: Partial<ScreenStabilityConfig>;
   /** Maximum interval between two real Escape presses to trigger emergency stop (default 1_000). */
   escapeWindowMs?: number;
-  /** Cumulative real pointer movement in points required to trigger takeover (default 24). */
+  /** Deprecated: mouse movement no longer triggers takeover (kept for options compatibility). */
   takeoverMoveThreshold?: number;
   /** Target max width in pixels for captured frames (default 1280). */
   maxFrameWidth?: number;
@@ -125,7 +126,6 @@ interface ActiveRun {
   confirming?: boolean;
   abort: AbortController;
   driving: boolean;
-  cumulativeMove: number;
   interruptReason?: InterruptReason;
 }
 
@@ -140,7 +140,6 @@ interface QueuedExecution {
 const MAX_AX_ITEMS = 80;
 const DEFAULT_SESSION_IDLE_MS = 30_000;
 const DEFAULT_ESCAPE_WINDOW_MS = 1_000;
-const DEFAULT_TAKEOVER_MOVE_THRESHOLD = 24;
 
 const DRIVE_ACTIONS = new Set<HostScreenActionInput["action"]>([
   "click",
@@ -376,7 +375,6 @@ const interruptError = (
 export class ScreenController {
   private readonly voiceSessions = new Map<string, number>();
   private nextVoiceEpoch = 0;
-  private voiceMove = 0;
 
   private assertVoice({ voiceSessionId, voiceAuthEpoch }: VoiceScreenAuthorization) {
     if (voiceSessionId === undefined && voiceAuthEpoch === undefined) return;
@@ -401,7 +399,6 @@ export class ScreenController {
   private readonly sessionIdleMs: number;
   private readonly stabilityConfig: ScreenStabilityConfig;
   private readonly escapeWindowMs: number;
-  private readonly takeoverMoveThreshold: number;
   private readonly maxFrameWidth: number;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -412,7 +409,6 @@ export class ScreenController {
     this.sessionIdleMs = options.sessionIdleMs ?? DEFAULT_SESSION_IDLE_MS;
     this.stabilityConfig = resolveStabilityConfig(options.stability, options.settleMs);
     this.escapeWindowMs = options.escapeWindowMs ?? DEFAULT_ESCAPE_WINDOW_MS;
-    this.takeoverMoveThreshold = options.takeoverMoveThreshold ?? DEFAULT_TAKEOVER_MOVE_THRESHOLD;
     this.maxFrameWidth = options.maxFrameWidth ?? DEFAULT_MAX_FRAME_WIDTH;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? sleepAbortable;
@@ -472,7 +468,6 @@ export class ScreenController {
     } else if (action === "start") {
       if (!this.options.frameStream) throw new Error("screen_off");
       const token = ++this.nextVoiceEpoch;
-      if (!this.voiceSessions.size) this.voiceMove = 0;
       this.voiceSessions.set(voiceSessionId, token);
       const checkPending = () => {
         signal?.throwIfAborted();
@@ -587,7 +582,7 @@ export class ScreenController {
     };
   }
 
-  /** Emergency stop (from Esc×2 or overlay Stop button): halts active work and blocks until resumed. */
+  /** Pauses screen control (e.g. from Esc×2): halts active work and keeps the paused banner until resumed or stopped. */
   stop(reason: "user_stopped" | "user_took_over" = "user_stopped"): void {
     this.clearIdleTimer();
     this.escapeTimestamps = [];
@@ -598,11 +593,23 @@ export class ScreenController {
     void this.stopMonitoring();
   }
 
+  /** Ends screen control completely (e.g. from the overlay Stop button): halts active work and dismisses the banner without auto-resuming. */
+  terminate(): void {
+    if (this.sessionState === "idle") return;
+    this.clearIdleTimer();
+    this.escapeTimestamps = [];
+    this.frames.clear();
+    this.options.frameStream?.stop("user_stopped");
+    this.interruptRunningAndQueued("user_stopped");
+    void this.stopMonitoring();
+    this.setSessionState("idle", "ended");
+  }
+
   /** Resumes screen control after a user stop, returning to idle until the next call arrives. */
   resume(): void {
     if (this.sessionState !== "stopped") return;
     this.escapeTimestamps = [];
-    this.setSessionState("idle");
+    this.setSessionState("idle", "resumed");
   }
 
   /**
@@ -842,7 +849,6 @@ export class ScreenController {
       request,
       abort: new AbortController(),
       driving: false,
-      cumulativeMove: 0,
     };
     this.currentRun = run;
 
@@ -864,7 +870,6 @@ export class ScreenController {
         if (action.action === "wait") {
           if (hasDriveActions) {
             run.driving = true;
-            run.cumulativeMove = 0;
           }
           try {
             await this.sleep(action.durationMs ?? 0, runSignal);
@@ -939,7 +944,6 @@ export class ScreenController {
         }
         const translated = translateAction(action, savedFrame);
         run.driving = true;
-        run.cumulativeMove = 0;
         try {
           await this.options.backend.inject(translated, runSignal);
           this.throwIfInterrupted(run, callerSignal, completed, actions.length);
@@ -1230,6 +1234,7 @@ export class ScreenController {
     // Ignore events tagged as injected by our own helper.
     if (event.injected === true) return;
 
+    // Only two Escape presses within the configured window pause screen control.
     if (event.kind === "keyDown" && event.key?.toLowerCase() === "escape") {
       const now = this.now();
       this.escapeTimestamps.push(now);
@@ -1238,28 +1243,6 @@ export class ScreenController {
       );
       if (this.escapeTimestamps.length >= 2) {
         this.stop();
-        return;
-      }
-    }
-
-    const run = this.currentRun;
-    if (this.voiceSessions.size && !run?.confirming) {
-      if (event.kind === "mouseMove") this.voiceMove += Math.hypot(event.dx, event.dy);
-      if (event.kind === "keyDown" || event.kind === "mouseClick" || this.voiceMove >= this.takeoverMoveThreshold)
-        this.stop("user_took_over");
-      return;
-    }
-    if (!run || !run.driving || run.interruptReason) return;
-
-    if (event.kind === "mouseClick" || event.kind === "keyDown") {
-      this.triggerTakeover(run);
-      return;
-    }
-
-    if (event.kind === "mouseMove") {
-      run.cumulativeMove += Math.hypot(event.dx, event.dy);
-      if (run.cumulativeMove >= this.takeoverMoveThreshold) {
-        this.triggerTakeover(run);
       }
     }
   }
@@ -1276,15 +1259,6 @@ export class ScreenController {
     this.monitorUnavailableMessage = message.startsWith("input_monitor_unavailable:")
       ? message
       : `input_monitor_unavailable: ${message}`;
-  }
-
-  private triggerTakeover(run: ActiveRun): void {
-    if (run.interruptReason) return;
-    if (this.voiceSessions.size) return this.stop("user_took_over");
-    this.frames.clear();
-    run.interruptReason = "user_took_over";
-    run.abort.abort(interruptError("user_took_over"));
-    void this.options.backend.releaseAll().catch(() => {});
   }
 
   private interruptRunningAndQueued(reason: InterruptReason): void {
@@ -1362,13 +1336,13 @@ export class ScreenController {
     }, this.sessionIdleMs);
   }
 
-  private setSessionState(next: ScreenSessionState): void {
+  private setSessionState(next: ScreenSessionState, reason?: ScreenSessionStateReason): void {
     if (this.sessionState === next) return;
     this.sessionState = next;
     if (next === "active") {
       this.options.frameStream?.start();
     }
     this.options.overlay?.update(next);
-    this.options.onStateChange?.(next);
+    this.options.onStateChange?.(next, reason);
   }
 }

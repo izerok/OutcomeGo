@@ -2314,7 +2314,7 @@ if (!hasSingleInstanceLock) {
             }
           },
           locale: () => applicationMenuLocale,
-          onStop: () => screenController?.stop(),
+          onStop: () => screenController?.terminate(),
           onResume: () => screenController?.resume(),
         });
         screenControlConfirmWindow = new ElectronScreenConfirmWindow({
@@ -2354,8 +2354,8 @@ if (!hasSingleInstanceLock) {
           frameStream: screenFrameStream,
           confirmer: screenControlConfirmWindow,
           getRiskRules: async () => (await computerSettings!.read()).screenConfirmRules,
-          onStateChange: (state) => {
-            mainWindow?.webContents.send("outcomego:computer:screen-state-changed", state);
+          onStateChange: (state, reason) => {
+            mainWindow?.webContents.send("outcomego:computer:screen-state-changed", state, reason);
           },
           onGrantMissing: () => {
             mainWindow?.webContents.send("outcomego:screen-grants-needed");

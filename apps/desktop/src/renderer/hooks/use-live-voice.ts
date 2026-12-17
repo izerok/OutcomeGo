@@ -236,7 +236,7 @@ export function useLiveVoice(botId: string, channelId: string, participantBotIds
 
   useEffect(() => {
     if (!screenControlAvailable || !screenMachine) return;
-    return window.outcomego?.computer.onScreenStateChanged?.((local) => {
+    return window.outcomego?.computer.onScreenStateChanged?.((local, reason) => {
       const wasStopped = localScreenStopped.current;
       localScreenStopped.current = local === "stopped";
       if (local === "stopped") {
@@ -244,7 +244,12 @@ export function useLiveVoice(botId: string, channelId: string, participantBotIds
         audio.current?.stopPlayback();
         transport.current?.setScreenControl(false, screenMachine);
       } else if (local === "idle") {
-        if (wasStopped && resumeScreenAfterStop.current && transport.current) {
+        if (reason === "ended") {
+          resumeScreenAfterStop.current = false;
+          setScreenControlState("off");
+          audio.current?.stopPlayback();
+          transport.current?.setScreenControl(false, screenMachine);
+        } else if (wasStopped && resumeScreenAfterStop.current && transport.current) {
           // User clicked "Resume" on the top macOS overlay banner during an active voice screen session:
           // immediately re-enable voice screen control so the banner transitions straight back to "active".
           transport.current.setScreenControl(true, screenMachine);

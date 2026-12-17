@@ -23,14 +23,14 @@ const COPY = {
     activeTitle: "Bot is controlling this Mac",
     activeHint: "Esc × 2",
     stop: "Stop",
-    stoppedTitle: "Screen control stopped",
+    pausedTitle: "Screen control paused",
     resume: "Resume",
   },
   "zh-CN": {
     activeTitle: "机器人正在控制此电脑",
     activeHint: "连按两次 Esc",
     stop: "停止",
-    stoppedTitle: "已停止本机屏幕控制",
+    pausedTitle: "已暂停本机屏幕控制",
     resume: "恢复",
   },
 } as const;
@@ -52,7 +52,7 @@ export function ScreenControlOverlayApp() {
   if (payload.state === "idle") return null;
 
   const text = COPY[payload.locale] ?? COPY["en-US"];
-  const isStopped = payload.state === "stopped";
+  const isPaused = payload.state === "stopped";
 
   return (
     <div
@@ -92,15 +92,17 @@ export function ScreenControlOverlayApp() {
             width: 8,
             height: 8,
             borderRadius: "50%",
-            background: isStopped ? "#a1a1aa" : "#ef4444",
-            boxShadow: isStopped ? "none" : "0 0 0 3px rgba(239, 68, 68, 0.28)",
+            background: isPaused ? "#f59e0b" : "#ef4444",
+            boxShadow: isPaused
+              ? "0 0 0 3px rgba(245, 158, 11, 0.24)"
+              : "0 0 0 3px rgba(239, 68, 68, 0.28)",
             flexShrink: 0,
           }}
         />
         <span style={{ fontWeight: 500 }}>
-          {isStopped ? text.stoppedTitle : text.activeTitle}
+          {isPaused ? text.pausedTitle : text.activeTitle}
         </span>
-        {!isStopped ? (
+        {!isPaused ? (
           <span
             style={{
               fontSize: 11,
@@ -113,23 +115,41 @@ export function ScreenControlOverlayApp() {
             {text.activeHint}
           </span>
         ) : null}
-        {isStopped ? (
-          <button
-            onClick={() => bridge()?.resume()}
-            style={{
-              border: "none",
-              borderRadius: 999,
-              padding: "5px 12px",
-              background: "#2563eb",
-              color: "#ffffff",
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
-            type="button"
-          >
-            {text.resume}
-          </button>
+        {isPaused ? (
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <button
+              onClick={() => bridge()?.resume()}
+              style={{
+                border: "none",
+                borderRadius: 999,
+                padding: "5px 12px",
+                background: "#2563eb",
+                color: "#ffffff",
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+              type="button"
+            >
+              {text.resume}
+            </button>
+            <button
+              onClick={() => bridge()?.stop()}
+              style={{
+                border: "none",
+                borderRadius: 999,
+                padding: "5px 12px",
+                background: "#dc2626",
+                color: "#ffffff",
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+              type="button"
+            >
+              {text.stop}
+            </button>
+          </span>
         ) : (
           <button
             onClick={() => bridge()?.stop()}

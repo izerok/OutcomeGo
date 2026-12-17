@@ -252,7 +252,7 @@ interface Window {
       resumeScreenControl?: () => Promise<OutcomeGoScreenSessionState>;
       stopScreenControl?: () => Promise<OutcomeGoScreenSessionState>;
       onScreenStateChanged?: (
-        listener: (state: OutcomeGoScreenSessionState) => void
+        listener: (state: OutcomeGoScreenSessionState, reason?: "resumed" | "ended") => void
       ) => () => void;
       onScreenGrantsNeeded?: (listener: () => void) => () => void;
     };

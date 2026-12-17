@@ -311,10 +311,17 @@ contextBridge.exposeInMainWorld("outcomego", {
     screenState: request<[], "idle" | "active" | "stopped">("computer:screen-state"),
     resumeScreenControl: request<[], "idle" | "active" | "stopped">("computer:screen-resume"),
     stopScreenControl: request<[], "idle" | "active" | "stopped">("computer:screen-stop"),
-    onScreenStateChanged: (listener: (state: "idle" | "active" | "stopped") => void) =>
-      subscribe("computer:screen-state-changed", (value) => {
-        if (value === "idle" || value === "active" || value === "stopped") listener(value);
-      }),
+    onScreenStateChanged: (
+      listener: (state: "idle" | "active" | "stopped", reason?: "resumed" | "ended") => void
+    ) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown, reason: unknown) => {
+        if (value === "idle" || value === "active" || value === "stopped") {
+          listener(value, reason === "resumed" || reason === "ended" ? reason : undefined);
+        }
+      };
+      ipcRenderer.on("outcomego:computer:screen-state-changed", handler);
+      return () => ipcRenderer.removeListener("outcomego:computer:screen-state-changed", handler);
+    },
     onScreenGrantsNeeded: (listener: () => void) => subscribe("screen-grants-needed", listener),
   },
   files: {

@@ -392,33 +392,35 @@ test("session timer, overlay updates, Escx2 window, injected-event ignoring, sto
   controller.dispose();
 });
 
-test("user takeover respects movement threshold, ignores injected events, releases keys, and invalidates all bot frames", async () => {
+test("mouse movement, clicks, and single keys do not pause control; only Esc×2 pauses and terminate ends without resume", async () => {
   const backend = new FakeScreenBackend();
+  const stateChanges: Array<{ state: ScreenSessionState; reason?: string }> = [];
   const controller = new ScreenController({
     backend,
     machineId: "mac-1",
     getLabel: () => "My Mac",
     settleMs: 0,
-    takeoverMoveThreshold: 24,
+    onStateChange: (state, reason) => stateChanges.push({ state, reason }),
   });
 
   await controller.execute({ botId: "bot-a", input: { action: "screenshot" } });
   await controller.execute({ botId: "bot-b", input: { action: "screenshot" } });
 
-  // Small trackpad jitter + injected moves during Drive execution do NOT trigger takeover.
+  // Large pointer movements, clicks, and non-double-Escape key presses during Drive do NOT interrupt control.
   backend.setInjectImpl(async () => {
     backend.emitUserInput({ kind: "mouseMove", dx: 100, dy: 100, injected: true });
-    backend.emitUserInput({ kind: "mouseClick", injected: true });
-    backend.emitUserInput({ kind: "mouseMove", dx: 5, dy: 0 });
-    backend.emitUserInput({ kind: "mouseMove", dx: 5, dy: 0 });
-    backend.emitUserInput({ kind: "mouseMove", dx: 5, dy: 0 }); // total 15 < 24
+    backend.emitUserInput({ kind: "mouseMove", dx: 80, dy: 60 });
+    backend.emitUserInput({ kind: "mouseClick" });
+    backend.emitUserInput({ kind: "keyDown", key: "a" });
+    backend.emitUserInput({ kind: "keyDown", key: "Escape" });
   });
   await expect(
     controller.execute({ botId: "bot-a", input: { action: "click", x: 100, y: 100 } })
   ).resolves.toMatchObject({ kind: "image" });
+  expect(controller.state()).toBe("active");
   expect(backend.releaseAllCount).toBe(0);
 
-  // Exceeding movement threshold (>= 24) during Drive triggers takeover, releases keys, and invalidates ALL bots' frames.
+  // Two Escape presses during Drive pause control, release keys, and invalidate all bots' frames.
   const injectStarted = deferred();
   backend.setInjectImpl(async (_action, signal) => {
     injectStarted.resolve();
@@ -432,11 +434,17 @@ test("user takeover respects movement threshold, ignores injected events, releas
     input: { action: "click", x: 100, y: 100 },
   });
   await injectStarted.promise;
-  backend.emitUserInput({ kind: "mouseMove", dx: 12, dy: 0 });
-  backend.emitUserInput({ kind: "mouseMove", dx: 12, dy: 0 }); // total 24 >= 24
+  backend.emitUserInput({ kind: "keyDown", key: "Escape" });
+  backend.emitUserInput({ kind: "keyDown", key: "Escape" });
 
-  await expect(running).rejects.toThrow("user_took_over");
+  await expect(running).rejects.toThrow("user_stopped");
+  expect(controller.state()).toBe("stopped");
   expect(backend.releaseAllCount).toBe(1);
+
+  // Terminating from paused state returns to idle with reason "ended" and clears frames.
+  controller.terminate();
+  expect(controller.state()).toBe("idle");
+  expect(stateChanges.at(-1)).toEqual({ state: "idle", reason: "ended" });
 
   // Both bot-a and bot-b must retake a screenshot before using coordinates again.
   backend.setInjectImpl(undefined);
@@ -700,23 +708,48 @@ test("relay disconnect immediately aborts active run, releases held keys, stops 
   controller.dispose();
 });
 
-test("user takeover during wait step inside a Drive batch aborts wait and skips remaining Drive actions", async () => {
+test("mouse movement during wait step inside a Drive batch does not abort remaining actions, while Esc×2 does", async () => {
   const backend = new FakeScreenBackend();
+  let triggerEscapeTwice = false;
   const controller = new ScreenController({
     backend,
     machineId: "mac-wait-takeover",
     getLabel: () => "My Mac",
     settleMs: 0,
-    takeoverMoveThreshold: 24,
     sleep: async (_ms, signal) => {
-      // Simulate real user mouse movement during the wait step.
+      // Simulate real user mouse movement during the wait step: must NOT interrupt.
       backend.emitUserInput({ kind: "mouseMove", dx: 30, dy: 0, injected: false });
+      if (triggerEscapeTwice) {
+        backend.emitUserInput({ kind: "keyDown", key: "Escape", injected: false });
+        backend.emitUserInput({ kind: "keyDown", key: "Escape", injected: false });
+      }
       signal?.throwIfAborted();
     },
   });
 
   await controller.execute({ botId: "bot-1", input: { action: "screenshot" } });
 
+  const okResult = await controller.execute({
+    botId: "bot-1",
+    input: {
+      action: "click",
+      x: 100,
+      y: 100,
+      then: [
+        { action: "wait", durationMs: 250 },
+        { action: "type", text: "allowed-after-mouse-move" },
+      ],
+    },
+  });
+  expect(okResult.kind).toBe("image");
+  expect(backend.injectedActions).toEqual([
+    { action: "click", x: 200, y: 200 },
+    { action: "type", text: "allowed-after-mouse-move" },
+  ]);
+
+  // Pressing Esc twice during wait aborts wait and skips trailing actions.
+  backend.injectedActions.length = 0;
+  triggerEscapeTwice = true;
   await expect(
     controller.execute({
       botId: "bot-1",
@@ -730,23 +763,10 @@ test("user takeover during wait step inside a Drive batch aborts wait and skips 
         ],
       },
     })
-  ).rejects.toThrow("user_took_over");
+  ).rejects.toThrow("user_stopped");
 
-  // Only the first click ran; the trailing type was never injected and the frame was invalidated.
   expect(backend.injectedActions).toEqual([{ action: "click", x: 200, y: 200 }]);
   expect(controller.frameFor("bot-1")).toBeUndefined();
-
-  // Conversely, a Background-only batch (ax_press + wait) must NOT trigger takeover on mouse movement.
-  await controller.execute({ botId: "bot-1", input: { action: "screenshot" } });
-  const bgResult = await controller.execute({
-    botId: "bot-1",
-    input: {
-      action: "ax_press",
-      target: { app: "Notes", title: "Bold" },
-      then: [{ action: "wait", durationMs: 100 }],
-    },
-  });
-  expect(bgResult.kind).toBe("image");
 
   controller.dispose();
 });
@@ -926,15 +946,23 @@ test("voice limits changing frames to 1 fps and rejects superseded geometry and 
   }
 });
 
-test("mouse takeover during voice drive locks the controller and invalidates the reference", async () => {
+test("mouse movement during voice drive does not pause control; Esc×2 pauses and invalidates the reference", async () => {
   const { controller, backend, stream } = voiceScreen();
   try {
     await controller.voiceSession({ action: "start", voiceSessionId: "call" });
     await stream.captureOnce();
     await controller.syncFrame(sync);
-    backend.setInjectImpl(() => backend.emitUserInput({ kind: "mouseMove", dx: 30, dy: 0 }));
+    backend.setInjectImpl(() => backend.emitUserInput({ kind: "mouseMove", dx: 80, dy: 20 }));
     await expect(controller.execute({ botId: "bot", input: { action: "move", x: 5, y: 5 } }))
-      .rejects.toThrow("user_took_over");
+      .resolves.toMatchObject({ kind: "image" });
+    expect(controller.state()).toBe("active");
+
+    backend.setInjectImpl(() => {
+      backend.emitUserInput({ kind: "keyDown", key: "Escape" });
+      backend.emitUserInput({ kind: "keyDown", key: "Escape" });
+    });
+    await expect(controller.execute({ botId: "bot", input: { action: "move", x: 5, y: 5 } }))
+      .rejects.toThrow("user_stopped");
     expect(controller.state()).toBe("stopped");
     expect(controller.frameFor("bot")).toBeUndefined();
     await expect(controller.syncFrame(sync)).rejects.toThrow("frame_stale");
@@ -998,22 +1026,59 @@ test("voice confirmation is local, emits both states and rechecks authority befo
   } finally { controller.dispose(); }
 });
 
-test("real keyboard or pointer movement revokes voice between actions with the takeover reason", async () => {
-  for (const input of [{ kind: "keyDown", key: "a" }, { kind: "mouseMove", dx: 32, dy: 0 }] as const) {
-    const { controller, backend, stream } = voiceScreen();
-    const reasons: unknown[] = [];
-    const stop = stream.stop.bind(stream);
-    stream.stop = reason => { reasons.push(reason); stop(reason); };
-    try {
-      const { authEpoch } = await controller.voiceSession({ action: "start", voiceSessionId: "voice" });
-      backend.emitUserInput(input);
-      expect(reasons).toContain("user_took_over");
-      controller.resume();
-      await expect(controller.execute({ botId: "bot", input: {
-        action: "key", key: "Return", voiceSessionId: "voice", voiceAuthEpoch: authEpoch,
-      } })).rejects.toThrow("screen_voice_session_revoked");
-      expect(controller.state()).toBe("idle");
-    } finally { controller.dispose(); }
+test("mouse movement and single keys keep voice active between actions; only Esc×2 pauses and revokes voice", async () => {
+  const { controller, backend, stream } = voiceScreen();
+  const reasons: unknown[] = [];
+  const stop = stream.stop.bind(stream);
+  stream.stop = reason => { reasons.push(reason); stop(reason); };
+  try {
+    const { authEpoch } = await controller.voiceSession({ action: "start", voiceSessionId: "voice" });
+    backend.emitUserInput({ kind: "mouseMove", dx: 120, dy: 40 });
+    backend.emitUserInput({ kind: "mouseClick" });
+    backend.emitUserInput({ kind: "keyDown", key: "a" });
+    backend.emitUserInput({ kind: "keyDown", key: "Escape" });
+    expect(controller.state()).toBe("active");
+    expect(reasons).toHaveLength(0);
+
+    backend.emitUserInput({ kind: "keyDown", key: "Escape" });
+    expect(controller.state()).toBe("stopped");
+    expect(reasons).toContain("user_stopped");
+    controller.resume();
+    await expect(controller.execute({ botId: "bot", input: {
+      action: "key", key: "Return", voiceSessionId: "voice", voiceAuthEpoch: authEpoch,
+    } })).rejects.toThrow("screen_voice_session_revoked");
+    expect(controller.state()).toBe("idle");
+  } finally { controller.dispose(); }
+});
+
+test("terminate ends an active or paused voice session to idle without keeping the paused banner", async () => {
+  const backend = new FakeScreenBackend();
+  const transitions: Array<{ state: ScreenSessionState; reason?: string }> = [];
+  const stream = new HostScreenFrameStream({
+    backend, now: () => 0, captureIntervalMs: 10000,
+    sink: { sendFrame: () => true, stop: () => {} }, filter: { debounceMs: 0 },
+  });
+  const controller = new ScreenController({
+    backend, frameStream: stream,
+    onStateChange: (state, reason) => transitions.push({ state, reason }),
+    machineId: "mac", getLabel: () => "Mac", sessionIdleMs: 10, settleMs: 0,
+  });
+  try {
+    await controller.voiceSession({ action: "start", voiceSessionId: "voice" });
+    expect(controller.state()).toBe("active");
+    controller.stop();
+    expect(controller.state()).toBe("stopped");
+    controller.terminate();
+    expect(controller.state()).toBe("idle");
+    expect(stream.isActive()).toBe(false);
+    expect(backend.monitoring).toBe(false);
+    expect(transitions).toEqual([
+      { state: "active", reason: undefined },
+      { state: "stopped", reason: undefined },
+      { state: "idle", reason: "ended" },
+    ]);
+  } finally {
+    controller.dispose();
   }
 });
 

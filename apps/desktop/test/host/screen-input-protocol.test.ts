@@ -230,12 +230,10 @@ test("end-to-end takeover threshold (24pt), injected event filtering, and Escx2 
           continue;
         }
         if (cmd.command === "click" && cmd.x === 400) {
-          // Hold command open and emit real movement exceeding 24pt threshold.
-          pendingClickId = cmd.id;
-          setTimeout(() => {
-            emit({ type: "userInput", kind: "mouseMove", dx: 14, dy: 0, injected: false });
-            emit({ type: "userInput", kind: "mouseMove", dx: 12, dy: 0, injected: false });
-          }, 15);
+          // Emit real movement exceeding 24pt threshold and finish command: must NOT trigger pause/takeover.
+          emit({ type: "userInput", kind: "mouseMove", dx: 14, dy: 0, injected: false });
+          emit({ type: "userInput", kind: "mouseMove", dx: 12, dy: 0, injected: false });
+          emit({ type: "response", id: cmd.id, ok: true });
           continue;
         }
         if (cmd.command === "click" && cmd.x === 600) {
@@ -285,16 +283,15 @@ test("end-to-end takeover threshold (24pt), injected event filtering, and Escx2 
   });
   expect(okRes.kind).toBe("image");
 
-  // Frame x=200 -> global x=400: 26pt real movement triggers user_took_over + releaseAll + frame invalidation.
-  await expect(
-    controller.execute({ botId: "bot-1", input: { action: "click", x: 200, y: 100 } })
-  ).rejects.toThrow("user_took_over");
-  await expect(
-    controller.execute({ botId: "bot-1", input: { action: "click", x: 100, y: 100 } })
-  ).rejects.toThrow("screenshot_required");
+  // Frame x=200 -> global x=400: real mouse movement must NOT trigger pause/takeover.
+  const moveOkRes = await controller.execute({
+    botId: "bot-1",
+    input: { action: "click", x: 200, y: 100 },
+  });
+  expect(moveOkRes.kind).toBe("image");
+  expect(controller.state()).toBe("active");
 
-  // Retake screenshot, then trigger native escapeTwice during Drive action.
-  await controller.execute({ botId: "bot-1", input: { action: "screenshot" } });
+  // Trigger native escapeTwice during Drive action -> pauses control and releases held keys.
   await expect(
     controller.execute({ botId: "bot-1", input: { action: "click", x: 300, y: 100 } })
   ).rejects.toThrow("user_stopped");
@@ -308,7 +305,7 @@ test("end-to-end takeover threshold (24pt), injected event filtering, and Escx2 
     .trim()
     .split("\n")
     .map((l) => (JSON.parse(l) as { command?: string }).command);
-  expect(commands.filter((c) => c === "releaseAll").length).toBeGreaterThanOrEqual(2);
+  expect(commands.filter((c) => c === "releaseAll").length).toBeGreaterThanOrEqual(1);
 });
 
 test("unexpected helper crash rejects in-flight command and surfaces protocol error", async () => {
