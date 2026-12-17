@@ -1498,6 +1498,8 @@ export class ComputerRuntime {
       steeringMode: "all",
       followUpMode: "one-at-a-time",
     });
+    let enterpriseStepIndex = 0;
+    let activeEnterpriseInvocationId: string | null = enterprisePiModel?.route.invocationId ?? null;
     const resourceLoader = new DefaultResourceLoader({
       cwd,
       agentDir: this.agentDir,
@@ -1513,6 +1515,7 @@ export class ComputerRuntime {
           turnId: active.turnId,
           runtimeEngine: active.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE,
           adapterId: active.enterprisePolicy?.acpAdapterId ?? null,
+          resolveInvocationId: enterprisePiModel ? () => activeEnterpriseInvocationId : undefined,
           onUsageReported: (usageEvent) => active.queue.push(usageEvent),
         }),
         pluginComponentsExtension(active),
@@ -1549,7 +1552,6 @@ export class ComputerRuntime {
       enterpriseMode,
     };
     const deadlines = streamDeadlines(this.streamTimers, deadlineOptions);
-    let enterpriseStepIndex = 0;
     const serverUrl = this.serverUrl.replace(/\/+$/, "");
     const controlToken = this.controlToken;
     const wrapEnterpriseStepLeaseFetch = (baseFetch: typeof fetch): typeof fetch => {
@@ -1558,8 +1560,10 @@ export class ComputerRuntime {
       return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
         const currentStep = enterpriseStepIndex++;
         if (currentStep === 0) {
+          activeEnterpriseInvocationId = route.invocationId ?? null;
           return baseFetch(input, init);
         }
+        activeEnterpriseInvocationId = null;
         const authRes = await fetch(`${serverUrl}/api/internal/models/authorize-step`, {
           method: "POST",
           headers: {
@@ -1581,6 +1585,9 @@ export class ComputerRuntime {
           typeof authBody?.executionLeaseId === "string" ? authBody.executionLeaseId.trim() : "";
         const freshInvocationId =
           typeof authBody?.invocationId === "string" ? authBody.invocationId.trim() : "";
+        if (freshInvocationId) {
+          activeEnterpriseInvocationId = freshInvocationId;
+        }
         if (!authRes.ok || authBody?.allowed === false || !freshLeaseId) {
           return new Response(
             JSON.stringify(

@@ -526,4 +526,56 @@ describe("Single-sided retry budget & RuntimeRegistry", () => {
     });
     expect(JSON.stringify(emitted)).not.toContain("SECRET_PROMPT");
   });
+
+  test("inferenceMetricsExtension uses authoritative Hub invocationId from resolveInvocationId per step", async () => {
+    let activeInvId = "run-1:step-0:lease";
+    const emitted: Array<{ invocationId?: string; inputTokens?: number | null; outputTokens?: number | null }> = [];
+    const handlers = new Map<string, Function>();
+    await inferenceMetricsExtension("run-step-sync", {
+      resolveInvocationId: () => activeInvId,
+      onUsageReported: (event) => emitted.push(event),
+    }).factory({ on: (name: string, fn: Function) => handlers.set(name, fn) } as never);
+
+    // Step 0 uses initial enterprise route invocationId
+    handlers.get("before_provider_request")!(
+      { payload: { model: "chat", messages: [] } },
+      { sessionManager: { getSessionId: () => "sess-1" } }
+    );
+    handlers.get("message_end")!({
+      message: { role: "assistant", stopReason: "toolUse", content: [], usage: { input: 671, cacheRead: 92400, output: 1100 } },
+    });
+
+    // Step 1 updates activeInvId inside fetch AFTER before_provider_request and BEFORE message_end
+    handlers.get("before_provider_request")!(
+      { payload: { model: "chat", messages: [] } },
+      { sessionManager: { getSessionId: () => "sess-1" } }
+    );
+    activeInvId = "run-1:step-2:fresh999";
+    handlers.get("message_end")!({
+      message: { role: "assistant", stopReason: "stop", content: [], usage: { input: 300, output: 265 } },
+    });
+
+    expect(emitted).toHaveLength(2);
+    expect(emitted[0]?.invocationId).toBe("run-1:step-0:lease");
+    expect(emitted[1]?.invocationId).toBe("run-1:step-2:fresh999");
+
+    // buildEnterprisePiModel also exposes generated invocationId on returned route
+    const gw = new ModelExecutionGateway();
+    const built = gw.buildEnterprisePiModel(
+      {
+        spaceMode: "enterprise",
+        spaceId: "ent-1",
+        enterpriseId: "ent-1",
+        modelSourceMode: "hub_managed",
+        hubGatewayUrl: "https://hub.local/api/v1/models/gateway",
+        hubRouteHandle: "route-chat-1",
+        invocationToken: "lease_abc",
+      },
+      "chat"
+    );
+    expect(built.route.invocationId).toBeTruthy();
+    expect((built.model.headers as Record<string, string>)["X-OutcomeGo-Invocation-Id"]).toBe(
+      built.route.invocationId ?? ""
+    );
+  });
 });

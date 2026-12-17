@@ -20,6 +20,12 @@ export interface InferenceMetricsOptions {
   turnId?: string;
   runtimeEngine?: RuntimeEngine;
   adapterId?: string | null;
+  /**
+   * Resolves the authoritative Hub invocationId for the active provider step (e.g. step 0 initial
+   * lease or step N `/authorize-step` invocationId) so worker usage flush hits Hub idempotency
+   * instead of creating duplicate unattributed rows.
+   */
+  resolveInvocationId?: () => string | null | undefined;
   onUsageReported?: (event: UsageReportedComputerEvent) => void;
 }
 
@@ -301,8 +307,10 @@ export function inferenceMetricsExtension(
           typeof message.model === "string" && message.model.trim()
             ? message.model.trim()
             : activeModelId;
+        const authoritativeInvocationId = options.resolveInvocationId?.()?.trim() || "";
+        const resolvedInvocationId = authoritativeInvocationId || invocationId || randomUUID();
         const usageEvent = buildUsageReportedEvent({
-          invocationId: invocationId || randomUUID(),
+          invocationId: resolvedInvocationId,
           turnId: options.turnId ?? runId,
           runtimeEngine: options.runtimeEngine,
           adapterId: options.adapterId,
@@ -316,6 +324,7 @@ export function inferenceMetricsExtension(
           JSON.stringify({
             event: "inference.metrics",
             ...request,
+            invocationId: resolvedInvocationId,
             durationMs: Math.round(performance.now() - startedAt),
             firstDeltaMs,
             firstTextDeltaMs,

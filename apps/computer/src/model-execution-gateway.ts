@@ -508,24 +508,25 @@ export class ModelExecutionGateway {
   ): { model: Model<Api>; route: EnterpriseHubRoute } {
     const route = this.resolveEnterpriseHubRoute(policy);
     const invocationId = route.invocationId ?? randomUUID();
+    const resolvedRoute: EnterpriseHubRoute = { ...route, invocationId };
     const model: Model<Api> = {
       id: capability,
       name: `Hub Managed (${capability})`,
       api: "openai-completions",
       provider: "hub-managed",
-      baseUrl: `${route.gatewayUrl}/v1`,
+      baseUrl: `${resolvedRoute.gatewayUrl}/v1`,
       reasoning: true,
       input: ["text", "image"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 200_000,
       maxTokens: 16_384,
-      headers: this.buildHubGatewayHeaders(route, {
+      headers: this.buildHubGatewayHeaders(resolvedRoute, {
         invocationId,
         capability,
         contentType: null,
       }),
     };
-    return { model, route };
+    return { model, route: resolvedRoute };
   }
 
   async executeText(request: ExecuteTextRequest): Promise<GatewayTextResult> {
