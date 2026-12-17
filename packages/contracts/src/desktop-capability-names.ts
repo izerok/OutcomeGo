@@ -18,6 +18,7 @@ export const MESSAGES_MACHINE_ID_DESCRIPTION =
  * DESKTOP_CAPABILITY_TOOLS: only the graphical computerUse worker receives it.
  */
 export const HOST_SCREEN_TOOL_NAME = "HostScreen";
+export const HOST_SCREEN_STREAM_PROTOCOL = "outcomego-screen-stream-v1";
 
 export const HOST_SCREEN_MACHINE_ID_DESCRIPTION =
   "The Mac to control: a machineId from ListMachines whose `screen` is `ready` or `needs_permission`. Omit it to use the Mac the user's latest message came from, or the only connected Mac with screen control turned on.";

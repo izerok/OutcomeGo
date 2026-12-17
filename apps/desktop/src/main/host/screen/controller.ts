@@ -137,7 +137,7 @@ interface QueuedExecution {
   onAbort?: () => void;
 }
 
-const MAX_AX_ITEMS = 80;
+const MAX_AX_ITEMS = 40;
 const DEFAULT_SESSION_IDLE_MS = 30_000;
 const DEFAULT_ESCAPE_WINDOW_MS = 1_000;
 

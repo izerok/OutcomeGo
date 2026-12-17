@@ -648,7 +648,7 @@ describe("017.2 enterprise model lock across all 10 bypass surfaces, Hub meterin
           hubRequests.some(
             (req) =>
               req.url.endsWith("/api/v1/models/authorize-invocation") &&
-              (req.body as Record<string, unknown>)?.capability === "planning"
+              (req.body as Record<string, unknown>)?.capabilitySlot === "planning"
           )
         ).toBe(true);
 
@@ -761,14 +761,14 @@ describe("017.2 enterprise model lock across all 10 bypass surfaces, Hub meterin
           hubRequests.some(
             (req) =>
               req.url.endsWith("/api/v1/models/authorize-invocation") &&
-              (req.body as Record<string, unknown>)?.capability === "stt"
+              (req.body as Record<string, unknown>)?.capabilitySlot === "realtime_stt"
           )
         ).toBe(true);
         expect(
           hubRequests.some(
             (req) =>
               req.url.endsWith("/api/v1/models/authorize-invocation") &&
-              (req.body as Record<string, unknown>)?.capability === "tts"
+              (req.body as Record<string, unknown>)?.capabilitySlot === "realtime_tts"
           )
         ).toBe(true);
 

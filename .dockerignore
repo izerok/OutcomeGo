@@ -18,6 +18,8 @@ apps/desktop/**
 !apps/desktop/index.html
 !apps/desktop/screenbot.html
 !apps/desktop/botdock.html
+!apps/desktop/screen-control-overlay.html
+!apps/desktop/screen-control-confirm.html
 !apps/desktop/vite.config.ts
 !apps/desktop/tsconfig.json
 !apps/desktop/public/**
