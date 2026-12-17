@@ -1938,7 +1938,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "添加例程"
+            "value" : "添加定时任务"
           }
         }
       }
@@ -4636,7 +4636,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "删除例程"
+            "value" : "删除定时任务"
           }
         }
       }
@@ -4696,7 +4696,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "删除此例程？"
+            "value" : "删除此定时任务？"
           }
         }
       }
@@ -7235,7 +7235,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在加载例程…"
+            "value" : "正在加载定时任务…"
           }
         }
       }
@@ -7850,7 +7850,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新例程"
+            "value" : "新建定时任务"
           }
         }
       }
@@ -8061,7 +8061,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "还没有例程"
+            "value" : "还没有定时任务"
           }
         }
       }
@@ -8920,7 +8920,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OutcomeGo 会跟随 iPhone 的语言和文字大小。机器人的例程使用你的时区，电脑使用其自身的时钟。"
+            "value" : "OutcomeGo 会跟随 iPhone 的语言和文字大小。机器人的定时任务使用你的时区，电脑使用其自身的时钟。"
           }
         }
       }
@@ -10547,7 +10547,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "例程"
+            "value" : "定时任务"
           }
         }
       }
@@ -10557,7 +10557,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "例程名称"
+            "value" : "定时任务名称"
           }
         }
       }
@@ -10567,7 +10567,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "例程"
+            "value" : "定时任务"
           }
         }
       }
@@ -10618,7 +10618,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "运行 OutcomeGo 例程"
+            "value" : "运行 OutcomeGo 定时任务"
           }
         }
       }
@@ -10638,7 +10638,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "运行例程"
+            "value" : "运行定时任务"
           }
         }
       }
@@ -12175,7 +12175,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在你的 OutcomeGo 服务器上运行一次现有的已保存例程。这会启动异步工作，不会更改其计划，也不会返回完成结果。"
+            "value" : "在你的 OutcomeGo 服务器上运行一次已保存的定时任务。这会启动异步工作，不会更改其计划，也不会返回完成结果。"
           }
         }
       }
@@ -12906,7 +12906,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "用户明确指定的现有已保存例程。"
+            "value" : "用户明确指定的已保存定时任务。"
           }
         }
       }
@@ -13569,7 +13569,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此例程在 OutcomeGo 中已不可用。"
+            "value" : "此定时任务在 OutcomeGo 中已不可用。"
           }
         }
       }
@@ -13579,7 +13579,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此例程已不可用。"
+            "value" : "此定时任务已不可用。"
           }
         }
       }
@@ -13589,7 +13589,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此例程已在其他设备上删除。"
+            "value" : "此定时任务已在其他设备上删除。"
           }
         }
       }
