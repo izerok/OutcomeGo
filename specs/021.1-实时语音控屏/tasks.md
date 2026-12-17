@@ -52,8 +52,8 @@
 
 ## 阶段 1：统一全双工实时语音（Gemini Live + 异步后台 `pi-agent` + 静默消化）
 
-- [ ] 1.1 契约扩展：实时模式配置、语音控屏特性与静默消化来源
-  - 状态：TODO
+- [x] 1.1 契约扩展：实时模式配置、语音控屏特性与静默消化来源
+  - 状态：DONE
   - 这一步到底做什么：
     1. `packages/contracts/src/voice.ts`：`VoiceFeature` 新增 `"screenControl"`；新增 `VoiceRealtimeMode`（`"auto" | "live" | "classic"`，默认 `"auto"`）；新增 `screen_control.set`、`screen_control.state`、`voice.background_task` 控制消息 Schema。
     2. `packages/contracts/src/service-protocol.ts`：`ComputerTurnRequest["requestSource"]` 新增 `"voice-digest-silent"`。
@@ -73,8 +73,8 @@
   - 对应需求：`requirements.md` 需求 1.4、需求 4.1、需求 5.1、非功能需求 2.1
   - 对应设计：`design.md` §3.2.2
 
-- [ ] 1.2 服务端：字符预算上下文构建器（`LiveVoiceContextBuilder`）
-  - 状态：TODO
+- [x] 1.2 服务端：字符预算上下文构建器（`LiveVoiceContextBuilder`）
+  - 状态：DONE
   - 这一步到底做什么：新增 `live-voice-context.ts`，按最佳实践字符上限组装建连上下文：`systemInstruction ≤ 3,500` 字符（身份人设 ≤ 1200 + 长期记忆摘要 ≤ 1500 + 实时规范 ≤ 800），`clientContent.turns ≤ 4,500` 字符（最多 20 条、单条 > 600 字头尾截断、清洗 base64/工具 JSON/超长代码块、合并相邻同角色、固定 `turnComplete: false`）。
   - 做完你能看到什么：无论聊天历史多长、含多少代码或图片，建连上下文始终精准控制在 ~8000 字符内，既保留“刚聊到哪儿”又不拖慢建连或撑爆窗口。
   - 先依赖什么：1.1
@@ -91,7 +91,7 @@
   - 对应设计：`design.md` §2.3.1、§3.2.1、§6.2
 
 - [ ] 1.3 服务端：`GeminiLiveSession` 全双工引擎与 `VoiceService` 接入
-  - 状态：TODO
+  - 状态：代码与自动化测试完成，待 0.1 真实 Gemini 联调与真机验收
   - 这一步到底做什么：基于现有 `voice-providers/gemini.ts` 新增 `gemini-live-session.ts` 与抽象接口 `realtime-voice-brain.ts`，实现完整全双工会话：48k Opus ↔ 16k/24k PCM 桥接、上下文预热注入、实时音频双向透传与 Barge-in 打断、`inputAudioTranscription`/`outputAudioTranscription` 实时字幕与聊天落库、`contextWindowCompression`、`sessionResumption`（`goAway` 无感续传）；并接入 `voice-service.ts`（个人空间 `auto/live` 模式走全双工，无密钥/企业空间/`classic` 模式/建连失败自动回退现有经典链路）。
   - 做完你能看到什么：普通实时语音对话直接进入 Gemini Live 亚秒级全双工通话，开场即记得人设和刚才的聊天，随时插话不卡顿，且 10 分钟连接轮换无感不断线。
   - 先依赖什么：0.1、1.1、1.2
@@ -113,7 +113,7 @@
   - 对应设计：`design.md` §2.3.1、§3.1、§3.3.2、§5.1
 
 - [ ] 1.4 异步后台 `pi-agent` 委派 + `voice-digest-silent` 静默消化闭环
-  - 状态：TODO
+  - 状态：代码与自动化测试完成，待 0.1 真实 Gemini 联调与真机验收
   - 这一步到底做什么：
     1. 服务端新增 `live-voice-coordinator.ts` 与 `live-voice-digest.ts`：注册 `dispatch_background_task`/`check_background_task`/`cancel_background_task`（`NON_BLOCKING`），把重任务异步派给后台 `Worker`/`pi-agent`；任务完成时若通话仍在线则以 `WHEN_IDLE` 注入结果口播，若已挂断则直接发回普通聊天窗口。
     2. 通话结束（及每 10 分钟增量 checkpoint）生成结构化摘要，以游标去重投递 `requestSource: "voice-digest-silent"` 轮次给 `pi-agent`。
@@ -158,7 +158,7 @@
 ## 阶段 2：实时语音控屏（帧流直连 + 精简 AX 控件表 + 免模型急停）
 
 - [ ] 2.1 桌面端原生 `screen-input.swift` 新增 `axList` 精简控件表导出
-  - 状态：TODO
+  - 状态：代码与自动化测试完成，待 0.1 真实 Gemini 联调与真机验收
   - 这一步到底做什么：在 `apps/desktop/native/screen-input.swift` 新增 `axList` JSON 行命令，复用已验证的 `ensureEnhancedAccessibility`，从当前前台或指定窗口提取至多 `40` 个可交互控件元数据（序号、角色、标题/标识、1280 帧中心坐标，跳过屏外/零宽高元素，`AXSecureTextField` 仅标 `secure: true` 绝不读值），并在桌面端桥接暴露 `POST /v1/screen/ax-list`。
   - 做完你能看到什么：一条 `< 50 ms` 的命令即可拿到当前原生 App、Electron 或 Edge/Chrome 网页的可交互按钮/输入框清单，且密码框零泄露。
   - 先依赖什么：Spec 021 任务 2.1 已完成
@@ -177,7 +177,7 @@
   - 对应设计：`design.md` §3.1、§3.3.1、§6.4
 
 - [ ] 2.2 桌面端：语音帧流保活、参考帧同步与通话栏“语音控屏”开关
-  - 状态：TODO
+  - 状态：代码与自动化测试完成，待 0.1 真实 Gemini 联调与真机验收
   - 这一步到底做什么：
     1. `ScreenController` 与本地桥接新增 `POST /v1/screen/voice-session`（开启/关闭语音帧流保活、接收语音急停进入 `stopped` 态）和 `POST /v1/screen/sync-frame`（校验 `frameSeq` 并同步帧几何，若期间发生 `user_took_over`/`display_changed` 返回 `frame_stale`）。
     2. 桌面端实时语音通话栏（`use-live-voice.ts` 与通话 UI）新增个人空间 macOS 专属“语音控屏”开关与状态胶囊（含后台任务胶囊），企业空间不渲染。
@@ -199,7 +199,7 @@
   - 对应设计：`design.md` §3.3.1、§4.2
 
 - [ ] 2.3 服务端：控屏帧流直喂 Gemini Live + `host_screen` 直调 + 免模型急停与快路径
-  - 状态：TODO
+  - 状态：代码与自动化测试完成，待 0.1 真实 Gemini 联调与真机验收
   - 这一步到底做什么：
     1. 扩展 `LiveVoiceCoordinator`：处理 `screen_control.set`（企业空间拒绝 `screen_space_unsupported`）；订阅 `ScreenFrameStreamService` 按 `≤ 1 fps`（静止 `0 fps`）向 `GeminiLiveSession` 推变化帧，并在窗口变化/动作后附送 `axList` 精简控件表。
     2. 为开启控屏的会话启用 `host_screen` / `refresh_screen_controls` 工具，直接经 `MachineRelay` 路由到桌面端 `ScreenController`（自动 `sync-frame`，保留 `Esc×2`/接管/高风险确认窗，确认窗弹出时口播提醒且绝不接受口头“确认”绕过）。
