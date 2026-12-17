@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,15 +23,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Assignment
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Circle
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.History
@@ -105,6 +104,7 @@ import com.outcomego.android.data.sortPanelTasks
 import com.outcomego.android.ui.designsystem.GlassTier
 import com.outcomego.android.ui.designsystem.SpatialGlassSurface
 import com.outcomego.android.ui.designsystem.SpatialIconOrb
+import com.outcomego.android.ui.designsystem.SpatialPulseOrb
 import com.outcomego.android.ui.designsystem.SpatialTheme
 import com.outcomego.android.ui.screens.directory.ConversationAvatar
 import com.outcomego.features.AppSettings
@@ -116,7 +116,17 @@ import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-internal enum class ActivityPanelTab { Activity, Approvals, Goals }
+internal enum class ActivityPanelTab {
+    Settings,
+    Activity;
+
+    companion object {
+        fun fromRouteArg(raw: String?): ActivityPanelTab = when (raw?.lowercase()) {
+            "activity", "approvals", "goals" -> Activity
+            else -> Settings
+        }
+    }
+}
 
 /* ------------------------------------------------------------------ */
 /* Shared presentation helpers                                        */
@@ -294,9 +304,9 @@ internal fun panelClockText(iso: String?): String {
 /* ------------------------------------------------------------------ */
 
 /**
- * Centred floating card: avatar half-overlapping the top edge, name, and the
- * live status line with its clock. Tapping opens the panel on the approvals
- * queue when there is something to decide there, else on activity.
+ * Compact 44dp top-bar capsule matching the side icon orbs: 32dp avatar with
+ * a live status indicator dot (pulsing when active or waiting), bot name, and
+ * a compact count indicator when approvals are pending — no status text.
  */
 @Composable
 internal fun ActivityFloatingCard(
@@ -307,164 +317,140 @@ internal fun ActivityFloatingCard(
     modifier: Modifier = Modifier,
 ) {
     val colors = SpatialTheme.colors
-    val now = rememberPanelNow()
     val summary = panel.data?.summary?.takeIf { it.botId == bot.botId }
     val status = summary?.headlineStatus ?: PanelStatus.Idle
-    val line = panelHeadlineLine(
-        summary = summary,
-        nowMs = now,
-        unknown = !panel.loaded || panel.loadError,
-        stale = panel.stale && panel.loaded,
-    )
-    val openDescription = stringResource(R.string.activity_open, bot.title, line)
-    Box(
+    val pendingApprovals = summary?.pendingApprovals ?: 0
+    val statusColor = panelStatusColor(status)
+    val activeIndicator = status == PanelStatus.Running ||
+        status == PanelStatus.Verifying ||
+        status == PanelStatus.WaitingApproval
+    val statusText = panelStatusLabel(status)
+    val openDescription = stringResource(R.string.activity_open, bot.title, statusText)
+    SpatialGlassSurface(
+        tier = GlassTier.Floating,
+        shape = CircleShape,
+        shadowElevation = 6.dp,
+        onClick = {
+            onOpen(
+                if (pendingApprovals > 0) {
+                    ActivityPanelTab.Activity
+                } else {
+                    ActivityPanelTab.Settings
+                },
+            )
+        },
         modifier = modifier
-            .widthIn(min = 148.dp, max = 320.dp)
-            .padding(top = 25.dp)
+            .heightIn(min = 44.dp)
             .semantics { contentDescription = openDescription }
             .testTag("activity-floating-card"),
     ) {
-        SpatialGlassSurface(
-            tier = GlassTier.Floating,
-            shape = RoundedCornerShape(24.dp),
-            shadowElevation = 8.dp,
-            onClick = {
-                onOpen(
-                    if ((summary?.pendingApprovals ?: 0) > 0) {
-                        ActivityPanelTab.Approvals
-                    } else {
-                        ActivityPanelTab.Activity
-                    },
-                )
-            },
-            modifier = Modifier.fillMaxWidth(),
+        Row(
+            modifier = Modifier.padding(
+                start = 6.dp,
+                end = if (pendingApprovals > 0) 10.dp else 14.dp,
+                top = 6.dp,
+                bottom = 6.dp,
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 18.dp, end = 18.dp, top = 30.dp, bottom = 11.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text(
-                    text = bot.title,
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 16.sp,
-                    ),
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center,
-                )
-                Spacer(Modifier.height(3.dp))
-                if (status == PanelStatus.WaitingApproval) {
-                    val green = frostedGreen()
-                    Text(
-                        text = line,
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp,
-                        ),
-                        color = green.text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(green.background)
-                            .border(0.65.dp, green.border, CircleShape)
-                            .padding(horizontal = 10.dp, vertical = 2.dp),
-                    )
-                } else {
-                    Text(
-                        text = line,
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                        color = if (status == PanelStatus.Failed) {
-                            panelStatusColor(status)
-                        } else {
-                            colors.textSecondary
-                        },
-                        fontWeight = if (status == PanelStatus.Failed) {
-                            FontWeight.SemiBold
-                        } else {
-                            FontWeight.Normal
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .offset(y = (-25).dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(55.dp)
-                    .clip(CircleShape)
-                    .background(colors.canvasBase),
-                contentAlignment = Alignment.Center,
-            ) {
+            Box {
                 ConversationAvatar(
                     conversation = bot,
                     accountName = accountName,
                     members = emptyList(),
-                    size = 50.dp,
+                    size = 32.dp,
                     showWorking = false,
-                    ringColor = colors.canvasBase,
+                    ringColor = colors.canvasElevated,
                 )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .offset(x = 1.dp, y = 1.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (activeIndicator) {
+                        SpatialPulseOrb(
+                            color = statusColor.copy(alpha = 0.45f),
+                            size = 13.dp,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(statusColor)
+                            .border(1.8.dp, colors.canvasElevated, CircleShape),
+                    )
+                }
             }
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .size(12.dp)
-                    .clip(CircleShape)
-                    .background(panelStatusColor(status))
-                    .border(2.dp, colors.canvasBase, CircleShape),
+            Text(
+                text = bot.title,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                ),
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
+            if (pendingApprovals > 0) {
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 18.dp)
+                        .widthIn(min = 18.dp)
+                        .clip(CircleShape)
+                        .background(panelStatusColor(PanelStatus.WaitingApproval))
+                        .padding(horizontal = 5.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (pendingApprovals > 99) "99+" else pendingApprovals.toString(),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = Color.White,
+                    )
+                }
+            }
         }
     }
 }
 
 /* ------------------------------------------------------------------ */
-/* Full-screen panel sheet                                            */
+/* Activity tab sections for the unified Bot Hub                      */
 /* ------------------------------------------------------------------ */
 
+internal fun panelInitialEarlierOpen(botId: String): Boolean =
+    panelGroupOpenState["$botId:earlier"] ?: false
+
 /**
- * The current bot's panel: large avatar, name, status line, and the three
- * segments (activity / to approve / goals). Notification settings live in
- * global settings only, so there is no notification segment here.
+ * Emits the unified Activity tab sections inside BotDetailsScreen: pending
+ * approvals at the top when present, followed by today's run log, earlier
+ * tasks, and goals. Routines live exclusively under the Settings tab.
  */
-@Composable
-internal fun ActivityPanelSheet(
+internal fun LazyListScope.activityPanelTabItems(
     bot: Conversation,
-    accountName: String,
     panel: ActivityPanelUiState,
-    initialTab: ActivityPanelTab,
-    onClose: () -> Unit,
+    nowMs: Long,
+    earlierOpen: Boolean,
+    onEarlierOpenChange: (Boolean) -> Unit,
     onRefresh: () -> Unit,
-    onLoadTask: suspend (String) -> Result<PanelTaskDetail>,
-    onDecide: suspend (PanelApproval, Boolean) -> Boolean,
+    onOpenTask: (PanelTask) -> Unit,
     onDismissTask: (PanelTask) -> Unit,
-    onClearNotice: (Long) -> Unit,
+    onReviewApproval: (PanelApproval) -> Unit,
+    onRejectApproval: (PanelApproval) -> Unit,
     onOpenGoal: (String) -> Unit,
 ) {
-    val colors = SpatialTheme.colors
-    val now = rememberPanelNow()
-    var tab by remember(bot.botId) { mutableStateOf(initialTab) }
-    var openTask by remember(bot.botId) { mutableStateOf<PanelTask?>(null) }
-    var confirming by remember(bot.botId) { mutableStateOf<PanelApproval?>(null) }
-    val scope = rememberCoroutineScope()
-    var earlierOpen by remember(bot.botId) {
-        mutableStateOf(panelGroupOpenState["${bot.botId}:earlier"] ?: false)
-    }
     val data = panel.data?.takeIf { panel.botId == bot.botId }
     val summary = data?.summary
-    val status = summary?.headlineStatus ?: PanelStatus.Idle
     val approvals = data?.approvals.orEmpty()
-    val today = remember(data) { sortPanelTasks(data?.today.orEmpty()) }
-    val earlier = remember(data) { sortPanelTasks(data?.earlier.orEmpty()) }
+    val today = sortPanelTasks(data?.today.orEmpty())
+    val earlier = sortPanelTasks(data?.earlier.orEmpty())
+    val goals = data?.goals.orEmpty()
     val allTasks = today + earlier
     val waitingTasks = resolvePanelWaitingTasks(
         explicit = data?.waitingTasks ?: summary?.waitingTasks,
@@ -476,469 +462,222 @@ internal fun ActivityPanelSheet(
     )
     val panelStale = (data != null && panel.stale) ||
         (data == null && panel.stale && panel.loaded)
-    val headlineUnknown = summary == null && (!panel.loaded || panel.loadError)
 
-    LaunchedEffect(bot.botId) { onRefresh() }
-    // A decided approval leaves the queue; never keep its confirm layer open.
-    LaunchedEffect(approvals) {
-        val current = confirming
-        if (current != null && panel.busyApprovalId == null &&
-            approvals.none { it.id == current.id } && data != null
-        ) {
-            confirming = null
-        }
-    }
-    panel.notice?.let { notice ->
-        LaunchedEffect(notice.id) {
-            delay(4_000)
-            onClearNotice(notice.id)
-        }
-    }
-    BackHandler(enabled = confirming == null && openTask == null) { onClose() }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.canvasBase)
-            .testTag("activity-panel-sheet"),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding(),
-        ) {
+    if (data != null && (panelStale || data.truncated)) {
+        item(key = "panel-stale") {
+            val colors = SpatialTheme.colors
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.warning.copy(alpha = 0.08f))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Spacer(Modifier.weight(1f))
-                SpatialIconOrb(
-                    icon = Icons.Outlined.Close,
-                    contentDescription = stringResource(R.string.activity_close),
-                    onClick = onClose,
-                    testTag = "activity-panel-close",
-                )
-            }
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 22.dp),
-            ) {
-                item(key = "panel-header") {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Box {
-                            ConversationAvatar(
-                                conversation = bot,
-                                accountName = accountName,
-                                members = emptyList(),
-                                size = 96.dp,
-                                showWorking = false,
-                                ringColor = colors.canvasBase,
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .size(16.dp)
-                                    .clip(CircleShape)
-                                    .background(panelStatusColor(status))
-                                    .border(2.5.dp, colors.canvasBase, CircleShape),
-                            )
-                        }
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = bot.title,
-                            style = MaterialTheme.typography.headlineMedium.copy(
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 26.sp,
-                            ),
-                            color = colors.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        val line = panelHeadlineLine(
-                            summary = summary,
-                            nowMs = now,
-                            unknown = headlineUnknown,
-                            stale = panelStale,
-                        )
-                        if (status == PanelStatus.WaitingApproval) {
-                            val green = frostedGreen()
-                            Text(
-                                text = line,
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontWeight = FontWeight.Medium,
-                                    fontSize = 14.sp,
-                                ),
-                                color = green.text,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(green.background)
-                                    .border(0.65.dp, green.border, CircleShape)
-                                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                            )
-                        } else {
-                            Text(
-                                text = line,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
-                                color = if (status == PanelStatus.Failed) {
-                                    panelStatusColor(status)
-                                } else {
-                                    colors.textSecondary
-                                },
-                                fontWeight = if (status == PanelStatus.Failed) {
-                                    FontWeight.Medium
-                                } else {
-                                    FontWeight.Normal
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        data?.generatedAt?.let { generatedAt ->
-                            Text(
-                                text = stringResource(
-                                    R.string.activity_updated_at,
-                                    panelTimeText(generatedAt),
-                                ),
-                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                                color = colors.textTertiary,
-                            )
-                        }
-                        Spacer(Modifier.height(20.dp))
-                        PanelSegmentedControl(
-                            tab = tab,
-                            approvalCount = if (data != null) {
-                                approvals.size
-                            } else {
-                                summary?.pendingApprovals ?: 0
-                            },
-                            onTabChange = { tab = it },
-                        )
-                        Spacer(Modifier.height(12.dp))
-                    }
-                }
-                if (data != null && (panelStale || data.truncated)) {
-                    item(key = "panel-stale") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.warning.copy(alpha = 0.08f))
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = listOfNotNull(
-                                    if (panelStale) {
-                                        stringResource(R.string.activity_refresh_failed)
-                                    } else {
-                                        null
-                                    },
-                                    if (data.truncated) {
-                                        stringResource(R.string.activity_list_truncated)
-                                    } else {
-                                        null
-                                    },
-                                ).joinToString(" "),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.textSecondary,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (panelStale) {
-                                TextButton(
-                                    onClick = onRefresh,
-                                    modifier = Modifier.heightIn(min = 44.dp),
-                                ) {
-                                    Text(
-                                        stringResource(R.string.activity_retry),
-                                        color = colors.textPrimary,
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                    }
-                }
-                when {
-                    panel.loadError && data == null -> {
-                        item(key = "panel-error") {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 32.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.activity_load_failed, bot.title),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.textSecondary,
-                                    textAlign = TextAlign.Center,
-                                )
-                                TextButton(
-                                    onClick = onRefresh,
-                                    modifier = Modifier.heightIn(min = 44.dp),
-                                ) {
-                                    Text(
-                                        stringResource(R.string.activity_retry),
-                                        color = colors.accent,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    !panel.loaded && data == null -> {
-                        item(key = "panel-loading") {
-                            Text(
-                                text = stringResource(R.string.activity_loading),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.textSecondary,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 32.dp),
-                            )
-                        }
-                    }
-                    tab == ActivityPanelTab.Activity -> {
-                        if (waitingTasks > 0) {
-                            item(key = "waiting-notice") {
-                                val green = frostedGreen()
-                                Text(
-                                    text = stringResource(
-                                        R.string.activity_waiting_tasks_notice,
-                                        waitingTasks,
-                                    ),
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
-                                    color = green.text,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(green.background)
-                                        .border(0.65.dp, green.border, RoundedCornerShape(10.dp))
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                )
-                                Spacer(Modifier.height(8.dp))
-                            }
-                        }
-                        item(key = "scheduled-heading") {
-                            PanelGroupHeading(
-                                title = stringResource(
-                                    R.string.activity_scheduled_count,
-                                    data?.scheduled?.size ?: 0,
-                                ),
-                                groupKey = "scheduled",
-                                botId = bot.botId.orEmpty(),
-                                defaultOpen = true,
-                            ) { open ->
-                                if (open) {
-                                    if (data?.scheduled.isNullOrEmpty()) {
-                                        PanelEmptyLine(R.string.activity_nothing_scheduled)
-                                    } else {
-                                        data?.scheduled?.forEach { entry ->
-                                            PanelScheduledRow(entry)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        item(key = "today-heading") {
-                            Spacer(Modifier.height(12.dp))
-                            PanelGroupHeading(
-                                title = stringResource(R.string.activity_today_count, today.size),
-                                groupKey = "today",
-                                botId = bot.botId.orEmpty(),
-                                defaultOpen = true,
-                            ) { open ->
-                                if (open && today.isEmpty()) {
-                                    PanelEmptyLine(R.string.activity_no_tasks_today)
-                                }
-                            }
-                        }
-                        items(today, key = { "today-${it.id}" }) { task ->
-                            PanelTaskRow(
-                                task = task,
-                                nowMs = now,
-                                onDismiss = { onDismissTask(task) },
-                            ) { openTask = task }
-                        }
-                        if (earlier.isNotEmpty()) {
-                            item(key = "earlier-heading") {
-                                Spacer(Modifier.height(12.dp))
-                                PanelGroupHeading(
-                                    title = stringResource(
-                                        R.string.activity_earlier_count,
-                                        earlier.size,
-                                    ),
-                                    groupKey = "earlier",
-                                    botId = bot.botId.orEmpty(),
-                                    defaultOpen = false,
-                                    controlledOpen = earlierOpen,
-                                    onControlledToggle = { earlierOpen = it },
-                                ) { }
-                            }
-                            items(earlier, key = { "earlier-${it.id}" }) { task ->
-                                // Earlier stays folded until its heading opens it; the
-                                // heading owns the fold state through composition.
-                                if (earlierOpen) {
-                                    PanelTaskRow(
-                                        task = task,
-                                        nowMs = now,
-                                        onDismiss = { onDismissTask(task) },
-                                    ) { openTask = task }
-                                }
-                            }
-                        }
-                    }
-                    tab == ActivityPanelTab.Approvals -> {
-                        if (approvals.isEmpty()) {
-                            item(key = "approvals-empty") {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 24.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.activity_nothing_to_approve),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = colors.textSecondary,
-                                        textAlign = TextAlign.Center,
-                                    )
-                                    if (waitingTasks > 0) {
-                                        Spacer(Modifier.height(8.dp))
-                                        Text(
-                                            text = stringResource(
-                                                R.string.activity_waiting_tasks_short,
-                                                waitingTasks,
-                                            ),
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = colors.textSecondary,
-                                            textAlign = TextAlign.Center,
-                                        )
-                                        TextButton(
-                                            onClick = { tab = ActivityPanelTab.Activity },
-                                            modifier = Modifier.heightIn(min = 44.dp),
-                                        ) {
-                                            Text(
-                                                stringResource(R.string.activity_view_waiting_tasks),
-                                                color = colors.accent,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            items(approvals, key = { "approval-${it.id}" }) { approval ->
-                                PanelApprovalCard(
-                                    approval = approval,
-                                    nowMs = now,
-                                    busy = panel.busyApprovalId != null,
-                                    onReview = { confirming = approval },
-                                    onReject = { scope.launch { onDecide(approval, false) } },
-                                )
-                                Spacer(Modifier.height(8.dp))
-                            }
-                        }
-                    }
-                    else -> {
-                        item(key = "goals-heading") {
-                            Text(
-                                text = stringResource(R.string.activity_goals_of, bot.title),
-                                style = MaterialTheme.typography.titleLarge.copy(
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 18.sp,
-                                ),
-                                color = colors.textPrimary,
-                                modifier = Modifier.padding(horizontal = 4.dp),
-                            )
-                            Spacer(Modifier.height(4.dp))
-                        }
-                        if (data?.goals.isNullOrEmpty()) {
-                            item(key = "goals-empty") {
-                                Text(
-                                    text = stringResource(R.string.activity_no_goals),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.textSecondary,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 24.dp),
-                                )
-                            }
-                        } else {
-                            items(data?.goals.orEmpty(), key = { "goal-${it.id}" }) { goal ->
-                                PanelGoalRow(goal) {
-                                    onClose()
-                                    onOpenGoal(goal.id)
-                                }
-                            }
-                        }
-                    }
-                }
-                item(key = "panel-bottom") { Spacer(Modifier.height(24.dp)) }
-            }
-        }
-
-        panel.notice?.let { notice ->
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 16.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.textPrimary)
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
-                    .testTag("activity-panel-notice"),
-            ) {
                 Text(
-                    text = panelNoticeText(notice),
-                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
-                    color = colors.canvasBase,
+                    text = listOfNotNull(
+                        if (panelStale) {
+                            stringResource(R.string.activity_refresh_failed)
+                        } else {
+                            null
+                        },
+                        if (data.truncated) {
+                            stringResource(R.string.activity_list_truncated)
+                        } else {
+                            null
+                        },
+                    ).joinToString(" "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                if (panelStale) {
+                    TextButton(
+                        onClick = onRefresh,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text(
+                            stringResource(R.string.activity_retry),
+                            color = colors.textPrimary,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+
+    when {
+        panel.loadError && data == null -> {
+            item(key = "panel-error") {
+                val colors = SpatialTheme.colors
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = stringResource(R.string.activity_load_failed, bot.title),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textSecondary,
+                        textAlign = TextAlign.Center,
+                    )
+                    TextButton(
+                        onClick = onRefresh,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text(
+                            stringResource(R.string.activity_retry),
+                            color = colors.accent,
+                        )
+                    }
+                }
+            }
+        }
+        !panel.loaded && data == null -> {
+            item(key = "panel-loading") {
+                Text(
+                    text = stringResource(R.string.activity_loading),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = SpatialTheme.colors.textSecondary,
                     textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 32.dp),
                 )
             }
         }
-
-        val liveTask = openTask?.let { task ->
-            allTasks.firstOrNull { it.id == task.id } ?: task
-        }
-        if (liveTask != null) {
-            val approvalForTask = liveTask.approvalId?.let { approvalId ->
-                approvals.firstOrNull { it.id == approvalId }
+        else -> {
+            if (approvals.isNotEmpty()) {
+                item(key = "approvals-heading") {
+                    Text(
+                        text = "${stringResource(R.string.activity_tab_approvals)} · ${approvals.size}",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp,
+                        ),
+                        color = SpatialTheme.colors.textPrimary,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                    )
+                }
+                items(approvals, key = { "approval-${it.id}" }) { approval ->
+                    PanelApprovalCard(
+                        approval = approval,
+                        nowMs = nowMs,
+                        busy = panel.busyApprovalId != null,
+                        onReview = { onReviewApproval(approval) },
+                        onReject = { onRejectApproval(approval) },
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                item(key = "approvals-spacer") { Spacer(Modifier.height(6.dp)) }
             }
-            ActivityTaskDetailSheet(
-                botName = bot.title,
-                task = liveTask,
-                approval = approvalForTask,
-                busyApprovalId = panel.busyApprovalId,
-                refreshKey = data?.generatedAt,
-                onClose = { openTask = null },
-                onLoadTask = onLoadTask,
-                onApprove = { confirming = it },
-                onReject = { approval -> scope.launch { onDecide(approval, false) } },
-            )
+            if (waitingTasks > 0) {
+                item(key = "waiting-notice") {
+                    val green = frostedGreen()
+                    Text(
+                        text = stringResource(
+                            R.string.activity_waiting_tasks_notice,
+                            waitingTasks,
+                        ),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
+                        color = green.text,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(green.background)
+                            .border(0.65.dp, green.border, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                }
+            }
+            item(key = "today-heading") {
+                PanelGroupHeading(
+                    title = stringResource(R.string.activity_today_count, today.size),
+                    groupKey = "today",
+                    botId = bot.botId.orEmpty(),
+                    defaultOpen = true,
+                ) { open ->
+                    if (open && today.isEmpty()) {
+                        PanelEmptyLine(R.string.activity_no_tasks_today)
+                    }
+                }
+            }
+            items(today, key = { "today-${it.id}" }) { task ->
+                PanelTaskRow(
+                    task = task,
+                    nowMs = nowMs,
+                    onDismiss = { onDismissTask(task) },
+                ) { onOpenTask(task) }
+            }
+            if (earlier.isNotEmpty()) {
+                item(key = "earlier-heading") {
+                    Spacer(Modifier.height(8.dp))
+                    PanelGroupHeading(
+                        title = stringResource(
+                            R.string.activity_earlier_count,
+                            earlier.size,
+                        ),
+                        groupKey = "earlier",
+                        botId = bot.botId.orEmpty(),
+                        defaultOpen = false,
+                        controlledOpen = earlierOpen,
+                        onControlledToggle = onEarlierOpenChange,
+                    ) { }
+                }
+                items(earlier, key = { "earlier-${it.id}" }) { task ->
+                    if (earlierOpen) {
+                        PanelTaskRow(
+                            task = task,
+                            nowMs = nowMs,
+                            onDismiss = { onDismissTask(task) },
+                        ) { onOpenTask(task) }
+                    }
+                }
+            }
+            if (goals.isNotEmpty()) {
+                item(key = "goals-heading") {
+                    Spacer(Modifier.height(8.dp))
+                    PanelGroupHeading(
+                        title = "${stringResource(R.string.activity_tab_goals)} · ${goals.size}",
+                        groupKey = "goals",
+                        botId = bot.botId.orEmpty(),
+                        defaultOpen = true,
+                    ) { }
+                }
+                items(goals, key = { "goal-${it.id}" }) { goal ->
+                    PanelGoalRow(goal) {
+                        onOpenGoal(goal.id)
+                    }
+                }
+            }
         }
-        confirming?.let { approval ->
-            ActivityApprovalConfirmSheet(
-                approval = approval,
-                busy = panel.busyApprovalId == approval.id,
-                anyBusy = panel.busyApprovalId != null,
-                onCancel = { confirming = null },
-                onDecide = onDecide,
-                onSettled = { confirming = null },
-            )
-        }
+    }
+}
+
+@Composable
+internal fun ActivityPanelNoticeToast(
+    notice: PanelNotice,
+    modifier: Modifier = Modifier,
+) {
+    val colors = SpatialTheme.colors
+    Box(
+        modifier = modifier
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.textPrimary)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("activity-panel-notice"),
+    ) {
+        Text(
+            text = panelNoticeText(notice),
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
+            color = colors.canvasBase,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 
@@ -987,35 +726,34 @@ private fun panelNoticeText(notice: PanelNotice): String = when (notice) {
 }
 
 @Composable
-private fun PanelSegmentedControl(
+internal fun PanelSegmentedControl(
     tab: ActivityPanelTab,
     approvalCount: Int,
     onTabChange: (ActivityPanelTab) -> Unit,
 ) {
     val colors = SpatialTheme.colors
     val segments = listOf(
-        Triple(ActivityPanelTab.Activity, R.string.activity_tab_activity, Icons.Outlined.Assignment),
-        Triple(ActivityPanelTab.Approvals, R.string.activity_tab_approvals, Icons.Outlined.Schedule),
-        Triple(ActivityPanelTab.Goals, R.string.activity_tab_goals, Icons.Outlined.TrackChanges),
+        ActivityPanelTab.Settings to R.string.activity_tab_settings,
+        ActivityPanelTab.Activity to R.string.activity_tab_activity,
     )
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(CircleShape)
+            .clip(RoundedCornerShape(12.dp))
             .background(colors.glassSubtle)
-            .padding(4.dp),
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        segments.forEach { (segment, labelRes, icon) ->
+        segments.forEach { (segment, labelRes) ->
             val selected = tab == segment
-            Column(
+            Row(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 52.dp)
-                    .clip(CircleShape)
+                    .heightIn(min = 36.dp)
+                    .clip(RoundedCornerShape(9.dp))
                     .background(
                         when {
                             !selected -> Color.Transparent
-                            // Dark selected segment needs a clearly lifted fill.
                             colors.isDark -> Color(0xFF333333)
                             else -> colors.canvasElevated
                         },
@@ -1029,7 +767,7 @@ private fun PanelSegmentedControl(
                                 } else {
                                     colors.hairline
                                 },
-                                CircleShape,
+                                RoundedCornerShape(9.dp),
                             )
                         } else {
                             Modifier
@@ -1038,47 +776,40 @@ private fun PanelSegmentedControl(
                     .clickable(role = Role.Tab) { onTabChange(segment) }
                     .semantics { this.selected = selected }
                     .testTag("activity-tab-${segment.name.lowercase()}"),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = if (selected) colors.textPrimary else colors.textSecondary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    if (segment == ActivityPanelTab.Approvals && approvalCount > 0) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .offset(x = 12.dp, y = (-6).dp)
-                                .heightIn(min = 16.dp)
-                                .widthIn(min = 16.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFFEF4444))
-                                .padding(horizontal = 4.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = if (approvalCount > 99) "99+" else approvalCount.toString(),
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                                color = Color.White,
-                            )
-                        }
-                    }
-                }
                 Text(
                     text = stringResource(labelRes),
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     ),
                     color = if (selected) colors.textPrimary else colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                if (segment == ActivityPanelTab.Activity && approvalCount > 0) {
+                    Spacer(Modifier.width(5.dp))
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 16.dp)
+                            .widthIn(min = 16.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFEF4444))
+                            .padding(horizontal = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (approvalCount > 99) "99+" else approvalCount.toString(),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = Color.White,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1117,9 +848,9 @@ private fun PanelGroupHeading(
     ) {
         Text(
             text = title,
-            style = MaterialTheme.typography.titleLarge.copy(
+            style = MaterialTheme.typography.titleMedium.copy(
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 18.sp,
+                fontSize = 15.sp,
             ),
             color = colors.textPrimary,
             modifier = Modifier.weight(1f),
@@ -1144,84 +875,6 @@ private fun PanelEmptyLine(textRes: Int) {
         color = SpatialTheme.colors.textSecondary,
         modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
     )
-}
-
-@Composable
-private fun PanelScheduledRow(entry: PanelScheduledTask) {
-    val colors = SpatialTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 44.dp)
-            .padding(horizontal = 8.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Icon(
-            imageVector = Icons.Outlined.History,
-            contentDescription = null,
-            tint = colors.textSecondary,
-            modifier = Modifier.size(16.dp),
-        )
-        Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = entry.title,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 14.sp,
-                    ),
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (entry.paused) {
-                    Spacer(Modifier.width(8.dp))
-                    PanelPill(
-                        text = stringResource(R.string.activity_paused),
-                        background = colors.glassSubtle,
-                        textColor = colors.textSecondary,
-                    )
-                }
-            }
-            val lastLabel = when {
-                panelLastResultIsSkipped(entry.lastResult) ->
-                    stringResource(R.string.activity_skipped)
-                else -> panelLastResultStatus(entry.lastResult)?.let { panelStatusLabel(it) }
-            }
-            val meta = listOfNotNull(
-                entry.scheduleText,
-                lastLabel?.let { stringResource(R.string.activity_last_run, it) },
-            ).joinToString(" · ")
-            if (meta.isNotEmpty()) {
-                Text(
-                    text = meta,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            entry.lastDetail?.let { detail ->
-                Text(
-                    text = detail,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        if (!entry.paused && entry.nextRunAt != null) {
-            Text(
-                text = stringResource(R.string.activity_next_run, panelTimeText(entry.nextRunAt)),
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                color = colors.textSecondary,
-                textAlign = TextAlign.End,
-            )
-        }
-    }
 }
 
 @Composable

@@ -4,10 +4,12 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,10 +18,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -60,6 +65,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,12 +73,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.outcomego.android.ActivityPanelUiState
+import com.outcomego.android.R
 import com.outcomego.android.data.Conversation
+import com.outcomego.android.data.PanelApproval
+import com.outcomego.android.data.PanelStatus
+import com.outcomego.android.data.PanelTask
+import com.outcomego.android.data.PanelTaskDetail
+import com.outcomego.android.data.sortPanelTasks
 import com.outcomego.android.ui.designsystem.GlassTier
 import com.outcomego.android.ui.designsystem.SpatialFloatingTopBar
 import com.outcomego.android.ui.designsystem.SpatialGlassSurface
@@ -86,6 +101,17 @@ import com.outcomego.android.ui.designsystem.SpatialSecondaryButton
 import com.outcomego.android.ui.designsystem.SpatialSpacing
 import com.outcomego.android.ui.designsystem.SpatialTheme
 import com.outcomego.android.ui.formatRoutineStatus
+import com.outcomego.android.ui.screens.chat.ActivityApprovalConfirmSheet
+import com.outcomego.android.ui.screens.chat.ActivityPanelNoticeToast
+import com.outcomego.android.ui.screens.chat.ActivityPanelTab
+import com.outcomego.android.ui.screens.chat.ActivityTaskDetailSheet
+import com.outcomego.android.ui.screens.chat.PanelSegmentedControl
+import com.outcomego.android.ui.screens.chat.activityPanelTabItems
+import com.outcomego.android.ui.screens.chat.frostedGreen
+import com.outcomego.android.ui.screens.chat.panelHeadlineLine
+import com.outcomego.android.ui.screens.chat.panelInitialEarlierOpen
+import com.outcomego.android.ui.screens.chat.panelStatusColor
+import com.outcomego.android.ui.screens.chat.rememberPanelNow
 import com.outcomego.android.ui.screens.directory.BotAvatar
 import com.outcomego.android.ui.screens.directory.ConversationAvatar
 import com.outcomego.android.ui.screens.directory.ServerBotAvatar
@@ -113,9 +139,20 @@ import com.outcomego.features.localizedText
 @Composable
 internal fun BotDetailsScreen(
     conversation: Conversation?,
+    accountName: String = "",
     routinesState: FeatureLoadState<List<Routine>>? = null,
     libraryState: ChannelLibraryState? = null,
     isEnterpriseSpace: Boolean = false,
+    activityPanel: ActivityPanelUiState = ActivityPanelUiState(),
+    initialTab: ActivityPanelTab = ActivityPanelTab.Settings,
+    onRefreshActivityPanel: () -> Unit = {},
+    onLoadActivityTask: suspend (String) -> Result<PanelTaskDetail> = {
+        Result.failure(UnsupportedOperationException("Activity detail unavailable."))
+    },
+    onDecideActivityApproval: suspend (PanelApproval, Boolean) -> Boolean = { _, _ -> false },
+    onDismissActivityTask: (PanelTask) -> Unit = {},
+    onClearActivityPanelNotice: (Long) -> Unit = {},
+    onOpenGoal: (String) -> Unit = {},
     onBack: () -> Unit,
     onOpenChat: () -> Unit,
     onComputer: () -> Unit,
@@ -143,328 +180,471 @@ internal fun BotDetailsScreen(
     var notificationsEnabled by remember(conversation?.id, conversation?.notificationsEnabled) {
         mutableStateOf(conversation?.notificationsEnabled ?: true)
     }
-    val scrollState = rememberScrollState()
+    val hasActivity = conversation?.isBot == true && !conversation.botId.isNullOrBlank()
+    var tab by remember(conversation?.id, initialTab) {
+        mutableStateOf(if (hasActivity) initialTab else ActivityPanelTab.Settings)
+    }
+    var openTask by remember(conversation?.botId) { mutableStateOf<PanelTask?>(null) }
+    var confirming by remember(conversation?.botId) { mutableStateOf<PanelApproval?>(null) }
+    var earlierOpen by remember(conversation?.botId) {
+        mutableStateOf(panelInitialEarlierOpen(conversation?.botId.orEmpty()))
+    }
+    val scope = rememberCoroutineScope()
+    val now = rememberPanelNow()
+    val data = if (hasActivity) {
+        activityPanel.data?.takeIf { activityPanel.botId == conversation?.botId }
+    } else {
+        null
+    }
+    val summary = data?.summary
+    val status = summary?.headlineStatus ?: PanelStatus.Idle
+    val approvals = data?.approvals.orEmpty()
+    val allTasks = remember(data) {
+        sortPanelTasks(data?.today.orEmpty()) + sortPanelTasks(data?.earlier.orEmpty())
+    }
+    val panelStale = (data != null && activityPanel.stale) ||
+        (data == null && activityPanel.stale && activityPanel.loaded)
+    val headlineUnknown = summary == null && (!activityPanel.loaded || activityPanel.loadError)
+
+    LaunchedEffect(conversation?.botId) {
+        if (hasActivity) onRefreshActivityPanel()
+    }
+    LaunchedEffect(approvals) {
+        val current = confirming
+        if (current != null && activityPanel.busyApprovalId == null &&
+            approvals.none { it.id == current.id } && data != null
+        ) {
+            confirming = null
+        }
+    }
+    activityPanel.notice?.let { notice ->
+        LaunchedEffect(notice.id) {
+            delay(4_000)
+            onClearActivityPanelNotice(notice.id)
+        }
+    }
+
+    val listState = rememberLazyListState()
     val titleRevealThresholdPx = with(LocalDensity.current) { 92.dp.roundToPx() }
     val showScrolledTitle by remember(conversation?.title, titleRevealThresholdPx) {
         derivedStateOf {
-            !conversation?.title.isNullOrBlank() && scrollState.value > titleRevealThresholdPx
+            !conversation?.title.isNullOrBlank() &&
+                (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > titleRevealThresholdPx)
         }
     }
     val colors = SpatialTheme.colors
 
-    Box(Modifier.fillMaxSize()) {
-        Column(
-            Modifier
+    Box(Modifier.fillMaxSize().testTag("bot-hub-screen")) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(scrollState)
                 .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(top = 8.dp, bottom = 24.dp, start = SpatialSpacing.md, end = SpatialSpacing.md),
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(
+                top = 8.dp,
+                bottom = 24.dp,
+                start = SpatialSpacing.md,
+                end = SpatialSpacing.md,
+            ),
         ) {
-            conversation?.let {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    SpatialGlassSurface(
-                        tier = GlassTier.Card,
-                        shape = CircleShape,
-                        shadowElevation = 6.dp,
-                        modifier = Modifier.size(68.dp),
+            item(key = "bot-header") {
+                conversation?.let { bot ->
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Box(Modifier.fillMaxSize().padding(3.dp), contentAlignment = Alignment.Center) {
-                            BotAvatar(it, 62.dp)
+                        Box {
+                            SpatialGlassSurface(
+                                tier = GlassTier.Card,
+                                shape = CircleShape,
+                                shadowElevation = 6.dp,
+                                modifier = Modifier.size(68.dp),
+                            ) {
+                                Box(Modifier.fillMaxSize().padding(3.dp), contentAlignment = Alignment.Center) {
+                                    BotAvatar(bot, 62.dp)
+                                }
+                            }
+                            if (hasActivity) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .size(14.dp)
+                                        .clip(CircleShape)
+                                        .background(panelStatusColor(status))
+                                        .border(2.dp, colors.canvasBase, CircleShape),
+                                )
+                            }
                         }
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        it.title,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.textPrimary,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (it.botTitle.isNotBlank()) {
-                        Spacer(Modifier.height(2.dp))
+                        Spacer(Modifier.height(6.dp))
                         Text(
-                            it.botTitle.trim(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary,
+                            bot.title,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
                             textAlign = TextAlign.Center,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                }
-                if (it.subtitle.isNotBlank()) {
-                    val trimmedSubtitle = remember(it.subtitle) { it.subtitle.trim() }
-                    val collapsedSubtitle = remember(trimmedSubtitle) {
-                        trimmedSubtitle.replace(Regex("\\s*\\n+\\s*"), " ")
-                    }
-                    var descriptionExpanded by remember(it.id, trimmedSubtitle) { mutableStateOf(false) }
-                    var descriptionOverflow by remember(it.id, trimmedSubtitle) { mutableStateOf(false) }
-                    val descriptionExpandable = descriptionOverflow || collapsedSubtitle != trimmedSubtitle
-
-                    Spacer(Modifier.height(8.dp))
-                    SpatialGlassSurface(
-                        tier = GlassTier.Card,
-                        shape = RoundedCornerShape(SpatialRadii.lg),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .then(
-                                    if (descriptionExpandable || descriptionExpanded) {
-                                        Modifier.clickable(
-                                            onClickLabel = if (descriptionExpanded) {
-                                                localizedText("Collapse description", "收起描述")
-                                            } else {
-                                                localizedText("Expand description", "展开描述")
-                                            },
-                                        ) {
-                                            descriptionExpanded = !descriptionExpanded
-                                        }
-                                    } else {
-                                        Modifier
-                                    },
+                        if (bot.botTitle.isNotBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                bot.botTitle.trim(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (hasActivity && (status == PanelStatus.WaitingApproval || status == PanelStatus.Failed)) {
+                            Spacer(Modifier.height(6.dp))
+                            val line = panelHeadlineLine(
+                                summary = summary,
+                                nowMs = now,
+                                unknown = headlineUnknown,
+                                stale = panelStale,
+                            )
+                            if (status == PanelStatus.WaitingApproval) {
+                                val green = frostedGreen()
+                                Text(
+                                    text = line,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 12.sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = green.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(green.background)
+                                        .border(0.65.dp, green.border, CircleShape)
+                                        .padding(horizontal = 10.dp, vertical = 3.dp),
                                 )
-                                .animateContentSize()
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            } else {
+                                Text(
+                                    text = line,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 12.sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = panelStatusColor(status),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (hasActivity) {
+                            Spacer(Modifier.height(12.dp))
+                            PanelSegmentedControl(
+                                tab = tab,
+                                approvalCount = if (data != null) {
+                                    approvals.size
+                                } else {
+                                    summary?.pendingApprovals ?: 0
+                                },
+                                onTabChange = { tab = it },
+                            )
+                            Spacer(Modifier.height(12.dp))
+                        } else {
+                            Spacer(Modifier.height(10.dp))
+                        }
+                    }
+                } ?: Spacer(Modifier.height(56.dp))
+            }
+
+            if (hasActivity && conversation != null && tab == ActivityPanelTab.Activity) {
+                activityPanelTabItems(
+                    bot = conversation,
+                    panel = activityPanel,
+                    nowMs = now,
+                    earlierOpen = earlierOpen,
+                    onEarlierOpenChange = { earlierOpen = it },
+                    onRefresh = onRefreshActivityPanel,
+                    onOpenTask = { openTask = it },
+                    onDismissTask = onDismissActivityTask,
+                    onReviewApproval = { confirming = it },
+                    onRejectApproval = { approval ->
+                        scope.launch { onDecideActivityApproval(approval, false) }
+                    },
+                    onOpenGoal = onOpenGoal,
+                )
+            } else {
+                item(key = "bot-settings") {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        conversation?.let { it ->
+                            if (it.subtitle.isNotBlank()) {
+                                val trimmedSubtitle = remember(it.subtitle) { it.subtitle.trim() }
+                                val collapsedSubtitle = remember(trimmedSubtitle) {
+                                    trimmedSubtitle.replace(Regex("\\s*\\n+\\s*"), " ")
+                                }
+                                var descriptionExpanded by remember(it.id, trimmedSubtitle) { mutableStateOf(false) }
+                                var descriptionOverflow by remember(it.id, trimmedSubtitle) { mutableStateOf(false) }
+                                val descriptionExpandable = descriptionOverflow || collapsedSubtitle != trimmedSubtitle
+
+                                SpatialGlassSurface(
+                                    tier = GlassTier.Card,
+                                    shape = RoundedCornerShape(SpatialRadii.lg),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .then(
+                                                if (descriptionExpandable || descriptionExpanded) {
+                                                    Modifier.clickable(
+                                                        onClickLabel = if (descriptionExpanded) {
+                                                            localizedText("Collapse description", "收起描述")
+                                                        } else {
+                                                            localizedText("Expand description", "展开描述")
+                                                        },
+                                                    ) {
+                                                        descriptionExpanded = !descriptionExpanded
+                                                    }
+                                                } else {
+                                                    Modifier
+                                                },
+                                            )
+                                            .animateContentSize()
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.Bottom,
+                                        ) {
+                                            Text(
+                                                text = if (descriptionExpanded) trimmedSubtitle else collapsedSubtitle,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = colors.textSecondary,
+                                                maxLines = if (descriptionExpanded) Int.MAX_VALUE else 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                                onTextLayout = { layoutResult ->
+                                                    if (!descriptionExpanded) {
+                                                        descriptionOverflow = layoutResult.hasVisualOverflow
+                                                    }
+                                                },
+                                            )
+                                            if (!descriptionExpanded && descriptionExpandable) {
+                                                Spacer(Modifier.width(6.dp))
+                                                Icon(
+                                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                                    contentDescription = null,
+                                                    tint = colors.textTertiary,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                        if (descriptionExpanded) {
+                                            Spacer(Modifier.height(6.dp))
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.End,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    localizedText("Show less", "收起"),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = colors.accent,
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.Default.KeyboardArrowUp,
+                                                    contentDescription = null,
+                                                    tint = colors.accent,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(12.dp))
+                            }
+                        }
+                        val routinesStatus = formatRoutineStatus(
+                            state = routinesState,
+                            isChinese = LocalAppLanguage.current == AppSettings.Language.Chinese,
+                        )
+                        val libraryStatus = libraryState?.takeIf { it.hasLoaded }?.let { lib ->
+                            val count = lib.items.size
+                            when {
+                                count == 0 -> null
+                                lib.nextCursor != null -> localizedText("${count}+ items", "${count}+ 项")
+                                else -> localizedText("$count items", "$count 项")
+                            }
+                        }
+                        SpatialGroupedSection(tier = GlassTier.Card) {
+                            CapabilityRow(
+                                icon = Icons.Default.AccessTime,
+                                title = localizedText("Scheduled routines", "定时任务"),
+                                status = routinesStatus,
+                                onClick = onRoutines,
+                            )
+                            SpatialHairlineDivider(insetStart = 54.dp)
+                            CapabilityRow(
+                                icon = Icons.Default.FolderOpen,
+                                title = localizedText("Library", "资料库"),
+                                status = libraryStatus,
+                                onClick = onLibrary,
+                            )
+                            if (onMemories != null) {
+                                SpatialHairlineDivider(insetStart = 54.dp)
+                                CapabilityRow(
+                                    icon = Icons.Default.Psychology,
+                                    title = localizedText("Memories", "记忆"),
+                                    status = if (memoryUpdated) localizedText("Updated", "有更新") else null,
+                                    onClick = onMemories,
+                                )
+                            }
+                            SpatialHairlineDivider(insetStart = 54.dp)
+                            CapabilityRow(
+                                icon = Icons.Default.Computer,
+                                title = localizedText("Cloud computer", "云电脑"),
+                                status = localizedText("Idle", "空闲"),
+                                onClick = onComputer,
+                            )
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+                        SpatialGroupedSection(
+                            tier = GlassTier.Card,
+                            footer = localizedText(
+                                "The bot will notify you when work is ready for your attention.",
+                                "机器人完成任务或需要你处理时通知你。",
+                            ),
                         ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.Bottom,
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                Icon(Icons.Default.Notifications, contentDescription = null, tint = colors.textSecondary)
+                                Spacer(Modifier.width(14.dp))
                                 Text(
-                                    text = if (descriptionExpanded) trimmedSubtitle else collapsedSubtitle,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.textSecondary,
-                                    maxLines = if (descriptionExpanded) Int.MAX_VALUE else 2,
-                                    overflow = TextOverflow.Ellipsis,
+                                    localizedText("Notifications", "通知"),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.textPrimary,
                                     modifier = Modifier.weight(1f),
-                                    onTextLayout = { layoutResult ->
-                                        if (!descriptionExpanded) {
-                                            descriptionOverflow = layoutResult.hasVisualOverflow
-                                        }
+                                )
+                                Switch(
+                                    checked = notificationsEnabled,
+                                    onCheckedChange = {
+                                        notificationsEnabled = it
+                                        conversation?.let { row -> onNotifications(row, it) }
                                     },
                                 )
-                                if (!descriptionExpanded && descriptionExpandable) {
-                                    Spacer(Modifier.width(6.dp))
-                                    Icon(
-                                        imageVector = Icons.Default.KeyboardArrowDown,
-                                        contentDescription = null,
-                                        tint = colors.textTertiary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
                             }
-                            if (descriptionExpanded) {
-                                Spacer(Modifier.height(6.dp))
+                        }
+                        if (!isEnterpriseSpace && conversation != null) {
+                            val isChinese = LocalAppLanguage.current == AppSettings.Language.Chinese
+                            val modelSummary = conversation.botModel?.let { selection ->
+                                val reasoningSuffix = selection.reasoning?.takeIf { it.isNotBlank() }?.let { " · ${reasoningDisplayLabel(it, isChinese)}" }.orEmpty()
+                                "${selection.providerId} / ${selection.modelId}$reasoningSuffix"
+                            } ?: localizedText("Use global model", "跟随全局模型")
+                            val effectiveSummary = conversation.botEffectiveModel?.let { eff ->
+                                val reasoningSuffix = eff.reasoning?.takeIf { it.isNotBlank() }?.let { " · ${reasoningDisplayLabel(it, isChinese)}" }.orEmpty()
+                                localizedText(
+                                    "Effective model: ${eff.providerId} / ${eff.modelId}$reasoningSuffix",
+                                    "当前生效模型：${eff.providerId} / ${eff.modelId}$reasoningSuffix",
+                                )
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            SpatialGroupedSection(
+                                tier = GlassTier.Card,
+                                footer = conversation.botInferenceFallback?.let {
+                                    localizedText(
+                                        "Configured model is unavailable; falling back cleanly.",
+                                        "已配置的模型当前不可用，已自动回退。",
+                                    )
+                                } ?: effectiveSummary ?: localizedText(
+                                    "Choose a dedicated model suited to this bot's role, or clear to follow global settings.",
+                                    "为该机器人选择专属模型，或清除以跟随全局设置。",
+                                ),
+                            ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End,
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clickable { modelSheetVisible = true }
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(
-                                        localizedText("Show less", "收起"),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = colors.accent,
-                                    )
+                                    Icon(Icons.Default.Tune, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(22.dp))
+                                    Spacer(Modifier.width(14.dp))
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            localizedText("Model", "模型"),
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            fontWeight = FontWeight.Medium,
+                                            color = colors.textPrimary,
+                                        )
+                                        Text(
+                                            modelSummary,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (conversation.botInferenceFallback != null) colors.danger else colors.textSecondary,
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
                                     Icon(
-                                        imageVector = Icons.Default.KeyboardArrowUp,
+                                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                         contentDescription = null,
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(16.dp),
+                                        tint = colors.textTertiary,
                                     )
                                 }
                             }
                         }
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-            } ?: Spacer(Modifier.height(56.dp))
-            val routinesStatus = formatRoutineStatus(
-                state = routinesState,
-                isChinese = LocalAppLanguage.current == AppSettings.Language.Chinese,
-            )
-            val libraryStatus = libraryState?.takeIf { it.hasLoaded }?.let { lib ->
-                val count = lib.items.size
-                when {
-                    count == 0 -> null
-                    lib.nextCursor != null -> localizedText("${count}+ items", "${count}+ 项")
-                    else -> localizedText("$count items", "$count 项")
-                }
-            }
-            SpatialGroupedSection(tier = GlassTier.Card) {
-                CapabilityRow(
-                    icon = Icons.Default.AccessTime,
-                    title = localizedText("Scheduled routines", "定时任务"),
-                    status = routinesStatus,
-                    onClick = onRoutines,
-                )
-                SpatialHairlineDivider(insetStart = 54.dp)
-                CapabilityRow(
-                    icon = Icons.Default.FolderOpen,
-                    title = localizedText("Library", "资料库"),
-                    status = libraryStatus,
-                    onClick = onLibrary,
-                )
-                if (onMemories != null) {
-                    SpatialHairlineDivider(insetStart = 54.dp)
-                    CapabilityRow(
-                        icon = Icons.Default.Psychology,
-                        title = localizedText("Memories", "记忆"),
-                        status = if (memoryUpdated) localizedText("Updated", "有更新") else null,
-                        onClick = onMemories,
-                    )
-                }
-                SpatialHairlineDivider(insetStart = 54.dp)
-                CapabilityRow(
-                    icon = Icons.Default.Computer,
-                    title = localizedText("Cloud computer", "云电脑"),
-                    status = localizedText("Idle", "空闲"),
-                    onClick = onComputer,
-                )
-            }
-
-            Spacer(Modifier.height(14.dp))
-            SpatialGroupedSection(
-                tier = GlassTier.Card,
-                footer = localizedText(
-                    "The bot will notify you when work is ready for your attention.",
-                    "机器人完成任务或需要你处理时通知你。",
-                ),
-            ) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Default.Notifications, contentDescription = null, tint = colors.textSecondary)
-                    Spacer(Modifier.width(14.dp))
-                    Text(
-                        localizedText("Notifications", "通知"),
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.textPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Switch(
-                        checked = notificationsEnabled,
-                        onCheckedChange = {
-                            notificationsEnabled = it
-                            conversation?.let { row -> onNotifications(row, it) }
-                        },
-                    )
-                }
-            }
-            if (!isEnterpriseSpace && conversation != null) {
-                val isChinese = LocalAppLanguage.current == AppSettings.Language.Chinese
-                val modelSummary = conversation.botModel?.let { selection ->
-                    val reasoningSuffix = selection.reasoning?.takeIf { it.isNotBlank() }?.let { " · ${reasoningDisplayLabel(it, isChinese)}" }.orEmpty()
-                    "${selection.providerId} / ${selection.modelId}$reasoningSuffix"
-                } ?: localizedText("Use global model", "跟随全局模型")
-                val effectiveSummary = conversation.botEffectiveModel?.let { eff ->
-                    val reasoningSuffix = eff.reasoning?.takeIf { it.isNotBlank() }?.let { " · ${reasoningDisplayLabel(it, isChinese)}" }.orEmpty()
-                    localizedText(
-                        "Effective model: ${eff.providerId} / ${eff.modelId}$reasoningSuffix",
-                        "当前生效模型：${eff.providerId} / ${eff.modelId}$reasoningSuffix",
-                    )
-                }
-                Spacer(Modifier.height(12.dp))
-                SpatialGroupedSection(
-                    tier = GlassTier.Card,
-                    footer = conversation.botInferenceFallback?.let {
-                        localizedText(
-                            "Configured model is unavailable; falling back cleanly.",
-                            "已配置的模型当前不可用，已自动回退。",
-                        )
-                    } ?: effectiveSummary ?: localizedText(
-                        "Choose a dedicated model suited to this bot's role, or clear to follow global settings.",
-                        "为该机器人选择专属模型，或清除以跟随全局设置。",
-                    ),
-                ) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable { modelSheetVisible = true }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Default.Tune, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(22.dp))
-                        Spacer(Modifier.width(14.dp))
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                localizedText("Model", "模型"),
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Medium,
-                                color = colors.textPrimary,
-                            )
-                            Text(
-                                modelSummary,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (conversation.botInferenceFallback != null) colors.danger else colors.textSecondary,
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = colors.textTertiary,
-                        )
-                    }
-                }
-            }
-            if (conversation != null && conversation.imageGenerationEnabled != null) {
-                val enabled = conversation.imageGenerationEnabled
-                Spacer(Modifier.height(12.dp))
-                SpatialGroupedSection(
-                    tier = GlassTier.Card,
-                    footer = if (!isEnterpriseSpace && enabled && imageGenerationConfigured == false)
-                        localizedText("Configure a generation model in Settings → Image generation first.", "请先在「设置 → 图片生成」配置生图模型。")
-                    else null,
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Default.Image, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(22.dp))
-                        Spacer(Modifier.width(14.dp))
-                        Text(
-                            localizedText("Image generation", "图片生成"),
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Medium,
-                            color = colors.textPrimary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(checked = enabled, onCheckedChange = { onImageGeneration(conversation, it) })
-                    }
-                    if (!isEnterpriseSpace && enabled && imageGenerationConfigured == false) {
-                        SpatialHairlineDivider(insetStart = 52.dp)
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = onOpenImageGenerationSettings)
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Spacer(Modifier.width(36.dp))
-                            Text(
-                                localizedText("Configure generation model", "前往配置生图模型"),
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                                color = colors.accent,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = colors.textTertiary,
-                            )
+                        if (conversation != null && conversation.imageGenerationEnabled != null) {
+                            val enabled = conversation.imageGenerationEnabled
+                            Spacer(Modifier.height(12.dp))
+                            SpatialGroupedSection(
+                                tier = GlassTier.Card,
+                                footer = if (!isEnterpriseSpace && enabled && imageGenerationConfigured == false)
+                                    localizedText("Configure a generation model in Settings → Image generation first.", "请先在「设置 → 图片生成」配置生图模型。")
+                                else null,
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(Icons.Default.Image, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(22.dp))
+                                    Spacer(Modifier.width(14.dp))
+                                    Text(
+                                        localizedText("Image generation", "图片生成"),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.textPrimary,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Switch(checked = enabled, onCheckedChange = { onImageGeneration(conversation, it) })
+                                }
+                                if (!isEnterpriseSpace && enabled && imageGenerationConfigured == false) {
+                                    SpatialHairlineDivider(insetStart = 52.dp)
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clickable(onClick = onOpenImageGenerationSettings)
+                                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Spacer(Modifier.width(36.dp))
+                                        Text(
+                                            localizedText("Configure generation model", "前往配置生图模型"),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = colors.accent,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                            contentDescription = null,
+                                            tint = colors.textTertiary,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -561,6 +741,41 @@ internal fun BotDetailsScreen(
                     }
                 }
             }
+        }
+        activityPanel.notice?.let { notice ->
+            ActivityPanelNoticeToast(
+                notice = notice,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
+        }
+        val liveTask = openTask?.let { task ->
+            allTasks.firstOrNull { it.id == task.id } ?: task
+        }
+        if (liveTask != null && conversation != null) {
+            val approvalForTask = liveTask.approvalId?.let { approvalId ->
+                approvals.firstOrNull { it.id == approvalId }
+            }
+            ActivityTaskDetailSheet(
+                botName = conversation.title,
+                task = liveTask,
+                approval = approvalForTask,
+                busyApprovalId = activityPanel.busyApprovalId,
+                refreshKey = data?.generatedAt,
+                onClose = { openTask = null },
+                onLoadTask = onLoadActivityTask,
+                onApprove = { confirming = it },
+                onReject = { approval -> scope.launch { onDecideActivityApproval(approval, false) } },
+            )
+        }
+        confirming?.let { approval ->
+            ActivityApprovalConfirmSheet(
+                approval = approval,
+                busy = activityPanel.busyApprovalId == approval.id,
+                anyBusy = activityPanel.busyApprovalId != null,
+                onCancel = { confirming = null },
+                onDecide = onDecideActivityApproval,
+                onSettled = { confirming = null },
+            )
         }
         if (!isEnterpriseSpace && modelSheetVisible && conversation != null) {
             BotModelOverrideSheet(

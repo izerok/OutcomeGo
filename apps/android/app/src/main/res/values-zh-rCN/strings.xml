@@ -144,6 +144,7 @@
     <string name="activity_tab_activity">活动</string>
     <string name="activity_tab_approvals">待批准</string>
     <string name="activity_tab_goals">目标</string>
+    <string name="activity_tab_settings">设置</string>
     <string name="activity_close">关闭</string>
     <string name="activity_updated_at">更新于 %1$s</string>
     <string name="activity_scheduled_count">%1$d 项预定任务</string>

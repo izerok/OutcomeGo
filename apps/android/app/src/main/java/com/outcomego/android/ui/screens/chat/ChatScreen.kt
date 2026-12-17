@@ -38,7 +38,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -147,6 +146,7 @@ internal fun ChatScreen(
     error: String?,
     onBack: () -> Unit,
     onBotDetails: () -> Unit,
+    onOpenActivityHub: (ActivityPanelTab) -> Unit = { onBotDetails() },
     onDraftChange: (String) -> Unit,
     onSend: () -> Unit,
     onRetry: (String) -> Unit,
@@ -183,12 +183,6 @@ internal fun ChatScreen(
     bot: Conversation? = null,
     activityPanel: ActivityPanelUiState = ActivityPanelUiState(),
     onRefreshActivityPanel: () -> Unit = {},
-    onLoadActivityTask: suspend (String) -> Result<PanelTaskDetail> = {
-        Result.failure(IllegalStateException("Activity needs a connected server."))
-    },
-    onDecideActivityApproval: suspend (PanelApproval, Boolean) -> Boolean = { _, _ -> false },
-    onDismissActivityTask: (PanelTask) -> Unit = {},
-    onClearActivityPanelNotice: (Long) -> Unit = {},
     stopAvailable: Boolean = false,
     stopping: Boolean = false,
     stopIsGroup: Boolean = false,
@@ -471,9 +465,6 @@ internal fun ChatScreen(
         }
     }
     var pickingVoiceMembers by remember { mutableStateOf(false) }
-    var activityPanelTab by remember(conversationId) {
-        mutableStateOf<ActivityPanelTab?>(null)
-    }
     val showActivityCard = bot?.isBot == true && !bot.botId.isNullOrBlank()
     if (pickingVoiceMembers) {
         VoiceMemberPickerDialog(
@@ -505,9 +496,12 @@ internal fun ChatScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = SpatialSpacing.md, vertical = SpatialSpacing.xs),
+                .padding(
+                    horizontal = if (showActivityCard) 10.dp else SpatialSpacing.md,
+                    vertical = SpatialSpacing.xs,
+                ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(SpatialSpacing.xs),
+            horizontalArrangement = Arrangement.spacedBy(if (showActivityCard) 6.dp else SpatialSpacing.xs),
         ) {
             SpatialIconOrb(
                 icon = Icons.AutoMirrored.Filled.ArrowBack,
@@ -515,10 +509,23 @@ internal fun ChatScreen(
                 onClick = onBack,
                 testTag = "back-to-conversations",
             )
-            if (showActivityCard) {
-                // The centred floating card below replaces the bot header pill;
-                // back, voice call and bot details keep their places.
-                Spacer(Modifier.weight(1f))
+            if (showActivityCard && bot != null) {
+                // Inline activity card replaces the bot header pill so the top bar
+                // stays compact and opens the unified Bot Hub directly.
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ActivityFloatingCard(
+                        bot = bot,
+                        accountName = accountName,
+                        panel = activityPanel,
+                        onOpen = { tab ->
+                            onRefreshActivityPanel()
+                            onOpenActivityHub(tab)
+                        },
+                    )
+                }
             } else SpatialGlassSurface(
                 tier = GlassTier.Floating,
                 shape = CircleShape,
@@ -572,12 +579,6 @@ internal fun ChatScreen(
                     testTag = "live-voice-header",
                 )
             }
-            SpatialIconOrb(
-                icon = Icons.Default.Info,
-                contentDescription = stringResource(R.string.chat_bot_details),
-                onClick = onBotDetails,
-                testTag = "bot-details",
-            )
         }
 
         Box(
@@ -660,7 +661,6 @@ internal fun ChatScreen(
                 composerFocusedState = composerFocusedState,
                 onDismissComposerFocus = onDismissComposerFocus,
                 conversations = conversations,
-                topContentPadding = if (showActivityCard) 108.dp else 0.dp,
                 onOpenAgentExchange = { exchange ->
                     openedAgentExchange = exchange
                     focusedAgentMessageId = null
@@ -674,20 +674,6 @@ internal fun ChatScreen(
                     )
                 },
             )
-            if (showActivityCard && bot != null) {
-                ActivityFloatingCard(
-                    bot = bot,
-                    accountName = accountName,
-                    panel = activityPanel,
-                    onOpen = { tab ->
-                        onRefreshActivityPanel()
-                        activityPanelTab = tab
-                    },
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(horizontal = 16.dp),
-                )
-            }
         }
 
         openedAgentExchange?.let { exchange ->
@@ -743,22 +729,6 @@ internal fun ChatScreen(
             )
         }
             }
-        }
-        val panelTab = activityPanelTab
-        if (showActivityCard && bot != null && panelTab != null) {
-            ActivityPanelSheet(
-                bot = bot,
-                accountName = accountName,
-                panel = activityPanel,
-                initialTab = panelTab,
-                onClose = { activityPanelTab = null },
-                onRefresh = onRefreshActivityPanel,
-                onLoadTask = onLoadActivityTask,
-                onDecide = onDecideActivityApproval,
-                onDismissTask = onDismissActivityTask,
-                onClearNotice = onClearActivityPanelNotice,
-                onOpenGoal = onOpenOutcome,
-            )
         }
     }
 }

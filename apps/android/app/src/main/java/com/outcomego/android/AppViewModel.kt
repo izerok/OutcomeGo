@@ -1283,16 +1283,34 @@ class AppViewModel @JvmOverloads constructor(
         }
     }
 
-    /** The bot the activity panel describes: the open single-bot conversation, if any. */
+    /** The bot the activity panel describes: the focused bot (details/chat) or open single-bot chat. */
     private fun activePanelBotId(): String? {
         val state = mutableState.value
+        val focused = state.activityPanel.botId?.takeIf(String::isNotBlank)
+        if (focused != null) return focused
         val conversationId = state.activeConversationId ?: return null
         return state.conversations.firstOrNull { it.id == conversationId && it.isBot }?.botId
             ?.takeIf(String::isNotBlank)
     }
 
-    /** Re-reads the open bot's activity panel now (panel open, retry, reconnect). */
-    fun refreshActivityPanel() = scheduleActivityPanelRefresh()
+    /** Re-reads the activity panel now, optionally switching to a specific bot (e.g. from directory details). */
+    fun refreshActivityPanel(botId: String? = null) {
+        val target = botId?.takeIf(String::isNotBlank)
+        if (target != null && mutableState.value.activityPanel.botId != target) {
+            panelJob?.cancel()
+            panelJob = null
+            panelQueued = false
+            mutableState.update { state ->
+                state.copy(
+                    activityPanel = ActivityPanelUiState(
+                        botId = target,
+                        streamHealthy = state.activityPanel.streamHealthy,
+                    ),
+                )
+            }
+        }
+        scheduleActivityPanelRefresh()
+    }
 
     /**
      * The signed-in session is being replaced or cleared: bump the epoch,
