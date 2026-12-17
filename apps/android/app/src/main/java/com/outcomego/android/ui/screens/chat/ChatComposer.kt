@@ -44,6 +44,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -89,6 +92,9 @@ import com.outcomego.android.ui.designsystem.SpatialRadii
 import com.outcomego.android.ui.designsystem.SpatialSpacing
 import com.outcomego.android.ui.designsystem.SpatialTheme
 import com.outcomego.features.Attachment
+import com.outcomego.features.ComposerTrailingAction
+import com.outcomego.features.GroupStopChoice
+import com.outcomego.features.composerTrailingAction
 import com.outcomego.features.FeatureOperationState
 import com.outcomego.features.FileGlyph
 import com.outcomego.features.HapticEffect
@@ -116,6 +122,11 @@ internal fun ChatBottomBar(
     showPluginsAttachment: Boolean,
     onStartVoice: () -> Unit,
     onSend: () -> Unit,
+    stopAvailable: Boolean = false,
+    stopping: Boolean = false,
+    stopIsGroup: Boolean = false,
+    onStop: (GroupStopChoice) -> Unit = {},
+    stopWarning: String? = null,
     composerFocusedState: MutableState<Boolean>,
     composerFocusRequester: FocusRequester,
     operation: FeatureOperationState,
@@ -133,6 +144,16 @@ internal fun ChatBottomBar(
                 error,
                 Modifier.padding(start = 6.dp, bottom = 6.dp),
                 color = colors.danger,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        if (stopWarning != null) {
+            Text(
+                stopWarning,
+                Modifier
+                    .padding(start = 6.dp, bottom = 6.dp)
+                    .testTag("stop-warning"),
+                color = colors.textSecondary,
                 style = MaterialTheme.typography.bodySmall,
             )
         }
@@ -239,6 +260,10 @@ internal fun ChatBottomBar(
             showPluginsAttachment = showPluginsAttachment,
             onStartVoice = onStartVoice,
             onSend = onSend,
+            stopAvailable = stopAvailable,
+            stopping = stopping,
+            stopIsGroup = stopIsGroup,
+            onStop = onStop,
             isFocused = composerFocusedState.value,
             onFocusChange = { composerFocusedState.value = it },
             focusRequester = composerFocusRequester,
@@ -281,6 +306,10 @@ internal fun ChatComposer(
     showPluginsAttachment: Boolean,
     onStartVoice: () -> Unit,
     onSend: () -> Unit,
+    stopAvailable: Boolean = false,
+    stopping: Boolean = false,
+    stopIsGroup: Boolean = false,
+    onStop: (GroupStopChoice) -> Unit = {},
     isFocused: Boolean,
     onFocusChange: (Boolean) -> Unit,
     focusRequester: FocusRequester,
@@ -289,9 +318,17 @@ internal fun ChatComposer(
     val haptic = LocalAppHaptics.current
     val colors = SpatialTheme.colors
     val canSend = draft.isNotBlank() || hasPendingAttachments
+    // A draft always keeps Send (steering a running reply stays possible);
+    // Stop only replaces the microphone on an empty composer.
+    val trailingAction = composerTrailingAction(
+        hasPayload = canSend,
+        stopAvailable = stopAvailable,
+        stopping = stopping,
+    )
     val expanded = isFocused || draft.isNotBlank()
     val expandedState = rememberUpdatedState(expanded)
     var attachMenuOpen by remember { mutableStateOf(false) }
+    var stopMenuOpen by remember { mutableStateOf(false) }
     val measurePolicy = remember {
         MeasurePolicy { measurables, constraints ->
             val buttonConstraints = constraints.copy(minWidth = 0, minHeight = 0)
@@ -440,14 +477,14 @@ internal fun ChatComposer(
                 }
                 Box(Modifier.layoutId("action"), contentAlignment = Alignment.Center) {
                     AnimatedContent(
-                        targetState = canSend,
+                        targetState = trailingAction,
                         transitionSpec = {
                             (fadeIn() + scaleIn(initialScale = 0.85f)) togetherWith
                                 (fadeOut() + scaleOut(targetScale = 0.85f))
                         },
                         label = "composerAction",
-                    ) { sendVisible ->
-                        if (sendVisible) {
+                    ) { action ->
+                        if (action == ComposerTrailingAction.Send) {
                             IconButton(
                                 onClick = { haptic.play(HapticEffect.Light); onSend() },
                                 modifier = Modifier
@@ -468,6 +505,92 @@ internal fun ChatComposer(
                                         modifier = Modifier.size(19.dp),
                                     )
                                 }
+                            }
+                        } else if (action == ComposerTrailingAction.Stop ||
+                            action == ComposerTrailingAction.Stopping
+                        ) {
+                            val isStopping = action == ComposerTrailingAction.Stopping
+                            Box {
+                            IconButton(
+                                onClick = {
+                                    haptic.play(HapticEffect.Medium)
+                                    // A group chooses what Stop means; a
+                                    // direct chat stops at once.
+                                    if (stopIsGroup) {
+                                        stopMenuOpen = true
+                                    } else {
+                                        onStop(GroupStopChoice.All)
+                                    }
+                                },
+                                enabled = !isStopping,
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .then(
+                                        if (isStopping) {
+                                            val stoppingLabel =
+                                                stringResource(R.string.chat_stopping)
+                                            Modifier.semantics {
+                                                contentDescription = stoppingLabel
+                                            }
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .testTag(if (isStopping) "stopping-generating" else "stop-generating"),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isStopping) colors.glassSubtle else colors.accent,
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (isStopping) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = colors.textSecondary,
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Default.Stop,
+                                            contentDescription = stringResource(
+                                                if (stopIsGroup) {
+                                                    R.string.chat_stop
+                                                } else {
+                                                    R.string.chat_stop_generating
+                                                },
+                                            ),
+                                            tint = colors.onAccent,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = stopMenuOpen && !isStopping,
+                                onDismissRequest = { stopMenuOpen = false },
+                                modifier = Modifier.testTag("stop-options"),
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.chat_stop_current_bot)) },
+                                    onClick = {
+                                        stopMenuOpen = false
+                                        onStop(GroupStopChoice.Current)
+                                    },
+                                    modifier = Modifier.testTag("stop-current-bot"),
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.chat_stop_all)) },
+                                    onClick = {
+                                        stopMenuOpen = false
+                                        onStop(GroupStopChoice.All)
+                                    },
+                                    modifier = Modifier.testTag("stop-all"),
+                                )
+                            }
                             }
                         } else {
                             IconButton(

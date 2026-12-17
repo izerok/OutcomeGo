@@ -319,7 +319,7 @@ test("CancelOutcome through real OutcomeService succeeds for authenticated owner
     },
   };
   const outcomes = new OutcomeService(prisma as never, undefined, {
-    cancel: () => Effect.succeed({ ok: true, status: "cancelled" }),
+    cancel: () => Effect.succeed({ ok: true as const, status: "cancelled", backgroundWorkPending: false }),
     cancelOutcomeRoleRuns: (outcomeId, excludeRunIds) =>
       Effect.sync(() => {
         roleStopCalls.push({ outcomeId, excludeRunIds });

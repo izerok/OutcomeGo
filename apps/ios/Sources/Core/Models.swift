@@ -253,7 +253,14 @@ public struct Run: Codable, Identifiable, Sendable {
   public var botId: String
   public var channelId: String?
   public var status: String
+  /// Run origin ("user", "group", "routine", …); nil on older snapshots.
+  public var origin: String? = nil
+  /// Server-marked routine chain member; group routine runs carry origin
+  /// "group", so origin alone cannot tell scheduled work from a reply.
+  public var routine: Bool? = nil
   public var isActive: Bool { ["queued", "running"].contains(status) }
+  /// Scheduled work, never a stop target.
+  public var isRoutine: Bool { routine == true || origin == "routine" }
 }
 public struct Bootstrap: Codable, Sendable {
   public var cursor: String
