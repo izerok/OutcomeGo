@@ -100,6 +100,7 @@ describe("HostScreen tool catalog gating", () => {
 
     // All non-qualifying profiles and screenAvailable=false must not see HostScreen.
     const hiddenTurns: Array<[string, ActiveTurn]> = [
+      ["voice child", makeTurn("computerUse", { screenAvailable: true, disableHostScreen: true })],
       ["main agent with screenAvailable=true", makeTurn(null, { screenAvailable: true })],
       ["computerUse worker with screenAvailable=false", makeTurn("computerUse", { screenAvailable: false })],
       ["computerUse worker with screenAvailable undefined", makeTurn("computerUse")],

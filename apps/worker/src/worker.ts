@@ -255,6 +255,7 @@ interface Claimed extends WakeAttempt {
   fileAttachments: string[];
   attachmentOwnerBotId: string;
   /** The non-user run this typed message superseded. */
+  disableHostScreen?: boolean;
   interruptedRunId: string | null;
 }
 
@@ -310,10 +311,55 @@ const REQUEST_SOURCE_BY_ORIGIN = {
 export const runtimeRequestSourceForOrigin = (
   origin: RunOrigin,
   inboxType?: string
-): RuntimeRequestSource =>
-  origin === "user" && inboxType === "user.reaction"
-    ? "event"
-    : REQUEST_SOURCE_BY_ORIGIN[origin];
+): RuntimeRequestSource => {
+  if (origin === "event" && inboxType === "voice-digest-silent") return "voice-digest-silent";
+  return origin === "user" && inboxType === "user.reaction" ? "event" : REQUEST_SOURCE_BY_ORIGIN[origin];
+};
+
+export function enforceVoiceTurnPolicy(request: ComputerTurnRequest): ComputerTurnRequest {
+  const digest = request.requestSource === "voice-digest-silent";
+  if (!digest && !request.disableHostScreen) return request;
+  if (request.runtimeEngine && request.runtimeEngine !== "pi") throw new Error("Restricted voice turns require Pi");
+  if (!digest) return request;
+  return {
+    ...request, runtimeEngine: "pi", disableHostScreen: true, directTextReply: undefined,
+    replyPreviewAttempt: undefined, voiceNarration: undefined, voiceSpeech: undefined,
+    dynamicNamespaces: [], pluginRuntimePackages: undefined, connectorInstructions: undefined,
+    imageGeneration: undefined, outcomesEnabled: false, groupTasksEnabled: false,
+  };
+}
+
+function voiceShellSource(wake: { type: string; payload: unknown }) {
+  const id = (wake.payload as { clientId?: string } | null)?.clientId;
+  return wake.type === "shell.completed" && typeof id === "string"
+    ? /^shell-completion:[^:]+:voice_([a-f0-9-]{36})_/.exec(id)?.[1]
+    : undefined;
+}
+
+// Persist the restriction on each claim, including folded revivals and retried child runs.
+export async function inheritsScreenRestriction(
+  tx: Prisma.TransactionClient,
+  wakes: readonly { type: string; payload: unknown }[],
+  parent?: string | null
+): Promise<boolean> {
+  const ancestors = new Set<string>();
+  if (parent) ancestors.add(parent);
+  for (const wake of wakes) {
+    const payload = wake.payload as Record<string, unknown> | null;
+    if (wake.type === "voice.background_task" || payload?.disableHostScreen === true) return true;
+    for (const key of ["taskContextRunId", "interruptedRunId", "automationContextRunId"]) {
+      const id = payload?.[key];
+      if (typeof id === "string") ancestors.add(id);
+    }
+    if (voiceShellSource(wake)) return true;
+  }
+  if (!ancestors.size) return false;
+  return !!await tx.inboxEvent.findFirst({
+    where: { runId: { in: [...ancestors] }, OR: [
+      { type: "voice.background_task" }, { payload: { path: ["disableHostScreen"], equals: true } },
+    ] }, select: { id: true },
+  });
+}
 
 /** Interrupted wakes that run again, and how often: agent messages up to 3 times, the rest once. */
 export const WAKE_REDRIVE_LIMITS: Partial<Record<RunOrigin, number>> = {
@@ -461,7 +507,7 @@ const revivalBatchContent = <T extends RevivalWake>(claimed: T, pending: readonl
     const blocks = [claimed, ...folded].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()).map((wake) => revivalOf(wake)!.block);
     return { content: renderQuietRevivalBatchPrompt(blocks), folded };
   }
-  const folded = pending.filter((wake) => wake.id !== claimed.id && wake.run.origin === "background_revival" && wake.run.channelId === claimed.run.channelId && revivalOf(wake));
+  const folded = pending.filter((wake) => !voiceShellSource(wake) && !voiceShellSource(claimed) && wake.id !== claimed.id && wake.run.origin === "background_revival" && wake.run.channelId === claimed.run.channelId && revivalOf(wake));
   const completions = [claimed, ...folded]
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
     .map((wake) => {
@@ -1723,7 +1769,9 @@ export class WakeWorker {
             if (!automationEnded && handoff?.run.origin === "outcome" && handoff.run.outcomeId && !handoff.run.outcomeWorkItemId &&
                 ["queued", "running"].includes(handoff.run.status)) continue;
           }
-          if (!automationEnded && (candidate.run.origin === "user" || candidate.run.origin === "outcome" || candidate.run.origin === "outcome_thread" || await requestWakeAllowed(tx, candidate))) candidates.push(candidate);
+          const source = voiceShellSource(candidate);
+          const wake = source ? { ...candidate, payload: { taskContextRunId: source } } : candidate;
+          if (!automationEnded && (candidate.run.origin === "user" || candidate.run.origin === "outcome" || candidate.run.origin === "outcome_thread" || await requestWakeAllowed(tx, wake))) candidates.push(candidate);
           else {
             const settledAt = new Date();
             const error = { code: automationEnded ? "automation_context_ended" : "request_check_superseded" };
@@ -1925,6 +1973,18 @@ export class WakeWorker {
         });
         const batch = draftResponseBatch(inbox, candidates) ?? revivalBatch(inbox, candidates);
         const baseContent = batch?.content ?? payload.content;
+        const disableHostScreen = await inheritsScreenRestriction(tx, [inbox, ...(batch?.folded ?? [])], inbox.bot.subagentIdentity?.parentRunId);
+        const shellSource = voiceShellSource(inbox);
+        const shellParent = shellSource ? await tx.inboxEvent.findFirst({
+          where: { runId: shellSource, botId }, select: { payload: true },
+        }) : null;
+        const shellContext = (shellParent?.payload as { taskContextRunId?: string } | null)?.taskContextRunId ?? shellSource;
+        if (disableHostScreen || batch) {
+          await tx.inboxEvent.update({ where: { id: inbox.id }, data: { payload: {
+            ...(inbox.payload as Prisma.JsonObject), content: baseContent, ...(disableHostScreen && { disableHostScreen }),
+            ...(shellContext && { taskContextRunId: shellContext }),
+          } } });
+        }
         if (batch) {
           const settledAt = new Date();
           const folded = batch.folded.map((wake) => wake.id);
@@ -1937,8 +1997,6 @@ export class WakeWorker {
             });
             await tx.event.create({ data: { topic: "inbox.completed", entityId: wake.id, payload: { inboxId: wake.id, runId: wake.runId, batchedIntoRunId: inbox.runId } } });
           }
-          // The claimed wake carries the whole batch from now on, also if it is claimed again.
-          await tx.inboxEvent.update({ where: { id: inbox.id }, data: { payload: { ...(inbox.payload as Prisma.JsonObject), content: batch.content } } });
           const messageId = (inbox.payload as { messageId?: unknown }).messageId;
           if (typeof messageId === "string") await tx.message.update({ where: { id: messageId }, data: { content: batch.content } });
         }
@@ -2057,6 +2115,7 @@ export class WakeWorker {
           update: {},
         });
         return {
+          disableHostScreen,
           runChannelId: inbox.run.channelId,
           automationContextRunId: inbox.run.origin === "routine" ? automationContextRunId(inbox.runId, payload) : null,
           inboxId: inbox.id,
@@ -2239,7 +2298,9 @@ export class WakeWorker {
       const triggeringMetadata = triggeringMessage?.metadata && typeof triggeringMessage.metadata === "object" && !Array.isArray(triggeringMessage.metadata)
         ? triggeringMessage.metadata as Record<string, unknown>
         : null;
-      const voiceTurn = Boolean(triggeringMetadata?.voice && typeof triggeringMetadata.voice === "object" && !Array.isArray(triggeringMetadata.voice));
+      const requestSource = runtimeRequestSourceForOrigin(claimed.origin, claimed.inboxType);
+      const silentDigest = requestSource === "voice-digest-silent";
+      const voiceTurn = !silentDigest && Boolean(triggeringMetadata?.voice && typeof triggeringMetadata.voice === "object" && !Array.isArray(triggeringMetadata.voice));
       const streamReply = platformPrompt.replyPreview && !voiceTurn && claimed.origin === "user" &&
         triggeringMessage && !triggeringMetadata?.branched &&
         !(await this.prisma.externalMessageReceipt.findFirst({
@@ -2389,7 +2450,8 @@ export class WakeWorker {
         }
       });
       const ownerMessage = platformPrompt.outcomesEnabled && claimed.origin === "user" && claimed.inboxType !== "user.reaction";
-      const turnRequest = {
+      const turnRequest = enforceVoiceTurnPolicy({
+        ...(claimed.disableHostScreen && { disableHostScreen: true }),
         runId: claimed.runId,
         credentialScopeId: claimed.inferenceParentRunId ?? claimed.runId,
         botId: claimed.botId,
@@ -2400,8 +2462,8 @@ export class WakeWorker {
         content: turnContentWithNotes({
           origin: claimed.origin,
           inboxType: claimed.inboxType,
-          appendReplyReminder: true,
-          directTextReply: platformPrompt.directTextReply,
+          appendReplyReminder: !silentDigest,
+          directTextReply: !silentDigest && platformPrompt.directTextReply,
           runtimeProfile: claimed.runtimeProfile,
           notes: [platformPrompt.automationStatus, platformPrompt.agentProfileUpdate, platformPrompt.instructionsUpdate,
             ownerMessage && claimed.runtimeProfile === "agent" ? `<owner_message_ref>${claimed.triggerMessageId}</owner_message_ref>` : null],
@@ -2421,7 +2483,7 @@ export class WakeWorker {
         agentProfileSnapshot: platformPrompt.agentProfileSnapshot ?? undefined,
         todoUpdate: platformPrompt.todoUpdate,
         resetSelfSummaryCount: wakeResetsSelfSummaryCount(claimed.inboxType),
-        requestSource: runtimeRequestSourceForOrigin(claimed.origin, claimed.inboxType),
+        requestSource,
         ...(claimed.outcomeWorkItemId ? { outcomeThread: { workItemId: claimed.outcomeWorkItemId } } : {}),
         ...(goalThread ? { goalThread } : {}),
         channelId: claimed.channelId,
@@ -2462,7 +2524,7 @@ export class WakeWorker {
               retryBudget: resolvedInference.retryBudget,
             }
           : {}),
-      } satisfies ComputerTurnRequest;
+      } satisfies ComputerTurnRequest);
       const streamAbort = new AbortController();
       const response = await dispatchComputerTurn(
         this.prisma,

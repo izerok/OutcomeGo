@@ -12,6 +12,7 @@ const HOST_SCREEN_ACTIONS: readonly HostScreenActionInput["action"][] = [
   "ax_press",
   "ax_focus",
   "ax_insert_text",
+  "focus_app",
 ];
 
 const ALLOWED_HOST_SCREEN_ACTIONS: ReadonlySet<string> = new Set(HOST_SCREEN_ACTIONS);

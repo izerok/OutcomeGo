@@ -261,6 +261,7 @@ export class NativeToolExecutor {
     routing: {
       channelId?: string;
       automationRunId?: string;
+      voiceTaskRunId?: string;
       secrets?: string[];
       secretEnvironment?: Record<string, string>;
       allowedRoot?: string;
@@ -293,7 +294,9 @@ export class NativeToolExecutor {
     const savedEnvironment = await loadShellEnvironment(this.terminalDir, scope, environment ?? { ...process.env, ...AGENT_SEARCH_PATHS }, environment);
     const secrets = routing.secrets ?? [];
 
-    const shellId = String(randomInt(100000, 2147483647));
+    // The durable shell receipt and the completion wake both preserve this identifier.
+    const prefix = routing.voiceTaskRunId ? "voice_" + routing.voiceTaskRunId + "_" : "";
+    const shellId = prefix + randomInt(100000, 2147483647);
     const outputPath = resolve(this.terminalDir, `${shellId}.log`);
     const outputFile = createWriteStream(outputPath, {
       flags: "wx",

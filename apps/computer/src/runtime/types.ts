@@ -23,6 +23,7 @@ export interface ActiveTurn {
   /** A connected Mac had Messages turned on when the turn started, so the Messages tools are offered. */
   messagesAvailable?: boolean;
   /** A connected Mac had screen control turned on when the turn started (personal space only). */
+  disableHostScreen?: boolean;
   screenAvailable?: boolean;
   pluginRuntimePackages?: readonly import("@outcomego/plugin-sdk").PluginRuntimePackage[];
   pluginAbortController?: AbortController;

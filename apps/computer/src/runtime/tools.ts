@@ -154,7 +154,7 @@ const HOST_SCREEN_DELEGATION_HINT =
   "A connected Mac has screen control turned on this turn: to inspect or operate the user's own Mac screen, delegate a computerUse worker (it has the HostScreen tool; include machineId if the user named a specific Mac).";
 
 const taskDescriptionWithHostScreen = (active: ActiveTurn, baseDescription: string): string =>
-  active.screenAvailable &&
+  !active.disableHostScreen && active.screenAvailable &&
   !active.subagentType &&
   active.requestSource !== "automation" &&
   active.taskConfiguration?.graphicalAvailable !== false
@@ -328,6 +328,8 @@ const COMBINED_COMPUTER_GUIDANCE =
   " For anything inside a web page, use the browser_* tools first. Use Computer only for native UI (desktop apps, OS dialogs, browser chrome), a press-and-hold widget (click with holdDurationMs), or a step a browser tool has failed at for a technical reason, not to look at or wait on ordinary page state. After a click that did not land, re-target from the new screenshot before typing, and to replace a field's text, clear it first with key Control+a, then BackSpace.";
 
 /** A readonly agent lists and greps with Shell, since Read opens one file and cannot list a directory. */
+
+const DIGEST_TOOLS = new Set<string>(["RecallMemory", UPDATE_MEMORY_TOOL.name]);
 
 export const SUBAGENT_PRIVATE_NATIVE_TOOLS: ReadonlySet<string> = new Set([
   "RecallMemory",
@@ -868,7 +870,7 @@ export class RuntimeTools {
   private readonly browserConnects = new Map<string, Promise<BrowserUseSession>>();
 
   customTools(active: ActiveTurn) {
-    this.prewarmBrowser(active);
+    if (active.requestSource !== "voice-digest-silent") this.prewarmBrowser(active);
     return this.definedTools(active).map((tool) => interruptibleByUser(active, tool));
   }
 
@@ -930,6 +932,9 @@ export class RuntimeTools {
         },
       });
     };
+    if (active.requestSource === "voice-digest-silent") {
+      return NATIVE_TOOLS.filter(tool => DIGEST_TOOLS.has(tool.name)).map(tool => native(tool));
+    }
     const workerNativeTools = NATIVE_TOOLS.filter(
       (tool) => tool.name === SHELL_TOOL.name || tool.name === READ_TOOL.name
     );
@@ -1030,7 +1035,7 @@ export class RuntimeTools {
         ...workerNativeTools.map(workerNative),
         ...topLevelTools(),
         computerTool(),
-        ...(active.screenAvailable ? [hostScreenTool()] : []),
+        ...(!active.disableHostScreen && active.screenAvailable ? [hostScreenTool()] : []),
         ...browserTools(),
       ].filter(tool => taskToolEnabled(active.taskConfiguration, tool.name) &&
         // AwaitShell only waits on Shell's background commands.
@@ -1095,6 +1100,9 @@ export class RuntimeTools {
     signal?: AbortSignal,
     claimResponseCall?: () => boolean
   ): Promise<AgentToolResult<Record<string, unknown>>> {
+    if (active.requestSource === "voice-digest-silent" && !DIGEST_TOOLS.has(tool)) {
+      throw new Error("Only memory tools are available during a silent voice digest.");
+    }
     const name = tool === CALL_DYNAMIC_TOOL_TOOL.name ? (args as { toolName?: unknown } | null)?.toolName : tool;
     // Pi starts a parallel batch in call order, so chaining sends here delivers them in call order.
     const run = tool === SEND_TO_USER_TOOL.name
@@ -1204,6 +1212,7 @@ export class RuntimeTools {
       assertShellWait(active, args, "ms");
       const shellInput = Schema.decodeUnknownSync(ShellToolInput)(args);
       assertGraphicalShellBoundary(shellInput.command, active.subagentType);
+      if (shellInput.machineId && active.disableHostScreen) throw new Error("Voice tasks cannot run local Mac commands");
       if (shellInput.machineId && active.subagentType) throw new Error("Graphical subagents cannot target the user's local computer");
       if (shellInput.machineId) {
         return (async () => {
@@ -1251,6 +1260,7 @@ export class RuntimeTools {
           {
             channelId: active.channelId,
             secretEnvironment,
+            ...(active.disableHostScreen && { voiceTaskRunId: active.runId }),
             secrets: Object.values(secretEnvironment),
             ...(scopeRoot ? { allowedRoot: scopeRoot } : {}),
             ...(active.requestSource === "automation" ? { automationRunId: active.runId } : {}),
@@ -1423,6 +1433,7 @@ export class RuntimeTools {
     callId = "host-screen"
   ): Promise<AgentToolResult<Record<string, unknown>>> {
     const startedAt = performance.now();
+    if (active.disableHostScreen) throw new Error("HostScreen disabled for this turn");
     const rawMachineId =
       args && typeof args === "object" && !Array.isArray(args)
         ? (args as Record<string, unknown>).machineId
@@ -2469,6 +2480,7 @@ export class RuntimeTools {
   private dynamicCatalog(
     active: ActiveTurn
   ): Array<DynamicNamespaceDefinition<RuntimeDynamicTool>> {
+    if (active.requestSource === "voice-digest-silent") return [];
     const topLevel = workerTopLevelTools(active);
     return this.fullDynamicCatalog(active).map((namespace) => {
       if (namespace.name !== "cursor" || !topLevel.length) return namespace;

@@ -591,7 +591,10 @@ export class ComputerRuntime {
       typeof (baseContext as unknown as Record<string, unknown>).desktopRequired === "boolean"
         ? ((baseContext as unknown as Record<string, unknown>).desktopRequired as boolean)
         : undefined);
-    const adapter = this.getRuntimeRegistry().resolve(request.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE);
+    const engine = request.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE;
+    if ((request.requestSource === "voice-digest-silent" || request.disableHostScreen) && engine !== "pi")
+      throw new Error("Restricted voice turns require Pi");
+    const adapter = this.getRuntimeRegistry().resolve(engine);
     const handle = await adapter.startTurn(request, {
       enterprisePolicy,
       retryBudget,
@@ -640,6 +643,7 @@ export class ComputerRuntime {
     if (directoryScope) {
       resolveScopedWorkspacePath(request.cwd, this.workspaceRoot, directoryScope);
     }
+    const silentDigest = request.requestSource === "voice-digest-silent";
     const active: ActiveTurn = {
       contextReleased,
       resolveContextReleased,
@@ -671,6 +675,8 @@ export class ComputerRuntime {
         ? { compactionRatio: request.compactionThresholdPercent / 100 }
         : {}),
       cwd: request.cwd,
+      // Keep the session's instructions intact so silent voice digests do not rewrite the system prompt
+      // or bust the prompt cache between live voice calls and subsequent text turns.
       instructions: request.instructions,
       connectorInstructions: request.connectorInstructions,
       userInfoMessage: request.userInfo
@@ -679,12 +685,13 @@ export class ComputerRuntime {
       todoUpdate: request.todoUpdate ?? null,
       resetSelfSummaryCount: request.resetSelfSummaryCount !== false,
       requestSource: request.requestSource ?? "turn",
+      disableHostScreen: silentDigest || request.disableHostScreen === true,
       outcomeThread: request.outcomeThread,
       goalThread: request.goalThread,
       outcomesEnabled: request.outcomesEnabled === true,
       groupTasksEnabled: request.groupTasksEnabled === true,
       groupTurn: request.groupTurn === true,
-      directTextReply: request.directTextReply === true && (request.runtimeProfile ?? "agent") === "agent" &&
+      directTextReply: !silentDigest && request.directTextReply === true && (request.runtimeProfile ?? "agent") === "agent" &&
         !request.subagentType && request.accessMode === "full" && !request.groupTurn && request.requestSource !== "automation",
       turnId: request.runId,
       session: null,
@@ -702,8 +709,8 @@ export class ComputerRuntime {
       sentMessageCount: 0,
       initialUserStarted: false,
       initialUserClientId: request.clientMessageId,
-      pluginNamespaces: request.dynamicNamespaces ?? [],
-      pluginRuntimePackages: request.pluginRuntimePackages as import("@outcomego/plugin-sdk").PluginRuntimePackage[] | undefined,
+      pluginNamespaces: silentDigest ? [] : request.dynamicNamespaces ?? [],
+      pluginRuntimePackages: silentDigest ? undefined : request.pluginRuntimePackages as import("@outcomego/plugin-sdk").PluginRuntimePackage[] | undefined,
       pluginAbortController: new AbortController(),
       accessMode: request.accessMode,
       borrowedBotId: request.borrowedBotId,
@@ -712,7 +719,7 @@ export class ComputerRuntime {
       imageGeneration: request.imageGeneration,
       imageGenerationCalls: 0,
     };
-    if (request.replyPreviewAttempt !== undefined) {
+    if (!silentDigest && request.replyPreviewAttempt !== undefined) {
       const attempt = request.replyPreviewAttempt;
       let firstPreviewPublished = false;
       active.replyPreview = new ReplyPreviewPublisher(
@@ -736,7 +743,7 @@ export class ComputerRuntime {
       );
     }
     // Only the user-facing parent of a realtime voice call narrates.
-    if (request.voiceNarration && !active.subagentType && active.requestSource !== "automation") {
+    if (!silentDigest && request.voiceNarration && !active.subagentType && active.requestSource !== "automation") {
       active.narrator = new VoiceNarrator(
         active,
         { model: request.voiceNarration.model, reasoning: request.voiceNarration.reasoning, userRequest: request.content },
@@ -746,7 +753,7 @@ export class ComputerRuntime {
         await this.tools.speakChunk(active, callId, text);
         active.narrator?.spoke("agent", text);
       });
-    } else if (request.voiceSpeech && !active.subagentType && active.requestSource !== "automation") {
+    } else if (!silentDigest && request.voiceSpeech && !active.subagentType && active.requestSource !== "automation") {
       // A room turn in a voice call: no narrator, but the room message is still spoken as it is written.
       active.speech = new SendToUserSpeech(
         (callId, text) => this.tools.speakChunk(active, callId, text),
@@ -787,10 +794,10 @@ export class ComputerRuntime {
         }
       }
       // Routine runs can't message the user, so they neither own forms nor use up the low-disk reminder.
-      if (!active.subagentType && active.requestSource !== "automation") {
+      if (!active.subagentType && active.requestSource !== "automation" && active.requestSource !== "voice-digest-silent") {
         const [messagesAvailable, screenAvailable] = await Promise.all([
           this.tools.messagesAvailable(),
-          this.tools.screenAvailable ? this.tools.screenAvailable() : Promise.resolve(false),
+          !active.disableHostScreen && this.tools.screenAvailable ? this.tools.screenAvailable() : Promise.resolve(false),
         ]);
         active.messagesAvailable = messagesAvailable;
         active.screenAvailable = screenAvailable;
@@ -799,7 +806,7 @@ export class ComputerRuntime {
         active.installNotice = await this.installNotice.claim(active.botId).catch(() => null);
         active.processNotice = await this.processNotice.claim(active.botId).catch(() => null);
       } else if (active.subagentType === "computerUse" && active.accessMode !== "research_readonly") {
-        active.screenAvailable = this.tools.screenAvailable ? await this.tools.screenAvailable() : false;
+        active.screenAvailable = !active.disableHostScreen && this.tools.screenAvailable ? await this.tools.screenAvailable() : false;
       }
       await this.botStore?.openForWake(active.botId);
       await this.botStore?.recordRequestId(active.botId, active.runId);
@@ -846,7 +853,7 @@ export class ComputerRuntime {
       active.session = session;
       this.bindTurnStop(active, session);
       active.sessionPath = openedSessionPath;
-      if (request.userInfo) {
+      if (!silentDigest && request.userInfo) {
         // Workers do not receive a server-side epoch; use the durable local one
         // so their opening snapshot also refreshes after a summary.
         const userInfoEpoch = request.userInfoEpoch ?? contextState.epoch;
@@ -904,14 +911,22 @@ export class ComputerRuntime {
         }, { triggerTurn: false });
         if (message.id.startsWith("input:")) session.sessionManager.appendCustomEntry("outcomego-input-receipt", { messageId: message.id });
       }
-      await this.tools.recoverFormOutcomes(active);
+      if (!silentDigest) await this.tools.recoverFormOutcomes(active);
       await this.compactionArchive.enforceSizeLimit(active.contextSessionId, active.sessionPath);
       active.pluginAbortController?.signal.throwIfAborted();
       if (sessionPath) attachSession(active);
       queue.push(contextState);
       queue.push({ type: "turn.started", turnId: active.turnId });
       const images = [...uploaded.images, ...attachments.images];
-      const content = recordedInputIds.has(`input:${request.clientMessageId}`) ? RESUME_RECORDED_INPUT_PROMPT : request.content;
+      const baseContent = recordedInputIds.has(`input:${request.clientMessageId}`) ? RESUME_RECORDED_INPUT_PROMPT : request.content;
+      const content = silentDigest
+        ? [
+            "<system_reminder>",
+            "Silent voice digest of YOUR OWN recent live voice call with the user. Absorb it as your own conversation context, call RecallMemory/UpdateMemory only if durable facts should be saved, never reply to the user, and output only NO_REPLY.",
+            "</system_reminder>",
+            baseContent,
+          ].join("\n")
+        : baseContent;
       active.narrator?.begin();
       void this.execute(active, [content, uploaded.notice].filter(Boolean).join("\n"), images);
       return queue;
@@ -1817,7 +1832,7 @@ export class ComputerRuntime {
   }
 
   private async cleanup(active: ActiveTurn, preserveConnection = false): Promise<void> {
-    if (!active.subagentType && active.requestSource !== "automation") {
+    if (!active.subagentType && active.requestSource !== "automation" && active.requestSource !== "voice-digest-silent") {
       // A storage failure must not retain the active turn or mask its original error.
       // beginTurn also discards holds belonging to an interrupted previous turn.
       await this.tools.userForms.endTurn(active.botId, active.runId).catch(() => console.warn("Form hold cleanup failed"));
