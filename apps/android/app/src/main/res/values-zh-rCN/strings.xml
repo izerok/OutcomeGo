@@ -41,7 +41,7 @@
     <string name="directory_settings">设置</string>
     <string name="directory_more">更多设置</string>
     <string name="directory_sign_out">退出登录</string>
-    <string name="directory_routines">例行任务</string>
+    <string name="directory_routines">定时任务</string>
     <string name="directory_account">账户</string>
     <string name="directory_models">模型</string>
     <string name="directory_search_short">搜索</string>
@@ -50,11 +50,11 @@
     <string name="directory_bot_details">机器人详情</string>
     <string name="directory_search_dock">搜索</string>
     <string name="bot_cloud_computer">云电脑</string>
-    <string name="bot_automation_routines">自动化例程</string>
+    <string name="bot_automation_routines">定时任务</string>
     <string name="bot_open_chat">打开对话</string>
     <string name="bot_open_chat_detail">继续与此机器人对话。</string>
     <string name="bot_cloud_computer_detail">查看并控制此机器人连接的云电脑。</string>
-    <string name="bot_automation_routines_detail">查看计划、运行记录和当前自动化例程。</string>
+    <string name="bot_automation_routines_detail">查看计划、运行记录和当前定时任务。</string>
     <string name="bot_details_title">机器人详情</string>
     <string name="bot_share">分享机器人</string>
     <string name="bot_edit">编辑</string>

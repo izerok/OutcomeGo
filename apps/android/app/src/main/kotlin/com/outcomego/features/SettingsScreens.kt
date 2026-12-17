@@ -319,7 +319,7 @@ fun SettingsScreen(
                     SettingsSection(text("Preferences", "偏好设置")) {
                         SettingsRow(
                             text("Time zone", "时区"),
-                            text("Used for routines and timestamps", "用于例行任务和时间戳"),
+                            text("Used for routines and timestamps", "用于定时任务和时间戳"),
                             inline = false,
                         ) {
                             SearchableTimeZoneSelector(

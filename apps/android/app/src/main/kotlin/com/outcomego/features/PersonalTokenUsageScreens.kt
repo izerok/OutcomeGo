@@ -68,7 +68,7 @@ private fun formatPeriodLabel(period: PersonalUsagePeriod, isChinese: Boolean): 
 
 private fun formatTaskTypeLabel(type: UsageTaskType, isChinese: Boolean): String = when (type) {
     UsageTaskType.CHAT -> if (isChinese) "对话" else "Chat"
-    UsageTaskType.ROUTINE -> if (isChinese) "例程" else "Routine"
+    UsageTaskType.ROUTINE -> if (isChinese) "定时任务" else "Routine"
     UsageTaskType.CLOUD_COMPUTER -> if (isChinese) "云电脑" else "Cloud computer"
     UsageTaskType.OTHER -> if (isChinese) "其他 / 后台" else "Other / Background"
 }

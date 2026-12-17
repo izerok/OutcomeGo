@@ -793,11 +793,11 @@ internal fun AgentExchangeRow(
 private fun RoutineEventRow(messageId: String, event: RoutineEvent, onOpen: () -> Unit) {
     val colors = SpatialTheme.colors
     val label = when (event.action) {
-        "created" -> localizedText("New routine “${event.name}”", "新建例程“${event.name}”")
-        "updated" -> localizedText("Updated routine “${event.name}”", "已更新例程“${event.name}”")
-        "enabled" -> localizedText("Enabled routine “${event.name}”", "已启用例程“${event.name}”")
-        "disabled" -> localizedText("Disabled routine “${event.name}”", "已停用例程“${event.name}”")
-        else -> localizedText("Deleted routine “${event.name}”", "已删除例程“${event.name}”")
+        "created" -> localizedText("New routine “${event.name}”", "新建定时任务“${event.name}”")
+        "updated" -> localizedText("Updated routine “${event.name}”", "已更新定时任务“${event.name}”")
+        "enabled" -> localizedText("Enabled routine “${event.name}”", "已启用定时任务“${event.name}”")
+        "disabled" -> localizedText("Disabled routine “${event.name}”", "已停用定时任务“${event.name}”")
+        else -> localizedText("Deleted routine “${event.name}”", "已删除定时任务“${event.name}”")
     }
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         SpatialGlassSurface(
