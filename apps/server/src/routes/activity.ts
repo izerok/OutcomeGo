@@ -84,7 +84,8 @@ export const createActivityRoutes = (
     return json(await activity.foldedPluginWork(target, query), 200, { "cache-control": "no-store" });
   }
   if (needsMe) {
-    const response = await activity.needsMe(undefined, ownerId ?? undefined);
+    const actor = ownershipActorFromRouteContext(context);
+    const response = await activity.needsMe(undefined, ownerId ?? undefined, actor);
     if (ownerId && todos) {
       const [attention, upcoming, digest] = await Promise.allSettled([
         todos.attention(ownerId),

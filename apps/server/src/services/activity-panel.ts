@@ -892,6 +892,11 @@ export interface PanelApprovalPorts {
     messageId: string,
     input: { action: "send" | "cancel" }
   ) => Promise<unknown>;
+  /** Send (`send`) or discard (`cancel`) an iMessage send approval card. */
+  mutateIMessageSend?: (
+    messageId: string,
+    input: { action: "send" | "cancel" }
+  ) => Promise<unknown>;
   /** Enqueue a bot wake after a rejection landed; idempotent per approval. */
   wakeAfterRejection?: (input: PanelRejectionWake) => Promise<void>;
 }
@@ -1092,6 +1097,7 @@ export class ActivityPanelService {
         select: {
           id: true,
           channelId: true,
+          sender: true,
           senderBotId: true,
           sourceRunId: true,
           metadata: true,
@@ -1112,13 +1118,38 @@ export class ActivityPanelService {
       await this.assertOwned(outcome.botId, actor, "activity_panel_approval");
       return this.decideOutcome(outcome, action, ownerId);
     }
-    if (
-      draftCard?.senderBotId &&
-      !draftCard.channel.archivedAt &&
-      record(draftCard.metadata).type === "external-draft"
-    ) {
-      await this.assertOwned(draftCard.senderBotId, actor, "activity_panel_approval");
-      return this.decideExternalDraft(draftCard, action);
+    if (draftCard?.senderBotId && !draftCard.channel.archivedAt) {
+      const cardType = text(record(draftCard.metadata).type);
+      if (cardType === "external-draft") {
+        await this.assertOwned(draftCard.senderBotId, actor, "activity_panel_approval");
+        return this.decideExternalDraft(draftCard, action);
+      }
+      if (cardType === "imessage-send") {
+        await this.assertOwned(draftCard.senderBotId, actor, "activity_panel_approval");
+        return this.decideIMessageSend(draftCard, action);
+      }
+      if (
+        (!draftCard.sender || draftCard.sender === "agent") &&
+        (cardType === "widget" ||
+          cardType === "secret-request" ||
+          cardType === "user-form" ||
+          cardType === "computer-handoff")
+      ) {
+        if (cardType === "widget") {
+          const [boundCredential, boundNetwork] = await Promise.all([
+            this.prisma.bitwardenReadApproval
+              .findUnique({ where: { widgetMessageId: draftCard.id }, select: { id: true } })
+              .catch(() => null),
+            this.prisma.computerNetworkPolicyApproval
+              .findUnique({ where: { widgetMessageId: draftCard.id }, select: { id: true } })
+              .catch(() => null),
+          ]);
+          if (boundCredential || boundNetwork)
+            throw new ApiError(404, "approval_not_found", "No approval has this ID");
+        }
+        await this.assertOwned(draftCard.senderBotId, actor, "activity_panel_approval");
+        return this.decideInteractiveCard(draftCard, cardType, action);
+      }
     }
     throw new ApiError(404, "approval_not_found", "No approval has this ID");
   }
@@ -1476,6 +1507,188 @@ export class ActivityPanelService {
       afterState === "pending" || afterState === "sending"
     );
   }
+
+  /**
+   * An iMessage / SMS approval card, decided through the same mutate call as
+   * the chat card: approve sends, reject discards and wakes the bot.
+   */
+  private async decideIMessageSend(
+    row: {
+      id: string;
+      channelId: string;
+      senderBotId: string | null;
+      sourceRunId: string | null;
+      metadata: unknown;
+    },
+    action: PanelApprovalAction
+  ): Promise<PanelApprovalDecisionResponse> {
+    const kind = "imessage_send" as const;
+    if (action === "undo") this.undoUnsupported();
+    const metadata = record(row.metadata);
+    const imessage = record(metadata.imessage);
+    const state = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+    const wake = () =>
+      this.wakeRejected({
+        botId: row.senderBotId!,
+        channelId: row.channelId,
+        sourceRunId: row.sourceRunId ?? (typeof imessage.runId === "string" ? imessage.runId : null),
+        approvalId: row.id,
+        kind,
+      });
+    if (state === "sent") {
+      if (action === "approve") return this.decision(row.id, kind, action, "sent", false, true);
+      this.alreadyDecided("sent");
+    }
+    if (state === "dismissed") {
+      if (action === "reject") {
+        await wake();
+        return this.decision(row.id, kind, action, "dismissed", false, true);
+      }
+      this.alreadyDecided("dismissed");
+    }
+    if (state === "sending") {
+      if (action === "approve") return this.decision(row.id, kind, action, "sending", true, true);
+      throw new ApiError(409, "approval_not_settled", "This text message is already being sent");
+    }
+    if (state !== "pending") this.alreadyDecided(state);
+    const mutate = this.requirePorts().mutateIMessageSend;
+    if (!mutate)
+      throw new ApiError(
+        503,
+        "approval_decision_unavailable",
+        "Approval decisions are not configured"
+      );
+    if (action === "reject") this.requireRejectionWake();
+    await mutate(row.id, { action: action === "approve" ? "send" : "cancel" });
+    const after = await this.prisma.channelMessage.findUnique({
+      where: { id: row.id },
+      select: { metadata: true },
+    });
+    const afterState =
+      typeof record(after?.metadata).cardState === "string"
+        ? (record(after?.metadata).cardState as string)
+        : "pending";
+    if (action === "reject") {
+      if (afterState !== "dismissed")
+        throw new ApiError(
+          409,
+          "approval_not_settled",
+          "The text message did not settle; try again"
+        );
+      await wake();
+      return this.decision(row.id, kind, action, "dismissed", false);
+    }
+    return this.decision(
+      row.id,
+      kind,
+      action,
+      afterState,
+      afterState === "pending" || afterState === "sending"
+    );
+  }
+
+  /**
+   * An interactive chat card (choice widget, secret request, user form, or
+   * computer handoff). Answering requires the card itself in chat, so approve
+   * returns an explicit 409; a choice widget can still be dismissed (rejected)
+   * cleanly from the panel and wakes the bot.
+   */
+  private async decideInteractiveCard(
+    row: {
+      id: string;
+      channelId: string;
+      senderBotId: string | null;
+      sourceRunId: string | null;
+      metadata: unknown;
+    },
+    cardType: "widget" | "secret-request" | "user-form" | "computer-handoff",
+    action: PanelApprovalAction
+  ): Promise<PanelApprovalDecisionResponse> {
+    if (action === "undo") this.undoUnsupported();
+    const metadata = record(row.metadata);
+    if (cardType === "widget") {
+      const kind = "user_question" as const;
+      const wake = () =>
+        this.wakeRejected({
+          botId: row.senderBotId!,
+          channelId: row.channelId,
+          sourceRunId: row.sourceRunId,
+          approvalId: row.id,
+          kind,
+        });
+      if (typeof metadata.respondedValue === "string") this.alreadyDecided("answered");
+      if (metadata.widgetDismissed === true) {
+        if (action === "reject") {
+          await wake();
+          return this.decision(row.id, kind, action, "dismissed", false, true);
+        }
+        this.alreadyDecided("dismissed");
+      }
+      if (action === "approve") {
+        throw new ApiError(
+          409,
+          "approval_needs_chat_choice",
+          "Choose an option on the card in chat"
+        );
+      }
+      this.requireRejectionWake();
+      await this.requirePorts().dismissWidget(row.id, {
+        clientId: `panel:${row.id}:reject`,
+      });
+      const after = await this.prisma.channelMessage.findUnique({
+        where: { id: row.id },
+        select: { metadata: true },
+      });
+      const afterMeta = record(after?.metadata);
+      if (typeof afterMeta.respondedValue === "string") this.alreadyDecided("answered");
+      if (afterMeta.widgetDismissed !== true)
+        throw new ApiError(409, "approval_not_settled", "The question card did not settle; try again");
+      await wake();
+      return this.decision(row.id, kind, action, "dismissed", false);
+    }
+    if (cardType === "secret-request") {
+      if (metadata.secretProvided === true) this.alreadyDecided("provided");
+      throw new ApiError(
+        409,
+        "approval_needs_chat_action",
+        "Provide this secret on the card in chat"
+      );
+    }
+    if (cardType === "user-form") {
+      const cardState = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+      if (cardState === "submitted" || cardState === "dismissed") this.alreadyDecided(cardState);
+      if (cardState === "escalated") {
+        const handoffState =
+          typeof metadata.computerHandoffState === "string"
+            ? metadata.computerHandoffState
+            : "requested";
+        if (["completed", "skipped", "dismissed"].includes(handoffState))
+          this.alreadyDecided(handoffState);
+        throw new ApiError(
+          409,
+          "approval_needs_chat_action",
+          "Take over or skip this computer request on the card in chat"
+        );
+      }
+      throw new ApiError(
+        409,
+        "approval_needs_chat_action",
+        "Fill out or dismiss this form on the card in chat"
+      );
+    }
+    const handoffState =
+      typeof metadata.computerHandoffState === "string"
+        ? metadata.computerHandoffState
+        : "requested";
+    if (["completed", "skipped", "dismissed"].includes(handoffState))
+      this.alreadyDecided(handoffState);
+    throw new ApiError(
+      409,
+      "approval_needs_chat_action",
+      "Take over or skip this computer request on the card in chat"
+    );
+  }
+
   private async decideOutcome(
     row: {
       id: string;
@@ -1489,17 +1702,25 @@ export class ActivityPanelService {
     const kind =
       row.status === "decision_pending"
         ? "outcome_decision"
-        : row.status === "human_action_pending"
-          ? "human_action"
-          : "outcome_approval";
+        : row.status === "review_pending"
+          ? "outcome_review"
+          : row.status === "human_action_pending"
+            ? "human_action"
+            : "outcome_approval";
     if (action === "undo") this.undoUnsupported();
-    // A decision offers options to choose between and a human action is work
-    // to perform and report; neither collapses to approve/reject safely.
+    // A decision offers options to choose between, a review inspects deliverables,
+    // and a human action is work to perform and report; none collapses to approve/reject safely.
     if (row.status === "decision_pending")
       throw new ApiError(
         409,
         "approval_needs_choice",
         "This goal is waiting on a choice between options; decide it on the goal page"
+      );
+    if (row.status === "review_pending")
+      throw new ApiError(
+        409,
+        "approval_needs_review",
+        "This goal is waiting for your review; inspect and accept it on the goal page"
       );
     if (row.status === "human_action_pending")
       throw new ApiError(
@@ -1617,6 +1838,37 @@ export class ActivityPanelService {
       generatedAt: now.toISOString(),
       truncated: tasks.truncated,
     };
+  }
+
+  /**
+   * Pending non-outcome approvals and interactive chat cards visible to the
+   * caller across all active bots. Used by `/api/needs-me` so the Outcome
+   * dashboard's "Needs your action" queue surfaces chat cards and send/access
+   * approvals from the same masked projection without duplicating Outcome rows.
+   */
+  async pendingChatApprovals(
+    ownerId = "local",
+    now = new Date(),
+    actor?: BotOwnershipActor
+  ): Promise<PanelApprovalItem[]> {
+    const bots = (await this.bots()).filter((bot) => this.visibleTo(bot, actor));
+    const botIds = bots.map((bot) => bot.id);
+    if (!botIds.length) return [];
+    const secrets = await this.knownSecrets();
+    const all = await this.approvals(botIds, ownerId, now, secrets);
+    const nonOutcome = all.filter(
+      (row) => !row.kind.startsWith("outcome_") && row.kind !== "human_action"
+    );
+    const runIds = [...new Set(nonOutcome.flatMap((row) => (row.taskId ? [row.taskId] : [])))];
+    if (!runIds.length) return nonOutcome;
+    const cancelled = await this.prisma.run
+      .findMany({
+        where: { id: { in: runIds }, status: "cancelled" },
+        select: { id: true },
+      })
+      .catch(() => [] as Array<{ id: string }>);
+    const cancelledIds = new Set(cancelled.map((row) => row.id));
+    return nonOutcome.filter((row) => !row.taskId || !cancelledIds.has(row.taskId));
   }
 
   /**
@@ -1961,11 +2213,12 @@ export class ActivityPanelService {
   }
 
   /**
-   * The pending approval queue from the real approval records: credential
-   * reads, network-policy changes, outcomes waiting on the owner, and
-   * external-message draft cards still awaiting review (their record is the
-   * card message itself; decided through the same mutate call as the card).
-   * Every item carries the fields the decision needs, masked.
+   * The pending approval queue from the real approval and interactive-card
+   * records: credential reads, network-policy changes, outcomes waiting on the
+   * owner (approval, decision, review, human action), external-message /
+   * iMessage draft cards awaiting review, and open interactive chat cards
+   * (choice widgets, secret requests, user forms, computer handoffs) within
+   * the active window. Every item carries masked fields.
    */
   private async approvals(
     botIds: readonly string[],
@@ -1974,13 +2227,16 @@ export class ActivityPanelService {
     secrets: readonly string[]
   ): Promise<PanelApprovalItem[]> {
     if (!botIds.length) return [];
-    const [credential, network, outcomes, draftCards] = await Promise.all([
+    const cardCutoff = new Date(now.getTime() - TASK_WINDOW_DAYS * 86_400_000);
+    const [credential, network, outcomes, cardMessages] = await Promise.all([
       this.prisma.bitwardenReadApproval.findMany({
         where: { botId: { in: [...botIds] }, status: "pending", expiresAt: { gt: now } },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
         select: {
           id: true,
           botId: true,
+          channelId: true,
+          widgetMessageId: true,
           title: true,
           hostname: true,
           instanceName: true,
@@ -2001,6 +2257,8 @@ export class ActivityPanelService {
         select: {
           id: true,
           botId: true,
+          channelId: true,
+          widgetMessageId: true,
           mode: true,
           rules: true,
           status: true,
@@ -2014,7 +2272,9 @@ export class ActivityPanelService {
           ownerId,
           botId: { in: [...botIds] },
           kind: { in: ["standard", "tracked"] },
-          status: { in: ["pending_approval", "decision_pending", "human_action_pending"] },
+          status: {
+            in: ["pending_approval", "decision_pending", "review_pending", "human_action_pending"],
+          },
         },
         orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
         select: {
@@ -2029,18 +2289,33 @@ export class ActivityPanelService {
           },
         },
       }),
-      // Draft cards: pending is an absent cardState or "pending". Recent
-      // first so live cards are never crowded out by settled history.
+      // Draft / send cards (no expiry window) plus recent interactive chat
+      // cards (choice widgets, secrets, forms, computer handoffs). Recent first
+      // so live cards are never crowded out by settled history.
       this.prisma.channelMessage.findMany({
         where: {
+          sender: "agent",
           senderBotId: { in: [...botIds] },
           channel: { archivedAt: null },
-          metadata: { path: ["type"], equals: "external-draft" },
+          OR: [
+            { metadata: { path: ["type"], equals: "external-draft" } },
+            { metadata: { path: ["type"], equals: "imessage-send" } },
+            {
+              createdAt: { gte: cardCutoff },
+              OR: [
+                { metadata: { path: ["type"], equals: "widget" } },
+                { metadata: { path: ["type"], equals: "secret-request" } },
+                { metadata: { path: ["type"], equals: "user-form" } },
+                { metadata: { path: ["type"], equals: "computer-handoff" } },
+              ],
+            },
+          ],
         },
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         take: 500,
         select: {
           id: true,
+          channelId: true,
           senderBotId: true,
           sourceRunId: true,
           metadata: true,
@@ -2048,41 +2323,236 @@ export class ActivityPanelService {
         },
       }),
     ]);
-    const drafts: PanelApprovalItem[] = [];
-    for (const row of draftCards) {
+
+    // Widgets owned by a Bitwarden or firewall approval (live, denied, or
+    // expired) have their own lifecycle and must never surface as generic
+    // user_question cards.
+    const boundWidgetIds = new Set<string>();
+    for (const row of credential) if (row.widgetMessageId) boundWidgetIds.add(row.widgetMessageId);
+    for (const row of network) if (row.widgetMessageId) boundWidgetIds.add(row.widgetMessageId);
+    const candidateWidgetIds = cardMessages
+      .filter((row) => {
+        if (boundWidgetIds.has(row.id) || row.createdAt < cardCutoff) return false;
+        const metadata = record(row.metadata);
+        return (
+          metadata.type === "widget" &&
+          typeof metadata.respondedValue !== "string" &&
+          metadata.widgetDismissed !== true
+        );
+      })
+      .map((row) => row.id);
+    if (candidateWidgetIds.length > 0) {
+      const candidateSet = new Set(candidateWidgetIds);
+      const [boundCredRows, boundNetRows] = await Promise.all([
+        this.prisma.bitwardenReadApproval
+          .findMany({
+            where: { widgetMessageId: { in: candidateWidgetIds } },
+            select: { widgetMessageId: true },
+          })
+          .catch(() => [] as Array<{ widgetMessageId?: string | null }>),
+        this.prisma.computerNetworkPolicyApproval
+          .findMany({
+            where: { widgetMessageId: { in: candidateWidgetIds } },
+            select: { widgetMessageId: true },
+          })
+          .catch(() => [] as Array<{ widgetMessageId?: string | null }>),
+      ]);
+      for (const row of [...boundCredRows, ...boundNetRows]) {
+        if (row.widgetMessageId && candidateSet.has(row.widgetMessageId)) {
+          boundWidgetIds.add(row.widgetMessageId);
+        }
+      }
+    }
+
+    const cardItems: PanelApprovalItem[] = [];
+    for (const row of cardMessages) {
+      if (!row.senderBotId) continue;
       const metadata = record(row.metadata);
-      const state = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
-      if (state !== "pending") continue;
-      const draft = record(metadata.draft);
-      const recipient =
-        [draft.to, draft.cc]
-          .flatMap((rows) =>
-            Array.isArray(rows)
-              ? rows.filter((item): item is string => typeof item === "string")
-              : []
-          )
-          .join(", ") ||
-        text(draft.target) ||
-        "";
-      const subject = text(draft.subject);
-      drafts.push({
-        id: row.id,
-        botId: row.senderBotId!,
-        kind: "external_draft",
-        title: maskLine(
-          `Review message draft${recipient ? ` · ${recipient}` : ""}`,
-          TITLE_LIMIT,
-          secrets
-        ),
-        detail: subject ? maskLine(subject, DETAIL_LIMIT, secrets) : undefined,
-        createdAt: row.createdAt.toISOString(),
-        expiresAt: null,
-        taskId: row.sourceRunId ?? (typeof draft.runId === "string" ? draft.runId : undefined),
-        recipient: recipient ? maskLine(recipient, DETAIL_LIMIT, secrets) : undefined,
-        subject: subject ? maskLine(subject, DETAIL_LIMIT, secrets) : undefined,
-        bodyPreview:
-          typeof draft.body === "string" ? maskBlock(draft.body, 600, secrets) : undefined,
-      });
+      const cardType = text(metadata.type);
+      const baseLink = {
+        ...(row.channelId ? { channelId: row.channelId } : {}),
+        messageId: row.id,
+      };
+      if (cardType === "external-draft") {
+        const state = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+        if (state !== "pending") continue;
+        const draft = record(metadata.draft);
+        const recipient =
+          [draft.to, draft.cc]
+            .flatMap((rows) =>
+              Array.isArray(rows)
+                ? rows.filter((item): item is string => typeof item === "string")
+                : []
+            )
+            .join(", ") ||
+          text(draft.target) ||
+          "";
+        const subject = text(draft.subject);
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "external_draft",
+          title: maskLine(
+            `Review message draft${recipient ? ` · ${recipient}` : ""}`,
+            TITLE_LIMIT,
+            secrets
+          ),
+          detail: subject ? maskLine(subject, DETAIL_LIMIT, secrets) : undefined,
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId: row.sourceRunId ?? (typeof draft.runId === "string" ? draft.runId : undefined),
+          ...baseLink,
+          recipient: recipient ? maskLine(recipient, DETAIL_LIMIT, secrets) : undefined,
+          subject: subject ? maskLine(subject, DETAIL_LIMIT, secrets) : undefined,
+          bodyPreview:
+            typeof draft.body === "string" ? maskBlock(draft.body, 600, secrets) : undefined,
+        });
+        continue;
+      }
+      if (cardType === "imessage-send") {
+        const state = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+        if (state !== "pending") continue;
+        const imessage = record(metadata.imessage);
+        const recipient =
+          text(imessage.recipientLabel) ??
+          text(imessage.recipientName) ??
+          text(imessage.to) ??
+          text(imessage.chatId) ??
+          "";
+        const machineLabel = text(imessage.machineLabel);
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "imessage_send",
+          title: maskLine(
+            `Review text message${recipient ? ` · ${recipient}` : ""}`,
+            TITLE_LIMIT,
+            secrets
+          ),
+          detail: machineLabel ? maskLine(machineLabel, DETAIL_LIMIT, secrets) : undefined,
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId:
+            row.sourceRunId ?? (typeof imessage.runId === "string" ? imessage.runId : undefined),
+          ...baseLink,
+          recipient: recipient ? maskLine(recipient, DETAIL_LIMIT, secrets) : undefined,
+          bodyPreview:
+            typeof imessage.text === "string" ? maskBlock(imessage.text, 600, secrets) : undefined,
+        });
+        continue;
+      }
+      if (row.createdAt < cardCutoff) continue;
+      if (cardType === "widget") {
+        if (
+          boundWidgetIds.has(row.id) ||
+          typeof metadata.respondedValue === "string" ||
+          metadata.widgetDismissed === true
+        ) {
+          continue;
+        }
+        const widget = record(metadata.widget);
+        const prompt = text(widget.prompt);
+        if (!prompt) continue;
+        const optionLabels = Array.isArray(widget.options)
+          ? widget.options
+              .flatMap((candidate) => {
+                const label = text(record(candidate).label);
+                return label ? [label] : [];
+              })
+              .slice(0, 6)
+          : [];
+        const detailRaw =
+          optionLabels.length > 0 ? optionLabels.join(" / ") : (text(widget.helpText) ?? "");
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "user_question",
+          title: maskLine(`Choose an option · ${prompt}`, TITLE_LIMIT, secrets),
+          detail: detailRaw ? maskLine(detailRaw, DETAIL_LIMIT, secrets) : undefined,
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId: row.sourceRunId ?? undefined,
+          ...baseLink,
+        });
+        continue;
+      }
+      if (cardType === "secret-request") {
+        if (metadata.secretProvided === true) continue;
+        const secretReq = record(metadata.secretRequest ?? metadata.secret);
+        const label = text(secretReq.label);
+        if (!label) continue;
+        const description = text(secretReq.description);
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "secret_request",
+          title: maskLine(`Provide secret · ${label}`, TITLE_LIMIT, secrets),
+          detail: description ? maskLine(description, DETAIL_LIMIT, secrets) : undefined,
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId: row.sourceRunId ?? undefined,
+          ...baseLink,
+        });
+        continue;
+      }
+      if (cardType === "user-form") {
+        const form = record(metadata.form);
+        const formTitle = text(form.title) ?? text(form.summary) ?? "Form";
+        const cardState = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+        if (cardState === "submitted" || cardState === "dismissed") continue;
+        if (cardState === "escalated") {
+          const handoffState =
+            typeof metadata.computerHandoffState === "string"
+              ? metadata.computerHandoffState
+              : "requested";
+          if (["completed", "skipped", "dismissed"].includes(handoffState)) continue;
+          cardItems.push({
+            id: row.id,
+            botId: row.senderBotId,
+            kind: "computer_handoff",
+            title: maskLine(`Take over computer · ${formTitle}`, TITLE_LIMIT, secrets),
+            createdAt: row.createdAt.toISOString(),
+            expiresAt: null,
+            taskId: row.sourceRunId ?? undefined,
+            ...baseLink,
+          });
+          continue;
+        }
+        const summary = text(form.summary);
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "user_form",
+          title: maskLine(`Fill out form · ${formTitle}`, TITLE_LIMIT, secrets),
+          detail:
+            summary && summary !== formTitle ? maskLine(summary, DETAIL_LIMIT, secrets) : undefined,
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId: row.sourceRunId ?? undefined,
+          ...baseLink,
+        });
+        continue;
+      }
+      if (cardType === "computer-handoff") {
+        const handoffState =
+          typeof metadata.computerHandoffState === "string"
+            ? metadata.computerHandoffState
+            : "requested";
+        if (["completed", "skipped", "dismissed"].includes(handoffState)) continue;
+        const handoff = record(metadata.computerHandoff);
+        const reason = text(handoff.reason);
+        if (!reason) continue;
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "computer_handoff",
+          title: maskLine(`Take over computer · ${reason}`, TITLE_LIMIT, secrets),
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId: row.sourceRunId ?? undefined,
+          ...baseLink,
+        });
+      }
     }
     const items: PanelApprovalItem[] = [
       // Lease/search rows share the credential table but are not approvals.
@@ -2111,6 +2581,8 @@ export class ActivityPanelService {
             createdAt: row.createdAt.toISOString(),
             expiresAt: row.expiresAt.toISOString(),
             taskId: row.sourceRunId,
+            ...(row.channelId ? { channelId: row.channelId } : {}),
+            ...(row.widgetMessageId ? { messageId: row.widgetMessageId } : {}),
             instanceName: row.instanceName
               ? maskLine(row.instanceName, TITLE_LIMIT, secrets)
               : undefined,
@@ -2130,6 +2602,8 @@ export class ActivityPanelService {
         createdAt: row.createdAt.toISOString(),
         expiresAt: row.expiresAt.toISOString(),
         taskId: row.sourceRunId,
+        ...(row.channelId ? { channelId: row.channelId } : {}),
+        ...(row.widgetMessageId ? { messageId: row.widgetMessageId } : {}),
         networkMode: row.mode,
         rulesSummary: summarizeNetworkRules(row.rules, secrets),
       })),
@@ -2140,9 +2614,19 @@ export class ActivityPanelService {
           ? "outcome_approval"
           : row.status === "decision_pending"
             ? "outcome_decision"
-            : "human_action") as PanelApprovalKind,
+            : row.status === "review_pending"
+              ? "outcome_review"
+              : "human_action") as PanelApprovalKind,
         title: maskLine(
-          `${row.status === "pending_approval" ? "Approve goal" : row.status === "decision_pending" ? "Goal needs a decision" : "Goal needs your action"} · ${row.title}`,
+          `${
+            row.status === "pending_approval"
+              ? "Approve goal"
+              : row.status === "decision_pending"
+                ? "Goal needs a decision"
+                : row.status === "review_pending"
+                  ? "Goal needs your review"
+                  : "Goal needs your action"
+          } · ${row.title}`,
           TITLE_LIMIT,
           secrets
         ),
@@ -2151,7 +2635,7 @@ export class ActivityPanelService {
         expiresAt: null,
         contractSummary: summarizeContract(row.currentRevision, row.description, secrets),
       })),
-      ...drafts,
+      ...cardItems,
     ];
     return items.sort((a, b) =>
       a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : 1

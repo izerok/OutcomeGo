@@ -1,3 +1,4 @@
+import type { PanelApprovalItem } from "./activity-panel";
 import { MISSED_SCHEDULE_REASON_CODE } from "./outcome-inbox-categories";
 import type {
   AgentWorkItemStatus,
@@ -601,6 +602,8 @@ export interface NeedsMeItem {
 
 export interface NeedsMeResponse {
   items: NeedsMeItem[];
+  /** Pending non-outcome approvals and interactive chat cards (masked server-side). */
+  approvals?: PanelApprovalItem[];
   todos?: OutcomeTodoAttentionItem[];
   upcomingTodos?: OutcomeTodoUpcomingItem[];
   todoDigest?: OutcomeTodoDigest | null;

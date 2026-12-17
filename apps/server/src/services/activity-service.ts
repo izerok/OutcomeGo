@@ -31,7 +31,7 @@ import {
   readFeatureSettings,
   stopRequestProgress,
 } from "@outcomego/messaging";
-import { ActivityPanelService, type PanelApprovalPorts } from "./activity-panel";
+import { ActivityPanelService, type BotOwnershipActor, type PanelApprovalPorts } from "./activity-panel";
 import { readRequestTitles } from "./request-titles";
 import { groupTaskOverview, groupTaskOverviewFields } from "./group-task-overview";
 import type { ActivityDigestService, ActivityDigestSource } from "./activity-digest-service";
@@ -322,21 +322,24 @@ export class ActivityService {
    * same rows the activity list marks `needsOwner`, so the two cannot disagree. Derived on every read and stored nowhere:
    * once the request moves on, it is simply no longer here.
    */
-  async needsMe(now = new Date(), ownerId = "local"): Promise<NeedsMeResponse> {
+  async needsMe(now = new Date(), ownerId = "local", actor?: BotOwnershipActor): Promise<NeedsMeResponse> {
     const policy = await this.policy();
     const requests = this.needsMeRequests(now, Number(policy["activity.checkOverdueMinutes"]));
-    const [items, mirror] = await Promise.all([
+    const [items, mirror, approvals] = await Promise.all([
       requests,
       this.pluginWork.read({ ownerId, policy, now, refresh: true,
         requestKeys: async () => new Set((await requests).map((item) => item.key)),
       }),
+      this.panel.pendingChatApprovals(ownerId, now, actor).catch(() => []),
     ]);
     const queue = pluginWorkQueue(mirror.work).slice(0, ACTIVITY_LIST_LIMIT);
     const historyById = new Map(mirror.work.map((row) => [row.activity.id, row.historyContext]));
     const pluginWork = await this.attachPluginDigests(queue, historyById);
-    return { items, ...(mirror.sync.length ? {
-      pluginWork, pluginWorkSync: mirror.sync,
-    } : {}) };
+    return {
+      items,
+      ...(approvals.length ? { approvals } : {}),
+      ...(mirror.sync.length ? { pluginWork, pluginWorkSync: mirror.sync } : {}),
+    };
   }
 
   private async needsMeRequestKeys(now: Date, checkOverdueMinutes: number): Promise<ReadonlySet<string>> {

@@ -143,8 +143,14 @@ export type PanelApprovalKind =
   | "network_policy"
   | "outcome_approval"
   | "outcome_decision"
+  | "outcome_review"
   | "human_action"
-  | "external_draft";
+  | "external_draft"
+  | "imessage_send"
+  | "user_question"
+  | "secret_request"
+  | "user_form"
+  | "computer_handoff";
 
 export interface PanelApprovalItem {
   id: string;
@@ -158,6 +164,10 @@ export interface PanelApprovalItem {
   expiresAt: string | null;
   /** Task (run) this approval is anchored to, when known. */
   taskId?: string;
+  /** Chat channel holding the backing interactive card, when applicable. */
+  channelId?: string;
+  /** Chat message id of the backing interactive card, when applicable. */
+  messageId?: string;
   /** credential_read: vault instance the read would use, masked. */
   instanceName?: string;
   /** credential_read: how many saved logins match; >1 needs the chat card. */
@@ -168,11 +178,11 @@ export interface PanelApprovalItem {
   rulesSummary?: string;
   /** outcome_*: masked, truncated contract text the owner is approving. */
   contractSummary?: string;
-  /** external_draft: masked recipient (email list or chat target). */
+  /** external_draft / imessage_send: masked recipient (email list or chat target). */
   recipient?: string;
   /** external_draft: masked subject, when the draft has one. */
   subject?: string;
-  /** external_draft: masked, truncated draft body preview. */
+  /** external_draft / imessage_send: masked, truncated draft body preview. */
   bodyPreview?: string;
 }
 

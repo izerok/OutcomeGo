@@ -509,6 +509,12 @@ export class AppService {
           Effect.runPromise(this.outcomes.approve(outcomeId, revisionNumber, input, actor)),
         mutateExternalDraft: (messageId, input) =>
           Effect.runPromise(this.richMessages.externalDrafts.mutate(messageId, input)),
+        ...(this.richMessages.messagesSends
+          ? {
+              mutateIMessageSend: (messageId: string, input: { action: "send" | "cancel" }) =>
+                Effect.runPromise(this.richMessages.messagesSends!.mutate(messageId, input)),
+            }
+          : {}),
         // Dismissing a card / discarding a draft does not wake the bot, so a
         // panel rejection enqueues the wake itself. Keyed by approval id:
         // repeating a landed rejection finds the wake already there.
@@ -541,7 +547,11 @@ export class AppService {
                   ? `[SAND_HIDDEN_PROMPT]BITWARDEN_APPROVAL:${approvalId} The user denied the credential read. Do not read that item; continue without it or ask what to do instead.`
                   : kind === "network_policy"
                     ? `[SAND_HIDDEN_PROMPT]COMPUTER_NETWORK_POLICY_APPROVAL:${approvalId} The user denied the proposed computer firewall policy. Do not apply the policy.`
-                    : "[SAND_HIDDEN_PROMPT]The user rejected your external message draft without sending. Do not send that message yourself; only draft or send again if the user explicitly asks.",
+                    : kind === "imessage_send"
+                      ? "[SAND_HIDDEN_PROMPT]The user rejected your text message without sending. Do not send it yourself; only send again if the user explicitly asks."
+                      : kind === "user_question"
+                        ? "[SAND_HIDDEN_PROMPT]The user dismissed your question card without choosing an option. Continue without repeating the same question unless you still need their decision."
+                        : "[SAND_HIDDEN_PROMPT]The user rejected your external message draft without sending. Do not send that message yourself; only draft or send again if the user explicitly asks.",
               clientId,
               priority: PRIORITY.user,
               wrapUserContent: false,
