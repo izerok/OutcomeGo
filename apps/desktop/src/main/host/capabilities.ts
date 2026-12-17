@@ -29,6 +29,7 @@ const ALLOWED_HOST_SCREEN_ACTIONS = new Set([
   "ax_press",
   "ax_focus",
   "ax_insert_text",
+  "focus_app",
 ]);
 
 const extractSafeHostScreenActions = (rawArgs: unknown): string[] => {

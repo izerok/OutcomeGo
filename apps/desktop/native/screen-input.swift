@@ -170,7 +170,25 @@ private final class InputInjector {
     CGEvent(source: nil)?.location ?? .zero
   }
 
-  private func currentEpoch() -> UInt64 {
+  // Only the serial command queue reads or sets this value.
+  var commandEpoch: UInt64 = 0
+
+  func checkCommand() throws {
+    guard currentEpoch() == commandEpoch else {
+      throw HelperError(code: "cancelled", message: "Screen command cancelled by releaseAll.")
+    }
+  }
+
+  private func post(_ event: CGEvent) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    guard cancelEpoch == commandEpoch else {
+      throw HelperError(code: "cancelled", message: "Screen command cancelled by releaseAll.")
+    }
+    event.post(tap: .cghidEventTap)
+  }
+
+  func currentEpoch() -> UInt64 {
     lock.lock()
     defer { lock.unlock() }
     return cancelEpoch
@@ -193,7 +211,8 @@ private final class InputInjector {
     point: CGPoint,
     button: CGMouseButton = .left,
     clickState: Int64 = 1,
-    flags: CGEventFlags = []
+    flags: CGEventFlags = [],
+    releasing: Bool = false
   ) -> Bool {
     guard let event = CGEvent(
       mouseEventSource: eventSource,
@@ -204,6 +223,12 @@ private final class InputInjector {
     if !flags.isEmpty { event.flags = flags }
     event.setIntegerValueField(.mouseEventClickState, value: clickState)
     tag(event)
+    lock.lock()
+    defer { lock.unlock() }
+    guard releasing || cancelEpoch == commandEpoch else { return false }
+    let kind: MouseButtonKind = button == .left ? .left : button == .right ? .right : .middle
+    if type == kind.downType { heldButtons.insert(kind) }
+    if type == kind.upType { heldButtons.remove(kind) }
     event.post(tap: .cghidEventTap)
     return true
   }
@@ -213,8 +238,9 @@ private final class InputInjector {
     else { return false }
     event.flags = flags
     tag(event)
-    event.post(tap: .cghidEventTap)
     lock.lock()
+    guard cancelEpoch == commandEpoch else { lock.unlock(); return false }
+    event.post(tap: .cghidEventTap)
     if down { heldKeys.insert(keyCode) } else { heldKeys.remove(keyCode) }
     lock.unlock()
     return true
@@ -247,7 +273,7 @@ private final class InputInjector {
     modifiersRaw: String?,
     holdDurationMs: Int?
   ) throws {
-    let epoch = currentEpoch()
+    let epoch = commandEpoch
     let button = MouseButtonKind(rawValue: buttonRaw ?? "left") ?? .left
     let point = (x != nil && y != nil) ? CGPoint(x: x!, y: y!) : currentLocation()
     let (flags, modCodes) = parseModifiers(modifiersRaw)
@@ -274,9 +300,6 @@ private final class InputInjector {
       ) else {
         throw HelperError(code: "injection_failed", message: "Failed to create CGEvent for mouse down.")
       }
-      lock.lock()
-      heldButtons.insert(button)
-      lock.unlock()
 
       if let holdDurationMs, holdDurationMs > 0 {
         guard sleepInterruptible(milliseconds: holdDurationMs, epoch: epoch) else { return }
@@ -292,9 +315,6 @@ private final class InputInjector {
         clickState: Int64(step),
         flags: flags
       )
-      lock.lock()
-      heldButtons.remove(button)
-      lock.unlock()
 
       if step < totalClicks {
         guard sleepInterruptible(milliseconds: 40, epoch: epoch) else { return }
@@ -306,7 +326,7 @@ private final class InputInjector {
     guard path.count >= 2 else {
       throw HelperError(code: "invalid_arguments", message: "Drag requires at least two points.")
     }
-    let epoch = currentEpoch()
+    let epoch = commandEpoch
     let button = MouseButtonKind(rawValue: buttonRaw ?? "left") ?? .left
     let (flags, modCodes) = parseModifiers(modifiersRaw)
 
@@ -324,17 +344,11 @@ private final class InputInjector {
     guard postMouse(button.downType, point: start, button: button.cgButton, clickState: 1, flags: flags) else {
       throw HelperError(code: "injection_failed", message: "Failed to create CGEvent for drag start.")
     }
-    lock.lock()
-    heldButtons.insert(button)
-    lock.unlock()
 
     var lastPoint = start
     defer {
       if currentEpoch() == epoch {
         _ = postMouse(button.upType, point: lastPoint, button: button.cgButton, clickState: 1, flags: flags)
-        lock.lock()
-        heldButtons.remove(button)
-        lock.unlock()
       }
     }
 
@@ -357,7 +371,7 @@ private final class InputInjector {
   }
 
   func typeText(_ text: String) throws {
-    let epoch = currentEpoch()
+    let epoch = commandEpoch
     for scalar in text.unicodeScalars {
       if currentEpoch() != epoch { return }
       if scalar == "\n" || scalar == "\r" {
@@ -380,14 +394,14 @@ private final class InputInjector {
         }
         event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
         tag(event)
-        event.post(tap: .cghidEventTap)
+        try post(event)
       }
       _ = sleepInterruptible(milliseconds: 8, epoch: epoch)
     }
   }
 
   func pressKey(_ keySpec: String, modifiersRaw: String?) throws {
-    let epoch = currentEpoch()
+    let epoch = commandEpoch
     var combinedFlags: CGEventFlags = []
     var modCodes: [CGKeyCode] = []
 
@@ -446,7 +460,7 @@ private final class InputInjector {
         event.flags = combinedFlags
         event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
         tag(event)
-        event.post(tap: .cghidEventTap)
+        try post(event)
       }
       return
     }
@@ -461,7 +475,7 @@ private final class InputInjector {
     amount: Int,
     modifiersRaw: String?
   ) throws {
-    let epoch = currentEpoch()
+    let epoch = commandEpoch
     let (flags, modCodes) = parseModifiers(modifiersRaw)
     if let x, let y {
       _ = postMouse(.mouseMoved, point: CGPoint(x: x, y: y), flags: flags)
@@ -502,7 +516,7 @@ private final class InputInjector {
       }
       if !flags.isEmpty { event.flags = flags }
       tag(event)
-      event.post(tap: .cghidEventTap)
+      try post(event)
       _ = sleepInterruptible(milliseconds: 12, epoch: epoch)
     }
   }
@@ -518,7 +532,7 @@ private final class InputInjector {
 
     let point = currentLocation()
     for button in buttonsToRelease {
-      _ = postMouse(button.upType, point: point, button: button.cgButton, clickState: 1)
+      _ = postMouse(button.upType, point: point, button: button.cgButton, clickState: 1, releasing: true)
     }
 
     // Release tracked keys plus standard modifier keys to guarantee no stuck modifier state.
@@ -869,7 +883,9 @@ private final class AccessibilityDriver {
     if enhancedPids.contains(pid) { return false }
     enhancedPids.insert(pid)
     let appElement = AXUIElementCreateApplication(pid)
+    guard (try? injector.checkCommand()) != nil else { return false }
     _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    guard (try? injector.checkCommand()) != nil else { return false }
     _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
     return true
   }
@@ -1133,6 +1149,268 @@ private final class AccessibilityDriver {
     )
   }
 
+  func axList(_ json: [String: Any]) throws -> [String: Any] {
+    let spec = AxTargetSpec(from: json)
+    let front = NSWorkspace.shared.frontmostApplication
+    guard let app = try resolveApplicationElement(spec) ?? front.map({ AXUIElementCreateApplication($0.processIdentifier) }) else {
+      throw HelperError(code: "ax_unsupported", message: "No target application.")
+    }
+    ensureEnhancedAccessibility(for: app)
+    let bounds: CGRect
+    if let rect = json["bounds"] as? [String: Double],
+      let x = rect["x"], let y = rect["y"], let width = rect["width"], let height = rect["height"] {
+      bounds = CGRect(x: x, y: y, width: width, height: height)
+    } else {
+      bounds = CGDisplayBounds(CGMainDisplayID())
+    }
+    let roles: Set<String> = [
+      "AXButton", "AXLink", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
+      "AXCheckBox", "AXPopUpButton", "AXTab", "AXMenuItem", "AXRadioButton", "AXSwitch",
+      "AXDisclosureTriangle", "AXSecureTextField"
+    ]
+    let limit = min(max(json["maxItems"] as? Int ?? 60, 1), 80)
+    let window = copyAttr(app, kAXFocusedWindowAttribute) ?? copyAttr(app, kAXMainWindowAttribute)
+    var chromeQueue: [(AXUIElement, Int)] = []
+    var webQueue: [(AXUIElement, Int)] = []
+    if let window, CFGetTypeID(window) == AXUIElementGetTypeID() {
+      chromeQueue.append((window as! AXUIElement, 0))
+    }
+    var visited = 0
+    var chromeHead = 0
+    var webHead = 0
+    var chromeItems: [(CGPoint, [String: Any])] = []
+    var webItems: [(CGPoint, [String: Any])] = []
+    let chromeCap = min(16, max(limit / 4, 8))
+    let webTarget = max(limit - chromeCap, 1)
+
+    func readableLabel(for node: AXUIElement) -> String? {
+      for attr in [kAXTitleAttribute, kAXDescriptionAttribute, "AXPlaceholderValue", kAXHelpAttribute] {
+        if let text = stringAttr(node, attr), !text.isEmpty {
+          return String(text.prefix(60))
+        }
+      }
+      return nil
+    }
+
+    func collectNode(_ node: AXUIElement, depth: Int, inWebArea: Bool) {
+      let role = stringAttr(node, kAXRoleAttribute) ?? ""
+      let secure = role == "AXSecureTextField" || stringAttr(node, kAXSubroleAttribute) == "AXSecureTextField"
+      let nowInWeb = inWebArea || role == "AXWebArea"
+      if !secure && depth < MAX_AX_SEARCH_DEPTH && (chromeQueue.count + webQueue.count) < MAX_AX_VISITED_NODES,
+        let children = copyAttr(node, kAXChildrenAttribute) as? [AXUIElement] {
+        let remaining = MAX_AX_VISITED_NODES - (chromeQueue.count + webQueue.count)
+        for child in children.prefix(max(0, remaining)) {
+          if nowInWeb {
+            webQueue.append((child, depth + 1))
+          } else {
+            chromeQueue.append((child, depth + 1))
+          }
+        }
+      }
+      guard secure || roles.contains(role),
+        let position = copyAttr(node, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+        let size = copyAttr(node, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID()
+      else { return }
+      var origin = CGPoint.zero
+      var dimensions = CGSize.zero
+      guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+        AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
+        dimensions.width > 0, dimensions.height > 0 else { return }
+      let center = CGPoint(x: origin.x + dimensions.width / 2, y: origin.y + dimensions.height / 2)
+      guard bounds.contains(center) else { return }
+      var item: [String: Any] = [
+        "role": role, "secure": secure, "x": center.x, "y": center.y,
+        "width": dimensions.width, "height": dimensions.height
+      ]
+      if !secure {
+        if let title = readableLabel(for: node) {
+          item["title"] = title
+        }
+        if let identifier = stringAttr(node, "AXIdentifier"), !identifier.isEmpty {
+          item["identifier"] = String(identifier.prefix(120))
+        }
+      }
+      if nowInWeb {
+        if webItems.count < limit { webItems.append((center, item)) }
+      } else if chromeItems.count < limit {
+        chromeItems.append((center, item))
+      }
+    }
+
+    // Prioritize web-area interactive nodes once discovered so browser toolbars never starve page controls.
+    while visited < MAX_AX_VISITED_NODES {
+      if webHead < webQueue.count && webItems.count < webTarget {
+        let (node, depth) = webQueue[webHead]
+        webHead += 1
+        visited += 1
+        collectNode(node, depth: depth, inWebArea: true)
+      } else if chromeHead < chromeQueue.count {
+        let (node, depth) = chromeQueue[chromeHead]
+        chromeHead += 1
+        visited += 1
+        collectNode(node, depth: depth, inWebArea: false)
+      } else if webHead < webQueue.count && webItems.count < limit {
+        let (node, depth) = webQueue[webHead]
+        webHead += 1
+        visited += 1
+        collectNode(node, depth: depth, inWebArea: true)
+      } else {
+        break
+      }
+      if webItems.count >= webTarget && chromeItems.count >= chromeCap {
+        break
+      }
+    }
+
+    var items: [(CGPoint, [String: Any])]
+    if webItems.isEmpty {
+      items = Array(chromeItems.prefix(limit))
+    } else {
+      let webTake = Array(webItems.prefix(limit))
+      let chromeAllow = max(0, limit - webTake.count)
+      let chromeTake = Array(chromeItems.prefix(min(chromeCap, chromeAllow)))
+      items = chromeTake + Array(webItems.prefix(limit - chromeTake.count))
+    }
+    items.sort { ($0.0.y, $0.0.x) < ($1.0.y, $1.0.x) }
+    let (name, bundle) = appMetadata(for: app)
+    var result: [String: Any] = [:]
+    result["appName"] = name
+    result["bundleId"] = bundle
+    var pid: pid_t = 0
+    if AXUIElementGetPid(app, &pid) == .success { result["pid"] = pid }
+    result["items"] = items.enumerated().map { index, entry in
+      var item = entry.1
+      item["idx"] = index
+      return item
+    }
+    let regularApps: [[String: Any]] = NSWorkspace.shared.runningApplications
+      .filter { $0.activationPolicy == .regular && !$0.isTerminated }
+      .prefix(30)
+      .compactMap { running in
+        guard let appName = running.localizedName, !appName.isEmpty else { return nil }
+        var entry: [String: Any] = [
+          "appName": String(appName.prefix(80)),
+          "pid": running.processIdentifier,
+          "active": running.isActive,
+        ]
+        if let bid = running.bundleIdentifier, !bid.isEmpty {
+          entry["bundleId"] = String(bid.prefix(128))
+        }
+        return entry
+      }
+    result["runningApps"] = regularApps
+    return result
+  }
+
+  private func normalizeAppQuery(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let aliases: [String: String] = [
+      "edge": "microsoft edge",
+      "edge浏览器": "microsoft edge",
+      "h浏览器": "microsoft edge",
+      "chrome": "google chrome",
+      "谷歌浏览器": "google chrome",
+      "微信": "wechat",
+      "访达": "finder",
+      "备忘录": "notes",
+      "终端": "terminal",
+      "系统设置": "system settings",
+      "设置": "system settings",
+      "浏览器": "microsoft edge",
+    ]
+    return aliases[trimmed] ?? trimmed
+  }
+
+  private func findRunningApp(pid: pid_t?, bundleId: String?, appName: String?) -> NSRunningApplication? {
+    let apps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+    if let pid, pid > 0, let match = apps.first(where: { $0.processIdentifier == pid }) {
+      return match
+    }
+    if let bundleId, !bundleId.isEmpty {
+      let lower = bundleId.lowercased()
+      if let match = apps.first(where: { $0.bundleIdentifier?.lowercased() == lower }) {
+        return match
+      }
+    }
+    if let appName, !appName.isEmpty {
+      let query = normalizeAppQuery(appName)
+      let regular = apps.filter { $0.activationPolicy == .regular }
+      if let exact = regular.first(where: {
+        $0.localizedName?.lowercased() == query || $0.bundleIdentifier?.lowercased() == query
+      }) {
+        return exact
+      }
+      if let partial = regular.first(where: {
+        ($0.localizedName?.lowercased().contains(query) ?? false)
+          || ($0.bundleIdentifier?.lowercased().contains(query) ?? false)
+      }) {
+        return partial
+      }
+    }
+    return nil
+  }
+
+  func focusApp(_ json: [String: Any]) throws -> [String: Any] {
+    let rawPid = json["pid"] as? Int
+    let pid = rawPid.flatMap { $0 > 0 ? pid_t($0) : nil }
+    let bundleId = (json["bundleId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let appName = (json["app"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard pid != nil || !(bundleId ?? "").isEmpty || !(appName ?? "").isEmpty else {
+      throw HelperError(code: "invalid_arguments", message: "focusApp requires app, bundleId, or pid.")
+    }
+    try injector.checkCommand()
+
+    var target = findRunningApp(pid: pid, bundleId: bundleId, appName: appName)
+    if target == nil {
+      // Try launching an installed app when not currently running.
+      let launchArgs: [String]
+      if let bundleId, !bundleId.isEmpty {
+        launchArgs = ["-b", bundleId]
+      } else if let appName, !appName.isEmpty {
+        launchArgs = ["-a", appName]
+      } else {
+        launchArgs = []
+      }
+      if !launchArgs.isEmpty {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = launchArgs
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        try? proc.run()
+        proc.waitUntilExit()
+        if proc.terminationStatus == 0 {
+          usleep(350_000)
+          target = findRunningApp(pid: pid, bundleId: bundleId, appName: appName)
+        }
+      }
+    }
+
+    guard let app = target else {
+      throw HelperError(
+        code: "ax_unsupported",
+        message: "Target application '\(appName ?? bundleId ?? String(pid ?? 0))' is not running and could not be opened."
+      )
+    }
+
+    try injector.checkCommand()
+    app.unhide()
+    app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+    if AXIsProcessTrusted() {
+      let axApp = AXUIElementCreateApplication(app.processIdentifier)
+      ensureEnhancedAccessibility(for: axApp)
+      if let windows = copyAttr(axApp, kAXWindowsAttribute) as? [AXUIElement], let first = windows.first {
+        _ = AXUIElementSetAttributeValue(first, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        _ = AXUIElementPerformAction(first, kAXRaiseAction as CFString)
+      }
+    }
+    usleep(120_000)
+    var meta: [String: Any] = ["secure": false, "role": "AXApplication"]
+    if let name = app.localizedName, !name.isEmpty { meta["appName"] = name }
+    if let bid = app.bundleIdentifier, !bid.isEmpty { meta["bundleId"] = bid }
+    return meta
+  }
+
   func inspect(_ spec: AxTargetSpec) -> [String: Any]? {
     guard AXIsProcessTrusted() else { return nil }
     guard let element = try? resolveElement(spec) else { return nil }
@@ -1151,6 +1429,7 @@ private final class AccessibilityDriver {
         message: "Target control does not support AXPress in Background mode. Use Drive mode (click) instead."
       )
     }
+    try injector.checkCommand()
     let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
     guard result == .success else {
       throw HelperError(
@@ -1169,6 +1448,7 @@ private final class AccessibilityDriver {
         message: "Target control does not support AXFocused in Background mode. Use Drive mode (click) instead."
       )
     }
+    try injector.checkCommand()
     let result = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     guard result == .success else {
       throw HelperError(
@@ -1185,6 +1465,7 @@ private final class AccessibilityDriver {
 
     // Never read AXValue on secure text fields (Requirement 6.1).
     if !replace && isAttributeSettable(element, kAXSelectedTextAttribute) {
+      try injector.checkCommand()
       let status = AXUIElementSetAttributeValue(
         element,
         kAXSelectedTextAttribute as CFString,
@@ -1197,6 +1478,7 @@ private final class AccessibilityDriver {
 
     if secure {
       if replace && isAttributeSettable(element, kAXValueAttribute) {
+        try injector.checkCommand()
         let status = AXUIElementSetAttributeValue(
           element,
           kAXValueAttribute as CFString,
@@ -1227,6 +1509,7 @@ private final class AccessibilityDriver {
       nextValue = existing + text
     }
 
+    try injector.checkCommand()
     let status = AXUIElementSetAttributeValue(
       element,
       kAXValueAttribute as CFString,
@@ -1299,8 +1582,11 @@ private func handleCommandLine(_ rawLine: String) {
     return
   }
 
+  let enqueuedEpoch = injector.currentEpoch()
   commandQueue.async {
+    injector.commandEpoch = enqueuedEpoch
     do {
+      try injector.checkCommand()
       switch command {
       case "ping":
         emitResponseOk(id: id, result: ["pong": true])
@@ -1314,10 +1600,12 @@ private func handleCommandLine(_ rawLine: String) {
           modifiersRaw: json["modifiers"] as? String,
           holdDurationMs: json["holdDurationMs"] as? Int
         )
+        try injector.checkCommand()
         emitResponseOk(id: id)
 
       case "move":
         try injector.move(x: json["x"] as? Double, y: json["y"] as? Double)
+        try injector.checkCommand()
         emitResponseOk(id: id)
 
       case "drag":
@@ -1331,6 +1619,7 @@ private func handleCommandLine(_ rawLine: String) {
           buttonRaw: json["button"] as? String,
           modifiersRaw: json["modifiers"] as? String
         )
+        try injector.checkCommand()
         emitResponseOk(id: id)
 
       case "type":
@@ -1338,6 +1627,7 @@ private func handleCommandLine(_ rawLine: String) {
           throw HelperError(code: "invalid_arguments", message: "Missing text field.")
         }
         try injector.typeText(text)
+        try injector.checkCommand()
         emitResponseOk(id: id)
 
       case "key":
@@ -1345,6 +1635,7 @@ private func handleCommandLine(_ rawLine: String) {
           throw HelperError(code: "invalid_arguments", message: "Missing key field.")
         }
         try injector.pressKey(key, modifiersRaw: json["modifiers"] as? String)
+        try injector.checkCommand()
         emitResponseOk(id: id)
 
       case "scroll":
@@ -1358,14 +1649,17 @@ private func handleCommandLine(_ rawLine: String) {
           amount: (json["amount"] as? Int) ?? 3,
           modifiersRaw: json["modifiers"] as? String
         )
+        try injector.checkCommand()
         emitResponseOk(id: id)
 
       case "axPress":
         let meta = try accessibility.press(AxTargetSpec(from: json))
+        try injector.checkCommand()
         emitResponseOk(id: id, result: meta)
 
       case "axFocus":
         let meta = try accessibility.focus(AxTargetSpec(from: json))
+        try injector.checkCommand()
         emitResponseOk(id: id, result: meta)
 
       case "axInsertText":
@@ -1374,16 +1668,31 @@ private func handleCommandLine(_ rawLine: String) {
         }
         let replace = (json["replace"] as? Bool) ?? false
         let meta = try accessibility.insertText(AxTargetSpec(from: json), text: text, replace: replace)
+        try injector.checkCommand()
         emitResponseOk(id: id, result: meta)
+
+      case "focusApp":
+        let meta = try accessibility.focusApp(json)
+        try injector.checkCommand()
+        emitResponseOk(id: id, result: meta)
+
+      case "axList":
+        try injector.checkCommand()
+        emitResponseOk(id: id, result: try accessibility.axList(json))
 
       case "axInspect":
         let meta = accessibility.inspect(AxTargetSpec(from: json))
+        try injector.checkCommand()
         emitResponseOk(id: id, result: meta ?? NSNull())
 
       default:
         emitResponseError(id: id, code: "unknown_command", message: "Unknown command: \(command)")
       }
     } catch let err as HelperError {
+      if enqueuedEpoch != injector.currentEpoch() {
+        emitResponseError(id: id, code: "cancelled", message: "Screen command cancelled.")
+        return
+      }
       emitResponseError(id: id, code: err.code, message: err.message)
     } catch {
       emitResponseError(id: id, code: "execution_failed", message: error.localizedDescription)

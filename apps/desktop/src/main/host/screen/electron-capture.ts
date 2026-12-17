@@ -1,4 +1,6 @@
 import type {
+  ScreenAxList,
+  ScreenAxListQuery,
   ScreenAccessibilityAction,
   ScreenAccessibilityElementInfo,
   ScreenBackend,
@@ -296,6 +298,11 @@ export class ElectronScreenBackend implements ScreenBackend {
       throw new Error(AX_DRIVER_UNAVAILABLE_MESSAGE);
     }
     return this.inputDriver.performAccessibility(action, signal);
+  }
+
+  async axList(query: ScreenAxListQuery, signal?: AbortSignal): Promise<ScreenAxList> {
+    if (!this.inputDriver?.axList) throw new Error(AX_DRIVER_UNAVAILABLE_MESSAGE);
+    return this.inputDriver.axList(query, signal);
   }
 
   async inspectTarget(

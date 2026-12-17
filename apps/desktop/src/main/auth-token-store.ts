@@ -200,6 +200,10 @@ export class DesktopAuthTokenStore {
     }
   }
 
+  activeSpaceKind(): AuthTokenPartitionMeta["spaceKind"] {
+    return this.state.partitions[this.getActivePartitionSync()]?.spaceKind;
+  }
+
   getActivePartitionSync(): string {
     return this.state.activePartitionKey ?? DEFAULT_PERSONAL_PARTITION;
   }

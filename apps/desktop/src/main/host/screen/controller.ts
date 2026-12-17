@@ -1,7 +1,17 @@
 import { randomUUID } from "node:crypto";
 import type {
+  HostScreenAxListItem,
+  VoiceScreenAuthorization,
+  ScreenConfirmationEvent,
+  HostScreenAxListRequest,
+  HostScreenAxListResponse,
+  HostScreenVoiceSessionRequest,
+  HostScreenVoiceSessionResponse,
+  HostScreenSyncFrameRequest,
+  HostScreenSyncFrameResponse,
   HostScreenActionInput,
   HostScreenAxActionInput,
+  HostScreenFocusAppActionInput,
   HostScreenInput,
   HostScreenResponse,
   HostScreenStreamEndReason,
@@ -14,6 +24,7 @@ import type {
   ScreenInputAction,
   ScreenUserInputEvent,
 } from "./backend";
+import type { StreamFrameReference } from "./frame-stream";
 import type { ScreenActionConfirmer } from "./confirmation";
 import {
   assessHighRiskAction,
@@ -26,6 +37,7 @@ import {
   displayTopologyKey,
   framePointToGlobal,
   selectDisplay,
+  targetFrameSize,
   type BotFrameGeometry,
 } from "./geometry";
 import {
@@ -48,6 +60,9 @@ export interface ScreenControlOverlay {
 }
 
 export interface ScreenFrameStreamController {
+  confirmation?(event: ScreenConfirmationEvent): void;
+  setVoiceActive?(active: boolean): void;
+  latestReference?(): StreamFrameReference | null;
   start(displayIndex?: number): void;
   setDisplayIndex(displayIndex?: number): void;
   pause?(): void;
@@ -106,6 +121,8 @@ type InterruptReason =
   | "machine_disconnected";
 
 interface ActiveRun {
+  request: ScreenExecuteRequest;
+  confirming?: boolean;
   abort: AbortController;
   driving: boolean;
   cumulativeMove: number;
@@ -120,6 +137,7 @@ interface QueuedExecution {
   onAbort?: () => void;
 }
 
+const MAX_AX_ITEMS = 80;
 const DEFAULT_SESSION_IDLE_MS = 30_000;
 const DEFAULT_ESCAPE_WINDOW_MS = 1_000;
 const DEFAULT_TAKEOVER_MOVE_THRESHOLD = 24;
@@ -133,17 +151,24 @@ const DRIVE_ACTIONS = new Set<HostScreenActionInput["action"]>([
   "scroll",
 ]);
 
-const BACKGROUND_ACTIONS = new Set<HostScreenAxActionInput["action"]>([
+const BACKGROUND_ACTIONS = new Set<
+  HostScreenAxActionInput["action"] | HostScreenFocusAppActionInput["action"]
+>([
   "ax_press",
   "ax_focus",
   "ax_insert_text",
+  "focus_app",
 ]);
 
 const isDriveAction = (action: HostScreenActionInput): boolean =>
   DRIVE_ACTIONS.has(action.action);
 
-const isBackgroundAction = (action: HostScreenActionInput): action is HostScreenAxActionInput =>
-  BACKGROUND_ACTIONS.has(action.action as HostScreenAxActionInput["action"]);
+const isBackgroundAction = (
+  action: HostScreenActionInput
+): action is HostScreenAxActionInput | HostScreenFocusAppActionInput =>
+  BACKGROUND_ACTIONS.has(
+    action.action as HostScreenAxActionInput["action"] | HostScreenFocusAppActionInput["action"]
+  );
 
 const needsCoordinates = (action: HostScreenActionInput): boolean => {
   if (action.action === "drag") return true;
@@ -238,9 +263,17 @@ const translateAction = (
 };
 
 const translateAccessibilityAction = (
-  action: HostScreenAxActionInput,
+  action: HostScreenAxActionInput | HostScreenFocusAppActionInput,
   geometry: BotFrameGeometry | undefined
 ): ScreenAccessibilityAction => {
+  if (action.action === "focus_app") {
+    return {
+      action: "focus_app",
+      ...(action.app !== undefined ? { app: action.app } : {}),
+      ...(action.bundleId !== undefined ? { bundleId: action.bundleId } : {}),
+      ...(action.pid !== undefined ? { pid: action.pid } : {}),
+    };
+  }
   const point =
     action.x !== undefined && action.y !== undefined
       ? (() => {
@@ -341,8 +374,20 @@ const interruptError = (
  * - Manages the 30-second screen session, overlay visibility, Esc×2 emergency stop, and metadata logs.
  */
 export class ScreenController {
+  private readonly voiceSessions = new Map<string, number>();
+  private nextVoiceEpoch = 0;
+  private voiceMove = 0;
+
+  private assertVoice({ voiceSessionId, voiceAuthEpoch }: VoiceScreenAuthorization) {
+    if (voiceSessionId === undefined && voiceAuthEpoch === undefined) return;
+    if (!voiceSessionId || !voiceAuthEpoch || this.sessionState !== "active" ||
+        this.voiceSessions.get(voiceSessionId) !== voiceAuthEpoch) {
+      throw new Error("screen_voice_session_revoked");
+    }
+  }
+  private interruptEpoch = 0;
   private sessionState: ScreenSessionState = "idle";
-  private readonly frames = new Map<string, BotFrameGeometry>();
+  private readonly frames = new Map<string, BotFrameGeometry & { voiceAuthEpoch?: number; frameSeq?: number }>();
   private readonly queue: QueuedExecution[] = [];
   private processing = false;
   private currentRun: ActiveRun | null = null;
@@ -393,14 +438,163 @@ export class ScreenController {
     return geometry ? { ...geometry, bounds: { ...geometry.bounds } } : undefined;
   }
 
+  private async checkScreenAccess(): Promise<void> {
+    if (this.disposed || (this.options.isEnabled && !(await this.options.isEnabled()))) {
+      throw interruptError("screen_off");
+    }
+    if (this.sessionState === "stopped") throw interruptError("user_stopped");
+    const grants = await this.options.backend.permissions();
+    if (!grants.screenRecording || !grants.accessibility) {
+      this.options.onGrantMissing?.(!grants.screenRecording ? "screenRecording" : "accessibility");
+      throw new Error("permission_missing");
+    }
+  }
+
+  async voiceSession(
+    { action, voiceSessionId, voiceAuthEpoch }: HostScreenVoiceSessionRequest, signal?: AbortSignal
+  ): Promise<HostScreenVoiceSessionResponse> {
+    if (typeof voiceSessionId !== "string" || !voiceSessionId.trim()) throw new Error("invalid_arguments");
+    if (action === "stop" && voiceAuthEpoch !== undefined && this.voiceSessions.get(voiceSessionId) !== voiceAuthEpoch)
+      return { ok: true, state: this.state() };
+    if (action === "emergency_stop") {
+      this.stop("user_stopped");
+    } else if (action === "stop") {
+      if (this.voiceSessions.has(voiceSessionId) && this.voiceSessions.size === 1) {
+        this.endVoiceSessions();
+      } else {
+        this.voiceSessions.delete(voiceSessionId);
+        const run = this.currentRun;
+        if (run?.request.input.voiceSessionId === voiceSessionId) {
+          run.abort.abort(new Error("screen_voice_session_revoked"));
+          void this.options.backend.releaseAll().catch(() => {});
+        }
+      }
+    } else if (action === "start") {
+      if (!this.options.frameStream) throw new Error("screen_off");
+      const token = ++this.nextVoiceEpoch;
+      if (!this.voiceSessions.size) this.voiceMove = 0;
+      this.voiceSessions.set(voiceSessionId, token);
+      const checkPending = () => {
+        signal?.throwIfAborted();
+        if (this.voiceSessions.get(voiceSessionId) !== token) throw interruptError("user_stopped");
+      };
+      try {
+        await this.checkScreenAccess();
+        checkPending();
+        if (!this.monitoringActive && !(await this.ensureMonitoring())) throw new Error("input_monitor_unavailable");
+        checkPending();
+        this.clearIdleTimer();
+        this.options.frameStream.setVoiceActive?.(true);
+        this.setSessionState("active");
+        return { ok: true, state: this.state(), authEpoch: token };
+      } catch (error) {
+        if (this.voiceSessions.get(voiceSessionId) === token) {
+          this.voiceSessions.delete(voiceSessionId);
+          if (!this.voiceSessions.size && this.sessionState === "active") this.scheduleIdleTimer();
+        }
+        if (!this.voiceSessions.size && this.state() !== "active") void this.stopMonitoring();
+        throw error;
+      }
+    } else {
+      throw new Error("invalid_arguments");
+    }
+    return { ok: true, state: this.state() };
+  }
+
+  endVoiceSessions(): void {
+    if (!this.voiceSessions.size) return;
+    this.clearIdleTimer();
+    this.frames.clear();
+    this.options.frameStream?.stop("idle");
+    this.interruptRunningAndQueued("user_stopped");
+    void this.stopMonitoring();
+    if (this.sessionState === "active") this.setSessionState("idle");
+  }
+
+  async syncFrame(input: HostScreenSyncFrameRequest): Promise<HostScreenSyncFrameResponse> {
+    this.assertVoice(input);
+    if (typeof input.botId !== "string" || !input.botId.trim()) throw new Error("invalid_arguments");
+    if (this.options.isEnabled && !(await this.options.isEnabled())) throw new Error("screen_off");
+    const displays = await this.options.backend.displays();
+    this.assertVoice(input);
+    const latest = this.options.frameStream?.latestReference?.();
+    if (this.sessionState !== "active" || !this.voiceSessions.size || !latest || latest.seq !== input.frameSeq ||
+        latest.display !== input.display || latest.width !== input.width || latest.height !== input.height ||
+        latest.topologyKey !== displayTopologyKey(displays)) throw new Error("frame_stale");
+    const display = selectDisplay(displays, latest.display);
+    this.frames.set(input.botId, {
+      ...(input.voiceAuthEpoch && { voiceAuthEpoch: input.voiceAuthEpoch, frameSeq: input.frameSeq }),
+      displayIndex: display.index, displayId: display.id, bounds: { ...display.bounds },
+      scaleFactor: display.scaleFactor, frameWidth: latest.width, frameHeight: latest.height,
+      topologyKey: latest.topologyKey,
+    });
+    return { ok: true, frame: {
+      display: latest.display, width: latest.width, height: latest.height, displays: displays.length,
+    } };
+  }
+
+  async listAccessibilityControls(
+    input: HostScreenAxListRequest, signal?: AbortSignal
+  ): Promise<HostScreenAxListResponse> {
+    this.assertVoice(input);
+    const epoch = this.interruptEpoch;
+    await this.checkScreenAccess();
+    const backend = this.options.backend;
+    if (!backend.axList) throw new Error("ax_unsupported");
+    const { app, bundleId, pid, maxItems = MAX_AX_ITEMS } = input;
+    if (!Number.isInteger(maxItems) || maxItems < 0 ||
+        (pid !== undefined && (!Number.isInteger(pid) || pid <= 0 || pid > 2147483647)) ||
+        (app !== undefined && typeof app !== "string") ||
+        (bundleId !== undefined && typeof bundleId !== "string")) throw new Error("invalid_arguments");
+    const limit = Math.min(maxItems, MAX_AX_ITEMS);
+    const displays = await backend.displays();
+    this.assertVoice(input);
+    const latest = this.options.frameStream?.latestReference?.();
+    const topology = displayTopologyKey(displays);
+    if (latest && latest.topologyKey !== topology) throw new Error("frame_stale");
+    const display = selectDisplay(displays, latest?.display);
+    const { width, height } = latest ?? targetFrameSize(display, this.maxFrameWidth);
+    const bounds = display.bounds;
+    if (epoch !== this.interruptEpoch) throw new Error("frame_stale");
+    const result = await backend.axList({ app, bundleId, pid, maxItems: limit, bounds }, signal);
+    const after = await backend.displays();
+    this.assertVoice(input);
+    if (topology !== displayTopologyKey(after) || epoch !== this.interruptEpoch) {
+      throw new Error("frame_stale");
+    }
+    const items: HostScreenAxListItem[] = [];
+    for (const item of result.items) {
+      if (items.length >= limit) break;
+      const x = (item.x - bounds.x) * width / bounds.width;
+      const y = (item.y - bounds.y) * height / bounds.height;
+      if (!(x >= 0 && x < width && y >= 0 && y < height && item.width > 0 && item.height > 0)) continue;
+      const secure = item.secure || item.role === "AXSecureTextField";
+      items.push({
+        idx: 0, role: item.role, secure,
+        x: Math.min(width - 1, Math.round(x)), y: Math.min(height - 1, Math.round(y)),
+        width: Math.max(1, Math.round(item.width * width / bounds.width)),
+        height: Math.max(1, Math.round(item.height * height / bounds.height)),
+        ...(!secure && item.title ? { title: Array.from(item.title).slice(0, 60).join("") } : {}),
+        ...(!secure && item.identifier ? { identifier: item.identifier } : {}),
+      });
+    }
+    items.sort((a, b) => a.y - b.y || a.x - b.x);
+    items.forEach((item, idx) => { item.idx = idx; });
+    return {
+      appName: result.appName, bundleId: result.bundleId, pid: result.pid,
+      frame: { display: display.index, width, height }, items,
+      ...(result.runningApps ? { runningApps: result.runningApps } : {}),
+    };
+  }
+
   /** Emergency stop (from Esc×2 or overlay Stop button): halts active work and blocks until resumed. */
-  stop(): void {
+  stop(reason: "user_stopped" | "user_took_over" = "user_stopped"): void {
     this.clearIdleTimer();
     this.escapeTimestamps = [];
     this.frames.clear();
-    this.options.frameStream?.stop("user_stopped");
+    this.options.frameStream?.stop(reason);
     this.setSessionState("stopped");
-    this.interruptRunningAndQueued("user_stopped");
+    this.interruptRunningAndQueued(reason);
     void this.stopMonitoring();
   }
 
@@ -471,6 +665,7 @@ export class ScreenController {
     const actionNames = actions.map((action) => action.action);
 
     try {
+      this.assertVoice(request.input);
       const response = await this.executeTracked(request, actions, signal);
       this.logger.record({
         machineId: this.options.machineId,
@@ -482,6 +677,7 @@ export class ScreenController {
       });
       return response;
     } catch (error) {
+      this.assertVoice(request.input);
       this.logger.record({
         machineId: this.options.machineId,
         botId: request.botId,
@@ -508,6 +704,7 @@ export class ScreenController {
       throw interruptError("user_stopped");
     }
 
+    this.assertVoice(request.input);
     return this.enqueue(
       () => this.runSingle(request, actions, signal),
       signal
@@ -573,6 +770,8 @@ export class ScreenController {
     actions: readonly HostScreenActionInput[],
     callerSignal?: AbortSignal
   ): Promise<HostScreenResponse> {
+    this.assertVoice(request.input);
+    const epoch = this.interruptEpoch;
     if (callerSignal?.aborted) throw callerSignal.reason ?? createAbortError();
     if (this.options.isEnabled && !(await this.options.isEnabled())) {
       throw interruptError("screen_off");
@@ -628,6 +827,11 @@ export class ScreenController {
       );
     }
 
+    this.assertVoice(request.input);
+    if (epoch !== this.interruptEpoch || this.state() === "stopped") {
+      if (this.state() !== "active") void this.stopMonitoring();
+      throw interruptError("user_stopped");
+    }
     // Enter active screen session only after pre-flight checks (including input monitoring for Drive) pass.
     this.clearIdleTimer();
     if (this.sessionState === "idle") {
@@ -635,6 +839,7 @@ export class ScreenController {
     }
 
     const run: ActiveRun = {
+      request,
       abort: new AbortController(),
       driving: false,
       cumulativeMove: 0,
@@ -684,6 +889,15 @@ export class ScreenController {
           actions.length
         );
 
+        if (request.input.voiceAuthEpoch && needsCoordinates(action)) {
+          const topology = displayTopologyKey(await this.options.backend.displays());
+          if (savedFrame?.voiceAuthEpoch !== request.input.voiceAuthEpoch ||
+              savedFrame.topologyKey !== topology ||
+              savedFrame.frameSeq !== this.options.frameStream?.latestReference?.()?.seq ||
+              savedFrame !== this.frames.get(request.botId)) throw new Error("frame_stale");
+        }
+        this.assertVoice(request.input);
+        this.throwIfInterrupted(run, callerSignal, completed, actions.length);
         if (isBackgroundAction(action)) {
           const translated = translateAccessibilityAction(action, savedFrame);
           try {
@@ -750,13 +964,25 @@ export class ScreenController {
       }
 
       const finalAction = actions.at(-1)?.action;
+      const isVoiceSession = Boolean(request.input.voiceSessionId);
+      const isFastVoiceAction =
+        isVoiceSession &&
+        Boolean(
+          finalAction === "key" ||
+            finalAction === "type" ||
+            finalAction === "scroll" ||
+            finalAction === "move" ||
+            finalAction === "wait"
+        );
       const shouldWaitForStability =
         Boolean(finalAction && finalAction !== "wait" && finalAction !== "screenshot") &&
+        !isFastVoiceAction &&
         this.stabilityConfig.stableDurationMs > 0;
 
       this.throwIfInterrupted(run, callerSignal, completed, actions.length);
 
       const displaysAfter = await this.options.backend.displays();
+      this.throwIfInterrupted(run, callerSignal, completed, actions.length);
       const targetDisplay =
         request.input.action === "screenshot"
           ? selectDisplay(displaysAfter, request.input.display)
@@ -772,6 +998,14 @@ export class ScreenController {
       let stabilityNote: string | undefined;
 
       if (shouldWaitForStability) {
+        const effectiveStability = isVoiceSession
+          ? {
+              ...this.stabilityConfig,
+              pollIntervalMs: Math.min(this.stabilityConfig.pollIntervalMs, 60),
+              stableDurationMs: Math.min(this.stabilityConfig.stableDurationMs, 120),
+              timeoutMs: Math.min(this.stabilityConfig.timeoutMs, 400),
+            }
+          : this.stabilityConfig;
         this.options.frameStream?.pause?.();
         try {
           const settled = await waitForStableScreen({
@@ -779,7 +1013,7 @@ export class ScreenController {
             display: targetDisplay,
             maxWidth: this.maxFrameWidth,
             signal: runSignal,
-            ...this.stabilityConfig,
+            ...effectiveStability,
             now: this.now,
             sleep: this.sleep,
           });
@@ -807,7 +1041,9 @@ export class ScreenController {
 
       this.throwIfInterrupted(run, callerSignal, completed, actions.length);
 
+      this.assertVoice(request.input);
       this.frames.set(request.botId, {
+        ...(request.input.voiceAuthEpoch && { voiceAuthEpoch: request.input.voiceAuthEpoch, frameSeq: this.options.frameStream?.latestReference?.()?.seq }),
         displayIndex: targetDisplay.index,
         displayId: targetDisplay.id,
         bounds: { ...targetDisplay.bounds },
@@ -870,17 +1106,33 @@ export class ScreenController {
       );
     }
 
-    const decision = await this.options.confirmer.confirm(
-      {
-        requestId: randomUUID(),
-        category: match.category,
-        action: action.action,
-        matchedRule: match.matchedRule,
-        targetSummary: match.targetSummary,
-        timeoutMs: rules.timeoutMs,
-      },
-      runSignal
-    );
+    const { voiceSessionId } = run.request.input;
+    const callId = run.request.callId ?? randomUUID();
+    const notify = (status: ScreenConfirmationEvent["status"]) => {
+      if (voiceSessionId) this.options.frameStream?.confirmation?.({
+        type: "voice_confirmation", voiceSessionId, callId, category: match.category, status,
+      });
+    };
+    this.assertVoice(run.request.input);
+    run.confirming = true;
+    let decision;
+    try {
+      notify("pending");
+      decision = await this.options.confirmer.confirm(
+        {
+          requestId: randomUUID(),
+          category: match.category,
+          action: action.action,
+          matchedRule: match.matchedRule,
+          targetSummary: match.targetSummary,
+          timeoutMs: rules.timeoutMs,
+        },
+        runSignal
+      );
+    } finally {
+      run.confirming = false;
+      notify("resolved");
+    }
 
     this.throwIfInterrupted(run, callerSignal, completed, total);
 
@@ -903,6 +1155,10 @@ export class ScreenController {
     signal: AbortSignal
   ): Promise<ScreenAccessibilityElementInfo | null> {
     const inspect = this.options.backend.inspectTarget?.bind(this.options.backend);
+
+    if (action.action === "focus_app") {
+      return null;
+    }
 
     if (isBackgroundAction(action)) {
       const target = action.target;
@@ -987,6 +1243,12 @@ export class ScreenController {
     }
 
     const run = this.currentRun;
+    if (this.voiceSessions.size && !run?.confirming) {
+      if (event.kind === "mouseMove") this.voiceMove += Math.hypot(event.dx, event.dy);
+      if (event.kind === "keyDown" || event.kind === "mouseClick" || this.voiceMove >= this.takeoverMoveThreshold)
+        this.stop("user_took_over");
+      return;
+    }
     if (!run || !run.driving || run.interruptReason) return;
 
     if (event.kind === "mouseClick" || event.kind === "keyDown") {
@@ -1009,6 +1271,7 @@ export class ScreenController {
 
   private handleMonitoringLost(reason: { code: string; message: string }): void {
     this.monitoringActive = false;
+    if (this.voiceSessions.size) this.stop();
     const message = reason.message?.trim() || "Input monitoring stopped unexpectedly.";
     this.monitorUnavailableMessage = message.startsWith("input_monitor_unavailable:")
       ? message
@@ -1017,6 +1280,7 @@ export class ScreenController {
 
   private triggerTakeover(run: ActiveRun): void {
     if (run.interruptReason) return;
+    if (this.voiceSessions.size) return this.stop("user_took_over");
     this.frames.clear();
     run.interruptReason = "user_took_over";
     run.abort.abort(interruptError("user_took_over"));
@@ -1024,13 +1288,16 @@ export class ScreenController {
   }
 
   private interruptRunningAndQueued(reason: InterruptReason): void {
+    this.interruptEpoch++;
+    this.voiceSessions.clear();
+    this.options.frameStream?.setVoiceActive?.(false);
     const error = interruptError(reason);
     const run = this.currentRun;
     if (run && !run.interruptReason) {
       run.interruptReason = reason;
       run.abort.abort(error);
-      void this.options.backend.releaseAll().catch(() => {});
     }
+    void this.options.backend.releaseAll().catch(() => {});
     while (this.queue.length > 0) {
       const entry = this.queue.shift()!;
       if (entry.signal && entry.onAbort) {
@@ -1083,6 +1350,7 @@ export class ScreenController {
 
   private scheduleIdleTimer(): void {
     this.clearIdleTimer();
+    if (this.voiceSessions.size) return;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       if (this.disposed || this.processing || this.queue.length > 0) return;

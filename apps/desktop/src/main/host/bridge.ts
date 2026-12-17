@@ -8,6 +8,12 @@ import {
   parseHostShellRequest,
   parseHostTransferRequest,
 } from "@outcomego/contracts/service-protocol";
+import type {
+  HostScreenAxListRequest,
+  HostScreenSyncFrameRequest,
+  HostScreenVoiceSessionRequest,
+} from "@outcomego/contracts/host-screen";
+import type { ScreenController } from "./screen/controller";
 import { listenForHostBridge } from "./bridge-listener";
 import { HostFileTransfers } from "./file-transfer";
 import type { HostCapabilities } from "./capabilities";
@@ -60,6 +66,10 @@ export const startHostBridge = (options: {
   machineLabel?: string;
   runJob: (payload: HostJobPayload, signal?: AbortSignal) => Promise<unknown>;
   capabilities?: HostCapabilities;
+  screen?: {
+    isPersonal: () => boolean;
+    controller: Pick<ScreenController, "voiceSession" | "syncFrame" | "listAccessibilityControls">;
+  };
 }): Promise<Server> => {
   const machineId = options.machineId ?? "this-computer";
   const defaultMachineLabel = options.machineLabel ?? hostname();
@@ -82,6 +92,29 @@ export const startHostBridge = (options: {
     response.once("close", cancelOnDisconnect);
 
     try {
+      if (request.method === "POST" && (
+        request.url === HOST_BRIDGE_PATHS.screenVoiceSession ||
+        request.url === HOST_BRIDGE_PATHS.screenSyncFrame ||
+        request.url === HOST_BRIDGE_PATHS.screenAxList
+      )) {
+        const input = await body(request);
+        if (!options.screen?.isPersonal()) return json(response, 403, { error: "screen_space_unsupported" });
+        if (!input || typeof input !== "object" || Array.isArray(input)) {
+          return json(response, 400, { error: "invalid_arguments" });
+        }
+        const screen = options.screen.controller;
+        try {
+          const result = request.url === HOST_BRIDGE_PATHS.screenVoiceSession
+            ? await screen.voiceSession(input as HostScreenVoiceSessionRequest, controller.signal)
+            : request.url === HOST_BRIDGE_PATHS.screenSyncFrame
+              ? await screen.syncFrame(input as HostScreenSyncFrameRequest)
+              : await screen.listAccessibilityControls(input as HostScreenAxListRequest, controller.signal);
+          return json(response, 200, result);
+        } catch (error) {
+          const code = error instanceof Error ? error.message.match(/^[a-z_]+(?=:|$)/)?.[0] : undefined;
+          return json(response, code === "frame_stale" ? 409 : 400, { error: code ?? "screen_unavailable" });
+        }
+      }
       if (request.method === "POST" && request.url === HOST_BRIDGE_PATHS.capabilities) {
         if (!options.capabilities) return json(response, 503, { error: "Desktop capabilities are unavailable; update the connected desktop app" });
         return json(response, 200, await options.capabilities.handle(await body(request, MAX_CAPABILITY_BODY_BYTES), controller.signal));

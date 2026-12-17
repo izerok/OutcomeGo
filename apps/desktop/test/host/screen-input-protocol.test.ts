@@ -457,3 +457,67 @@ test("after helper crashes unexpectedly, ScreenController resets monitoringActiv
     backend.dispose();
   }
 });
+
+test("axList helper protocol forwards app and limits and strips secure subrole metadata", async () => {
+  const { scriptPath } = await writeFakeHelper(`
+    emit({ type: "ready", protocolVersion: 1 });
+    for await (const line of console) {
+      const cmd = JSON.parse(line);
+      if (cmd.command === "axList" && cmd.app === "Browser" && cmd.maxItems === 40 && cmd.bounds.width === 2560) {
+        emit({ type: "response", id: cmd.id, ok: true, result: { items: [{
+          role: "AXTextField", subrole: "AXSecureTextField", title: "secret", value: "secret",
+          x: 100, y: 80, width: 40, height: 20
+        }] } });
+      } else emit({ type: "response", id: cmd.id, ok: false, code: "invalid_arguments" });
+    }
+  `);
+  const backend = new ElectronScreenBackend({
+    runtimeLoader: async () => makeMockElectronRuntime(),
+    inputDriver: new NativeScreenInputClient({ command: [process.execPath, scriptPath] }),
+  });
+  const controller = new ScreenController({ backend, machineId: "mac", getLabel: () => "Mac" });
+  try {
+    const result = await controller.listAccessibilityControls({ app: "Browser", maxItems: 80 });
+    expect(result.items).toEqual([{
+      idx: 0, role: "AXTextField", secure: true, x: 50, y: 40, width: 20, height: 10,
+    }]);
+  } finally {
+    controller.dispose();
+    backend.dispose();
+  }
+});
+
+test.skipIf(process.platform !== "darwin")("releaseAll cancels a click queued behind a slow helper command", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "screen-queue-"));
+  tempDirs.push(dir);
+  // Exercise the real queue with CGEvent posting replaced so this test cannot operate the Mac.
+  const source = (await readFile(join(import.meta.dir, "../../native/screen-input.swift"), "utf8"))
+    .replaceAll("event.post(tap: .cghidEventTap)", 'emitJSON(["type": "injection"])')
+    .replace('case "ping":', 'case "ping": emitJSON(["type": "busy"]); usleep(300000)')
+    .replace("if CGEventSource.keyState(.combinedSessionState, key: mod)", "if false");
+  expect(source).not.toContain(".post(tap:");
+  await writeFile(join(dir, "main.swift"), source);
+  const child = Bun.spawn(["xcrun", "swift", join(dir, "main.swift")], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  try {
+    child.stdin.write(JSON.stringify({ id: "slow", command: "ping" }) + "\n");
+    await child.stdin.flush();
+    let output = "";
+    let sent = false;
+    for await (const chunk of child.stdout) {
+      output += new TextDecoder().decode(chunk);
+      const packets = output.split("\n").slice(0, -1).map(line => JSON.parse(line));
+      const click = packets.find(p => p.id === "click");
+      if (!sent && packets.some(p => p.type === "busy")) {
+        sent = true;
+        child.stdin.write(["click", "releaseAll"].map(command => JSON.stringify({ id: command, command })).join("\n") + "\n");
+        await child.stdin.flush();
+      }
+      if (!click || !packets.some(p => p.id === "releaseAll")) continue;
+      expect(click).toMatchObject({ ok: false, code: "cancelled" });
+      expect(packets.some(p => p.id === "releaseAll" && p.ok)).toBe(true);
+      expect(packets.some(p => p.type === "injection")).toBe(false);
+      return;
+    }
+    throw new Error("No click response");
+  } finally { child.kill(); }
+}, 30000);

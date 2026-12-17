@@ -246,6 +246,8 @@ interface Window {
       screenPermissions?: (
         request?: "screenRecording" | "accessibility"
       ) => Promise<OutcomeGoScreenPermissions | null>;
+      voiceScreenMachine?: () => Promise<string | null>;
+      stopVoiceScreen?: (sessionId: string) => Promise<void>;
       screenState?: () => Promise<OutcomeGoScreenSessionState>;
       resumeScreenControl?: () => Promise<OutcomeGoScreenSessionState>;
       stopScreenControl?: () => Promise<OutcomeGoScreenSessionState>;

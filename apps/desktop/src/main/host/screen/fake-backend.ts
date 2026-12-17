@@ -1,4 +1,6 @@
 import type {
+  ScreenAxList,
+  ScreenAxListQuery,
   ScreenAccessibilityAction,
   ScreenAccessibilityElementInfo,
   ScreenBackend,
@@ -143,6 +145,14 @@ export class FakeScreenBackend implements ScreenBackend {
     if (this.accessibilityImpl) {
       return await this.accessibilityImpl(action, signal);
     }
+    if (action.action === "focus_app") {
+      return {
+        role: "AXApplication",
+        appName: action.app,
+        bundleId: action.bundleId,
+        secure: false,
+      };
+    }
     return {
       role: action.target?.role ?? (action.action === "ax_press" ? "AXButton" : "AXTextField"),
       title: action.target?.title,
@@ -151,6 +161,13 @@ export class FakeScreenBackend implements ScreenBackend {
       bundleId: action.target?.bundleId,
       secure: action.target?.role === "AXSecureTextField",
     };
+  }
+
+  axListResult: ScreenAxList = { items: [] };
+
+  async axList(_query: ScreenAxListQuery, signal?: AbortSignal): Promise<ScreenAxList> {
+    signal?.throwIfAborted();
+    return structuredClone(this.axListResult);
   }
 
   async inspectTarget(

@@ -1,5 +1,6 @@
-import type { VoiceInputMode, VoiceVadMode } from "@outcomego/contracts/voice";
+import type { VoiceBackgroundTask, VoiceInputMode, VoiceScreenControlState, VoiceVadMode } from "@outcomego/contracts/voice";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isEnterpriseSpace } from "../client/auth";
 import { api } from "../client/outcomego-api";
 import {
   assessMicrophoneCapability,
@@ -9,6 +10,7 @@ import {
 } from "../lib/live-voice-audio";
 import { translateCurrent } from "../lib/i18n-catalog";
 import {
+  canOfferVoiceScreen,
   LiveVoiceTransport,
   parseReadyNegotiation,
   PttController,
@@ -47,6 +49,11 @@ const RECOVERABLE_VOICE_ERROR_CODES = new Set([
   "voice_stt_failed",
   "voice_tts_failed",
   "voice_format_unsupported",
+  "screen_off",
+  "screen_space_unsupported",
+  "permission_missing",
+  "user_stopped",
+  "user_took_over",
 ]);
 
 const PTT_RESET_ERROR_CODES = new Set([
@@ -87,6 +94,14 @@ export function useLiveVoice(botId: string, channelId: string, participantBotIds
   const [userSpeaking, setUserSpeaking] = useState(false);
   const [available, setAvailable] = useState(false);
   const [inputMode, setInputMode] = useState<VoiceInputMode>(() => readVoiceInputModePreference());
+  const localScreenStopped = useRef(false);
+  const resumeScreenAfterStop = useRef(false);
+  const [screenMachine, setScreenMachine] = useState<string | null>(null);
+  const [screenControlState, setScreenControlState] = useState<VoiceScreenControlState["state"]>("off");
+  const [backgroundTasks, setBackgroundTasks] = useState<VoiceBackgroundTask[]>([]);
+  const screenControlAvailable = canOfferVoiceScreen(
+    typeof window === "undefined" ? undefined : window.outcomego?.platform, isEnterpriseSpace(), screenMachine
+  );
   const [pttSupported, setPttSupported] = useState(false);
   const [pttActive, setPttActive] = useState(false);
   const [pttCancelling, setPttCancelling] = useState(false);
@@ -192,7 +207,57 @@ export function useLiveVoice(botId: string, channelId: string, participantBotIds
     }
   }, [updateState]);
 
+  const releaseScreen = useCallback((id: string) => {
+    void window.outcomego?.computer.stopVoiceScreen?.(id).catch(() => undefined);
+    localScreenStopped.current = false;
+    resumeScreenAfterStop.current = false;
+    setScreenControlState("off");
+    setScreenMachine(null);
+  }, []);
+
+  const toggleScreenControl = useCallback(() => {
+    if (!screenControlAvailable || !screenMachine) return;
+    if (screenControlState === "stopped") {
+      localScreenStopped.current = false;
+      resumeScreenAfterStop.current = true;
+      void (async () => {
+        await window.outcomego?.computer.resumeScreenControl?.().catch(() => undefined);
+        transport.current?.setScreenControl(true, screenMachine);
+      })();
+      return;
+    }
+    const enabled = screenControlState === "off";
+    resumeScreenAfterStop.current = enabled;
+    transport.current?.setScreenControl(enabled, screenMachine);
+    if (!enabled && sessionId.current) {
+      void window.outcomego?.computer.stopVoiceScreen?.(sessionId.current).catch(() => undefined);
+    }
+  }, [screenControlAvailable, screenMachine, screenControlState]);
+
+  useEffect(() => {
+    if (!screenControlAvailable || !screenMachine) return;
+    return window.outcomego?.computer.onScreenStateChanged?.((local) => {
+      const wasStopped = localScreenStopped.current;
+      localScreenStopped.current = local === "stopped";
+      if (local === "stopped") {
+        setScreenControlState("stopped");
+        audio.current?.stopPlayback();
+        transport.current?.setScreenControl(false, screenMachine);
+      } else if (local === "idle") {
+        if (wasStopped && resumeScreenAfterStop.current && transport.current) {
+          // User clicked "Resume" on the top macOS overlay banner during an active voice screen session:
+          // immediately re-enable voice screen control so the banner transitions straight back to "active".
+          transport.current.setScreenControl(true, screenMachine);
+        } else {
+          setScreenControlState("off");
+        }
+      }
+    });
+  }, [screenControlAvailable, screenMachine]);
+
   const stop = useCallback(async () => {
+    if (sessionId.current) releaseScreen(sessionId.current);
+    setBackgroundTasks([]);
     const cancelledId = pttRef.current.cancelPress();
     if (cancelledId) {
       transport.current?.pttCancel(cancelledId);
@@ -224,7 +289,7 @@ export function useLiveVoice(botId: string, channelId: string, participantBotIds
     setModelStatus(null);
     setEchoCancellation(true);
     setInputMode(readVoiceInputModePreference());
-  }, []);
+  }, [releaseScreen]);
 
   const start = useCallback(async () => {
     if (stateRef.current !== "idle") return;
@@ -278,11 +343,41 @@ export function useLiveVoice(botId: string, channelId: string, participantBotIds
         clientInstanceId: `desktop:${clientPlatform}:${crypto.randomUUID()}`,
         ...(participantBotIds?.length ? { participantBotIds: [...participantBotIds] } : {}),
       });
+      if (audio.current !== nextAudio) {
+        await api.voice.endSession(ticket.id).catch(() => undefined);
+        return;
+      }
       sessionId.current = ticket.id;
+      const machineId = serverHasCapabilities && settings.capabilities?.screenControl !== false &&
+          window.outcomego?.platform === "darwin" && !isEnterpriseSpace()
+        ? await window.outcomego.computer.voiceScreenMachine?.().catch(() => null) ?? null
+        : null;
+      if (sessionId.current !== ticket.id || audio.current !== nextAudio) return;
       const next = new LiveVoiceTransport(ticket, {
         onControl: (message) => {
-          if (message.type === "ready") {
+          if (transport.current !== next || message.sessionId !== ticket.id) return;
+          if (message.type === "screen_control.state") {
+            if (machineId && (!message.machineId || message.machineId === machineId)) {
+              if (message.reasonCode === "live_brain_unavailable" || message.reasonCode === "screen_off" ||
+                  message.reasonCode === "screen_space_unsupported" || message.reasonCode === "permission_missing") {
+                releaseScreen(ticket.id);
+                return;
+              }
+              if (message.state === "active" || message.state === "degraded") {
+                resumeScreenAfterStop.current = true;
+              } else if (message.state === "off" && !localScreenStopped.current) {
+                resumeScreenAfterStop.current = false;
+              }
+              if (!localScreenStopped.current) setScreenControlState(message.state);
+              if (message.state === "stopped") nextAudio.stopPlayback();
+            }
+          } else if (message.type === "voice.background_task") {
+            setBackgroundTasks(current => [
+              ...current.filter(task => task.taskId !== message.taskId), message,
+            ]);
+          } else if (message.type === "ready") {
             const negotiated = parseReadyNegotiation(message);
+            setScreenMachine(negotiated.features.includes("screenControl") ? machineId : null);
             const supportsPtt = negotiated.features.includes("pushToTalk");
             setPttSupported(supportsPtt);
             setVadMode(negotiated.vadMode);
@@ -452,7 +547,17 @@ export function useLiveVoice(botId: string, channelId: string, participantBotIds
         onAudio: (frame) => nextAudio.handleOutputFrame(frame),
         onClose: (event) => {
           void nextAudio.close();
-          if (event.code !== 1000 && stateRef.current !== "idle") {
+          if (transport.current !== next) return;
+          if (event.code === 1000) {
+            releaseScreen(ticket.id);
+            transport.current = null;
+            sessionId.current = null;
+            void stop();
+            return;
+          }
+          releaseScreen(ticket.id);
+          setBackgroundTasks([]);
+          if (stateRef.current !== "idle") {
             updateState("error");
             setError(
               (current) =>
@@ -464,11 +569,17 @@ export function useLiveVoice(botId: string, channelId: string, participantBotIds
       });
       transport.current = next;
       await next.connect();
+      if (transport.current !== next) return;
       const audioCaps = await nextAudio.start();
+      if (transport.current !== next) {
+        await nextAudio.close();
+        return;
+      }
       setEchoCancellation(audioCaps.echoCancellation);
       if (serverHasCapabilities) {
         next.hello(audioCaps.echoCancellation, {
           capabilities: settings.capabilities,
+          screenControl: canOfferVoiceScreen(window.outcomego?.platform, isEnterpriseSpace(), machineId),
           inputMode: preferredInputMode,
         });
       } else {
@@ -481,7 +592,7 @@ export function useLiveVoice(botId: string, channelId: string, participantBotIds
         cause instanceof Error ? cause.message : translateCurrent("Realtime voice is unavailable")
       );
     }
-  }, [botId, channelId, participantBotIds, refreshAvailability, stop, updateState]);
+  }, [botId, channelId, participantBotIds, refreshAvailability, releaseScreen, stop, updateState]);
 
   const restart = useCallback(async () => {
     await stop();
@@ -530,6 +641,10 @@ export function useLiveVoice(botId: string, channelId: string, participantBotIds
   return {
     state,
     available,
+    screenControlAvailable,
+    screenControlState,
+    toggleScreenControl,
+    backgroundTasks,
     error,
     notice,
     transcript,

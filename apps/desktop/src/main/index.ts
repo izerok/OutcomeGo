@@ -1409,6 +1409,21 @@ ipcMain.handle("outcomego:computer:screen-permissions", async (event, request: u
   if (!screenPermissionsCoordinator) return null;
   return screenPermissionsCoordinator.handle(request);
 });
+const personalScreenSpace = () =>
+  authTokenStore?.activeSpaceKind() === "personal" &&
+  enrollmentPartitionKey === authTokenStore.getActivePartitionSync();
+
+ipcMain.handle("outcomego:computer:voice-screen-machine", async (event) => {
+  requireAuthSender(event);
+  if (!screenBackend || !personalScreenSpace() || !machineEnrollment?.status().connected ||
+      !(await computerSettings?.read())?.screenControlEnabled) return null;
+  const permissions = await screenBackend.permissions();
+  return permissions.accessibility && permissions.screenRecording ? localMachine.machineId : null;
+});
+ipcMain.handle("outcomego:computer:voice-screen-stop", async (event, voiceSessionId: string) => {
+  requireAuthSender(event);
+  await screenController?.voiceSession({ action: "stop", voiceSessionId });
+});
 ipcMain.handle("outcomego:computer:screen-state", (event) => {
   requireAuthSender(event);
   return screenController?.state() ?? "idle";
@@ -1489,15 +1504,20 @@ const createWindow = async () => {
   });
   // Only a new document: subframe loads and in-page navigation keep the page (and its answers).
   mainWindow.webContents.on("did-start-navigation", (details) => {
-    if (details.isMainFrame && !details.isSameDocument) screenbot.abandonRequests();
+    if (details.isMainFrame && !details.isSameDocument) {
+      screenController?.endVoiceSessions();
+      screenbot.abandonRequests();
+    }
   });
   mainWindow.webContents.on("render-process-gone", () => {
+    screenController?.endVoiceSessions();
     screenBotShortcut.setRecording(false);
     screenbot.abandonRequests();
     // The page that knew what to show is gone; the reloaded one publishes again.
     botDock.reset();
   });
   mainWindow.once("closed", () => {
+    screenController?.endVoiceSessions();
     disposeWindowActivity();
     screenBotShortcut.setRecording(false);
     screenbot.closeOverlay();
@@ -2322,6 +2342,7 @@ if (!hasSingleInstanceLock) {
         screenFrameStream = new HostScreenFrameStream({
           backend: screenBackend,
           sink: screenStreamClient,
+          onVoicePermissionLost: () => screenController?.abortAll("screen_off"),
           isEnabled: async () => (await computerSettings!.read()).screenControlEnabled,
         });
         screenController = new ScreenController({
@@ -2353,6 +2374,7 @@ if (!hasSingleInstanceLock) {
           machineId: localMachine.machineId,
           machineLabel: localMachine.label,
           runJob: hostJobs.run,
+          screen: screenController ? { controller: screenController, isPersonal: personalScreenSpace } : undefined,
           capabilities: new HostCapabilities(
             undefined,
             undefined,

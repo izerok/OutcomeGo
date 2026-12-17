@@ -1,6 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import type {
+  ScreenAxList,
+  ScreenAxListQuery,
   ScreenAccessibilityAction,
   ScreenAccessibilityElementInfo,
   ScreenInputAction,
@@ -16,6 +18,7 @@ export interface ScreenInputDriver {
     action: ScreenAccessibilityAction,
     signal?: AbortSignal
   ): Promise<ScreenAccessibilityElementInfo>;
+  axList?(query: ScreenAxListQuery, signal?: AbortSignal): Promise<ScreenAxList>;
   inspectTarget(
     target: ScreenInspectTarget,
     signal?: AbortSignal
@@ -197,14 +200,52 @@ export class NativeScreenInputClient implements ScreenInputDriver {
   ): Promise<ScreenAccessibilityElementInfo> {
     signal?.throwIfAborted();
     const command =
-      action.action === "ax_press"
-        ? "axPress"
-        : action.action === "ax_focus"
-          ? "axFocus"
-          : "axInsertText";
+      action.action === "focus_app"
+        ? "focusApp"
+        : action.action === "ax_press"
+          ? "axPress"
+          : action.action === "ax_focus"
+            ? "axFocus"
+            : "axInsertText";
     const { action: _action, ...payload } = action;
     const raw = await this.sendCommand(command, payload, signal);
     return sanitizeAccessibilityElementInfo(raw);
+  }
+
+  async axList(query: ScreenAxListQuery, signal?: AbortSignal): Promise<ScreenAxList> {
+    const { app, bundleId, pid, maxItems, bounds } = query;
+    const result = await this.sendCommand("axList", { app, bundleId, pid, maxItems, bounds }, signal, 3000);
+    if (!result || !Array.isArray((result as ScreenAxList).items)) throw new Error("ax_unsupported");
+    const { appName, bundleId: bundle, pid: processId, items, runningApps } = result as ScreenAxList;
+    const sanitizedApps = Array.isArray(runningApps)
+      ? runningApps
+          .filter(
+            (entry): entry is NonNullable<ScreenAxList["runningApps"]>[number] =>
+              Boolean(entry) &&
+              typeof entry.appName === "string" &&
+              entry.appName.trim().length > 0 &&
+              Number.isInteger(entry.pid)
+          )
+          .slice(0, 30)
+          .map((entry) => ({
+            appName: entry.appName.trim().slice(0, 80),
+            ...(nonEmptyString(entry.bundleId) ? { bundleId: nonEmptyString(entry.bundleId) } : {}),
+            pid: entry.pid,
+            active: entry.active === true,
+          }))
+      : undefined;
+    return {
+      appName: nonEmptyString(appName),
+      bundleId: nonEmptyString(bundle),
+      pid: Number.isInteger(processId) ? processId : undefined,
+      ...(sanitizedApps ? { runningApps: sanitizedApps } : {}),
+      items: items.map((item, idx) => {
+        const { role, secure, title, identifier } = sanitizeAccessibilityElementInfo(item);
+        const { x, y, width, height } = item;
+        if (!role || ![x, y, width, height].every(Number.isFinite)) throw new Error("ax_unsupported");
+        return { idx, role, secure, x, y, width, height, ...(secure ? {} : { title, identifier }) };
+      }),
+    };
   }
 
   async inspectTarget(

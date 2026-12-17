@@ -2,12 +2,13 @@ import WsWebSocket from "ws";
 import {
   HOST_SCREEN_STREAM_PROTOCOL,
   type HostScreenStreamEndReason,
+  type ScreenConfirmationEvent,
   type HostScreenStreamFrameMessage,
   type HostScreenStreamSessionEndMessage,
 } from "@outcomego/contracts/host-screen";
 import type { DesktopEnrollmentConnection } from "../machine-enrollment";
 import type { ScreenBackend, ScreenCapturedFrame, ScreenDisplay } from "./backend";
-import { DEFAULT_MAX_FRAME_WIDTH, selectDisplay } from "./geometry";
+import { DEFAULT_MAX_FRAME_WIDTH, displayTopologyKey, selectDisplay } from "./geometry";
 import {
   ChangeGatedFrameFilter,
   DEFAULT_DEBOUNCE_MS,
@@ -18,11 +19,23 @@ import {
   type ChangeGatedFrameFilterOptions,
 } from "./pixel-diff";
 
+export interface StreamFrameReference {
+  seq: number;
+  capturedAt: number;
+  display: number;
+  width: number;
+  height: number;
+  topologyKey: string;
+}
+
+const VOICE_FRAME_INTERVAL_MS = 1000;
+
 /** Default continuous capture cadence (100 ms = 10 fps sampling, matching experiment 0.5). */
 export const DEFAULT_STREAM_CAPTURE_INTERVAL_MS = 100;
 
 /** Transport sink for outbound change-gated HostScreen frames. */
 export interface ScreenFrameStreamSink {
+  confirmation?(event: ScreenConfirmationEvent): void;
   /** Opens or readies the underlying channel when a screen session starts. */
   start?(): void;
   /** Transmits one gated frame; returns true if accepted/sent. */
@@ -36,6 +49,7 @@ export interface HostScreenFrameStreamOptions {
   sink: ScreenFrameStreamSink;
   /** Optional gate checked before each capture tick (e.g. desktop setting switch). */
   isEnabled?: () => boolean | Promise<boolean>;
+  onVoicePermissionLost?: () => void;
   /** Capture sampling interval in ms (default 100 ms = 10 fps). */
   captureIntervalMs?: number;
   /** Target max width for encoded JPEG frames (default 1280). */
@@ -68,6 +82,22 @@ const buildFallbackLumaSample = (frame: ScreenCapturedFrame): Uint8Array =>
  * - Stops immediately on session end, switch off, emergency stop, suspend, or revocation.
  */
 export class HostScreenFrameStream {
+  private voiceActive = false;
+  private latest: StreamFrameReference | null = null;
+
+  confirmation(event: ScreenConfirmationEvent) {
+    this.options.sink.confirmation?.(event);
+  }
+
+  setVoiceActive(active: boolean): void {
+    this.voiceActive = active;
+  }
+
+  latestReference(): StreamFrameReference | null {
+    return this.latest?.display === this.targetDisplayIndex || this.targetDisplayIndex === undefined
+      ? this.latest : null;
+  }
+
   private active = false;
   private paused = false;
   private loopAbort: AbortController | null = null;
@@ -131,6 +161,7 @@ export class HostScreenFrameStream {
     this.active = true;
     this.paused = false;
     this.generation += 1;
+    this.latest = null;
     this.activeDisplayId = null;
     this.filter.reset();
     this.loopAbort = new AbortController();
@@ -169,8 +200,10 @@ export class HostScreenFrameStream {
     }
     this.loopAbort?.abort();
     this.loopAbort = null;
+    this.latest = null;
     this.activeDisplayId = null;
     this.filter.reset();
+    this.voiceActive = false;
     this.options.sink.stop(reason);
   }
 
@@ -179,18 +212,23 @@ export class HostScreenFrameStream {
   }
 
   /** Runs one deterministic capture + gate evaluation step (useful for both the loop and tests). */
-  async captureOnce(signal?: AbortSignal): Promise<boolean> {
+  async captureOnce(signal: AbortSignal | undefined = this.loopAbort?.signal): Promise<boolean> {
     if (!this.active || this.paused || signal?.aborted) return false;
     if (this.options.isEnabled && !(await this.options.isEnabled())) {
+      if (signal?.aborted) return false;
       this.stop("screen_off");
       return false;
     }
     if (!this.active || signal?.aborted) return false;
 
     const permissions = await this.options.backend.permissions();
-    if (!permissions.screenRecording || !this.active || signal?.aborted) {
+    if (!this.active || signal?.aborted) return false;
+    if (this.voiceActive && (!permissions.screenRecording || !permissions.accessibility)) {
+      this.stop("screen_off");
+      this.options.onVoicePermissionLost?.();
       return false;
     }
+    if (!permissions.screenRecording) return false;
 
     const displays = await this.options.backend.displays();
     if (!displays.length || !this.active || signal?.aborted) return false;
@@ -200,9 +238,12 @@ export class HostScreenFrameStream {
       display = selectDisplay(displays, this.targetDisplayIndex);
     } catch {
       display = selectDisplay(displays);
+      this.targetDisplayIndex = display.index;
     }
 
-    if (this.activeDisplayId !== null && this.activeDisplayId !== display.id) {
+    const topologyKey = displayTopologyKey(displays);
+    if (this.activeDisplayId !== null && (this.activeDisplayId !== display.id ||
+        (this.latest && this.latest.topologyKey !== topologyKey))) {
       this.filter.reset();
     }
     this.activeDisplayId = display.id;
@@ -223,6 +264,10 @@ export class HostScreenFrameStream {
 
     this.statsData.captures += 1;
     const timestamp = this.now();
+    if (this.voiceActive && this.latest && timestamp - this.latest.capturedAt < VOICE_FRAME_INTERVAL_MS) {
+      this.statsData.droppedRateLimited += 1;
+      return false;
+    }
     const decision = this.filter.evaluate(lumaSample, timestamp);
 
     if (!decision.shouldSend) {
@@ -263,6 +308,11 @@ export class HostScreenFrameStream {
       totalTiles: decision.diff.totalTiles,
     };
 
+    // The sink may retain this frame until its socket opens. Keep only geometry here.
+    this.latest = {
+      seq: message.seq, capturedAt: timestamp, display: display.index,
+      width: encoded.width, height: encoded.height, topologyKey,
+    };
     const accepted = await this.options.sink.sendFrame(message);
     if (accepted) {
       this.statsData.sentFrames += 1;
@@ -378,6 +428,18 @@ export class DesktopScreenStreamClient implements ScreenFrameStreamSink {
     }
   }
 
+  private pendingConfirmation?: ScreenConfirmationEvent;
+  confirmation(event: ScreenConfirmationEvent) {
+    if (!this.active) return;
+    this.pendingConfirmation = event;
+    if (this.socket?.readyState === 1) {
+      try {
+        this.socket.send(JSON.stringify(event));
+        if (event.status === "resolved") this.pendingConfirmation = undefined;
+      } catch { /* Retry on reconnect. */ }
+    }
+  }
+
   sendFrame(message: HostScreenStreamFrameMessage): boolean {
     if (!this.active) return false;
     if (!this.socket || this.socket.readyState !== 1) {
@@ -405,6 +467,7 @@ export class DesktopScreenStreamClient implements ScreenFrameStreamSink {
 
   stop(reason: HostScreenStreamEndReason = "idle"): void {
     this.active = false;
+    this.pendingConfirmation = undefined;
     this.pendingLatest = null;
     this.clearReconnectTimer();
     const socket = this.socket;
@@ -454,6 +517,7 @@ export class DesktopScreenStreamClient implements ScreenFrameStreamSink {
         return;
       }
       this.reconnectAttempt = 0;
+      if (this.pendingConfirmation) this.confirmation(this.pendingConfirmation);
       if (this.pendingLatest) {
         const frame = this.pendingLatest;
         this.pendingLatest = null;

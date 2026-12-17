@@ -8,6 +8,7 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Monitor,
   PhoneCall,
   PhoneOff,
   Square,
@@ -61,8 +62,19 @@ export function LiveVoiceLayer({
   const participants = bots.filter((member) => participantBotIds.includes(member.id));
   const captions = useRef<HTMLDivElement>(null);
   const followCaptions = useRef(true);
+  const previousScreenState = useRef(voice.screenControlState);
   const pttPointerOriginY = useRef<number | null>(null);
   const pttSpaceHeld = useRef(false);
+
+  // Automatically fold the large voice modal into the compact floating pill when screen control activates
+  // so it does not cover the target app window on the Mac.
+  useEffect(() => {
+    const prev = previousScreenState.current;
+    previousScreenState.current = voice.screenControlState;
+    if (open && !minimized && prev !== "active" && voice.screenControlState === "active") {
+      setMinimized(true);
+    }
+  }, [minimized, open, voice.screenControlState]);
 
   useEffect(() => {
     if (!group || voice.state !== "idle") return;
@@ -177,6 +189,15 @@ export function LiveVoiceLayer({
 
   const statusBadges = (
     <div className="live-voice-badges">
+      {voice.backgroundTasks.slice(-3).map(task => (
+        <span key={task.taskId} role="status" title={task.summary}
+          className={`live-voice-badge live-voice-badge-${task.status === "failed" ? "warn" : "muted"}`}>
+          {task.status === "running" ? <Loader2 className="size-3 animate-spin" /> :
+            task.status === "completed" ? <Check className="size-3" /> : <AlertTriangle className="size-3" />}
+          {task.status === "running" ? t("Background task running") :
+            task.status === "completed" ? t("Background task complete") : t("Background task failed")}
+        </span>
+      ))}
       {voice.outputHeld ? (
         <span className="live-voice-badge live-voice-badge-muted">
           {t("Output paused")}
@@ -525,6 +546,24 @@ export function LiveVoiceLayer({
               </footer>
             ) : (
               <footer className="live-voice-footer">
+                {voice.screenControlAvailable ? (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label={t("Voice screen control")}
+                    aria-checked={voice.screenControlState === "active" || voice.screenControlState === "degraded"}
+                    onClick={voice.toggleScreenControl}
+                    className={`live-voice-badge py-2 px-3 live-voice-badge-${
+                      voice.screenControlState === "active" ? "loading" :
+                      voice.screenControlState === "off" ? "muted" : "warn"
+                    }`}
+                  >
+                    <Monitor className="size-4" />
+                    {t("Voice screen control")} · {voice.screenControlState === "active" ? t("Sharing screen") :
+                      voice.screenControlState === "degraded" ? t("Limited screen updates") :
+                      voice.screenControlState === "stopped" ? t("Stopped · Click to resume") : t("Off")}
+                  </button>
+                ) : null}
                 {inHoldMode ? (
                   <div className="live-voice-ptt-row">
                     <button

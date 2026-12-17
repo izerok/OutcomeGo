@@ -306,6 +306,8 @@ contextBridge.exposeInMainWorld("outcomego", {
     onMessagesGrantsNeeded: (listener: () => void) => subscribe("messages-grants-needed", listener),
     screenPermissions: (request?: "screenRecording" | "accessibility") =>
       invoke("computer:screen-permissions", request ?? null),
+    voiceScreenMachine: request<[], string | null>("computer:voice-screen-machine"),
+    stopVoiceScreen: request<[string], void>("computer:voice-screen-stop"),
     screenState: request<[], "idle" | "active" | "stopped">("computer:screen-state"),
     resumeScreenControl: request<[], "idle" | "active" | "stopped">("computer:screen-resume"),
     stopScreenControl: request<[], "idle" | "active" | "stopped">("computer:screen-stop"),

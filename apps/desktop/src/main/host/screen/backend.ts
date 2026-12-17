@@ -1,3 +1,9 @@
+import type { HostScreenAxListRequest, HostScreenAxListResponse } from "@outcomego/contracts/host-screen";
+
+/** AX centers and dimensions in global macOS points, before frame scaling. */
+export type ScreenAxList = Omit<HostScreenAxListResponse, "frame">;
+export type ScreenAxListQuery = HostScreenAxListRequest & { bounds: ScreenDisplayBounds };
+
 export interface ScreenDisplayBounds {
   x: number;
   y: number;
@@ -122,6 +128,12 @@ export type ScreenAccessibilityAction =
       x?: number;
       y?: number;
       target?: ScreenAccessibilityTarget;
+    }
+  | {
+      action: "focus_app";
+      app?: string;
+      bundleId?: string;
+      pid?: number;
     };
 
 /** Lookup specification for inspecting UI element metadata without reading field values. */
@@ -160,6 +172,7 @@ export type ScreenUserInputEvent =
  * tests supply FakeScreenBackend or a fake helper process.
  */
 export interface ScreenBackend {
+  axList?(query: ScreenAxListQuery, signal?: AbortSignal): Promise<ScreenAxList>;
   displays(): Promise<ScreenDisplay[]>;
   capture(
     display: ScreenDisplay,

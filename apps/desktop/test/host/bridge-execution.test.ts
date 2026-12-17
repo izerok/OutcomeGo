@@ -1,3 +1,7 @@
+import { HOST_BRIDGE_PATHS } from "@outcomego/contracts/service-protocol";
+import { ScreenController } from "../../src/main/host/screen/controller";
+import { FakeScreenBackend } from "../../src/main/host/screen/fake-backend";
+import { HostScreenFrameStream } from "../../src/main/host/screen/frame-stream";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import type { Server } from "node:http";
@@ -24,11 +28,12 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-const bridge = async () => {
+const bridge = async (screen?: Parameters<typeof startHostBridge>[0]["screen"]) => {
   const root = await mkdtemp(join(tmpdir(), "outcomego-host-bridge-"));
   roots.push(root);
   const computerSettings = createComputerSettingsStore(join(root, "permissions.json"));
   const server = await startHostBridge({
+    screen,
     token: "bridge-token",
     port: 0,
     terminalDir: join(root, "terminals"),
@@ -94,4 +99,38 @@ describe("host bridge direct execution", () => {
     await computerSettings.update({ machineLabel:"Studio Mac" });
     expect(await (await post("/v1/machines",{})).json()).toMatchObject({machines:[{machineId:"machine-1",label:"Studio Mac"}]});
   });
+});
+
+test("voice bridge enforces personal space, local switch and current frame sequence", async () => {
+  const backend = new FakeScreenBackend();
+  const frameStream = new HostScreenFrameStream({ backend, sink: { sendFrame: () => true, stop: () => {} } });
+  let enabled = false;
+  let personal = false;
+  const controller = new ScreenController({
+    backend, frameStream, machineId: "mac", getLabel: () => "Mac", isEnabled: () => enabled,
+  });
+  const { post } = await bridge({ controller, isPersonal: () => personal });
+  const voice = (action: string) => post(HOST_BRIDGE_PATHS.screenVoiceSession, { voiceSessionId: "session", action });
+  try {
+    const rejected = await voice("start");
+    expect(rejected.status).toBe(403);
+    expect(await rejected.json()).toEqual({ error: "screen_space_unsupported" });
+    expect((await post(HOST_BRIDGE_PATHS.screenAxList, {})).status).toBe(403);
+    personal = true;
+    const disabled = await voice("start");
+    expect(disabled.status).toBe(400);
+    expect(await disabled.json()).toEqual({ error: "screen_off" });
+    enabled = true;
+    expect(await (await voice("start")).json()).toEqual({ ok: true, state: "active", authEpoch: expect.any(Number) });
+    await frameStream.captureOnce();
+    const sync = { botId: "bot", frameSeq: 1, width: 1280, height: 720, display: 0 };
+    expect((await post(HOST_BRIDGE_PATHS.screenSyncFrame, sync)).status).toBe(200);
+    expect((await post(HOST_BRIDGE_PATHS.screenAxList, {})).status).toBe(200);
+    backend.emitEscapeTwice();
+    const stale = await post(HOST_BRIDGE_PATHS.screenSyncFrame, sync);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toEqual({ error: "frame_stale" });
+  } finally {
+    controller.dispose();
+  }
 });

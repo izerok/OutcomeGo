@@ -1,3 +1,4 @@
+import { HostScreenFrameStream } from "../../src/main/host/screen/frame-stream";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -851,4 +852,186 @@ test("computer settings default screenControlEnabled to false and settings UI hi
   expect(shouldShowScreenControlSettings({ screenControlSupported: true }, false)).toBe(true);
   expect(shouldShowScreenControlSettings({ screenControlSupported: true }, true)).toBe(false);
   expect(shouldShowScreenControlSettings({ screenControlSupported: false }, false)).toBe(false);
+});
+
+const voiceScreen = () => {
+  const backend = new FakeScreenBackend();
+  let now = 0;
+  const states: ScreenSessionState[] = [];
+  const stream = new HostScreenFrameStream({
+    backend, now: () => now, captureIntervalMs: 10000,
+    sink: { sendFrame: () => true, stop: () => {} }, filter: { debounceMs: 0 },
+  });
+  const controller = new ScreenController({
+    backend, frameStream: stream, overlay: { update: state => states.push(state) },
+    machineId: "mac", getLabel: () => "Mac", sessionIdleMs: 10, settleMs: 0,
+  });
+  return { controller, backend, stream, states, tick: (ms: number) => { now += ms; } };
+};
+
+const sync = { botId: "bot", frameSeq: 1, display: 0, width: 1280, height: 720 };
+
+test("voice keeps the overlay and stream alive after tools idle until the last call ends", async () => {
+  const { controller, backend, stream, states } = voiceScreen();
+  try {
+    await controller.voiceSession({ action: "start", voiceSessionId: "one" });
+    await controller.voiceSession({ action: "start", voiceSessionId: "two" });
+    expect(await stream.captureOnce()).toBe(true);
+    expect((await controller.syncFrame(sync)).frame).toEqual({ display: 0, width: 1280, height: 720, displays: 1 });
+    await controller.execute({ botId: "bot", input: { action: "move", x: 100, y: 50 } });
+    expect(backend.injectedActions).toEqual([{ action: "move", x: 200, y: 100 }]);
+    await controller.voiceSession({ action: "stop", voiceSessionId: "one" });
+    await Bun.sleep(40);
+    expect(stream.isActive()).toBe(true);
+    expect(states).toEqual(["active"]);
+    await controller.voiceSession({ action: "stop", voiceSessionId: "two" });
+    expect(states).toEqual(["active", "idle"]);
+    expect(stream.isActive()).toBe(false);
+    expect(backend.monitoring).toBe(false);
+    expect(backend.releaseAllCount).toBeGreaterThan(0);
+    await expect(controller.syncFrame(sync)).rejects.toThrow("frame_stale");
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("voice limits changing frames to 1 fps and rejects superseded geometry and emergency stop", async () => {
+  const { controller, backend, stream, tick } = voiceScreen();
+  try {
+    await controller.voiceSession({ action: "start", voiceSessionId: "call" });
+    await stream.captureOnce();
+    const frame = await backend.capture(backend.displayList[0]!, 1280);
+    frame.lumaSample!.fill(20);
+    backend.setCaptureImpl(() => frame);
+    tick(999);
+    expect(await stream.captureOnce()).toBe(false);
+    tick(1);
+    expect(await stream.captureOnce()).toBe(true);
+    tick(1000);
+    expect(await stream.captureOnce()).toBe(false);
+    await expect(controller.syncFrame(sync)).rejects.toThrow("frame_stale");
+    const latest = { ...sync, frameSeq: 2 };
+    await controller.syncFrame(latest);
+    backend.displayList[0]!.bounds.x++;
+    await expect(controller.syncFrame(latest)).rejects.toThrow("frame_stale");
+    backend.displayList[0]!.bounds.x--;
+    await controller.voiceSession({ action: "emergency_stop", voiceSessionId: "call" });
+    expect(controller.state()).toBe("stopped");
+    expect(stream.isActive()).toBe(false);
+    expect(backend.releaseAllCount).toBeGreaterThan(0);
+    await expect(controller.syncFrame(latest)).rejects.toThrow("frame_stale");
+    await expect(controller.voiceSession({ action: "start", voiceSessionId: "call" })).rejects.toThrow("user_stopped");
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("mouse takeover during voice drive locks the controller and invalidates the reference", async () => {
+  const { controller, backend, stream } = voiceScreen();
+  try {
+    await controller.voiceSession({ action: "start", voiceSessionId: "call" });
+    await stream.captureOnce();
+    await controller.syncFrame(sync);
+    backend.setInjectImpl(() => backend.emitUserInput({ kind: "mouseMove", dx: 30, dy: 0 }));
+    await expect(controller.execute({ botId: "bot", input: { action: "move", x: 5, y: 5 } }))
+      .rejects.toThrow("user_took_over");
+    expect(controller.state()).toBe("stopped");
+    expect(controller.frameFor("bot")).toBeUndefined();
+    await expect(controller.syncFrame(sync)).rejects.toThrow("frame_stale");
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("hangup during permission preflight cannot reactivate voice capture", async () => {
+  const { controller, backend, stream } = voiceScreen();
+  const grants = deferred();
+  backend.permissions = async () => {
+    await grants.promise;
+    return backend.permissionState;
+  };
+  const start = controller.voiceSession({ action: "start", voiceSessionId: "call" });
+  await controller.voiceSession({ action: "stop", voiceSessionId: "call" });
+  grants.resolve();
+  await expect(start).rejects.toThrow("user_stopped");
+  expect(stream.isActive()).toBe(false);
+  expect(backend.monitoring).toBe(false);
+  expect(controller.state()).toBe("idle");
+  controller.dispose();
+});
+
+test("voice confirmation is local, emits both states and rechecks authority before injection", async () => {
+  const backend = new FakeScreenBackend({
+    inspectImpl: () => ({ role: "AXButton", title: "Send", secure: false }),
+  });
+  const started = deferred();
+  const decision = deferred<"confirm">();
+  const events: unknown[] = [];
+  const controller = new ScreenController({
+    backend, machineId: "mac", getLabel: () => "Mac", settleMs: 0,
+    frameStream: { start() {}, setDisplayIndex() {}, stop() {}, confirmation: e => events.push(e) },
+    confirmer: { confirm: () => { started.resolve(); return decision.promise; } },
+  });
+  try {
+    const voiceSessionId = "one";
+    const start = await controller.voiceSession({ action: "start", voiceSessionId });
+    const auth = { voiceSessionId, voiceAuthEpoch: start.authEpoch };
+    await controller.voiceSession({ action: "start", voiceSessionId: "two" });
+    const action = () => controller.execute({ botId: "bot", callId: "call", input: { action: "key", key: "Return", ...auth } });
+    const first = action();
+    await started.promise;
+    const queued = action();
+    backend.emitUserInput({ kind: "mouseMove", dx: 99, dy: 0 });
+    expect(controller.state()).toBe("active");
+    expect(events).toMatchObject([{ status: "pending", category: "send", callId: "call", voiceSessionId }]);
+    await controller.voiceSession({ action: "stop", voiceSessionId });
+    const next = await controller.voiceSession({ action: "start", voiceSessionId });
+    expect(next.authEpoch!).toBeGreaterThan(start.authEpoch!);
+    decision.resolve("confirm");
+    for (const result of await Promise.allSettled([first, queued, action(), controller.syncFrame({ ...sync, ...auth }),
+      controller.listAccessibilityControls(auth)])) {
+      expect(result.status).toBe("rejected");
+      if (result.status === "rejected") expect(result.reason.message).toBe("screen_voice_session_revoked");
+    }
+    expect(events.at(-1)).toMatchObject({ status: "resolved", callId: "call" });
+    expect(backend.injectedActions).toHaveLength(0);
+  } finally { controller.dispose(); }
+});
+
+test("real keyboard or pointer movement revokes voice between actions with the takeover reason", async () => {
+  for (const input of [{ kind: "keyDown", key: "a" }, { kind: "mouseMove", dx: 32, dy: 0 }] as const) {
+    const { controller, backend, stream } = voiceScreen();
+    const reasons: unknown[] = [];
+    const stop = stream.stop.bind(stream);
+    stream.stop = reason => { reasons.push(reason); stop(reason); };
+    try {
+      const { authEpoch } = await controller.voiceSession({ action: "start", voiceSessionId: "voice" });
+      backend.emitUserInput(input);
+      expect(reasons).toContain("user_took_over");
+      controller.resume();
+      await expect(controller.execute({ botId: "bot", input: {
+        action: "key", key: "Return", voiceSessionId: "voice", voiceAuthEpoch: authEpoch,
+      } })).rejects.toThrow("screen_voice_session_revoked");
+      expect(controller.state()).toBe("idle");
+    } finally { controller.dispose(); }
+  }
+});
+
+test("voice coordinates cannot cross a changed frame between sync and injection", async () => {
+  const { controller, backend, stream, tick } = voiceScreen();
+  try {
+    const voiceSessionId = "voice";
+    const { authEpoch } = await controller.voiceSession({ action: "start", voiceSessionId });
+    const auth = { voiceSessionId, voiceAuthEpoch: authEpoch };
+    await stream.captureOnce();
+    await controller.syncFrame({ ...sync, ...auth });
+    const frame = await backend.capture(backend.displayList[0]!, 1280);
+    frame.lumaSample!.fill(30);
+    backend.setCaptureImpl(() => frame);
+    tick(1100);
+    expect(await stream.captureOnce()).toBe(true);
+    await expect(controller.execute({ botId: "bot", input: { ...auth, action: "click", x: 5, y: 5 } }))
+      .rejects.toThrow("frame_stale");
+    expect(backend.injectedActions).toHaveLength(0);
+  } finally { controller.dispose(); }
 });
