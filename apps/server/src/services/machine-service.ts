@@ -120,9 +120,15 @@ export class MachineService {
   }
 
   /** The Mac whose screen HostScreen controls, chosen like messagesMachine. Enterprise spaces never offer it. */
-  async screenMachine(botId: string, channelId?: string, requested?: string) {
+  async screenMachine(botId: string, channelId?: string, requested?: string, voice = false) {
     if (this.grantGuard?.isEnterpriseMode()) throw new ApiError(403, "screen_space_unsupported", "Screen control of the user's Mac is not available in an enterprise space. Do not retry; tell the user it is only available in a personal space.");
-    return this.pickMachine(SCREEN_PICK, botId, channelId, requested);
+    try {
+      return await this.pickMachine(SCREEN_PICK, botId, channelId, requested);
+    } catch (error) {
+      if (voice && error instanceof ApiError && error.code === "screen_machine_off")
+        throw new ApiError(409, "screen_off", "Screen control is disabled.");
+      throw error;
+    }
   }
 
   private async pickMachine(pick: MachinePick, botId: string, channelId?: string, requested?: string) {

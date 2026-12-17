@@ -178,6 +178,7 @@ const screenFrameStream = new ScreenFrameStreamService(app.machines, authorizedI
     return Boolean(session);
   },
 });
+app.voice.screenBridge = { machines: app.machines, frames: screenFrameStream };
 app.setVncBotRevoker((botId) => vnc.revokeBot(botId));
 const voiceWebsocket = app.voice.websocket();
 type ServerWebSocketData = VncConnection | NetworkConnection | VoiceConnectionData | ScreenStreamConnection;

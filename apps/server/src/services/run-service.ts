@@ -80,6 +80,22 @@ export class RunService {
     return this.cancelRunGroups(runs);
   });
 
+  cancelVoiceTask = (botId: string, runId: string) => serviceEffect(async () => {
+    const runs = await this.prisma.$transaction(async tx => {
+      const root = await tx.inboxEvent.findFirst({ where: { botId, runId, type: "voice.background_task" } });
+      if (!root) throw new ApiError(404, "run_not_found", "Voice task not found");
+      await stopRequestProgress(tx, botId, runId);
+      return tx.run.findMany({
+        where: { botId, OR: [
+          { id: runId },
+          { inboxEvents: { some: { payload: { path: ["taskContextRunId"], equals: runId } } } },
+        ] },
+        select: { id: true, botId: true },
+      });
+    });
+    return this.cancelRunGroups(runs);
+  });
+
   private async cancelRunGroups(runs: readonly { id: string; botId: string }[]) {
     if (!runs.length) return { ok: true };
     const allRunIds = new Set(runs.map(run => run.id));

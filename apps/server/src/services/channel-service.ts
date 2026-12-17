@@ -32,6 +32,8 @@ import {
   lockAgentLifecycle,
   postOutcomeUpdateCard,
 } from "@outcomego/messaging";
+import { liveBackend } from "./live-voice-backend";
+import type { RunService } from "./run-service";
 import { cancelSkippedBootstrap } from "./channel/delivery";
 import { recordDetectedTimeZone, renameDirectChannel } from "./channel/direct-profile";
 import {
@@ -89,6 +91,10 @@ export class ChannelService {
       computerFetch,
       agentData
     );
+  }
+
+  liveVoiceBackend(session: { id: string; botId: string; channelId: string }, runs: RunService) {
+    return liveBackend(this.prisma, this.messaging, runs, session);
   }
 
   messageDeliveryStatus = (channelId: string, clientId: string) =>

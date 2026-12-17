@@ -1,3 +1,4 @@
+import type { ScreenConfirmationEvent } from "@outcomego/contracts/host-screen";
 import { ApiError } from "@outcomego/contracts";
 import {
   HOST_SCREEN_STREAM_PROTOCOL,
@@ -101,6 +102,21 @@ const decodeTextMessage = (raw: string | Buffer | Uint8Array): string | null => 
 export class ScreenFrameStreamService {
   private readonly publishers = new Map<string, ScreenStreamConnection>();
   private readonly viewers = new Map<string, Set<ScreenStreamConnection>>();
+  private readonly listeners = new Map<string, Set<(frame: HostScreenLatestFrame | null, reason?: HostScreenStreamEndReason, confirmation?: ScreenConfirmationEvent) => void>>();
+
+  subscribe(machineId: string, listener: (frame: HostScreenLatestFrame | null, reason?: HostScreenStreamEndReason, confirmation?: ScreenConfirmationEvent) => void) {
+    const group = this.listeners.get(machineId) ?? new Set();
+    group.add(listener);
+    this.listeners.set(machineId, group);
+    return () => {
+      group.delete(listener);
+      if (!group.size) {
+        this.listeners.delete(machineId);
+        this.latestFrames.delete(machineId);
+      }
+    };
+  }
+
   private readonly latestFrames = new Map<string, HostScreenLatestFrame>();
   private readonly revalidateIntervalMs: number;
   private readonly isSessionValid?: (sessionId: string) => Promise<boolean>;
@@ -336,6 +352,10 @@ export class ScreenFrameStreamService {
         return;
       }
 
+      if (message.type === "voice_confirmation") {
+        for (const listener of this.listeners.get(peer.machineId) ?? []) listener(null, undefined, message);
+        return;
+      }
       if (message.type === "session_end") {
         this.dropPublisher(peer, 1000, "Screen session ended", message.reason ?? "idle");
         return;
@@ -357,6 +377,7 @@ export class ScreenFrameStreamService {
         totalTiles: message.totalTiles,
       };
       this.latestFrames.set(peer.machineId, latest);
+      for (const listener of this.listeners.get(peer.machineId) ?? []) listener(latest);
 
       const group = this.viewers.get(peer.machineId);
       if (group && group.size > 0) {
@@ -416,6 +437,8 @@ export class ScreenFrameStreamService {
   /** Closes all active publisher and viewer sockets and releases all in-memory frames. */
   close(): void {
     clearInterval(this.revalidateTimer);
+    for (const group of this.listeners.values()) for (const listener of group) listener(null, "disposed");
+    this.listeners.clear();
     this.latestFrames.clear();
     for (const publisher of this.publishers.values()) {
       try {
@@ -576,6 +599,7 @@ export class ScreenFrameStreamService {
     reason: HostScreenStreamEndReason,
     closeSockets: boolean
   ): void {
+    for (const listener of this.listeners.get(machineId) ?? []) listener(null, reason);
     const group = this.viewers.get(machineId);
     if (!group) return;
     const payload = JSON.stringify({ type: "session_end", machineId, reason });
