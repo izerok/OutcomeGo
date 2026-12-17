@@ -87,6 +87,20 @@ class AndroidSecureSessionStore internal constructor(
         }.apply()
     }
 
+    /**
+     * Drops the saved token but keeps the entry (server/account/space metadata) so the
+     * space stays listed for prefilled re-login. The active pointer is left as-is: when
+     * it names this partition, restore reports the expired entry for prefill instead of
+     * silently landing on a blank sign-in.
+     */
+    suspend fun expire(accountKey: String) {
+        val saved = read(accountKey) ?: return
+        if (saved.token.isBlank()) return
+        preferences.edit()
+            .putString(accountKey, mobileJson.encodeToString(saved.copy(token = "")))
+            .apply()
+    }
+
     suspend fun setActivePartition(partitionHash: String?) {
         preferences.edit().also { edit ->
             if (partitionHash.isNullOrBlank()) edit.remove(ACTIVE_ACCOUNT_KEY)

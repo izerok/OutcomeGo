@@ -436,6 +436,8 @@ data class SavedSpacePartition(
     val spaceKind: String = SpaceKind.PERSONAL.wireValue,
     val enterpriseId: String? = null,
     val enterpriseName: String? = null,
+    /** True when the saved sign-in expired: the entry is kept for prefilled re-login, without a token. */
+    val needsSignIn: Boolean = false,
 ) {
     val isEnterprise: Boolean get() = spaceKind == SpaceKind.ENTERPRISE.wireValue
 }
@@ -474,9 +476,50 @@ class EnterpriseSessionRevokedException(
     override val message: String,
 ) : Exception(message)
 
+/**
+ * The active saved sign-in is no longer accepted (or was already expired). The saved
+ * entry is retained without its token so sign-in can be prefilled for the same space.
+ */
+class SessionExpiredException(
+    val server: String,
+    val userId: String,
+    val spaceKind: String,
+    val enterpriseName: String?,
+    override val message: String,
+) : Exception(message)
+
+/** Outcome of verifying a saved space before switching to it. */
+sealed interface SpaceSwitchValidation {
+    data object Allowed : SpaceSwitchValidation
+    data class Rejected(
+        val message: String,
+        /** True when the target entry was expired and kept for prefilled re-login. */
+        val needsSignIn: Boolean = false,
+    ) : SpaceSwitchValidation
+}
+
 sealed interface SessionRestoreResult {
     data object NoSession : SessionRestoreResult
     data class Restored(val session: MobileSession) : SessionRestoreResult
+    /** Active entry kept for prefilled re-login after its sign-in expired. */
+    data class SessionExpired(
+        val server: String,
+        val userId: String,
+        val spaceKind: String,
+        val enterpriseName: String?,
+        val message: String,
+    ) : SessionRestoreResult {
+        val isEnterprise: Boolean get() = spaceKind == SpaceKind.ENTERPRISE.wireValue
+    }
+    /** A switch target failed pre-validation; the previous session was left untouched. */
+    data class SwitchRejected(
+        val server: String,
+        val userId: String,
+        val spaceKind: String,
+        val enterpriseName: String?,
+        val message: String,
+        val needsSignIn: Boolean = false,
+    ) : SessionRestoreResult
     data class EnterpriseRevoked(
         val server: String,
         val enterpriseName: String?,
@@ -579,6 +622,9 @@ interface MobileGateway {
     suspend fun signOut() = Unit
     suspend fun switchSpaceToSignIn() = Unit
     suspend fun listSavedSpaces(): List<SavedSpacePartition> = emptyList()
+    /** Verifies the target space's saved sign-in without disturbing the current session. */
+    suspend fun validatePartition(partitionHash: String): SpaceSwitchValidation =
+        SpaceSwitchValidation.Allowed
     suspend fun switchToPartition(partitionHash: String): SessionRestoreResult = SessionRestoreResult.NoSession
     suspend fun signIn(server: String, username: String, credential: String): Result<MobileSession>
     suspend fun signIn(

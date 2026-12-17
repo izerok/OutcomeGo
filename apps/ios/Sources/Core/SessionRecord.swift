@@ -83,6 +83,12 @@ public struct SessionRecord: Codable, Equatable, Sendable {
 
   public var isEnterprise: Bool { spaceKind == .enterprise }
 
+  /// A retained entry whose saved sign-in expired: kept for prefilled re-login,
+  /// without a token. Auth-disabled spaces legitimately have no token.
+  public var needsSignIn: Bool {
+    mode == "required" && (token?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+  }
+
   public var connectionState: EnterpriseConnectionState {
     guard isEnterprise else { return .enterpriseOnline }
     switch policyState {

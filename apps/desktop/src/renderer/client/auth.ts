@@ -939,12 +939,69 @@ export const clearAuthCredentialsForServerChange = async (): Promise<void> => {
   });
 };
 
+const readSpaceToken = async (space: ActiveSpaceDescriptor): Promise<string | null> => {
+  const bridge = authBridge();
+  if (bridge) {
+    return (await readNativeAuthWithDeadline(bridge.readToken(space.partitionHash))).token;
+  }
+  return readWebAuthToken(space);
+};
+
+/** Drops a target space's dead token while keeping its saved entry for prefilled re-login. */
+const expireSpaceToken = async (space: ActiveSpaceDescriptor): Promise<void> => {
+  const bridge = authBridge();
+  if (bridge) await bridge.clearToken(space.partitionHash).catch(() => undefined);
+  else writeWebAuthToken(null, space);
+};
+
 /**
  * Switches the active space pointer without deleting any saved partition credentials.
- * Stops machine enrollment, retires in-memory state / ScreenBot / durable-send controllers,
- * updates the active partition pointer, and reloads into the target space.
+ * The target's saved sign-in is verified first (same assessment as session restore,
+ * including personal offline tolerance and enterprise fail-closed): a definitively
+ * dead sign-in expires the target entry's token but keeps the entry, and the current
+ * session is left untouched unless `allowExpiredSignIn` is set by a signed-out screen
+ * that wants to land on the target's prefilled re-login. On success it stops machine
+ * enrollment, retires in-memory state / ScreenBot / durable-send controllers, updates
+ * the active partition pointer, and reloads into the target space.
  */
-export const switchToSpace = async (target: ActiveSpaceDescriptor): Promise<void> => {
+export const switchToSpace = async (
+  target: ActiveSpaceDescriptor,
+  options?: { allowExpiredSignIn?: boolean }
+): Promise<void> => {
+  if (target.partitionHash !== activeSpace.partitionHash) {
+    const generation = credentialGeneration;
+    const targetToken = await readSpaceToken(target).catch(() => null);
+    const assessment = await assessOutcomeGoAuthSession({
+      client: authClient(target.serverUrl, target.spaceKind),
+      loadToken: async () => targetToken,
+      spaceKind: target.spaceKind,
+      clientInfo:
+        target.spaceKind === "enterprise" ? getDesktopClientCompatibilitySubject() : undefined,
+      isCurrent: () => generation === credentialGeneration,
+    }).catch((cause: unknown) => {
+      // Superseded by a newer credential change while verifying: stay put.
+      if (generation !== credentialGeneration) return null;
+      throw cause;
+    });
+    if (!assessment || generation !== credentialGeneration) return;
+    if (assessment.status !== "authenticated") {
+      const expired =
+        assessment.status === "signed-out" || assessment.status === "revoked";
+      if (expired) await expireSpaceToken(target);
+      if (!(expired && options?.allowExpiredSignIn)) {
+        throw new Error(
+          assessment.errorCode
+            ? localizeEnterpriseValidationError(assessment.errorCode, assessment.error ?? "")
+            : expired
+              ? translateCurrent(
+                  "Your saved sign-in for that space expired. Sign in again to continue."
+                )
+              : (assessment.error ??
+                translateCurrent("Could not verify that space. Please try again."))
+        );
+      }
+    }
+  }
   credentialGeneration += 1;
   invalidateScreenBotAccount();
   token = null;

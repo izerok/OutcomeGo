@@ -580,7 +580,16 @@ export default function SignInFlow({
                       className="setup-space"
                       data-kind={enterprise ? "enterprise" : "personal"}
                       disabled={connecting}
-                      onClick={() => void switchToSpace(space)}
+                      onClick={() =>
+                        void switchToSpace(space, { allowExpiredSignIn: true }).catch(
+                          (cause: unknown) =>
+                            setError(
+                              cause instanceof Error
+                                ? cause.message
+                                : t("Could not verify that space. Please try again.")
+                            )
+                        )
+                      }
                       type="button"
                     >
                       <span aria-hidden="true" className="setup-space-icon">
