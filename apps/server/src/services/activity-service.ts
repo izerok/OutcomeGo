@@ -31,6 +31,7 @@ import {
   readFeatureSettings,
   stopRequestProgress,
 } from "@outcomego/messaging";
+import { ActivityPanelService, type PanelApprovalPorts } from "./activity-panel";
 import { readRequestTitles } from "./request-titles";
 import { groupTaskOverview, groupTaskOverviewFields } from "./group-task-overview";
 import type { ActivityDigestService, ActivityDigestSource } from "./activity-digest-service";
@@ -112,6 +113,8 @@ export function pluginWorkDigestSource(input: {
  */
 export class ActivityService {
   private readonly pluginWork: PluginWorkReadModel;
+  /** The bot activity panel projection over the same records. */
+  readonly panel: ActivityPanelService;
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -119,8 +122,10 @@ export class ActivityService {
     private readonly cancelRun?: (runId: string) => Promise<void>,
     private readonly digests?: Pick<ActivityDigestService, "lookup">,
     pluginWorkSyncer?: PluginWorkReadSyncer,
+    panelApprovalPorts?: PanelApprovalPorts,
   ) {
     this.pluginWork = new PluginWorkReadModel(prisma, pluginWorkSyncer);
+    this.panel = new ActivityPanelService(prisma, panelApprovalPorts);
   }
 
   async list(query: ActivityQuery, now = new Date()): Promise<ActivityResponse> {
