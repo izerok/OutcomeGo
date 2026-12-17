@@ -31,7 +31,8 @@ export class GeminiLiveSession implements RealtimeVoiceBrain {
   private pendingScreen?: string;
   private pendingSamples = 0;
   private latestControls?: string;
-  private pendingStatus?: string;
+  private pendingStatuses: string[] = [];
+  private pendingAnnouncements: string[] = [];
   private get closed() { return this.state === "closed"; }
   private get ready() { return this.state === "ready"; }
   private handle?: string;
@@ -167,9 +168,20 @@ export class GeminiLiveSession implements RealtimeVoiceBrain {
               const cleaned = String(content.outputTranscription.text).replace(CTRL_TOKEN_RE, "");
               if (cleaned) this.events.output(cleaned);
             }
-            for (const call of message.toolCall?.functionCalls ?? []) {
-              this.events.tool({ id: call.id, name: call.name, args: call.args ?? {} });
+          }
+          for (const call of message.toolCall?.functionCalls ?? []) {
+            if (this.muted || content?.interrupted) {
+              if (call.id && call.name) {
+                this.sendToolResponse(
+                  call.id,
+                  call.name,
+                  { status: "cancelled", reason: "interrupted" },
+                  this.nonBlockingTools.has(call.name) ? "SILENT" : undefined
+                );
+              }
+              continue;
             }
+            this.events.tool({ id: call.id, name: call.name, args: call.args ?? {} });
           }
           if (message.toolCallCancellation)
             this.events.cancel(message.toolCallCancellation.ids ?? []);
@@ -239,15 +251,29 @@ export class GeminiLiveSession implements RealtimeVoiceBrain {
       this.latestControls = text;
       return;
     }
-    this.pendingStatus = text;
+    if (this.pendingStatuses.at(-1) !== text) {
+      this.pendingStatuses.push(text);
+      if (this.pendingStatuses.length > 20) this.pendingStatuses.shift();
+    }
+    this.flushContext();
+  }
+  announceWhenIdle(text: string) {
+    if (this.closed || !text.trim()) return;
+    this.pendingAnnouncements.push(text);
+    if (this.pendingAnnouncements.length > 10) this.pendingAnnouncements.shift();
     this.flushContext();
   }
   private flushContext() {
-    if (!this.ready || this.generating || !this.pendingStatus) return;
-    const text = this.pendingStatus;
-    this.pendingStatus = undefined;
-    // Use clientContent(turnComplete: false) rather than realtimeInput.text so silent status updates never trigger unsolicited speech.
-    this.send({ clientContent: { turns: [{ role: "user", parts: [{ text }] }], turnComplete: false } });
+    if (!this.ready || this.generating) return;
+    if (this.pendingStatuses.length > 0) {
+      const text = this.pendingStatuses.splice(0).join("\n");
+      // Use clientContent(turnComplete: false) rather than realtimeInput.text so silent status updates never trigger unsolicited speech.
+      this.send({ clientContent: { turns: [{ role: "user", parts: [{ text }] }], turnComplete: false } });
+    }
+    if (this.pendingAnnouncements.length > 0) {
+      const text = this.pendingAnnouncements.splice(0).join("\n");
+      this.send({ clientContent: { turns: [{ role: "user", parts: [{ text }] }], turnComplete: true } });
+    }
   }
   remindConfirmation() {
     this.send({ realtimeInput: { text: "Say this now to the user: 请在屏幕上确认或取消。Only a local click can approve." } });
@@ -276,7 +302,8 @@ export class GeminiLiveSession implements RealtimeVoiceBrain {
     this.previous = undefined;
     this.pendingScreen = undefined;
     this.latestControls = undefined;
-    this.pendingStatus = undefined;
+    this.pendingStatuses = [];
+    this.pendingAnnouncements = [];
     this.cancelSetup?.();
     this.pending = [];
     this.socket?.close();

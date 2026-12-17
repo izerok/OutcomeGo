@@ -32,6 +32,7 @@ export interface RealtimeVoiceBrain {
   pushScreenFrame(jpegBase64: string): void;
   clearScreen?(): void;
   injectSilentContext(text: string, kind?: "status" | "controls"): void;
+  announceWhenIdle?(text: string): void;
   sendToolResponse(callId: string, name: string, response: object, scheduling?: Scheduling): void;
   remindConfirmation?(): void;
   interrupt(): void;

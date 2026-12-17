@@ -409,3 +409,62 @@ test("Live playback limits unencoded PCM and terminates a generation blocked on 
   expect(connection.media.bufferedMs).toBe(0);
   await connection.close();
 });
+
+test("GeminiLiveSession queues multiple silent statuses, flushes idle announcements, and replies cancelled to muted tool calls", async () => {
+  const mock = await upstream();
+  const brain = new GeminiLiveSession({ url: mock.url, apiKey: "mock", voice: "Kore" });
+  const dispatchedTools: unknown[] = [];
+  try {
+    const seed = buildLiveVoiceSeedContext({ persona: "Ada", messages: [] });
+    await brain.connect(seed, backgroundTools, {
+      input() {},
+      output() {},
+      audio() {},
+      turnComplete() {},
+      interrupted() {},
+      cancel() {},
+      tool: (call) => dispatchedTools.push(call),
+      resumed() {},
+      unavailable() {},
+    });
+
+    // Enter generating state, then queue multiple statuses and an idle announcement.
+    mock.send({ serverContent: { outputTranscription: { text: "speaking" } } });
+    await Bun.sleep(20);
+    brain.injectSilentContext('{"taskId":"t1","status":"running"}', "status");
+    brain.injectSilentContext('{"taskId":"t2","status":"running"}', "status");
+    brain.announceWhenIdle("Background task t1 completed.");
+
+    // Local interrupt mutes residual turn; a toolCall arriving while muted must get a cancelled toolResponse rather than hang.
+    brain.interrupt();
+    mock.send({
+      toolCall: {
+        functionCalls: [{ id: "muted-call", name: "dispatch_background_task", args: { goal: "stale" } }],
+      },
+    });
+    await until(() => mock.packets.some((p) => p.toolResponse?.functionResponses?.[0]?.id === "muted-call"));
+    expect(dispatchedTools).toHaveLength(0);
+    const mutedResp = mock.packets.find((p) => p.toolResponse?.functionResponses?.[0]?.id === "muted-call");
+    expect(mutedResp.toolResponse.functionResponses[0]).toMatchObject({
+      id: "muted-call",
+      name: "dispatch_background_task",
+      response: { status: "cancelled", reason: "interrupted" },
+      scheduling: "SILENT",
+    });
+
+    // Once turnComplete arrives, queued statuses flush silently and announcement flushes with turnComplete: true.
+    mock.send({ serverContent: { turnComplete: true } });
+    await until(() => mock.packets.some((p) => p.clientContent?.turnComplete === true));
+    const silentFlush = mock.packets.find(
+      (p) => p.clientContent?.turnComplete === false && p.clientContent.turns?.[0]?.parts?.[0]?.text?.includes("t1")
+    );
+    expect(silentFlush.clientContent.turns[0].parts[0].text).toBe(
+      '{"taskId":"t1","status":"running"}\n{"taskId":"t2","status":"running"}'
+    );
+    const announcement = mock.packets.find((p) => p.clientContent?.turnComplete === true);
+    expect(announcement.clientContent.turns[0].parts[0].text).toBe("Background task t1 completed.");
+  } finally {
+    brain.close();
+    mock.close();
+  }
+});
