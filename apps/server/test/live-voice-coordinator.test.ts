@@ -18,6 +18,7 @@ function fixture(enterprise = false) {
   const controls: any[] = [];
   const sent: string[] = [];
   const context: string[] = [];
+  const announcements: string[] = [];
   const responses: any[] = [];
   const turns: LiveTurn[] = [];
   const digests: VoiceDigest[] = [];
@@ -86,6 +87,7 @@ function fixture(enterprise = false) {
     endInput() {},
     pushScreenFrame: (data) => sent.push(data),
     injectSilentContext: (text) => context.push(text),
+    announceWhenIdle: (text) => announcements.push(text),
     sendToolResponse: (id, name, response, scheduling) =>
       responses.push({ id, name, response, scheduling }),
   };
@@ -120,6 +122,7 @@ function fixture(enterprise = false) {
     calls,
     state,
     context,
+    announcements,
     responses,
     sent,
     backend,
@@ -564,6 +567,8 @@ test("provider cancellation does not cancel accepted work or hide its final chat
   await tick();
   expect(f.controls.at(-1)).toMatchObject({ status: "completed", summary: "Report delivered" });
   expect(f.responses).toHaveLength(0);
+  expect(f.announcements).toHaveLength(1);
+  expect(f.announcements[0]).toContain("Report delivered");
   await f.coordinator.close();
 });
 
@@ -698,5 +703,71 @@ test("sequence executes timed multi-note batches in one call and converts 0-1000
   expect(capCalls[0]!.body.arguments.then[0]).toEqual({ action: "key", key: "1" });
   expect(capCalls[0]!.body.arguments.then[1]).toEqual({ action: "wait", durationMs: 250 });
   expect(f.responses.at(-1)?.response.status).toBe("completed");
+  await f.coordinator.close();
+});
+
+test("dispatch attaches in-progress spoken request, summarizes cleanly for speech, and supports omitted taskId", async () => {
+  const f = fixture();
+  const goals: string[] = [];
+  let finish!: (value: string) => void;
+  f.backend.dispatch = async (_, goal, signal) => {
+    goals.push(goal);
+    return await new Promise<string>((resolve, reject) => {
+      finish = resolve;
+      signal.addEventListener("abort", () => reject(new Error("cancelled")));
+    });
+  };
+  f.coordinator.input("帮我查一下今天的 PR 列表并整理成报告", false, false);
+  f.coordinator.tool({
+    id: "job-1",
+    name: "dispatch_background_task",
+    args: { goal: "Check today's PR list" },
+  });
+  await tick();
+  expect(goals[0]).toContain("Check today's PR list");
+  expect(goals[0]).toContain("帮我查一下今天的 PR 列表并整理成报告");
+
+  // Omitting taskId checks the active task of this call.
+  f.coordinator.tool({ id: "check-latest", name: "check_background_task", args: {} });
+  await tick();
+  expect(f.responses.find((r) => r.id === "check-latest")?.response.status).toBe("running");
+
+  const longResult =
+    "已完成今天的 PR 汇总，共有 3 个待审核的变更。" +
+    "```ts\n" +
+    "const x = 1;\n".repeat(40) +
+    "```\n" +
+    "详细信息已经发送到聊天窗口中。".repeat(25);
+  finish(longResult);
+  await tick();
+  const jobResp = f.responses.find((r) => r.id === "job-1");
+  expect(jobResp?.scheduling).toBe("WHEN_IDLE");
+  expect(jobResp?.response.status).toBe("completed");
+  expect(jobResp?.response.summary).toContain("[代码片段已发送到聊天]");
+  expect(jobResp?.response.summary.length).toBeLessThanOrEqual(400);
+  expect(jobResp?.response.summary.endsWith("。")).toBe(true);
+
+  // Dispatch another task and cancel it without specifying taskId.
+  f.coordinator.tool({ id: "job-2", name: "dispatch_background_task", args: { goal: "Long task" } });
+  await tick();
+  f.coordinator.tool({ id: "cancel-latest", name: "cancel_background_task", args: {} });
+  await tick();
+  expect(f.responses.find((r) => r.id === "cancel-latest")?.response.status).toBe("cancelling");
+  expect(f.controls.at(-1)).toMatchObject({ status: "failed", summary: "Cancelled" });
+  await f.coordinator.close();
+});
+
+test("dispatch timeout reports a clear timeout message without cancelling as user abort", async () => {
+  const f = fixture();
+  f.backend.dispatch = async () => {
+    throw new Error("Task timed out");
+  };
+  f.coordinator.tool({ id: "slow-job", name: "dispatch_background_task", args: { goal: "deep analysis" } });
+  await tick();
+  expect(f.controls.at(-1)).toMatchObject({
+    status: "failed",
+    summary: "Task timed out waiting for result; check chat later",
+  });
+  expect(f.responses[0]?.response.summary).toBe("Task timed out waiting for result; check chat later");
   await f.coordinator.close();
 });

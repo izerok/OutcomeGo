@@ -22,16 +22,63 @@ export const backgroundTools: LiveTool[] = [
   {
     name: "dispatch_background_task",
     description:
-      "Delegate complex work. The full result goes to chat. Never delegate screen control.",
-    parameters: parameters({ goal: string, contextSummary: string }, "goal"),
+      "Delegate any actionable work to the background PiAgent (workspace files, code, workspace shell commands, web search, connected apps/connectors, emails/messages, documents, routines, or multi-step work). Call this instead of guessing or saying you cannot do it. Pass a complete, self-contained goal and relevant contextSummary. The full result goes to chat and a spoken summary returns when idle. Never delegate Mac screen control or local Mac shell commands.",
+    parameters: parameters(
+      {
+        goal: {
+          type: "STRING",
+          description:
+            "Clear, self-contained task instruction including all user requirements, names, paths, or parameters.",
+        },
+        contextSummary: {
+          type: "STRING",
+          description: "Relevant details from the current voice call needed to complete the task.",
+        },
+      },
+      "goal"
+    ),
     behavior: "NON_BLOCKING",
   },
-  ...["check", "cancel"].map((action) => ({
-    name: action + "_background_task",
-    description: action + " a task from this call",
-    parameters: parameters({ taskId: string }, "taskId"),
-  })),
+  {
+    name: "check_background_task",
+    description:
+      "Check status of a background task from this call. Omit taskId to check the latest task in this call.",
+    parameters: parameters({ taskId: string }),
+  },
+  {
+    name: "cancel_background_task",
+    description:
+      "Cancel a running background task from this call. Omit taskId to cancel the latest running task in this call.",
+    parameters: parameters({ taskId: string }),
+  },
 ];
+
+const FENCED_CODE_RE = /(```|~~~)[\s\S]*?\1/g;
+
+function summarizeForSpeech(text: string, limit = 400): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= limit) return trimmed;
+  const cleaned = trimmed
+    .replace(FENCED_CODE_RE, "[代码片段已发送到聊天]")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (cleaned.length <= limit) return cleaned;
+  const cut = cleaned.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
+  const minBoundary = Math.floor(limit * 0.6);
+  let boundary = -1;
+  for (let i = cut.length - 1; i >= minBoundary; i--) {
+    const ch = cut[i]!;
+    if (ch === "。" || ch === "！" || ch === "？" || ch === "!" || ch === "?" || ch === "\n") {
+      boundary = i + 1;
+      break;
+    }
+    if (ch === "." && (i === cut.length - 1 || /\s/.test(cut[i + 1]!))) {
+      boundary = i + 1;
+      break;
+    }
+  }
+  return boundary > 0 ? cut.slice(0, boundary).trimEnd() : cut;
+}
 const screenStepProperties = {
   action: {
     type: "STRING",
@@ -353,26 +400,62 @@ export class LiveVoiceCoordinator implements RealtimeVoiceEvents {
     void this.runTool(call, abort.signal)
       .catch(() => ({ status: "failed" }))
       .then((response) => {
-        if (this.disconnected.signal.aborted || abort.signal.aborted) return;
+        if (this.disconnected.signal.aborted) return;
+        const { cancelledByUser, ...toolPayload } = response as {
+          status: string;
+          cancelledByUser?: boolean;
+          [key: string]: unknown;
+        };
+        if (abort.signal.aborted) {
+          if (
+            call.name === "dispatch_background_task" &&
+            toolPayload.status !== "invalid_arguments" &&
+            !cancelledByUser
+          ) {
+            const taskId = typeof toolPayload.taskId === "string" ? toolPayload.taskId : "";
+            const summary = typeof toolPayload.summary === "string" ? toolPayload.summary : "";
+            const notice =
+              toolPayload.status === "completed"
+                ? `Background task ${taskId} completed. Briefly tell the user this result (full result is already in chat): ${summary}`
+                : `Background task ${taskId} ended (${toolPayload.status}). Briefly inform the user: ${summary || "Task failed"}`;
+            if (this.options.brain.announceWhenIdle) {
+              this.options.brain.announceWhenIdle(notice);
+            } else {
+              this.options.brain.injectSilentContext(notice);
+            }
+          }
+          return;
+        }
         this.metrics({
           toolName: call.name,
           ...(typeof call.args.action === "string" ? { action: call.args.action } : {}),
-          resultStatus: response.status,
+          resultStatus: toolPayload.status,
           toolDispatchMs: performance.now() - start,
         });
         const scheduling =
           call.name === "dispatch_background_task"
             ? "WHEN_IDLE"
             : undefined;
-        this.options.brain.sendToolResponse(call.id, call.name, response, scheduling);
+        this.options.brain.sendToolResponse(call.id, call.name, toolPayload, scheduling);
       })
       .finally(() => this.calls.delete(call.id));
+  }
+
+  private resolveTask(rawTaskId: unknown, preferRunning: boolean): VoiceBackgroundTask | undefined {
+    if (typeof rawTaskId === "string" && rawTaskId.trim()) {
+      return this.tasks.get(rawTaskId.trim());
+    }
+    const all = [...this.tasks.values()];
+    for (let i = all.length - 1; i >= 0; i--) {
+      if (all[i]!.status === "running") return all[i];
+    }
+    return preferRunning ? undefined : all.at(-1);
   }
 
   private async runTool(
     { id, name, args }: LiveToolCall,
     signal: AbortSignal
-  ): Promise<{ status: string; [key: string]: unknown }> {
+  ): Promise<{ status: string; cancelledByUser?: boolean; [key: string]: unknown }> {
     if (name === "enable_screen_control") {
       return this.screen.enableByVoice();
     }
@@ -380,7 +463,7 @@ export class LiveVoiceCoordinator implements RealtimeVoiceEvents {
       return this.screen.tool(name === "host_screen" ? args : { action: "screenshot" }, signal);
     }
     if (name === "check_background_task" || name === "cancel_background_task") {
-      const task = this.tasks.get(String(args.taskId));
+      const task = this.resolveTask(args.taskId, name === "cancel_background_task");
       if (!task) return { status: "unknown" };
       if (name === "cancel_background_task" && task.status === "running") {
         this.cancellations.get(task.taskId)?.abort();
@@ -414,20 +497,38 @@ export class LiveVoiceCoordinator implements RealtimeVoiceEvents {
     };
     update("running");
     this.options.brain.injectSilentContext(JSON.stringify({ taskId, status: "running" }));
+    const goalText = args.goal.trim();
     const context =
-      typeof args.contextSummary === "string" ? args.contextSummary.slice(0, 2000) : "";
+      typeof args.contextSummary === "string" ? args.contextSummary.trim().slice(0, 2000) : "";
+    const spoken = this.turn?.user.trim().slice(0, 1000) ?? "";
+    const dispatchPrompt = [
+      goalText,
+      context,
+      spoken && !goalText.includes(spoken) && !context.includes(spoken)
+        ? `User's spoken request: ${spoken}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
     try {
       const result = await this.options.backend.dispatch(
         taskId,
-        [args.goal, context].filter(Boolean).join("\n"),
+        dispatchPrompt,
         cancellation.signal,
         this.disconnected.signal
       );
       cancellation.signal.throwIfAborted();
       if (!result.trim()) throw new Error("Missing delivery");
-      return update("completed", result.slice(0, 400));
-    } catch {
-      return update("failed", cancellation.signal.aborted ? "Cancelled" : "Task failed");
+      return update("completed", summarizeForSpeech(result, 400));
+    } catch (error) {
+      const cancelledByUser = cancellation.signal.aborted;
+      const timedOut = !cancelledByUser && error instanceof Error && error.message === "Task timed out";
+      const summary = cancelledByUser
+        ? "Cancelled"
+        : timedOut
+          ? "Task timed out waiting for result; check chat later"
+          : "Task failed";
+      return { ...update("failed", summary), cancelledByUser };
     } finally {
       this.cancellations.delete(taskId);
     }
