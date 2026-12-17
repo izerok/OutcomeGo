@@ -194,8 +194,16 @@ export interface PanelBotResponse {
   earlier: PanelTaskSummary[];
   approvals: PanelApprovalItem[];
   goals: PanelGoalSummary[];
+  /** Failed tasks last updated before this no longer count as needing a look. */
+  failedSince?: string;
   generatedAt: string;
   truncated: boolean;
+}
+
+/** Result of dismissing a finished task from the panel. */
+export interface PanelTaskDismissResponse {
+  id: string;
+  dismissed: true;
 }
 
 export interface PanelTaskDetailResponse {

@@ -14,9 +14,11 @@ import type {
   PanelOverviewResponse,
   PanelScheduledTask,
   PanelTaskDetailResponse,
+  PanelTaskDismissResponse,
   PanelTaskStatus,
   PanelTaskSummary,
 } from "@outcomego/contracts/activity-panel";
+import { GOAL_OUTCOME_KINDS, OPEN_GOAL_STATUSES } from "@outcomego/contracts/outcome-state";
 import { resolveTaskPolicy } from "@outcomego/contracts/task-policy";
 import {
   deriveRequestDisplayState,
@@ -25,7 +27,7 @@ import {
   type RequestProgressState,
 } from "@outcomego/contracts/task-overview";
 import type { Prisma, PrismaClient } from "@outcomego/db";
-import { readFeatureSettings, readUserTimeZone } from "@outcomego/messaging";
+import { readFeatureSettings, readUserTimeZone, stopRequestProgress } from "@outcomego/messaging";
 import {
   assertBotOwnership,
   type BotOwnershipActor,
@@ -46,6 +48,11 @@ export const PANEL_MASK = "********";
 
 /** Finished tasks stay visible this long; unfinished work never ages out. */
 const TASK_WINDOW_DAYS = 7;
+/** A finished run the owner removed from the panel (a stopped run stays listed as stopped). */
+const DISMISSED_RUN = {
+  requestStoppedAt: { not: null },
+  status: { in: ["completed", "failed", "interrupted"] },
+} satisfies Prisma.RunWhereInput;
 const OVERVIEW_RUN_LIMIT = 1000;
 const BOT_RUN_LIMIT = 300;
 const OP_LIMIT = 500;
@@ -260,6 +267,8 @@ export interface TaskStatusInput {
   reconciliations?: number;
   nextCheckAt?: Date | null;
   hasPendingApproval?: boolean;
+  /** When the run last changed; lets an abandoned owner wait lapse. */
+  updatedAt?: Date;
 }
 
 /**
@@ -289,6 +298,11 @@ export function derivePanelTaskStatus(
     );
     switch (display) {
       case "needs_owner":
+        // A bot blocked on the owner's input long ago and never answered is
+        // abandoned, not pending: it stops counting and stops headlining as
+        // waiting. A live approval object (handled above) never lapses.
+        if (input.updatedAt && now.getTime() - input.updatedAt.getTime() > TASK_WINDOW_DAYS * 86_400_000)
+          return "stopped";
         return "waiting_approval";
       case "waiting":
         return "submitted";
@@ -960,6 +974,42 @@ export class ActivityPanelService {
     private readonly ports?: PanelApprovalPorts
   ) {}
 
+  private historyStartCache: Date | null = null;
+
+  /**
+   * When the panel first ran on this server. Runs created before it are never
+   * listed (live work and live approvals excepted), so an upgrade starts a
+   * clean log instead of surfacing every old task. Stamped once, on first use
+   * after the upgrade, and never moved afterwards.
+   */
+  private async historyStart(now: Date): Promise<Date> {
+    if (this.historyStartCache) return this.historyStartCache;
+    const read = async () =>
+      (
+        await this.prisma.featureSettings.findUnique({
+          where: { id: "global" },
+          select: { activityPanelSince: true },
+        })
+      )?.activityPanelSince ?? null;
+    let since = await read();
+    if (!since) {
+      // The settings row may exist without the stamp, or not exist at all.
+      await this.prisma.featureSettings.updateMany({
+        where: { id: "global", activityPanelSince: null },
+        data: { activityPanelSince: now },
+      });
+      since = await read();
+    }
+    if (!since) {
+      await this.prisma.featureSettings
+        .create({ data: { id: "global", activityPanelSince: now } })
+        .catch(() => undefined);
+      since = (await read()) ?? now;
+    }
+    this.historyStartCache = since;
+    return since;
+  }
+
   /**
    * Ownership gate for every panel read and decision. Personal bots pass
    * through the shared guard unchanged; an enterprise bot is visible and
@@ -1612,9 +1662,42 @@ export class ActivityPanelService {
       earlier: grouped.earlier,
       approvals,
       goals,
+      failedSince: new Date(now.getTime() - policy.recentHours * 3_600_000).toISOString(),
       generatedAt: now.toISOString(),
       truncated: tasks.truncated,
     };
+  }
+
+  /**
+   * Owner action: remove a finished task from the panel. A task that is
+   * still queued or running is not dismissable (stop it instead). The record
+   * is marked request-stopped, the same flag "stop and remove a tracked
+   * request" sets, and finished runs carrying it are no longer listed.
+   * Idempotent; the bot is ownership-checked first.
+   */
+  async dismissTask(
+    taskId: string,
+    actor?: BotOwnershipActor,
+    now = new Date()
+  ): Promise<PanelTaskDismissResponse> {
+    const row = await this.prisma.run.findUnique({
+      where: { id: taskId },
+      select: { id: true, botId: true, status: true, requestStoppedAt: true, requestProgress: true },
+    });
+    if (!row) throw new ApiError(404, "task_not_found", "No task has this ID");
+    await this.assertOwned(row.botId, actor, "activity_panel_task_dismiss");
+    if (row.status === "queued" || row.status === "running")
+      throw new ApiError(409, "task_still_running", "This task is still running; stop it instead");
+    if (row.requestStoppedAt) return { id: row.id, dismissed: true };
+    await this.prisma.$transaction(async (tx) => {
+      // Parked workers of a blocked request are closed by the shared stop.
+      if (row.requestProgress) await stopRequestProgress(tx, row.botId, row.id);
+      await tx.run.updateMany({
+        where: { id: row.id, requestStoppedAt: null },
+        data: { requestStoppedAt: now, requestNextCheckAt: null },
+      });
+    });
+    return { id: row.id, dismissed: true };
   }
 
   /**
@@ -1766,6 +1849,7 @@ export class ActivityPanelService {
   ): Promise<{ rows: PanelTaskSummary[]; truncated: boolean }> {
     if (!botIds.length) return { rows: [], truncated: false };
     const cutoff = new Date(now.getTime() - TASK_WINDOW_DAYS * 86_400_000);
+    const historyStart = await this.historyStart(now);
     const approvalRunIds = approvals.flatMap((approval) =>
       approval.taskId ? [approval.taskId] : []
     );
@@ -1774,10 +1858,17 @@ export class ActivityPanelService {
         where: {
           botId: { in: [...botIds] },
           origin: { not: "bootstrap" },
+          NOT: DISMISSED_RUN,
           OR: [
             { status: { in: ["queued", "running"] } },
-            { requestProgress: { path: ["state"], equals: "blocked" } },
-            { requestProgress: { path: ["state"], equals: "waiting" } },
+            {
+              createdAt: { gte: historyStart },
+              requestProgress: { path: ["state"], equals: "blocked" },
+            },
+            {
+              createdAt: { gte: historyStart },
+              requestProgress: { path: ["state"], equals: "waiting" },
+            },
             ...(approvalRunIds.length ? [{ id: { in: approvalRunIds } }] : []),
           ],
         },
@@ -1788,7 +1879,9 @@ export class ActivityPanelService {
         where: {
           botId: { in: [...botIds] },
           origin: { not: "bootstrap" },
+          NOT: DISMISSED_RUN,
           status: { in: ["completed", "failed", "interrupted", "cancelled"] },
+          createdAt: { gte: historyStart },
           updatedAt: { gte: cutoff },
         },
         orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
@@ -1838,6 +1931,7 @@ export class ActivityPanelService {
         reconciliations: row.requestReconciliations,
         nextCheckAt: row.requestNextCheckAt,
         hasPendingApproval: Boolean(approval),
+        updatedAt: row.updatedAt,
       },
       now,
       { checkOverdueMinutes }
@@ -2144,20 +2238,9 @@ export class ActivityPanelService {
       where: {
         ownerId,
         botId,
-        kind: { in: ["standard", "tracked"] },
-        status: {
-          in: [
-            "planning",
-            "pending_approval",
-            "approved",
-            "running",
-            "review_pending",
-            "decision_pending",
-            "human_action_pending",
-            "paused",
-            "failed",
-          ],
-        },
+        // Same kinds and open statuses as the goal list the chat header opens.
+        kind: { in: [...GOAL_OUTCOME_KINDS] },
+        status: { in: [...OPEN_GOAL_STATUSES] },
       },
       orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
       take: 50,

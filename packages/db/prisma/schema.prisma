@@ -2245,6 +2245,8 @@ model FeatureSettings {
   environmentNote String?
   /// Owner-tunable business numbers (specs/004.10 design §2.6): only the keys the owner changed, stored flat.
   taskPolicy Json?
+  /// When the activity panel first ran on this server: older runs are never listed, so an upgrade starts with a clean log.
+  activityPanelSince DateTime?
   updatedAt DateTime @updatedAt
   @@map("outcomego_feature_settings")
 }

@@ -49,6 +49,7 @@ export const createActivityRoutes = (
   const panelOverview = path === "/api/activity/panel";
   const panelBot = path.match(/^\/api\/activity\/panel\/bots\/([^/]+)$/);
   const panelTask = path.match(/^\/api\/activity\/panel\/tasks\/([^/]+)$/);
+  const panelTaskDismiss = path.match(/^\/api\/activity\/panel\/tasks\/([^/]+)\/dismiss$/);
   const panelApproval = path.match(/^\/api\/activity\/panel\/approvals\/([^/]+)\/(approve|reject|undo)$/);
   const foldedWork = path === "/api/plugin-work" && request.method === "GET";
   const acknowledgeWork = request.method === "POST" && path.match(/^\/api\/plugin-work\/([^/]+)\/acknowledge$/);
@@ -58,7 +59,7 @@ export const createActivityRoutes = (
     if (!UUID.test(requestRunId)) throw badRequest("Expected a UUID");
     return json(await activity.stopRequest(requestRunId), 200, { "cache-control": "no-store" });
   }
-  if (!foldedWork && !acknowledgeWork && !(panelApproval && request.method === "POST") && ((!list && !detail && !needsMe && !panelOverview && !panelBot && !panelTask) || request.method !== "GET")) return undefined;
+  if (!foldedWork && !acknowledgeWork && !((panelApproval || panelTaskDismiss) && request.method === "POST") && ((!list && !detail && !needsMe && !panelOverview && !panelBot && !panelTask) || request.method !== "GET")) return undefined;
   if (authMode === "required" && !authenticatedSessionId) throw new ApiError(401, "unauthorized", "Sign in to OutcomeGo to continue");
   const ownerId = await todos?.ownerForSession(authMode, authenticatedSessionId);
   if (acknowledgeWork) {
@@ -108,6 +109,12 @@ export const createActivityRoutes = (
     const action = panelApproval[2] as "approve" | "reject" | "undo";
     const actor = ownershipActorFromRouteContext(context);
     return json(await activity.panel.decideApproval(approvalId, action, ownerId ?? undefined, new Date(), actor), 200, { "cache-control": "no-store" });
+  }
+  if (panelTaskDismiss) {
+    const taskId = panelTaskDismiss[1]!;
+    if (!UUID.test(taskId)) throw badRequest("Expected a UUID");
+    const actor = ownershipActorFromRouteContext(context);
+    return json(await activity.panel.dismissTask(taskId, actor), 200, { "cache-control": "no-store" });
   }
   if (panelOverview) {
     const actor = ownershipActorFromRouteContext(context);

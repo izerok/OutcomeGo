@@ -211,6 +211,13 @@ describe("task ordering and grouping", () => {
 
 describe("derivePanelTaskStatus", () => {
   const policy = { checkOverdueMinutes: 10 };
+  test("an owner wait nobody answered for over a week lapses; a live approval never does", () => {
+    const old = new Date(now.getTime() - 8 * 86_400_000);
+    const input = { runStatus: "completed", requestState: "blocked", blockSource: "user" } as const;
+    expect(derivePanelTaskStatus({ ...input, updatedAt: old }, now, policy)).toBe("stopped");
+    expect(derivePanelTaskStatus({ ...input, updatedAt: new Date(now.getTime() - 86_400_000) }, now, policy)).toBe("waiting_approval");
+    expect(derivePanelTaskStatus({ ...input, updatedAt: old, hasPendingApproval: true }, now, policy)).toBe("waiting_approval");
+  });
   test("request progress drives the status with the activity-list derivation", () => {
     expect(
       derivePanelTaskStatus(
@@ -375,7 +382,7 @@ function fakePrisma() {
         },
       ],
     },
-    featureSettings: { findUnique: async () => null },
+    featureSettings: { findUnique: async () => null, updateMany: async () => ({ count: 0 }), create: async () => ({}) },
     userTimeZoneSettings: {
       findUnique: async () => ({ detected: "Asia/Shanghai", override: null }),
     },
@@ -475,7 +482,134 @@ function fakePrisma() {
   } as never;
 }
 
+describe("ActivityPanelService dismissTask", () => {
+  const build = (row: Record<string, unknown> | null) => {
+    const updates: Array<Record<string, any>> = [];
+    const base = fakePrisma() as any;
+    const prisma = {
+      ...base,
+      run: {
+        ...base.run,
+        findUnique: async () => row,
+        updateMany: async (args: Record<string, any>) => {
+          updates.push(args);
+          return { count: 1 };
+        },
+      },
+      $transaction: async (fn: (tx: unknown) => unknown) => fn(prisma),
+    };
+    return { panel: new ActivityPanelService(prisma as never), updates };
+  };
+  const failed = { id: runId, botId, status: "failed", requestStoppedAt: null, requestProgress: null };
+
+  test("marks a finished plain run request-stopped so it leaves the list", async () => {
+    const { panel, updates } = build(failed);
+    expect(await panel.dismissTask(runId, undefined, now)).toEqual({ id: runId, dismissed: true });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.where).toEqual({ id: runId, requestStoppedAt: null });
+    expect(updates[0]!.data.requestStoppedAt).toEqual(now);
+  });
+
+  test("is idempotent, and refuses live or unknown tasks", async () => {
+    const done = build({ ...failed, requestStoppedAt: now });
+    expect(await done.panel.dismissTask(runId, undefined, now)).toEqual({ id: runId, dismissed: true });
+    expect(done.updates).toHaveLength(0);
+    await expect(build({ ...failed, status: "running" }).panel.dismissTask(runId)).rejects.toMatchObject({
+      code: "task_still_running",
+    });
+    await expect(build(null).panel.dismissTask(runId)).rejects.toMatchObject({ code: "task_not_found" });
+  });
+});
+
+describe("ActivityPanelService history start", () => {
+  /** An in-memory settings table: no row until something creates one. */
+  const settingsTable = () => {
+    let row: { id: string; activityPanelSince: Date | null; taskPolicy?: unknown } | null = null;
+    const calls = { create: 0, updateMany: 0 };
+    return {
+      calls,
+      table: {
+        findUnique: async () => row,
+        updateMany: async ({ data }: { data: { activityPanelSince: Date } }) => {
+          calls.updateMany += 1;
+          if (row && row.activityPanelSince === null) row.activityPanelSince = data.activityPanelSince;
+          return { count: row ? 1 : 0 };
+        },
+        create: async ({ data }: { data: { id: string; activityPanelSince: Date } }) => {
+          calls.create += 1;
+          row = { id: data.id, activityPanelSince: data.activityPanelSince };
+          return row;
+        },
+      },
+    };
+  };
+  const capture = (settings: ReturnType<typeof settingsTable>) => {
+    const wheres: Array<Record<string, any>> = [];
+    const prisma = fakePrisma() as any;
+    prisma.featureSettings = settings.table;
+    const original = prisma.run.findMany;
+    prisma.run.findMany = async (args: { where?: Record<string, any> }) => {
+      if (args.where?.botId) wheres.push(args.where);
+      return original(args);
+    };
+    return { prisma, wheres };
+  };
+
+  test("task queries start at the stamped first-run time, except live work", async () => {
+    const settings = settingsTable();
+    const { prisma, wheres } = capture(settings);
+    await new ActivityPanelService(prisma).botPanel(botId, "local", now);
+    const unresolved = wheres.find((where) => Array.isArray(where.OR))!;
+    const finished = wheres.find((where) => where.status?.in?.includes("completed"))!;
+    expect(finished.createdAt.gte).toEqual(now);
+    const branches = unresolved.OR as Array<Record<string, any>>;
+    // Live runs carry no date floor; old blocked/waiting ones do.
+    expect(branches[0]).toEqual({ status: { in: ["queued", "running"] } });
+    expect(branches.filter((branch) => branch.createdAt?.gte)).toHaveLength(2);
+  });
+
+  test("the stamp is written once and never moves on later reads", async () => {
+    const settings = settingsTable();
+    const first = capture(settings);
+    await new ActivityPanelService(first.prisma).botPanel(botId, "local", now);
+    expect(settings.calls.create).toBe(1);
+    // A later process (after a restart) reads the stored stamp, not its own clock.
+    const later = capture(settings);
+    await new ActivityPanelService(later.prisma).botPanel(botId, "local", new Date(now.getTime() + 86_400_000));
+    expect(settings.calls.create).toBe(1);
+    const finished = later.wheres.find((where) => where.status?.in?.includes("completed"))!;
+    expect(finished.createdAt.gte).toEqual(now);
+  });
+
+  test("an existing settings row without a stamp gets stamped in place", async () => {
+    const settings = settingsTable();
+    await settings.table.create({ data: { id: "global", activityPanelSince: null as never } });
+    settings.calls.create = 0;
+    const { prisma } = capture(settings);
+    await new ActivityPanelService(prisma).botPanel(botId, "local", now);
+    expect(settings.calls.create).toBe(0);
+    expect((await settings.table.findUnique())?.activityPanelSince).toEqual(now);
+  });
+});
+
 describe("ActivityPanelService", () => {
+  test("goal list queries the same kinds and open statuses as the chat goal list", async () => {
+    const wheres: Array<Record<string, any>> = [];
+    const prisma = fakePrisma() as any;
+    const original = prisma.outcome.findMany;
+    prisma.outcome.findMany = async (args: { where?: Record<string, any> }) => {
+      if (args.where && "kind" in args.where) wheres.push(args.where);
+      return original(args);
+    };
+    await new ActivityPanelService(prisma).botPanel(botId, "local", now);
+    const goalWhere = wheres.find((where) => where.kind?.in?.includes("scheduled_once"));
+    expect(goalWhere?.kind.in).toEqual(["standard", "tracked", "scheduled_once"]);
+    expect(goalWhere?.status.in).toContain("scheduled");
+    expect(goalWhere?.status.in).toContain("preparing");
+    expect(goalWhere?.status.in).not.toContain("accepted");
+    expect(goalWhere?.status.in).not.toContain("cancelled");
+  });
+
   test("overview, bot panel and task detail reconcile and stay masked", async () => {
     const panel = new ActivityPanelService(fakePrisma());
     const overview = await panel.overview("local", now);
