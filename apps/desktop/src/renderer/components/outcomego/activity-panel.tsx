@@ -350,7 +350,7 @@ export function ApprovalConfirmDialog({
     >
       <DialogContent
         aria-describedby={undefined}
-        className="max-h-[86vh] max-w-[480px] flex-col gap-0 overflow-hidden rounded-[14px] p-0"
+        className="max-h-[86vh] max-w-[480px] flex flex-col gap-0 overflow-hidden rounded-[14px] p-0"
         data-activity-confirm=""
         // The safe action takes focus first; approving is one deliberate Tab away.
         onOpenAutoFocus={(event) => {
@@ -732,7 +732,7 @@ export function ActivityTaskDialog({
     >
       <DialogContent
         aria-describedby={undefined}
-        className="h-[min(620px,82vh)] max-w-[860px] flex-col gap-0 overflow-hidden rounded-[14px] p-0"
+        className="h-[min(620px,82vh)] max-w-[860px] flex flex-col gap-0 overflow-hidden rounded-[14px] p-0"
         data-activity-task-dialog=""
         onKeyDown={(event) => {
           if (event.key === "[") {
