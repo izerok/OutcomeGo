@@ -361,7 +361,7 @@ export function LiveVoiceLayer({
 
             <div className="live-voice-main">
               {group && voice.state === "idle" ? (
-                <div className="flex min-w-0 flex-1 flex-col gap-4 p-5">
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
                   <div className="flex items-center gap-2 text-sm font-medium">
                     <Users className="size-4" />
                     <span>{t("Voice participants")}</span>
