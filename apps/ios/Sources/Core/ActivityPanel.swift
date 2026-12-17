@@ -18,6 +18,14 @@ public enum ActivityStatus: String, Codable, Sendable, CaseIterable {
   case queued
   case stopped
 
+  /// Whether the owner may remove a task in this state from the panel; a live one is stopped, not removed.
+  public var isDismissable: Bool {
+    switch self {
+    case .running, .verifying, .queued: return false
+    default: return true
+    }
+  }
+
   /// Map a wire value to a reported state. Unknown values (including the
   /// legacy state an older server may still send) fold into `fallback`.
   public static func normalize(_ raw: String?, fallback: ActivityStatus = .idle) -> ActivityStatus {
@@ -290,6 +298,12 @@ public struct ActivityTaskSummary: Decodable, Sendable, Identifiable, Equatable,
     case id, botId, title, status, startedAt, updatedAt, detailLine
     case approvalId, outcomeId, waitingSince, sinceAt, waitingSinceAt
     case waitingStartedAt, blockedSince
+  }
+
+  /// A task waits for one of two reasons: an approval object is anchored to it (the owner can approve it),
+  /// or the bot is blocked on the owner's input with nothing to approve. Only the first is an approval.
+  public var statusLabelKey: String {
+    status == .waitingApproval && approvalId == nil ? "Waiting for you" : status.labelKey
   }
 
   public init(from decoder: Decoder) throws {
@@ -880,6 +894,10 @@ public enum ActivityPanelAPI {
   }
   public static func taskPath(_ taskID: String) -> String {
     "\(overviewPath)/tasks/\(API.segment(taskID))"
+  }
+  /// Removes a finished task from the panel (POST). The server refuses a task that is still running.
+  public static func dismissPath(_ taskID: String) -> String {
+    "\(overviewPath)/tasks/\(API.segment(taskID))/dismiss"
   }
   public static func decisionPath(_ approvalID: String, approve: Bool) -> String {
     "\(overviewPath)/approvals/\(API.segment(approvalID))/\(approve ? "approve" : "reject")"

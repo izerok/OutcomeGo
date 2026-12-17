@@ -341,5 +341,27 @@ final class ActivityPanelTests: XCTestCase {
     XCTAssertEqual(
       ActivityPanelAPI.decisionPath("a1", approve: false),
       "/api/activity/panel/approvals/a1/reject")
+    XCTAssertEqual(
+      ActivityPanelAPI.dismissPath("t/1"), "/api/activity/panel/tasks/t%2F1/dismiss")
+  }
+
+  func testWaitWithoutApprovalIsNotCalledAnApproval() throws {
+    func task(_ approval: String?) throws -> ActivityTaskSummary {
+      let extra = approval.map { ",\"approvalId\":\"\($0)\"" } ?? ""
+      let json = "{\"id\":\"t1\",\"botId\":\"b\",\"title\":\"x\",\"status\":\"waiting_approval\","
+        + "\"startedAt\":\"2026-12-17T00:00:00Z\",\"updatedAt\":\"2026-12-17T00:00:00Z\"\(extra)}"
+      return try JSONDecoder().decode(ActivityTaskSummary.self, from: Data(json.utf8))
+    }
+    XCTAssertEqual(try task(nil).statusLabelKey, "Waiting for you")
+    XCTAssertEqual(try task("a1").statusLabelKey, "Waiting for your approval")
+  }
+
+  func testOnlyFinishedStatesAreDismissable() {
+    for status in [ActivityStatus.running, .verifying, .queued] {
+      XCTAssertFalse(status.isDismissable, "\(status) is live")
+    }
+    for status in [ActivityStatus.failed, .done, .stopped, .submitted, .waitingApproval, .idle] {
+      XCTAssertTrue(status.isDismissable, "\(status) is finished")
+    }
   }
 }

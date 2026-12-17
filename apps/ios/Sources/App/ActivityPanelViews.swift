@@ -610,7 +610,7 @@ struct ActivityPanelSheet: View {
             Text(activityTemplateText(task.title))
               .font(.system(size: 14, weight: .medium))
               .foregroundStyle(NativePalette.text).lineLimit(1)
-            tagPill(activityLocalized(task.status.labelKey), status: task.status)
+            tagPill(activityLocalized(task.statusLabelKey), status: task.status)
           }
           if let sub = taskSubline(task) {
             Text(sub).font(.system(size: 12.5)).monospacedDigit()
@@ -627,6 +627,15 @@ struct ActivityPanelSheet: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
+    .contextMenu {
+      if task.status.isDismissable {
+        Button(role: .destructive) {
+          Task { await dismissTask(task) }
+        } label: {
+          Label(L10n.text("Remove from list"), systemImage: "trash")
+        }
+      }
+    }
     .accessibilityIdentifier("activity-task-\(task.id)")
   }
 
@@ -641,7 +650,7 @@ struct ActivityPanelSheet: View {
     // A detail line that only repeats the status pill adds nothing.
     if let detailLine = task.detailLine {
       let detail = activityTemplateText(detailLine)
-      if detail != activityLocalized(task.status.labelKey) { parts.append(detail) }
+      if detail != activityLocalized(task.statusLabelKey) { parts.append(detail) }
     }
     if let waited {
       parts.append(
@@ -869,6 +878,28 @@ struct ActivityPanelSheet: View {
       try? await Task.sleep(for: .seconds(3))
       if Task.isCancelled { return }
       reloadCounter += 1
+    }
+  }
+
+  /// Removes a finished task from the panel. It leaves the list at once; if the
+  /// server refuses (still running, not yours) the row comes back with a notice.
+  private func dismissTask(_ task: ActivityTaskSummary) async {
+    let before = data
+    data?.today.removeAll { $0.id == task.id }
+    data?.earlier.removeAll { $0.id == task.id }
+    do {
+      _ = try await store.request(
+        ActivityPanelAPI.dismissPath(task.id), method: "POST", body: .object([:]))
+      reloadCounter += 1
+    } catch let error as APIError {
+      data = before
+      toast = ActivityToast(
+        text: error.message.isEmpty ? L10n.text("Couldn't remove. Try again.") : error.message,
+        isError: true)
+      reloadCounter += 1
+    } catch {
+      data = before
+      toast = ActivityToast(text: L10n.text("Couldn't remove. Try again."), isError: true)
     }
   }
 

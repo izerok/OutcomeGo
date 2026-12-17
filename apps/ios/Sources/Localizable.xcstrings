@@ -16899,6 +16899,26 @@
         }
       }
     },
+    "Couldn't remove. Try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法移除，请重试。"
+          }
+        }
+      }
+    },
+    "Remove from list" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从列表移除"
+          }
+        }
+      }
+    },
     "Remove an MCP account" : {
       "localizations" : {
         "zh-Hans" : {
