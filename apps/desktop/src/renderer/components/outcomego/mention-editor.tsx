@@ -471,7 +471,7 @@ export function MentionEditor({
                                 hasAvatar: option.hasAvatar,
                                 updatedAt: option.updatedAt,
                               }}
-                              size="activity"
+                              size="xs"
                             />
                           )}
                         </span>

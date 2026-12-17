@@ -1043,7 +1043,7 @@ const A2AActivityRow = memo(function A2AActivityRow({
   const name = peer?.name ?? peerName;
   const peerContent = (
     <>
-      <BotAvatar bot={peer} size="activity" />
+      <BotAvatar bot={peer} size="xs" />
       <span className="truncate">{name}</span>
     </>
   );
@@ -2067,7 +2067,7 @@ export const ChatPane = memo(function ChatPane({
     >
       {active && (
         <Conversation contextRef={conversationRef}>
-          {channel.kind !== "bot_dm" && <ConversationTopDivider />}
+          <ConversationTopDivider />
           <ConversationTimestampPeek />
           <ConversationContent
             initialContentPending={initialHistoryPending}

@@ -273,7 +273,7 @@ export function LiveVoiceLayer({
       {open && minimized && active ? (
         <div className="live-voice-minimized" role="status">
           <span className="live-voice-mini-avatar">
-            <BotAvatar bot={activeSpeaker} size="md" className="!size-full" />
+            <BotAvatar bot={activeSpeaker} size="fill" />
           </span>
           <span className="live-voice-mini-copy">
             <strong>{activeSpeaker.name}</strong>
@@ -422,7 +422,7 @@ export function LiveVoiceLayer({
                         name={member.name}
                         speaking={voice.speakerBotId === member.id && !voice.outputHeld}
                       >
-                        <BotAvatar bot={member} size="lg" className="!size-full" />
+                        <BotAvatar bot={member} size="fill" />
                       </VoiceTile>
                     ))}
                   </div>
@@ -442,7 +442,7 @@ export function LiveVoiceLayer({
                     data-live-voice-speaking={voice.state === "speaking" && !voice.outputHeld}
                   >
                     <div className="live-voice-avatar">
-                      <BotAvatar bot={activeSpeaker} size="lg" className="!size-full" />
+                      <BotAvatar bot={activeSpeaker} size="fill" />
                     </div>
                   </div>
                   <div className="live-voice-state" role="status">
@@ -492,7 +492,7 @@ export function LiveVoiceLayer({
                         {group ? (
                           <span className="live-voice-caption-chip">
                             {speaker ? (
-                              <BotAvatar bot={speaker} size="lg" className="!size-full" />
+                              <BotAvatar bot={speaker} size="fill" />
                             ) : (
                               account.initials
                             )}
