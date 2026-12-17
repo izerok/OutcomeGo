@@ -297,4 +297,49 @@ describe("ActivityService and ScheduleService request filtering & owner stop", (
       route(makeContext("/api/schedule?from=2026-12-05T16:00:00Z&to=2026-12-06T16:00:00Z&includeOverdue=yes") as never)
     ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
   });
+
+  test("needsMe omits blocked requests linked to an Outcome already waiting on the owner", async () => {
+    const coveredOutcomeId = "10000000-0000-4000-8000-000000000021";
+    const runningOutcomeId = "10000000-0000-4000-8000-000000000022";
+    const coveredRun = {
+      id: "10000000-0000-4000-8000-000000000031",
+      botId: "10000000-0000-4000-8000-000000000002",
+      conversationId: "10000000-0000-4000-8000-000000000003",
+      channelId: "10000000-0000-4000-8000-000000000004",
+      userMessageId: "10000000-0000-4000-8000-000000000032",
+      outcomeId: coveredOutcomeId,
+      requestProgress: { state: "blocked", blockSource: "user", summary: "Waiting on goal approval" },
+      requestRevision: 1,
+      requestReconciliations: 0,
+      requestNextCheckAt: null,
+      updatedAt: new Date("2026-11-27T12:00:00Z"),
+    };
+    const standaloneRun = {
+      ...coveredRun,
+      id: "10000000-0000-4000-8000-000000000033",
+      userMessageId: "10000000-0000-4000-8000-000000000034",
+      outcomeId: runningOutcomeId,
+      requestProgress: { state: "blocked", blockSource: "user", summary: "Need choice in chat" },
+    };
+    const prisma = {
+      featureSettings: { findUnique: async () => null },
+      pluginConnection: { findMany: async () => [] },
+      bot: { findMany: async () => [] },
+      run: { findMany: async () => [coveredRun, standaloneRun] },
+      message: {
+        findMany: async () => [
+          { id: coveredRun.userMessageId, clientId: null, content: "Goal task" },
+          { id: standaloneRun.userMessageId, clientId: null, content: "Chat task" },
+        ],
+      },
+      outcome: {
+        findMany: async () => [{ id: coveredOutcomeId }],
+      },
+    } as never;
+
+    const activity = new ActivityService(prisma);
+    const result = await activity.needsMe(new Date("2026-11-27T12:05:00Z"), "local");
+    expect(result.items.map((item) => item.key)).toEqual([`request:${standaloneRun.id}`]);
+    expect(result.items[0]?.outcomeId).toBe(runningOutcomeId);
+  });
 });

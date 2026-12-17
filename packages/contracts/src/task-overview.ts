@@ -598,6 +598,8 @@ export interface NeedsMeItem {
   /** When the wait began; the longer ago, the earlier in its zone. */
   since: string;
   link: { type: string; id: string };
+  /** Linked Outcome ID, when known; lets UIs avoid double-counting a goal already counted on the Outcome badge. */
+  outcomeId?: string;
 }
 
 export interface NeedsMeResponse {
