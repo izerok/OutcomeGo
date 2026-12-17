@@ -2,7 +2,6 @@ import {
   DESKTOP_MESSAGES_TOOLS,
   HOST_SCREEN_TOOL_NAME,
 } from "@outcomego/contracts/desktop-capability-names";
-import { parseHostScreenInput } from "@outcomego/contracts/host-screen";
 import type { MacMessages } from "./messages";
 import { ChromeCookies } from "./chrome-cookies";
 import type { NativeActionReceipts } from "./action-receipts";
@@ -111,6 +110,8 @@ export class HostCapabilities {
       if (this.platform !== "darwin" || !this.screenGate) {
         throw new Error("screen_unsupported: HostScreen requires a connected Mac running OutcomeGo.");
       }
+      // Load the Effect schemas only when a Mac receives a screen action.
+      const { parseHostScreenInput } = await import("@outcomego/contracts/host-screen");
       let input: ReturnType<typeof parseHostScreenInput>;
       try {
         input = parseHostScreenInput(rawArgs);

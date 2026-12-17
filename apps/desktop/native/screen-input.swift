@@ -1168,7 +1168,7 @@ private final class AccessibilityDriver {
       "AXCheckBox", "AXPopUpButton", "AXTab", "AXMenuItem", "AXRadioButton", "AXSwitch",
       "AXDisclosureTriangle", "AXSecureTextField"
     ]
-    let limit = min(max(json["maxItems"] as? Int ?? 60, 1), 80)
+    let limit = min(max(json["maxItems"] as? Int ?? 40, 1), 40)
     let window = copyAttr(app, kAXFocusedWindowAttribute) ?? copyAttr(app, kAXMainWindowAttribute)
     var chromeQueue: [(AXUIElement, Int)] = []
     var webQueue: [(AXUIElement, Int)] = []

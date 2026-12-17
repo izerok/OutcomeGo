@@ -385,6 +385,12 @@ describe.skipIf(!databaseUrl)("Spec 017.7 enterprise templates & policy schedule
 
   afterAll(async () => {
     restoreEnv();
+    // Remove fixture outcomes before deleting bots, which nulls the outcome owner reference.
+    const bots = await prisma.bot.findMany({ where: { defaultDirectory: tempDir }, select: { id: true } });
+    const ids = bots.map(bot => bot.id);
+    await prisma.outcome.deleteMany({ where: { botId: { in: ids } } });
+    await prisma.bot.deleteMany({ where: { id: { in: ids } } });
+    await prisma.channel.deleteMany({ where: { directKey: { in: ids.map(id => `bot:${id}`) } } });
     await prisma.$disconnect();
     await rm(tempDir, { recursive: true, force: true });
   });

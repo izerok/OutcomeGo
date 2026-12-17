@@ -1,6 +1,6 @@
 import WsWebSocket from "ws";
+import { HOST_SCREEN_STREAM_PROTOCOL } from "@outcomego/contracts/desktop-capability-names";
 import {
-  HOST_SCREEN_STREAM_PROTOCOL,
   type HostScreenStreamEndReason,
   type ScreenConfirmationEvent,
   type HostScreenStreamFrameMessage,

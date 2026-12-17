@@ -9,7 +9,13 @@ export interface WebStaticHandler {
 
 const RESERVED_EXACT_PATHS = new Set(["/api", "/health", "/caldav", "/calendar/feed", "/.well-known"]);
 const RESERVED_PREFIXES = ["/api/", "/caldav/", "/calendar/feed/", "/.well-known/"];
-const BLOCKED_FILES = new Set(["manifest.json", "screenbot.html", "botdock.html"]);
+const BLOCKED_FILES = new Set([
+  "manifest.json",
+  "screenbot.html",
+  "botdock.html",
+  "screen-control-overlay.html",
+  "screen-control-confirm.html",
+]);
 
 const isReservedPath = (pathname: string): boolean =>
   RESERVED_EXACT_PATHS.has(pathname) || RESERVED_PREFIXES.some((prefix) => pathname.startsWith(prefix));

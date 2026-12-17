@@ -345,7 +345,7 @@ export interface HostScreenResponse {
 }
 
 /** WebSocket subprotocol for change-gated HostScreen frame streaming (Task 3.1). */
-export const HOST_SCREEN_STREAM_PROTOCOL = "outcomego-screen-stream-v1";
+export { HOST_SCREEN_STREAM_PROTOCOL } from "./desktop-capability-names";
 /** Hard upper bound on transmitted frames per second for change-gated streaming. */
 export const HOST_SCREEN_STREAM_MAX_FPS = 2;
 /** Maximum JPEG payload size accepted per streamed frame (250 KB, matching NFR 1.3). */
