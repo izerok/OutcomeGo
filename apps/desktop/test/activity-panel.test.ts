@@ -3,6 +3,8 @@ import {
   type ActivityStatus,
   type ActivityTaskLike,
   approvalErrorGuidanceKey,
+  approvalKindLabelKey,
+  approvalTitleParts,
   approveActionLabelKey,
   approvedToastKey,
   defaultOpIndex,
@@ -11,6 +13,8 @@ import {
   formatElapsedCoarse,
   goalStatusLabelKey,
   headlineRest,
+  isChatCardActionKind,
+  isExternalApprovalKind,
   lastResultLabelKey,
   normalizeActivityStatus,
   opKindLabelKey,
@@ -266,9 +270,50 @@ describe("op list subtitle", () => {
 });
 
 describe("header pending entry count", () => {
-  test("approvals and waiting tasks add up; unknown bot is zero", () => {
+  test("header pending entry count", () => {
     expect(pendingCountFor({ pendingApprovals: 2, waitingTasks: 3 })).toBe(5);
     expect(pendingCountFor({ pendingApprovals: 0, waitingTasks: 0 })).toBe(0);
     expect(pendingCountFor(undefined)).toBe(0);
+  });
+});
+
+describe("interactive cards and expanded approval kinds", () => {
+  test("imessage_send is treated as an external send; chat cards route to chat", () => {
+    expect(isExternalApprovalKind("imessage_send")).toBe(true);
+    expect(approveActionLabelKey("imessage_send")).toBe("Approve and send");
+    expect(approvedToastKey("imessage_send")).toBe("Approved and sent");
+    expect(approvalKindLabelKey("imessage_send")).toBe("External send");
+
+    for (const kind of ["user_question", "secret_request", "user_form", "computer_handoff"]) {
+      expect(isChatCardActionKind(kind)).toBe(true);
+    }
+    expect(isChatCardActionKind("external_draft")).toBe(false);
+    expect(isChatCardActionKind("imessage_send")).toBe(false);
+
+    expect(approvalKindLabelKey("outcome_review")).toBe("Goal review");
+    expect(approvalKindLabelKey("user_question")).toBe("Needs your choice");
+    expect(approvalKindLabelKey("secret_request")).toBe("Secret needed");
+    expect(approvalKindLabelKey("user_form")).toBe("Form to fill");
+    expect(approvalKindLabelKey("computer_handoff")).toBe("Computer handoff");
+
+    expect(approvalTitleParts("Choose an option · 这份清单要现在删掉吗？")).toEqual({
+      key: "Choose an option",
+      rest: "这份清单要现在删掉吗？",
+    });
+    expect(approvalTitleParts("Review text message · 张三")).toEqual({
+      key: "Review text message",
+      rest: "张三",
+    });
+    expect(approvalTitleParts("Goal needs your review · Q4 Report")).toEqual({
+      key: "Goal needs your review",
+      rest: "Q4 Report",
+    });
+    expect(approvalErrorGuidanceKey({ code: "approval_needs_chat_choice" })).toContain(
+      "card in chat"
+    );
+    expect(approvalErrorGuidanceKey({ code: "approval_needs_chat_action" })).toContain(
+      "card in chat"
+    );
+    expect(approvalErrorGuidanceKey({ code: "approval_needs_review" })).toContain("goal page");
   });
 });

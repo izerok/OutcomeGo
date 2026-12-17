@@ -1,3 +1,4 @@
+import type { PanelApprovalItem } from "@outcomego/contracts/activity-panel";
 import type { OutcomeStatus } from "@outcomego/contracts/outcome-view";
 import type { OutcomeSummary } from "@outcomego/contracts/outcomes";
 import type { NeedsMeItem, PluginWorkNeedsMeItem } from "@outcomego/contracts/task-overview";
@@ -123,12 +124,14 @@ export function attentionRows(
 
 export type QueueEntry =
   | { kind: "step"; key: string; row: AttentionRow }
+  | { kind: "approval"; key: string; item: PanelApprovalItem }
   | { kind: "request"; key: string; item: NeedsMeItem }
   | { kind: "todo"; key: string; item: OutcomeTodoAttentionItem }
   | { kind: "plugin_work"; key: string; item: PluginWorkNeedsMeItem };
 
 /**
- * Overdue to-dos, exceptions, blocked work, remaining to-dos, then session reviews. When sessions join the
+ * Overdue to-dos, exceptions, blocked work (including pending chat cards and
+ * approvals), remaining to-dos, then session reviews. When sessions join the
  * blocked zone, all entries in that zone are ordered by wait time; otherwise preserve the Inbox's priority order.
  */
 export function needsMeQueue(
@@ -136,20 +139,55 @@ export function needsMeQueue(
   requests: readonly NeedsMeItem[],
   todos: readonly OutcomeTodoAttentionItem[] = [],
   pluginWork: readonly PluginWorkNeedsMeItem[] = [],
+  approvals: readonly PanelApprovalItem[] = [],
 ): QueueEntry[] {
   const seen = new Set<string>();
   const unique = <T extends { key: string }>(entries: readonly T[]) => entries.filter((entry) => !seen.has(entry.key) && !!seen.add(entry.key));
   const steps = unique(rows).map((row): QueueEntry => ({ kind: "step", key: row.key, row }));
-  const asked = unique([...requests, ...pluginWork]).sort(compareNeedsMe).map((item) =>
-    item.source === "plugin_work" ? { kind: "plugin_work" as const, key: item.key, item } : { kind: "request" as const, key: item.key, item });
-  const exceptions = asked.filter(({ item }) => item.zone === "exception");
-  const blocked = asked.filter(({ item }) => item.zone === "blocked");
+  const approvalRequestKeys = new Set(
+    approvals.flatMap((approval) => (approval.taskId ? [`request:${approval.taskId}`] : []))
+  );
+  const filteredRequests = requests.filter((item) => !approvalRequestKeys.has(item.key));
+  const approvalSortRows = approvals.map((item) => ({
+    key: `approval:${item.id}`,
+    source: "approval" as const,
+    zone: "blocked" as const,
+    since: item.createdAt,
+    item,
+  }));
+  const asked = unique([...filteredRequests, ...pluginWork, ...approvalSortRows])
+    .sort(compareNeedsMe)
+    .map((entry): QueueEntry =>
+      entry.source === "plugin_work"
+        ? { kind: "plugin_work", key: entry.key, item: entry }
+        : entry.source === "approval"
+          ? { kind: "approval", key: entry.key, item: entry.item }
+          : { kind: "request", key: entry.key, item: entry }
+    );
+  const exceptions = asked.filter(
+    (entry) =>
+      (entry.kind === "request" || entry.kind === "plugin_work") && entry.item.zone === "exception"
+  );
+  const blocked = asked.filter(
+    (entry) =>
+      entry.kind === "approval" ||
+      ((entry.kind === "request" || entry.kind === "plugin_work") && entry.item.zone === "blocked")
+  );
   const reviews = asked.filter((entry) => entry.kind === "plugin_work" && entry.item.zone === "review");
   const merged: QueueEntry[] = [];
   let a = 0;
   let b = 0;
-  const since = (entry: QueueEntry) => (entry.kind === "step" ? entry.row.since : entry.item.since);
-  if (blocked.some((entry) => entry.kind === "plugin_work")) steps.sort((left, right) => since(left).localeCompare(since(right)));
+  const since = (entry: QueueEntry) =>
+    entry.kind === "step"
+      ? entry.row.since
+      : entry.kind === "approval"
+        ? entry.item.createdAt
+        : entry.kind === "todo"
+          ? entry.item.outcome.updatedAt
+          : entry.item.since;
+  if (blocked.some((entry) => entry.kind === "plugin_work" || entry.kind === "approval")) {
+    steps.sort((left, right) => since(left).localeCompare(since(right)));
+  }
   while (a < steps.length || b < blocked.length) {
     if (b >= blocked.length || (a < steps.length && since(steps[a]!) <= since(blocked[b]!))) merged.push(steps[a++]!);
     else merged.push(blocked[b++]!);

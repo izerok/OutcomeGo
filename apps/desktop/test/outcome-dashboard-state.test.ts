@@ -217,6 +217,32 @@ test("plugin work mixes into exceptions and blocked work, and reviews go last wi
   ))).toEqual(["todo:overdue", failed.key, "exception", "earlier-step", "request", "plugin_work:blocked", "step", "todo:today", review.key, "plugin_work:later"]);
 });
 
+test("pending chat approvals join the blocked zone and deduplicate their anchored request row", () => {
+  const on = (day: string) => `2026-11-${day}T00:00:00Z`;
+  const approvals = [
+    {
+      id: "msg-1",
+      botId: "bot-a",
+      kind: "user_question" as const,
+      title: "Choose an option · Delete list?",
+      detail: "Delete / Keep",
+      createdAt: on("02"),
+      expiresAt: null,
+      taskId: "run-1",
+      channelId: "ch-1",
+      messageId: "msg-1",
+    },
+  ];
+  const entries = needsMeQueue(
+    [row("step-1", on("03"))],
+    [asked("request:run-1", "blocked", on("02")), asked("request:run-2", "blocked", on("04"))],
+    [],
+    [],
+    approvals
+  );
+  expect(keys(entries)).toEqual(["approval:msg-1", "step-1", "request:run-2"]);
+});
+
 test("every fixed Inbox and system decision sentence from the server has a Chinese translation", async () => {
   const sources = await Promise.all([
     "../../server/src/services/outcome-inbox-service.ts",

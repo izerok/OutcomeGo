@@ -81,6 +81,8 @@ export interface ActivityApproval {
   createdAt: string;
   expiresAt?: string;
   taskId?: string;
+  channelId?: string;
+  messageId?: string;
   recipient?: string;
   subject?: string;
   body?: string;
@@ -309,6 +311,8 @@ export const activityPanelApi = {
               createdAt: text(entry.createdAt) ?? "",
               expiresAt: text(entry.expiresAt),
               taskId: text(entry.taskId),
+              channelId: text(entry.channelId),
+              messageId: text(entry.messageId),
               recipient: text(entry.recipient),
               subject: text(entry.subject),
               body: text(entry.body) ?? text(entry.bodyPreview),
