@@ -1,17 +1,28 @@
 import type { BotView, ChannelView, UpdateBotInput } from "@outcomego/contracts";
-import { GEMINI_VOICE_DEFAULTS, type VoiceRouteKind, type VoiceSettingsView } from "@outcomego/contracts/voice";
+import {
+  GEMINI_VOICE_DEFAULTS,
+  type VoiceRouteKind,
+  type VoiceSettingsView,
+} from "@outcomego/contracts/voice";
+import { type GroupCoordinationInput, groupMemberLimit } from "@outcomego/product-core/selection";
 import { CircleHelp, History, Plus, Share, Trash2, X } from "lucide-react";
 import {
   lazy,
   memo,
+  type ReactNode,
   Suspense,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
+import { isEnterpriseSpace } from "../../client/auth";
+import { api } from "../../client/outcomego-api";
+import { botTemplateRecipe, downloadBotTemplate } from "../../lib/bot-template";
+import { cn } from "../../lib/cn";
+import { useI18n } from "../../lib/i18n";
+import { identityDraftConflict } from "../../lib/identity-conflict";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -22,6 +33,7 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
+import { ButtonPrimitive } from "../ui/button-primitive";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -32,27 +44,14 @@ import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
-import { ButtonPrimitive } from "../ui/button-primitive";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
-import { isEnterpriseSpace } from "../../client/auth";
-import { api } from "../../client/outcomego-api";
-import { botTemplateRecipe, downloadBotTemplate } from "../../lib/bot-template";
-import { useI18n } from "../../lib/i18n";
+import { BotPendingSection } from "./activity-panel";
 import { BotAvatar } from "./avatar";
-import { BotActivityPanel, type ActivityPanelTab } from "./activity-panel";
-import { ModelOverrideSelect } from "./settings/model-override-select";
+import { CoordinatedBadge, CoordinatorBadge, GroupCoordinationFields } from "./group-coordination";
+import type { ActivitySection } from "./section-accordion";
 import { BotComputerSetting } from "./settings/bot-computer-select";
 import { BotImageGenerationSetting } from "./settings/bot-image-generation-setting";
-import { identityDraftConflict } from "../../lib/identity-conflict";
-import {
-  groupMemberLimit,
-  type GroupCoordinationInput,
-} from "@outcomego/product-core/selection";
-import {
-  CoordinatedBadge,
-  CoordinatorBadge,
-  GroupCoordinationFields,
-} from "./group-coordination";
+import { ModelOverrideSelect } from "./settings/model-override-select";
 
 const AvatarPicker = lazy(() =>
   import("./avatar-picker").then((module) => ({ default: module.AvatarPicker }))
@@ -100,9 +99,7 @@ function botVoicePickerStateFromSettings(settings: VoiceSettingsView): BotVoiceP
     return { hidden: true, ttsKind: settings.defaultProvider, defaultVoiceId: "" };
   }
   const ttsKind: VoiceRouteKind =
-    settings.effectiveRoute?.tts.kind ??
-    settings.routing?.tts.kind ??
-    settings.defaultProvider;
+    settings.effectiveRoute?.tts.kind ?? settings.routing?.tts.kind ?? settings.defaultProvider;
   const defaultVoiceId =
     settings.effectiveRoute?.tts.voice ||
     settings.routing?.tts.voice ||
@@ -111,7 +108,7 @@ function botVoicePickerStateFromSettings(settings: VoiceSettingsView): BotVoiceP
   return { hidden: false, ttsKind, defaultVoiceId };
 }
 
-type InspectorMode = "summary" | "settings" | "routine" | "activity";
+type InspectorMode = "summary" | "settings" | "routine";
 
 interface ProfileDraft {
   name: string;
@@ -222,11 +219,17 @@ function BotSettings({
   const [identityDraft, setIdentityDraft] = useState<string | null>(null);
   const [identityBase, setIdentityBase] = useState(bot.instructions);
   const [identityHistory, setIdentityHistory] = useState(false);
-  const [identityRestored, setIdentityRestored] = useState<{ base: string; content: string } | null>(null);
-  const identityCurrent = identityRestored?.base === bot.instructions ? identityRestored.content : bot.instructions;
+  const [identityRestored, setIdentityRestored] = useState<{
+    base: string;
+    content: string;
+  } | null>(null);
+  const identityCurrent =
+    identityRestored?.base === bot.instructions ? identityRestored.content : bot.instructions;
   const identityConflict = identityDraftConflict(identityDraft, identityBase, identityCurrent);
   useEffect(() => {
-    setIdentityRestored((restored) => restored && restored.base !== bot.instructions ? null : restored);
+    setIdentityRestored((restored) =>
+      restored && restored.base !== bot.instructions ? null : restored
+    );
   }, [bot.instructions]);
   const [identitySaveState, setIdentitySaveState] = useState<"idle" | "saving" | "error">("idle");
   const draftRef = useRef(draft);
@@ -343,7 +346,9 @@ function BotSettings({
         )}
       </div>
       <div className="mt-3 grid gap-3">
-        <h3 className="mt-1 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold first:mt-0 first:border-t-0 first:pt-0">{t("Profile")}</h3>
+        <h3 className="mt-1 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold first:mt-0 first:border-t-0 first:pt-0">
+          {t("Profile")}
+        </h3>
         <div className="grid gap-[2px]">
           <Label
             className="pl-2 text-[12px] font-normal leading-[18px] text-muted-foreground"
@@ -440,26 +445,57 @@ function BotSettings({
           />
           {identityHistory && (
             <Suspense fallback={null}>
-              <IdentityHistoryDialog bot={{ id: bot.id, instructions: identityCurrent }} open={identityHistory} onOpenChange={setIdentityHistory} onRestored={(updated) => setIdentityRestored({ base: bot.instructions, content: updated.instructions })} />
+              <IdentityHistoryDialog
+                bot={{ id: bot.id, instructions: identityCurrent }}
+                open={identityHistory}
+                onOpenChange={setIdentityHistory}
+                onRestored={(updated) =>
+                  setIdentityRestored({ base: bot.instructions, content: updated.instructions })
+                }
+              />
             </Suspense>
           )}
-          {identityConflict ? <div className="space-y-1">
-            <p role="alert" className="text-xs text-destructive">{t("The bot just updated its identity. Keep your draft or use the latest version.")}</p>
-            <div className="flex justify-end gap-2">
-              <Button size="sm" variant="ghost" disabled={identitySaveState === "saving"} onClick={() => { setIdentityDraft(null); setIdentitySaveState("idle"); }}>{t("Discard draft")}</Button>
-              <Button size="sm" variant="outline" loading={identitySaveState === "saving"} onClick={() => void saveIdentity(true)}>{t("Overwrite")}</Button>
+          {identityConflict ? (
+            <div className="space-y-1">
+              <p role="alert" className="text-xs text-destructive">
+                {t("The bot just updated its identity. Keep your draft or use the latest version.")}
+              </p>
+              <div className="flex justify-end gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={identitySaveState === "saving"}
+                  onClick={() => {
+                    setIdentityDraft(null);
+                    setIdentitySaveState("idle");
+                  }}
+                >
+                  {t("Discard draft")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  loading={identitySaveState === "saving"}
+                  onClick={() => void saveIdentity(true)}
+                >
+                  {t("Overwrite")}
+                </Button>
+              </div>
             </div>
-          </div> : identityDraft !== null && identityDraft !== identityCurrent && (
-            <Button
-              className="justify-self-end"
-              loading={identitySaveState === "saving"}
-              onClick={() => void saveIdentity()}
-              size="sm"
-              type="button"
-              variant="outline"
-            >
-              {t("Save")}
-            </Button>
+          ) : (
+            identityDraft !== null &&
+            identityDraft !== identityCurrent && (
+              <Button
+                className="justify-self-end"
+                loading={identitySaveState === "saving"}
+                onClick={() => void saveIdentity()}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                {t("Save")}
+              </Button>
+            )
           )}
           {identitySaveState === "error" && (
             <p className="text-xs text-destructive" role="alert">
@@ -533,7 +569,9 @@ function BotSettings({
         </div>
         {!isEnterpriseSpace() && (
           <>
-            <h3 className="mt-1 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold first:mt-0 first:border-t-0 first:pt-0">{t("Model")}</h3>
+            <h3 className="mt-1 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold first:mt-0 first:border-t-0 first:pt-0">
+              {t("Model")}
+            </h3>
             <div className="grid min-w-0 gap-1.5">
               <FieldLabel tip="Choose a dedicated model suited to this bot's role, or clear to follow global settings.">
                 {t("Model")}
@@ -562,14 +600,20 @@ function BotSettings({
             await onUpdate({ assignedComputerId });
           }}
         />
-        <BotImageGenerationSetting active={active} enabled={bot.imageGenerationEnabled} onUpdate={onUpdate} />
+        <BotImageGenerationSetting
+          active={active}
+          enabled={bot.imageGenerationEnabled}
+          onUpdate={onUpdate}
+        />
         {saveState === "error" && (
           <p className="text-xs text-destructive">
             {t("Could not save. Your draft is still here.")}
           </p>
         )}
       </div>
-      <h3 className="mt-3 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold">{t("Automation")}</h3>
+      <h3 className="mt-3 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold">
+        {t("Automation")}
+      </h3>
       <Suspense
         fallback={<div aria-label={t("Loading routines")} className="mt-6 h-16" role="status" />}
       >
@@ -947,11 +991,7 @@ export const Inspector = memo(function Inspector({
   onUpdateGroupProfile,
   onBotAction,
   routineOpenRequest,
-  activityTab = "activity",
-  onActivityTabChange,
-  onSelectBotActivity,
-  onOpenGoal,
-  onCloseActivity,
+  pendingFocusNonce,
 }: {
   channel: ChannelView;
   computerHandoff?: { botId: string; messageId: string } | null;
@@ -974,11 +1014,8 @@ export const Inspector = memo(function Inspector({
     description: string
   ) => Promise<ChannelView>;
   routineOpenRequest?: { routineId: string; nonce: number } | null;
-  activityTab?: ActivityPanelTab;
-  onActivityTabChange?: (tab: ActivityPanelTab) => void;
-  onSelectBotActivity?: (botId: string) => void;
-  onOpenGoal?: (goalId: string) => void;
-  onCloseActivity?: () => void;
+  /** Bumped when something asks to show the bot's "needs you" block. */
+  pendingFocusNonce?: number;
   onBotAction?: (bot: BotView, action: BotSettingsAction) => void;
 }) {
   const { t } = useI18n();
@@ -994,6 +1031,21 @@ export const Inspector = memo(function Inspector({
   const bot = channel.kind === "bot_dm" ? members[0] : undefined;
   const [selectedRoutineId, setSelectedRoutineId] = useState<string | null>(null);
   const [summaryTab, setSummaryTab] = useState<"summary" | "library">("summary");
+  // Which of 待处理 / 例程 / 运行日志 is open; they fold against each other.
+  // Closing the run log puts the page back the way it was before it opened.
+  const [activity, setActivity] = useState<{
+    open: ActivitySection | null;
+    beforeLog: ActivitySection | null;
+  }>({ open: "routines", beforeLog: "routines" });
+  const activitySection = activity.open;
+  const setActivitySection = useCallback((next: ActivitySection | null) => {
+    setActivity((current) => {
+      if (next === "log" && current.open !== "log") return { open: "log", beforeLog: current.open };
+      if (next === null && current.open === "log")
+        return { open: current.beforeLog, beforeLog: current.beforeLog };
+      return { open: next, beforeLog: current.beforeLog };
+    });
+  }, []);
   const [memberMutationPending, setMemberMutationPending] = useState(false);
   const [memberMutationError, setMemberMutationError] = useState<string | null>(null);
   const [removeMemberTarget, setRemoveMemberTarget] = useState<BotView | null>(null);
@@ -1027,7 +1079,13 @@ export const Inspector = memo(function Inspector({
     setMemberMutationError(null);
     setRemoveMemberTarget(null);
     setSummaryTab("summary");
+    setActivity({ open: "routines", beforeLog: "routines" });
   }, [channel.id]);
+  useEffect(() => {
+    if (!pendingFocusNonce) return;
+    setSummaryTab("summary");
+    setActivitySection("pending");
+  }, [pendingFocusNonce, setActivitySection]);
   useEffect(() => {
     if (routineOpenRequest) setSelectedRoutineId(routineOpenRequest.routineId);
   }, [routineOpenRequest]);
@@ -1087,22 +1145,13 @@ export const Inspector = memo(function Inspector({
     );
   }
 
-  if (bot && mode === "activity") {
-    return (
-      <BotActivityPanel
-        bot={bot}
-        bots={[...botById.values()].filter((candidate) => candidate.status === "active")}
-        onClose={() => onCloseActivity?.()}
-        onOpenGoal={(goalId) => onOpenGoal?.(goalId)}
-        onSelectBot={(botId) => onSelectBotActivity?.(botId)}
-        onTabChange={(tab) => onActivityTabChange?.(tab)}
-        tab={activityTab}
-      />
-    );
-  }
-
   return (
-    <aside className="flex size-full flex-col bg-background px-4 pb-5 pt-11">
+    <aside
+      className={cn(
+        "flex size-full flex-col overflow-y-auto bg-background px-4 pt-11",
+        bot ? "pb-2" : "pb-5"
+      )}
+    >
       {bot ? (
         <Suspense
           fallback={
@@ -1138,7 +1187,7 @@ export const Inspector = memo(function Inspector({
               role="tab"
               type="button"
             >
-              {t("Overview")}
+              {t("Activity")}
             </ButtonPrimitive>
             <ButtonPrimitive
               aria-selected={summaryTab === "library"}
@@ -1160,15 +1209,27 @@ export const Inspector = memo(function Inspector({
               <ChannelLibrary active={active} channelId={channel.id} />
             </Suspense>
           ) : (
-            <RoutinesSummary
-              active={active}
-              ownerId={bot.id}
-              ownerKind="bot"
-              onOpen={(routineId) => {
-                setSelectedRoutineId(routineId);
-                onModeChange("routine");
-              }}
-            />
+            <div className="mt-3 flex min-h-[200px] flex-1 flex-col gap-1">
+              <BotPendingSection
+                bot={bot}
+                onSectionChange={setActivitySection}
+                openSection={activitySection}
+              />
+              <RoutinesSummary
+                active={active}
+                ownerId={bot.id}
+                ownerKind="bot"
+                onOpen={(routineId) => {
+                  setSelectedRoutineId(routineId);
+                  onModeChange("routine");
+                }}
+                section={{
+                  open: activitySection === "routines",
+                  onToggle: () =>
+                    setActivitySection(activitySection === "routines" ? null : "routines"),
+                }}
+              />
+            </div>
           )}
         </Suspense>
       ) : (

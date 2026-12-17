@@ -6,6 +6,10 @@
  * Nothing in this module infers a status from titles, colours or position.
  */
 
+import type { OutcomeStatus } from "@outcomego/contracts/outcome-state";
+import type { BotActivitySummary } from "../client/activity-panel-api";
+import { outcomeStatusLabels } from "../components/outcomego/outcomes/outcome-status-labels";
+
 export type ActivityStatus =
   | "waiting_approval"
   | "failed"
@@ -60,6 +64,20 @@ export const statusPriority = (status: ActivityStatus): number => {
       return 4;
   }
 };
+
+/**
+ * A task is "waiting_approval" for two different reasons: an approval object is
+ * anchored to it (the owner can approve it), or the bot is blocked on the
+ * owner's input (sign in, paste a code) with nothing to approve. Only the
+ * first is an approval; the second is a request for the owner to act.
+ */
+export const taskStatusLabelKey = (task: {
+  status: ActivityStatus;
+  approvalId?: string | undefined;
+}): string =>
+  task.status === "waiting_approval" && !task.approvalId
+    ? "Waiting for you"
+    : statusLabelKey(task.status);
 
 /** English source strings; the i18n catalog carries the translations. */
 export const statusLabelKey = (status: ActivityStatus): string => {
@@ -316,36 +334,11 @@ export const opKindLabelKey = (kind: string): string => {
   }
 };
 
-/** English source key for a goal status, or null when it is not a known one. */
-export const goalStatusLabelKey = (status: string | undefined): string | null => {
-  switch (status) {
-    case "planning":
-      return "Planning";
-    case "pending_approval":
-      return "Waiting for your approval";
-    case "approved":
-      return "Approved";
-    case "running":
-      return "Running";
-    case "review_pending":
-      return "Submitted · awaiting review";
-    case "decision_pending":
-      return "Waiting for your decision";
-    case "human_action_pending":
-      return "Waiting for your action";
-    case "paused":
-      return "Paused";
-    case "failed":
-      return "Failed";
-    case "completed":
-    case "done":
-      return "Done";
-    case "cancelled":
-      return "Stopped";
-    default:
-      return null;
-  }
-};
+/** English source key for a goal status, from the same table every goal list uses; null when unknown. */
+export const goalStatusLabelKey = (status: string | undefined): string | null =>
+  status && Object.hasOwn(outcomeStatusLabels, status)
+    ? outcomeStatusLabels[status as OutcomeStatus]
+    : null;
 
 /** English source key for a scheduled task's last result enum, or null. */
 export const lastResultLabelKey = (result: string | undefined): string | null => {
@@ -424,9 +417,6 @@ export const resolveWaitingTasks = (input: {
  * queue only when there is an object to decide there, never an empty page
  * for waiting tasks that have no approval object.
  */
-export const approvalLandingTab = (actionableApprovals: number): "approvals" | "activity" =>
-  actionableApprovals > 0 ? "approvals" : "activity";
-
 /* ------------------------------------------------------------------ */
 /* Server template copy: exact known strings translate, free text     */
 /* (task titles, error text) passes through untouched.                */
@@ -653,3 +643,10 @@ export const opListSubtitle = (op: {
     durationSeconds: redundant ? duration : null,
   };
 };
+
+/** What needs the owner right now for one bot: approval objects plus tasks waiting on them or failed today. */
+export function pendingCountFor(
+  summary: Pick<BotActivitySummary, "pendingApprovals" | "waitingTasks"> | undefined
+): number {
+  return (summary?.pendingApprovals ?? 0) + (summary?.waitingTasks ?? 0);
+}

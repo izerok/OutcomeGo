@@ -1,8 +1,8 @@
 import type { ActivityItem } from "@outcomego/contracts/task-overview";
-import { useWindowVisible } from "../../hooks/use-window-active";
 import { BellRing, CalendarClock, CirclePause, LoaderCircle, Plus } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../../client/outcomego-api";
+import { useWindowVisible } from "../../hooks/use-window-active";
 import { useI18n } from "../../lib/i18n";
 import {
   DEFAULT_ROUTINE_SCHEDULE,
@@ -10,12 +10,13 @@ import {
   describeRoutineSchedules,
   type RoutineScheduleDraft,
   type RoutineView,
-  routineIsRunning,
   routineEventTriggerLabels,
+  routineIsRunning,
   routineScheduleDrafts,
   routineSummaryProjectionEqual,
 } from "../../lib/routines";
 import { LoadingOrb } from "../ui/loading-orb";
+import { SectionHeader, sectionClass } from "./section-accordion";
 
 const cloneDefaultSchedule = (): RoutineScheduleDraft => ({
   ...DEFAULT_ROUTINE_SCHEDULE,
@@ -39,6 +40,7 @@ export function RoutinesSummary({
   ownerKind,
   onOpen,
   embedded = false,
+  section,
 }: {
   active: boolean;
   ownerId: string;
@@ -46,6 +48,8 @@ export function RoutinesSummary({
   onOpen: (routineId: string | null) => void;
   /** Inside a scrolling settings page: no scroller of its own, a heading even when empty, and Add routine. */
   embedded?: boolean;
+  /** One collapsible section of the bot activity page; the open one scrolls on its own. */
+  section?: { open: boolean; onToggle: () => void };
 }) {
   const { t } = useI18n();
   const [routines, setRoutines] = useState<RoutineView[] | null>(null);
@@ -123,6 +127,38 @@ export function RoutinesSummary({
     ],
     [routines]
   );
+
+  if (section) {
+    return (
+      <section
+        aria-label={t("Routines")}
+        className={sectionClass(section.open)}
+        data-routines-list=""
+      >
+        <SectionHeader
+          count={routines === null ? undefined : sorted.length + checks.length}
+          onToggle={section.onToggle}
+          open={section.open}
+          title={t("Routines")}
+        />
+        {section.open && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {routines === null ? (
+              <div className="grid h-10 place-items-center">
+                <LoadingOrb label={t("Loading routines")} size={16} />
+              </div>
+            ) : sorted.length === 0 && checks.length === 0 ? (
+              <p className="px-2 py-2 text-[13px] leading-[17px] text-muted-foreground">
+                {t("No routines yet")}
+              </p>
+            ) : (
+              <RoutineRows checks={checks} onOpen={onOpen} routines={sorted} />
+            )}
+          </div>
+        )}
+      </section>
+    );
+  }
 
   if (embedded) {
     return (

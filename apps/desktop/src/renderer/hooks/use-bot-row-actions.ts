@@ -4,7 +4,7 @@ import { api } from "../client/outcomego-api";
 import type { BotRowAction } from "../components/outcomego/sidebar";
 import type { OutcomeGoMutation } from "../state/use-outcomego";
 
-export type InspectorMode = "summary" | "settings" | "routine" | "activity";
+export type InspectorMode = "summary" | "settings" | "routine";
 
 export function useBotRowActions(options: {
   mutate: OutcomeGoMutation;

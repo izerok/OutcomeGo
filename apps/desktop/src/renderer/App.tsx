@@ -25,9 +25,7 @@ import { webNotifications } from "./lib/web-notifications";
 import { preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/outcomego/chat-pane";
 import {
-  ActivityFloatingCard,
   ActivityPanelProvider,
-  type ActivityPanelTab,
 } from "./components/outcomego/activity-panel";
 import { DesktopHeader } from "./components/outcomego/desktop-header";
 import type { SearchAction } from "./components/outcomego/search-dialog";
@@ -337,7 +335,7 @@ export default function App() {
   const inspectorPanelRef = useRef<HTMLDivElement | null>(null);
   const inspectorContentRef = useRef<HTMLDivElement | null>(null);
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>("summary");
-  const [activityTab, setActivityTab] = useState<ActivityPanelTab>("activity");
+  const [pendingFocusNonce, setPendingFocusNonce] = useState(0);
   // A routine opened from bot settings returns there, not to the details summary.
   const [routineReturnMode, setRoutineReturnMode] = useState<"summary" | "settings">("summary");
   const [enabledScreenIds, setEnabledScreenIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -383,9 +381,7 @@ export default function App() {
   const detailsOverlay = detailsOpen && !detailsDocked;
   const inspectorMaxWidth = maxInspectorWidthForLayout(viewportWidth, effectiveSidebarWidth);
   const renderedInspectorWidth =
-    viewportWidth <= 760 && inspectorMode === "activity"
-      ? viewportWidth
-      : clampInspectorWidth(inspectorWidth, viewportWidth, effectiveSidebarWidth);
+    clampInspectorWidth(inspectorWidth, viewportWidth, effectiveSidebarWidth);
   const handleSidebarLayoutChange = useCallback((layout: { compact: boolean; width: number }) => {
     setSidebarLayout((current) =>
       current.compact === layout.compact && current.width === layout.width ? current : layout
@@ -1075,8 +1071,7 @@ export default function App() {
       setNewBotPicker(false);
       markChannelRead(id);
       setSelectedId(id);
-      setActivityTab("activity");
-      setInspectorMode((mode) => (mode === "activity" ? "activity" : "summary"));
+      setInspectorMode("summary");
     },
     [
       invalidateSearchNavigation,
@@ -1342,12 +1337,12 @@ export default function App() {
     [index.botById, selectSidebarChannel]
   );
   const openBotActivityPanel = useCallback(
-    (botId: string, tab: ActivityPanelTab) => {
+    (botId: string) => {
       const target = index.botById.get(botId);
       if (!target) return;
       selectSidebarChannel(target.dmChannelId);
-      setActivityTab(tab);
-      setInspectorMode("activity");
+      setInspectorMode("summary");
+      setPendingFocusNonce((nonce) => nonce + 1);
       setDetailsOpen(true);
     },
     [index.botById, selectSidebarChannel]
@@ -1783,6 +1778,7 @@ export default function App() {
                     if (open) setInspectorMode("summary");
                     setDetailsOpen(open);
                   }}
+                  onOpenPending={selectedBot ? () => openBotActivityPanel(selectedBot.id) : undefined}
                   onOpenChatGoals={outcomesEnabled && selectedBot?.status === "active" ? () => setChatGoalsBotId(selectedBot.id) : undefined}
                   onOpenGroupTasks={
                     selected?.kind === "group" ? () => setGroupTasksOpen(true) : undefined
@@ -1992,16 +1988,6 @@ export default function App() {
                         </div>
                       );
                     })}
-                    {selectedBot && selected.kind === "bot_dm" && !a2aExchangeChannel && (
-                      <ActivityFloatingCard
-                        bot={selectedBot}
-                        onOpen={(tab) => {
-                          setActivityTab(tab);
-                          setInspectorMode("activity");
-                          setDetailsOpen(true);
-                        }}
-                      />
-                    )}
                     {a2aExchange && a2aExchangeChannel && (
                       <Suspense fallback={null}>
                         <A2AExchangeSheet
@@ -2175,16 +2161,7 @@ export default function App() {
                               }
                               onUpdateBot={updateInspectorBot}
                               onBotAction={handleStandardBotRowAction}
-                              activityTab={activityTab}
-                              onActivityTabChange={setActivityTab}
-                              onSelectBotActivity={(botId) =>
-                                openBotActivityPanel(botId, "activity")
-                              }
-                              onOpenGoal={(goalId) => {
-                                setDetailsOpen(false);
-                                setOutcomeTarget({ outcomeId: goalId });
-                              }}
-                              onCloseActivity={() => setDetailsOpen(false)}
+                              pendingFocusNonce={pendingFocusNonce}
                             />
                           </Suspense>
                         </div>

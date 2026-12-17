@@ -6,7 +6,7 @@ import type { OutcomeListPage } from "@outcomego/contracts/outcomes";
 import { api } from "../../../client/outcomego-api";
 import { useI18n } from "../../../lib/i18n";
 import { subscribeOutcomeListRefresh } from "../../../lib/outcome-events";
-import { GOAL_OUTCOME_KINDS, GOAL_OUTCOME_STATUSES } from "../../../lib/outcome-kinds";
+import { FINISHED_GOAL_STATUSES, GOAL_OUTCOME_KINDS, OPEN_GOAL_STATUSES } from "../../../lib/outcome-kinds";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../ui/dialog";
 import { Switch } from "../../ui/switch";
 import { OutcomeButton, OutcomeEmptyState } from "./outcome-ui";
@@ -15,8 +15,6 @@ import { NewOutcomeForm } from "./thread/new-outcome-form";
 import { OutcomeRouteView, type OutcomeDetailRoute } from "./inbox/outcome-route-view";
 import "./outcome-ui.css";
 
-const FINISHED_GOAL_STATUSES: ReadonlySet<OutcomeStatus> = new Set(["accepted", "cancelled"]);
-const OPEN_GOAL_STATUSES = GOAL_OUTCOME_STATUSES.filter((status) => !FINISHED_GOAL_STATUSES.has(status));
 
 export default function ChatGoals({
   bot,

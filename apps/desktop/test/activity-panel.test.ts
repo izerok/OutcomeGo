@@ -1,11 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
-  approvalErrorGuidanceKey,
-  approvalLandingTab,
-  approveActionLabelKey,
-  approvedToastKey,
   type ActivityStatus,
   type ActivityTaskLike,
+  approvalErrorGuidanceKey,
+  approveActionLabelKey,
+  approvedToastKey,
   defaultOpIndex,
   elapsedSeconds,
   formatElapsedClock,
@@ -17,10 +16,12 @@ import {
   opKindLabelKey,
   opListSubtitle,
   panelTemplateLabelKey,
+  pendingCountFor,
   resolveWaitingTasks,
   shouldRefreshActivityForTopic,
   sortActivityTasks,
   statusPriority,
+  taskStatusLabelKey,
 } from "../src/renderer/lib/activity-panel";
 
 const task = (id: string, status: ActivityStatus, updatedAt: string): ActivityTaskLike => ({
@@ -127,13 +128,23 @@ describe("approval kind copy", () => {
   });
 });
 
+describe("task status label", () => {
+  test("a wait with no approval object is not called an approval", () => {
+    expect(taskStatusLabelKey({ status: "waiting_approval" })).toBe("Waiting for you");
+    expect(taskStatusLabelKey({ status: "waiting_approval", approvalId: "a" })).toBe(
+      "Waiting for your approval"
+    );
+    expect(taskStatusLabelKey({ status: "running" })).toBe("Running");
+  });
+});
+
 describe("enum labels never leak raw English", () => {
   test("op kinds, goal statuses and last results map or hide", () => {
     expect(opKindLabelKey("command")).toBe("Command");
     expect(opKindLabelKey("file_change")).toBe("File change");
     expect(opKindLabelKey("something_new")).toBe("Step");
-    expect(goalStatusLabelKey("pending_approval")).toBe("Waiting for your approval");
-    expect(goalStatusLabelKey("human_action_pending")).toBe("Waiting for your action");
+    expect(goalStatusLabelKey("pending_approval")).toBe("Awaiting approval");
+    expect(goalStatusLabelKey("human_action_pending")).toBe("Awaiting human action");
     expect(goalStatusLabelKey("mystery")).toBeNull();
     expect(goalStatusLabelKey(undefined)).toBeNull();
     expect(lastResultLabelKey("done")).toBe("Done");
@@ -180,11 +191,6 @@ describe("waiting tasks without an approval object", () => {
       resolveWaitingTasks({ pendingApprovals: 1, approvalCount: 1, waitingTaskCount: 2 })
     ).toBe(2);
     expect(resolveWaitingTasks({})).toBe(0);
-  });
-
-  test("landing never opens an empty approvals queue", () => {
-    expect(approvalLandingTab(1)).toBe("approvals");
-    expect(approvalLandingTab(0)).toBe("activity");
   });
 });
 
@@ -256,5 +262,13 @@ describe("op list subtitle", () => {
         durationSeconds: 3,
       })
     ).toEqual({ kindKey: null, repeatCount: null, durationSeconds: 3 });
+  });
+});
+
+describe("header pending entry count", () => {
+  test("approvals and waiting tasks add up; unknown bot is zero", () => {
+    expect(pendingCountFor({ pendingApprovals: 2, waitingTasks: 3 })).toBe(5);
+    expect(pendingCountFor({ pendingApprovals: 0, waitingTasks: 0 })).toBe(0);
+    expect(pendingCountFor(undefined)).toBe(0);
   });
 });

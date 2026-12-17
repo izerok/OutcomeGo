@@ -3,18 +3,14 @@ import {
   Check,
   ChevronDown,
   CircleDashed,
-  ClipboardList,
   Clock,
   Copy,
-  History,
   LoaderCircle,
   Square,
-  Target,
   X,
 } from "lucide-react";
 import {
   createContext,
-  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   useCallback,
   useContext,
@@ -23,7 +19,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import {
   type ActivityApproval,
@@ -36,41 +31,36 @@ import {
   type PanelSummary,
 } from "../../client/activity-panel-api";
 import {
-  approvalErrorGuidanceKey,
-  approvalKindLabelKey,
-  approvalLandingTab,
-  approvalTitleParts,
-  approveActionLabelKey,
-  approvedToastKey,
-  type ActivityStatus,
-  defaultOpIndex,
-  elapsedSeconds,
-  errorMessage,
-  errorStatus,
-  formatElapsedClock,
-  formatElapsedCoarse,
-  goalStatusLabelKey,
-  headlineRest,
-  isExceptionStatus,
-  lastResultLabelKey,
-  networkModeLabelKey,
-  opKindLabelKey,
-  opListSubtitle,
-  panelTemplateLabelKey,
-  resolveWaitingTasks,
-  sortActivityTasks,
-  statusLabelKey,
-} from "../../lib/activity-panel";
-import {
   isActivityStreamHealthy,
   subscribeActivityRefresh,
   subscribeActivityStreamHealth,
 } from "../../lib/activity-events";
+import {
+  type ActivityStatus,
+  approvalErrorGuidanceKey,
+  approvalKindLabelKey,
+  approvalTitleParts,
+  approveActionLabelKey,
+  approvedToastKey,
+  defaultOpIndex,
+  elapsedSeconds,
+  errorMessage,
+  errorStatus,
+  formatElapsedCoarse,
+  isExceptionStatus,
+  networkModeLabelKey,
+  opKindLabelKey,
+  opListSubtitle,
+  panelTemplateLabelKey,
+  sortActivityTasks,
+  statusLabelKey,
+  taskStatusLabelKey,
+} from "../../lib/activity-panel";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
-import { BotAvatar } from "./avatar";
-
-export type ActivityPanelTab = "activity" | "approvals" | "goals";
+import { Button } from "../ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
+import { type ActivitySection, SectionHeader, sectionClass } from "./section-accordion";
 
 /* ------------------------------------------------------------------ */
 /* Shared summary state: one poll feeds the floating card, the sidebar */
@@ -85,7 +75,7 @@ interface ActivityPanelContextValue {
   /** True when the latest poll failed and the summary shown may be outdated. */
   stale: boolean;
   refresh: () => void;
-  openBotPanel: (botId: string, tab: ActivityPanelTab) => void;
+  openBotPanel: (botId: string) => void;
 }
 
 const ActivityPanelContext = createContext<ActivityPanelContextValue>({
@@ -104,7 +94,7 @@ export function ActivityPanelProvider({
   onOpenBotPanel,
 }: {
   children: ReactNode;
-  onOpenBotPanel: (botId: string, tab: ActivityPanelTab) => void;
+  onOpenBotPanel: (botId: string) => void;
 }) {
   const [summary, setSummary] = useState<PanelSummary>(EMPTY_PANEL_SUMMARY);
   const [loaded, setLoaded] = useState(false);
@@ -173,22 +163,6 @@ const statusTone = (status: ActivityStatus): string => {
       return "text-blue-600 dark:text-blue-400";
     default:
       return "text-muted-foreground";
-  }
-};
-
-const statusDot = (status: ActivityStatus): string => {
-  switch (status) {
-    case "waiting_approval":
-      return "bg-emerald-500";
-    case "failed":
-      return "bg-red-500";
-    case "running":
-    case "verifying":
-      return "bg-blue-500";
-    case "done":
-      return "bg-emerald-500";
-    default:
-      return "bg-foreground-tertiary";
   }
 };
 
@@ -264,49 +238,7 @@ const useActivityLiveRefresh = (refresh: () => void) => {
   }, []);
 };
 
-/** Headline copy shared by the floating card and the panel status line. */
-const headlineLine = (
-  summary: BotActivitySummary | undefined,
-  now: number,
-  t: (key: string, values?: Record<string, string | number>) => string,
-  options?: { unknown?: boolean; stale?: boolean }
-): string => {
-  // No summary (not loaded yet, or the bot is absent from the overview
-  // in a create/archive race) is unknown, never a fabricated "Idle".
-  if (!summary) return t("Status unknown");
-  const params = summary.headlineParams;
-  // Waiting with nothing to approve is "waiting for you", not "approve".
-  const label =
-    summary.headlineStatus === "waiting_approval" &&
-    params !== undefined &&
-    params.pendingApprovals === 0 &&
-    params.waitingTasks > 0
-      ? t("Waiting for you")
-      : t(statusLabelKey(summary.headlineStatus));
-  let rest = headlineRest(summary.headlineText, label);
-  if (params) {
-    if (summary.headlineStatus === "waiting_approval") {
-      rest =
-        params.pendingApprovals > 0
-          ? t("{count} to approve", { count: params.pendingApprovals })
-          : params.waitingTasks > 0
-            ? t("{count} waiting on you", { count: params.waitingTasks })
-            : "";
-    } else if (summary.headlineStatus === "running" && params.running > 1) {
-      rest = t("{count} tasks", { count: params.running });
-    }
-  }
-  const elapsed = summary.headlineStatus === "idle" ? null : elapsedSeconds(summary.sinceAt, now);
-  const clock = elapsed === null ? "" : ` · ${formatElapsedClock(elapsed)}`;
-  const line = rest ? `${label} · ${rest}${clock}` : `${label}${clock}`;
-  return options?.stale ? `${line} · ${t("may be outdated")}` : line;
-};
-
 type Translate = (key: string, values?: Record<string, string | number>) => string;
-
-/** Frosted light-green surface for the waiting-for-approval prompt. */
-const WAITING_PILL =
-  "border border-emerald-600/25 bg-emerald-400/15 text-emerald-800 shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-md dark:border-emerald-300/25 dark:bg-emerald-300/15 dark:text-emerald-200";
 
 /** Translate a known server template string; free text passes through. */
 const templateText = (text: string, t: Translate): string => {
@@ -319,26 +251,6 @@ const approvalTitleText = (title: string, t: Translate): string => {
   const parts = approvalTitleParts(title);
   if (!parts) return title;
   return parts.rest ? `${t(parts.key)} · ${parts.rest}` : t(parts.key);
-};
-
-/** Keep Tab inside an open dialog instead of escaping to the page behind it. */
-const trapTabKey = (event: ReactKeyboardEvent<HTMLElement>) => {
-  if (event.key !== "Tab") return;
-  const focusable = [
-    ...event.currentTarget.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-    ),
-  ].filter((element) => element.offsetParent !== null || element === document.activeElement);
-  if (focusable.length === 0) return;
-  const first = focusable[0]!;
-  const last = focusable[focusable.length - 1]!;
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first.focus();
-  }
 };
 
 /* ------------------------------------------------------------------ */
@@ -361,7 +273,7 @@ export function ActivityPendingEntry({ compact = false }: { compact?: boolean })
     summary.bots.find((bot) => bot.pendingApprovals > 0) ??
     summary.bots.find((bot) => (bot.waitingTasks ?? 0) > 0);
   const open = () => {
-    if (first) openBotPanel(first.botId, approvalLandingTab(first.pendingApprovals));
+    if (first) openBotPanel(first.botId);
   };
   if (compact) {
     return (
@@ -411,71 +323,6 @@ export function ActivityPendingEntry({ compact = false }: { compact?: boolean })
 }
 
 /* ------------------------------------------------------------------ */
-/* Floating card over the chat column                                  */
-/* ------------------------------------------------------------------ */
-
-export function ActivityFloatingCard({
-  bot,
-  onOpen,
-}: {
-  bot: BotView;
-  onOpen: (tab: ActivityPanelTab) => void;
-}) {
-  const { t } = useI18n();
-  const { byBot, loaded, stale } = useActivityPanel();
-  const summary = byBot.get(bot.id);
-  const now = useNow(1000);
-  const status = summary?.headlineStatus ?? "idle";
-  const line = headlineLine(summary, now, t, { unknown: !loaded, stale: stale && loaded });
-  return (
-    <>
-      {/* Translucent blur fade the messages scroll under; no hard line. */}
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-x-0 top-0 z-10 h-[118px] bg-background/55 backdrop-blur-[12px] backdrop-saturate-150 [mask-image:linear-gradient(to_bottom,black_55%,transparent)]"
-        data-activity-topfade=""
-      />
-      <button
-        aria-label={t("Open {name}'s activity: {status}", { name: bot.name, status: line })}
-        className="absolute left-1/2 top-[54px] z-20 flex min-h-11 min-w-[148px] max-w-[92%] -translate-x-1/2 flex-col items-center rounded-[24px] border border-border bg-background px-[18px] pb-[11px] pt-[30px] shadow-[0_8px_28px_rgba(0,0,0,0.10)] outline-none transition-shadow hover:shadow-[0_10px_32px_rgba(0,0,0,0.14)] focus-visible:ring-2 focus-visible:ring-ring/50"
-        data-activity-floating-card=""
-        onClick={() => onOpen(approvalLandingTab(summary?.pendingApprovals ?? 0))}
-        type="button"
-      >
-        <span className="absolute -top-6 left-1/2 -translate-x-1/2">
-          <span className="relative block rounded-full border-[2.5px] border-background">
-            <BotAvatar bot={bot} className="!size-[50px]" mode="still" />
-            <span
-              aria-hidden
-              className={cn(
-                "absolute bottom-0.5 right-0 size-2.5 rounded-full border-2 border-background",
-                statusDot(status),
-                isExceptionStatus(status) && "motion-safe:animate-pulse"
-              )}
-            />
-          </span>
-        </span>
-        <span className="max-w-[300px] truncate text-[16px] font-semibold leading-tight">
-          {bot.name}
-        </span>
-        <span
-          className={cn(
-            "mt-[3px] max-w-[300px] truncate text-[12px] tabular-nums",
-            status === "waiting_approval"
-              ? cn("rounded-full px-2.5 py-0.5 font-semibold", WAITING_PILL)
-              : isExceptionStatus(status)
-                ? cn("font-semibold", statusTone(status))
-                : "text-muted-foreground"
-          )}
-        >
-          {line}
-        </span>
-      </button>
-    </>
-  );
-}
-
-/* ------------------------------------------------------------------ */
 /* Approval confirmation layer                                         */
 /* ------------------------------------------------------------------ */
 
@@ -492,60 +339,46 @@ export function ApprovalConfirmDialog({
 }) {
   const { t } = useI18n();
   const cancelRef = useRef<HTMLButtonElement>(null);
-  const restoreRef = useRef<HTMLElement | null>(null);
+  const field = "rounded-[9px] bg-muted px-3 py-2 leading-relaxed whitespace-pre-wrap break-words";
 
-  useEffect(() => {
-    restoreRef.current = document.activeElement as HTMLElement | null;
-    // The safe action takes focus first; approving is one deliberate Tab away.
-    cancelRef.current?.focus();
-    return () => restoreRef.current?.focus?.({ preventScroll: true });
-  }, []);
-
-  // Portaled to <body>: the inspector column is transformed, which would
-  // otherwise trap this fixed overlay inside its 340px width.
-  return createPortal(
-    <div
-      className="fixed inset-0 z-[70] flex items-center justify-end bg-black/40 p-4 max-[760px]:items-end max-[760px]:p-0"
-      data-activity-confirm=""
-      onClick={(event) => {
-        if (event.target === event.currentTarget && !busy) onCancel();
+  return (
+    <Dialog
+      onOpenChange={(open) => {
+        if (!open && !busy) onCancel();
       }}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.stopPropagation();
-          if (!busy) onCancel();
-        } else {
-          trapTabKey(event);
-        }
-      }}
-      role="presentation"
+      open
     >
-      <div
-        aria-label={t("Review before approving")}
-        aria-modal="true"
-        className="flex max-h-[86vh] w-full max-w-[480px] flex-col overflow-hidden rounded-[18px] bg-background shadow-2xl max-[760px]:max-h-[92dvh] max-[760px]:max-w-full max-[760px]:rounded-b-none"
-        role="dialog"
+      <DialogContent
+        aria-describedby={undefined}
+        className="max-h-[86vh] max-w-[480px] flex-col gap-0 overflow-hidden rounded-[14px] p-0"
+        data-activity-confirm=""
+        // The safe action takes focus first; approving is one deliberate Tab away.
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          cancelRef.current?.focus();
+        }}
+        showCloseButton={false}
       >
-        <div className="border-b border-border px-5 py-4">
-          <p className="text-[11px] font-medium uppercase tracking-wide text-amber-700 dark:text-amber-400">
+        <div className="border-b border-border px-4 py-3">
+          <p className="text-[12px] text-amber-700 dark:text-amber-400">
             {t(approvalKindLabelKey(approval.kind))}
           </p>
-          <h3 className="mt-0.5 text-[16px] font-semibold leading-snug">
+          <DialogTitle className="mt-0.5 text-[14px] leading-snug">
             {approvalTitleText(approval.title, t)}
-          </h3>
+          </DialogTitle>
           {approval.detail && (
-            <p className="mt-1 text-[13px] text-muted-foreground">{approval.detail}</p>
+            <DialogDescription className="mt-1 text-[12px]">{approval.detail}</DialogDescription>
           )}
         </div>
-        <dl className="min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[13px]">
+        <dl className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3 text-[13px]">
           {approval.instanceName && (
-            <div className="mb-3">
+            <div>
               <dt className="text-[12px] text-muted-foreground">{t("Vault")}</dt>
               <dd className="mt-0.5 break-words font-medium">{approval.instanceName}</dd>
             </div>
           )}
           {approval.networkMode && (
-            <div className="mb-3">
+            <div>
               <dt className="text-[12px] text-muted-foreground">{t("Network mode")}</dt>
               <dd className="mt-0.5 break-words font-medium">
                 {(() => {
@@ -556,29 +389,25 @@ export function ApprovalConfirmDialog({
             </div>
           )}
           {approval.rulesSummary && (
-            <div className="mb-3">
+            <div>
               <dt className="text-[12px] text-muted-foreground">{t("Rules")}</dt>
-              <dd className="mt-1 whitespace-pre-wrap break-words rounded-[10px] bg-muted px-3 py-2.5 leading-relaxed">
-                {approval.rulesSummary}
-              </dd>
+              <dd className={cn("mt-1", field)}>{approval.rulesSummary}</dd>
             </div>
           )}
           {approval.contractSummary && (
-            <div className="mb-3">
+            <div>
               <dt className="text-[12px] text-muted-foreground">{t("Goal contract")}</dt>
-              <dd className="mt-1 whitespace-pre-wrap break-words rounded-[10px] bg-muted px-3 py-2.5 leading-relaxed">
-                {approval.contractSummary}
-              </dd>
+              <dd className={cn("mt-1", field)}>{approval.contractSummary}</dd>
             </div>
           )}
           {approval.recipient && (
-            <div className="mb-3">
+            <div>
               <dt className="text-[12px] text-muted-foreground">{t("Recipient")}</dt>
               <dd className="mt-0.5 break-words font-medium">{approval.recipient}</dd>
             </div>
           )}
           {approval.subject && (
-            <div className="mb-3">
+            <div>
               <dt className="text-[12px] text-muted-foreground">{t("Subject")}</dt>
               <dd className="mt-0.5 break-words font-medium">{approval.subject}</dd>
             </div>
@@ -586,51 +415,41 @@ export function ApprovalConfirmDialog({
           {approval.body && (
             <div>
               <dt className="text-[12px] text-muted-foreground">{t("Full text")}</dt>
-              <dd className="mt-1 whitespace-pre-wrap break-words rounded-[10px] bg-muted px-3 py-2.5 leading-relaxed">
-                {approval.body}
-              </dd>
+              <dd className={cn("mt-1", field)}>{approval.body}</dd>
             </div>
           )}
           {(approval.candidateCount ?? 0) > 1 && (
-            <p className="mt-3 rounded-[10px] bg-amber-500/[0.09] px-3 py-2.5 text-[12.5px] leading-snug">
+            <p className="rounded-[9px] bg-amber-500/[0.09] px-3 py-2 text-[12px] leading-snug">
               {t(
                 "{count} saved logins match. Choose which one may be read on the approval card in chat.",
                 { count: approval.candidateCount ?? 0 }
               )}
             </p>
           )}
-          <p className="mt-3 text-[12px] text-muted-foreground">
+          <p className="text-[12px] text-muted-foreground">
             {t("Credentials in this text are masked before they reach this screen.")}
           </p>
         </dl>
-        <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-          <button
-            className="min-h-11 rounded-full px-4 text-[13px] font-medium outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
-            disabled={busy}
-            onClick={onCancel}
-            ref={cancelRef}
-            type="button"
-          >
+        <div className="flex items-center justify-end gap-2 border-t border-border px-4 py-2.5">
+          <Button disabled={busy} onClick={onCancel} ref={cancelRef} size="sm" variant="ghost">
             {t("Cancel")}
-          </button>
-          <button
-            className="min-h-11 rounded-full bg-foreground px-4 text-[13px] font-semibold text-background outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
+          </Button>
+          <Button
             disabled={busy || (approval.candidateCount ?? 0) > 1}
             onClick={onConfirm}
-            type="button"
+            size="sm"
           >
             {busy ? t("Approving…") : t(approveActionLabelKey(approval.kind))}
-          </button>
+          </Button>
         </div>
-      </div>
-    </div>,
-    document.body
+      </DialogContent>
+    </Dialog>
   );
 }
 
 /* ------------------------------------------------------------------ */
-/* Task drawer (right edge, full height): left is only status + action + kind + time; every     */
-/* command, exit code, output and file detail lives on the right.     */
+/* Task detail dialog: the steps on the left; every command, exit code, */
+/* output and file detail of the selected step on the right.            */
 /* ------------------------------------------------------------------ */
 
 const opTime = (iso: string, locale: string): string => {
@@ -660,8 +479,8 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
       ? Math.max(0, Math.round((Date.parse(op.endedAt) - Date.parse(op.startedAt)) / 1000))
       : null;
   return (
-    <div className="min-w-0 px-5 py-4">
-      <h4 className="break-words text-[16px] font-semibold leading-snug">
+    <div className="min-w-0 px-4 py-3">
+      <h4 className="break-words text-[14px] font-semibold leading-snug">
         {templateText(op.title, t)}
       </h4>
       <p className="mt-1 flex flex-wrap items-center gap-x-2 text-[12px] tabular-nums text-muted-foreground">
@@ -709,11 +528,9 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
       )}
 
       {op.command && (
-        <div className="mt-4 overflow-hidden rounded-[10px] bg-muted">
+        <div className="mt-4 overflow-hidden rounded-[9px] bg-muted">
           <div className="flex items-center gap-2 px-3 pt-2">
-            <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-              {t("Command")}
-            </span>
+            <span className="text-[11px] font-medium text-muted-foreground">{t("Command")}</span>
             {op.exitCode !== undefined && (
               <span
                 className={cn(
@@ -729,7 +546,7 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
             <button
               aria-label={t("Copy command")}
               className={cn(
-                "-my-1 grid size-11 shrink-0 place-items-center rounded-full outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40",
+                "-my-0.5 mr-1 grid size-7 shrink-0 place-items-center rounded-[7px] outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40",
                 op.exitCode === undefined && "ml-auto"
               )}
               onClick={() => {
@@ -773,7 +590,7 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
         <div className="mt-4">
           <button
             aria-expanded={outputOpen}
-            className="flex min-h-11 items-center gap-1.5 rounded-full px-2 text-[13px] font-medium outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
+            className="flex h-8 items-center gap-1.5 rounded-[8px] px-2 text-[13px] font-medium outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
             onClick={() => setOutputOpen((open) => !open)}
             type="button"
           >
@@ -794,7 +611,7 @@ function OpDetail({ op, botName }: { op: ActivityOp; botName: string }) {
             </p>
           )}
           {outputOpen && (
-            <pre className="max-h-[320px] overflow-auto whitespace-pre-wrap break-all rounded-[10px] bg-muted px-3 py-2.5 font-mono text-[12px] leading-[1.65] [overflow-wrap:anywhere]">
+            <pre className="max-h-[320px] overflow-auto whitespace-pre-wrap break-all rounded-[9px] bg-muted px-3 py-2.5 font-mono text-[12px] leading-[1.65] [overflow-wrap:anywhere]">
               {op.output}
             </pre>
           )}
@@ -831,20 +648,12 @@ export function ActivityTaskDialog({
   const [opsStale, setOpsStale] = useState(false);
   const [opsTruncated, setOpsTruncated] = useState(false);
   const [selectedOpId, setSelectedOpId] = useState<string | null>(null);
-  const restoreRef = useRef<HTMLElement | null>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const loadSeq = useRef(0);
   const selectedOpIdRef = useRef<string | null>(null);
   selectedOpIdRef.current = selectedOpId;
 
-  useEffect(() => {
-    restoreRef.current = document.activeElement as HTMLElement | null;
-    closeRef.current?.focus();
-    return () => restoreRef.current?.focus?.({ preventScroll: true });
-  }, []);
-
-  // Load once, then keep the open drawer fresh on live events (3s poll only while disconnected)
+  // Load once, then keep the open dialog fresh on live events (3s poll only while disconnected)
   // without blanking the log or stealing the selected step. A sequence
   // ticket keeps a slow earlier response from resurrecting stale ops.
   const loadOps = useCallback(
@@ -914,107 +723,82 @@ export function ActivityTaskDialog({
     if (next) setSelectedOpId(next.id);
   };
 
-  // Portaled to <body> for the same transformed-ancestor reason as above.
-  return createPortal(
-    <div
-      className="fixed inset-0 z-[60] flex justify-end bg-black/40"
-      data-activity-task-dialog=""
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
+  return (
+    <Dialog
+      onOpenChange={(open) => {
+        if (!open) onClose();
       }}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.stopPropagation();
-          onClose();
-        } else if (event.key === "Tab") {
-          trapTabKey(event);
-        } else if (event.key === "[") {
-          event.preventDefault();
-          stepTask(-1);
-        } else if (event.key === "]") {
-          event.preventDefault();
-          stepTask(1);
-        } else if (event.key === "ArrowDown") {
-          event.preventDefault();
-          moveOp(1);
-        } else if (event.key === "ArrowUp") {
-          event.preventDefault();
-          moveOp(-1);
-        }
-      }}
-      role="presentation"
+      open
     >
-      <div
-        aria-label={templateText(task.title, t)}
-        aria-modal="true"
-        className="flex h-full w-full max-w-[min(900px,92vw)] flex-col overflow-hidden rounded-l-[18px] bg-background shadow-2xl motion-safe:animate-in motion-safe:slide-in-from-right-full max-[760px]:max-w-full max-[760px]:rounded-none"
-        role="dialog"
+      <DialogContent
+        aria-describedby={undefined}
+        className="h-[min(620px,82vh)] max-w-[860px] flex-col gap-0 overflow-hidden rounded-[14px] p-0"
+        data-activity-task-dialog=""
+        onKeyDown={(event) => {
+          if (event.key === "[") {
+            event.preventDefault();
+            stepTask(-1);
+          } else if (event.key === "]") {
+            event.preventDefault();
+            stepTask(1);
+          } else if (event.key === "ArrowDown") {
+            event.preventDefault();
+            moveOp(1);
+          } else if (event.key === "ArrowUp") {
+            event.preventDefault();
+            moveOp(-1);
+          }
+        }}
       >
-        <div className="flex items-start gap-3 border-b border-border px-5 py-4">
-          <div className="min-w-0 flex-1">
-            <h3 className="break-words text-[17px] font-semibold leading-snug">
-              {templateText(task.title, t)}
-            </h3>
-            <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[12px] tabular-nums text-muted-foreground">
-              <span>{botName}</span>
-              <span aria-hidden>·</span>
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1 font-medium",
-                  statusTone(task.status)
-                )}
-              >
-                <ActivityStatusIcon className="size-3.5" status={task.status} />
-                {t(statusLabelKey(task.status))}
-              </span>
-              <span aria-hidden>·</span>
-              <span>{taskTime(task.startedAt, locale)}</span>
+        <div className="border-b border-border py-3 pl-4 pr-12">
+          <DialogTitle className="break-words text-[14px] leading-snug">
+            {templateText(task.title, t)}
+          </DialogTitle>
+          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[12px] tabular-nums text-muted-foreground">
+            <span>{botName}</span>
+            <span aria-hidden>·</span>
+            <span className={cn("inline-flex items-center gap-1", statusTone(task.status))}>
+              <ActivityStatusIcon className="size-3.5" status={task.status} />
+              {t(taskStatusLabelKey(task))}
+            </span>
+            <span aria-hidden>·</span>
+            <span>{taskTime(task.startedAt, locale)}</span>
+          </p>
+          {task.detailLine && templateText(task.detailLine, t) !== t(taskStatusLabelKey(task)) && (
+            <p className="mt-0.5 truncate text-[12px] text-muted-foreground">
+              {templateText(task.detailLine, t)}
             </p>
-            {task.detailLine &&
-              templateText(task.detailLine, t) !== t(statusLabelKey(task.status)) && (
-                <p className="mt-0.5 truncate text-[12.5px] text-muted-foreground">
-                  {templateText(task.detailLine, t)}
-                </p>
-              )}
-          </div>
-          <button
-            aria-label={t("Close")}
-            className="grid size-11 shrink-0 place-items-center rounded-full outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
-            onClick={onClose}
-            ref={closeRef}
-            type="button"
-          >
-            <X aria-hidden className="size-5" strokeWidth={1.8} />
-          </button>
+          )}
         </div>
 
         {(opsStale || opsTruncated) && ops !== null && ops.length > 0 && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-amber-500/[0.07] px-5 py-1.5 text-[12.5px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-amber-500/[0.07] px-4 py-1.5 text-[12px] text-muted-foreground">
             {opsStale && <span>{t("Refresh failed; showing the last loaded steps.")}</span>}
             {opsTruncated && (
               <span>{t("This step list was truncated; only part of it is shown.")}</span>
             )}
             {opsStale && (
-              <button
-                className="min-h-11 rounded-full px-3 font-medium text-foreground outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
+              <Button
+                className="text-foreground"
                 onClick={() => loadOps(false)}
-                type="button"
+                size="xs"
+                variant="ghost"
               >
                 {t("Retry")}
-              </button>
+              </Button>
             )}
           </div>
         )}
 
         {ops === null ? (
           <p
-            className="grid flex-1 place-items-center px-5 py-10 text-[13px] text-muted-foreground"
+            className="grid flex-1 place-items-center px-4 py-10 text-[13px] text-muted-foreground"
             role="status"
           >
             {t("Loading activity…")}
           </p>
         ) : ops.length === 0 ? (
-          <div className="grid flex-1 place-items-center px-5 py-10 text-center">
+          <div className="grid flex-1 place-items-center px-4 py-10 text-center">
             <div>
               <p className="text-[13px] text-muted-foreground">
                 {loadError
@@ -1022,34 +806,45 @@ export function ActivityTaskDialog({
                   : t("No steps recorded for this task yet.")}
               </p>
               {loadError && (
-                <button
-                  className="mt-2 min-h-11 rounded-full px-4 text-[13px] font-medium outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
-                  onClick={() => loadOps(true)}
-                  type="button"
-                >
+                <Button className="mt-2" onClick={() => loadOps(true)} size="sm" variant="ghost">
                   {t("Retry")}
-                </button>
+                </Button>
               )}
             </div>
           </div>
         ) : (
-          <div className="flex min-h-0 flex-1 max-[760px]:flex-col">
+          <div className="flex min-h-0 flex-1">
             <div
               aria-label={t("Steps")}
-              className="w-[248px] shrink-0 overflow-y-auto border-r border-border py-2 max-[760px]:flex max-[760px]:w-full max-[760px]:gap-1.5 max-[760px]:overflow-x-auto max-[760px]:overflow-y-hidden max-[760px]:border-b max-[760px]:border-r-0 max-[760px]:px-3"
+              className="grid w-[240px] shrink-0 content-start gap-0.5 overflow-y-auto border-r border-border p-1.5"
               ref={listRef}
               role="listbox"
             >
               {ops.map((op) => {
                 const selected = op.id === selectedOpId;
+                const subtitle = opListSubtitle({
+                  kind: op.kind,
+                  titleKey: op.title,
+                  repeatCount: op.repeatCount,
+                  durationSeconds:
+                    op.endedAt && op.startedAt
+                      ? Math.max(
+                          0,
+                          Math.round((Date.parse(op.endedAt) - Date.parse(op.startedAt)) / 1000)
+                        )
+                      : null,
+                });
+                const parts = [
+                  subtitle.kindKey ? t(subtitle.kindKey) : null,
+                  subtitle.repeatCount ? t("{count} times", { count: subtitle.repeatCount }) : null,
+                  subtitle.durationSeconds ? formatElapsedCoarse(subtitle.durationSeconds) : null,
+                ].filter(Boolean);
                 return (
                   <button
                     aria-selected={selected}
                     className={cn(
-                      "relative flex min-h-11 w-full items-center gap-2 px-3 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 max-[760px]:w-auto max-[760px]:shrink-0 max-[760px]:rounded-full max-[760px]:border max-[760px]:border-border",
-                      selected
-                        ? "bg-selected font-semibold max-[760px]:bg-foreground max-[760px]:text-background"
-                        : "hover:bg-hover"
+                      "flex min-h-[42px] w-full items-center gap-2 rounded-[9px] px-2 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/25",
+                      selected ? "bg-selected" : "hover:bg-hover"
                     )}
                     key={op.id}
                     onClick={() => setSelectedOpId(op.id)}
@@ -1057,47 +852,16 @@ export function ActivityTaskDialog({
                     title={templateText(op.title, t)}
                     type="button"
                   >
-                    {selected && (
-                      <span
-                        aria-hidden
-                        className="absolute inset-y-1 left-0 w-0.5 rounded bg-foreground max-[760px]:hidden"
-                      />
-                    )}
-                    <ActivityStatusIcon status={op.status} />
-                    <span className="min-w-0 flex-1 max-[760px]:flex-none">
-                      <span className="block truncate text-[13.5px] leading-tight max-[760px]:max-w-[140px]">
+                    <ActivityStatusIcon className="size-3.5" status={op.status} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[13px] font-medium">
                         {templateText(op.title, t)}
                       </span>
-                      {(() => {
-                        const subtitle = opListSubtitle({
-                          kind: op.kind,
-                          titleKey: op.title,
-                          repeatCount: op.repeatCount,
-                          durationSeconds:
-                            op.endedAt && op.startedAt
-                              ? Math.max(
-                                  0,
-                                  Math.round(
-                                    (Date.parse(op.endedAt) - Date.parse(op.startedAt)) / 1000
-                                  )
-                                )
-                              : null,
-                        });
-                        const parts = [
-                          subtitle.kindKey ? t(subtitle.kindKey) : null,
-                          subtitle.repeatCount
-                            ? t("{count} times", { count: subtitle.repeatCount })
-                            : null,
-                          subtitle.durationSeconds
-                            ? formatElapsedCoarse(subtitle.durationSeconds)
-                            : null,
-                        ].filter(Boolean);
-                        return parts.length > 0 ? (
-                          <span className="block truncate text-[11px] leading-tight text-muted-foreground max-[760px]:hidden">
-                            {parts.join(" · ")}
-                          </span>
-                        ) : null;
-                      })()}
+                      {parts.length > 0 && (
+                        <span className="block truncate text-[11px] text-muted-foreground">
+                          {parts.join(" · ")}
+                        </span>
+                      )}
                     </span>
                     <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
                       {opTime(op.startedAt, locale)}
@@ -1110,7 +874,7 @@ export function ActivityTaskDialog({
               {selectedOp ? (
                 <OpDetail botName={botName} op={selectedOp} />
               ) : (
-                <p className="px-5 py-10 text-[13px] text-muted-foreground">
+                <p className="px-4 py-10 text-[13px] text-muted-foreground">
                   {t("Pick a step to see its details.")}
                 </p>
               )}
@@ -1119,7 +883,7 @@ export function ActivityTaskDialog({
         )}
 
         {approval && (
-          <div className="flex flex-wrap items-center gap-2 border-t border-border px-5 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+          <div className="flex flex-wrap items-center gap-2 border-t border-border px-4 py-2.5">
             <span className="min-w-0 flex-1 truncate text-[13px]">
               <span className="font-medium text-emerald-700 dark:text-emerald-300">
                 {t("Waiting for your approval")}
@@ -1129,27 +893,26 @@ export function ActivityTaskDialog({
                 · {approvalTitleText(approval.title, t)}
               </span>
             </span>
-            <button
-              className="min-h-11 rounded-full px-4 text-[13px] font-medium text-red-600 outline-none hover:bg-red-500/10 focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50 dark:text-red-400"
+            <Button
+              className="text-destructive hover:text-destructive"
               disabled={busyApprovalId !== null}
               onClick={() => onReject(approval)}
-              type="button"
+              size="sm"
+              variant="ghost"
             >
               {t("Reject")}
-            </button>
-            <button
-              className="min-h-11 rounded-full bg-foreground px-4 text-[13px] font-semibold text-background outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
+            </Button>
+            <Button
               disabled={busyApprovalId !== null}
               onClick={() => onApprove(approval)}
-              type="button"
+              size="sm"
             >
               {t("Review and approve…")}
-            </button>
+            </Button>
           </div>
         )}
-      </div>
-    </div>,
-    document.body
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -1157,47 +920,15 @@ export function ActivityTaskDialog({
 /* Right column: the current bot's panel                               */
 /* ------------------------------------------------------------------ */
 
-const TABS: Array<{ id: ActivityPanelTab; labelKey: string; Icon: typeof ClipboardList }> = [
-  { id: "activity", labelKey: "Activity", Icon: ClipboardList },
-  { id: "approvals", labelKey: "To approve", Icon: Clock },
-  { id: "goals", labelKey: "Goals", Icon: Target },
-];
-
-function GroupHeading({
-  title,
-  open,
-  onToggle,
-}: {
-  title: string;
-  open: boolean;
-  onToggle: () => void;
-}) {
-  return (
-    <button
-      aria-expanded={open}
-      className="flex min-h-11 w-full items-center gap-1.5 rounded-[8px] px-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-      onClick={onToggle}
-      type="button"
-    >
-      <span className="flex-1 text-[18px] font-semibold leading-tight">{title}</span>
-      <ChevronDown
-        aria-hidden
-        className={cn(
-          "size-4 shrink-0 text-muted-foreground transition-transform",
-          !open && "-rotate-90"
-        )}
-        strokeWidth={1.8}
-      />
-    </button>
-  );
-}
-
 function TaskRow({
   task,
   onOpen,
+  onDismiss,
 }: {
   task: ActivityTask;
   onOpen: (task: ActivityTask, trigger: HTMLElement) => void;
+  /** When set, a hover/focus "remove" control replaces the time on the right. */
+  onDismiss?: (task: ActivityTask) => void;
 }) {
   const { locale, t } = useI18n();
   const now = useNow(30_000);
@@ -1207,85 +938,93 @@ function TaskRow({
   const waited = waiting ? elapsedSeconds(task.waitingSince, now) : null;
   const ranFor = waiting && waited === null ? elapsedSeconds(task.startedAt, now) : null;
   const elapsed = waited ?? ranFor;
-  // A detail line that only repeats the status pill ("Running" under
-  // 运行中) adds nothing; keep only real detail.
+  // A detail line that only repeats the status ("Running" under 运行中)
+  // adds nothing; keep only real detail.
   const detailText =
-    task.detailLine && templateText(task.detailLine, t) !== t(statusLabelKey(task.status))
+    task.detailLine && templateText(task.detailLine, t) !== t(taskStatusLabelKey(task))
       ? templateText(task.detailLine, t)
       : null;
   return (
-    <button
-      className="flex min-h-[57px] w-full items-center gap-2.5 rounded-[10px] px-2 py-2 text-left outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
-      data-activity-task={task.id}
-      onClick={(event) => onOpen(task, event.currentTarget)}
-      type="button"
-    >
-      <ActivityStatusIcon status={task.status} />
-      <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-2">
-          <span className="min-w-0 truncate text-[14px] font-medium leading-tight">
+    <div className="group relative">
+      <button
+        className="flex min-h-[42px] w-full items-center gap-2 rounded-[9px] px-2 py-1.5 text-left outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/25"
+        data-activity-task={task.id}
+        onClick={(event) => onOpen(task, event.currentTarget)}
+        type="button"
+      >
+        <ActivityStatusIcon className="size-3.5" status={task.status} />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[13px] font-medium">
             {templateText(task.title, t)}
           </span>
-          <span
-            className={cn(
-              "shrink-0 rounded-full px-1.5 py-px text-[11px] font-medium leading-[15px]",
-              task.status === "waiting_approval" &&
-                "border border-emerald-600/25 bg-emerald-400/15 text-emerald-800 backdrop-blur-md dark:border-emerald-300/25 dark:bg-emerald-300/15 dark:text-emerald-200",
-              task.status === "failed" && "bg-red-500/12 text-red-600 dark:text-red-400",
-              !isExceptionStatus(task.status) &&
-                "bg-black/[0.05] text-muted-foreground dark:bg-white/[0.08]"
-            )}
-          >
-            {t(statusLabelKey(task.status))}
+          <span className="block truncate text-[11px] text-muted-foreground">
+            <span className={cn(isExceptionStatus(task.status) && statusTone(task.status))}>
+              {t(taskStatusLabelKey(task))}
+            </span>
+            {detailText && ` · ${detailText}`}
+            {elapsed !== null &&
+              ` · ${
+                waited !== null
+                  ? t("waiting {duration}", { duration: formatElapsedCoarse(elapsed) })
+                  : t("running for {duration}", { duration: formatElapsedCoarse(elapsed) })
+              }`}
           </span>
         </span>
-        {(detailText || elapsed !== null) && (
-          <span className="mt-0.5 block truncate text-[12.5px] leading-tight text-muted-foreground">
-            {detailText}
-            {detailText && elapsed !== null ? " · " : ""}
-            {elapsed !== null &&
-              (waited !== null
-                ? t("waiting {duration}", { duration: formatElapsedCoarse(elapsed) })
-                : t("running for {duration}", { duration: formatElapsedCoarse(elapsed) }))}
-          </span>
-        )}
-      </span>
-      <span className="shrink-0 text-[12px] tabular-nums text-muted-foreground">
-        {taskTime(task.startedAt, locale)}
-      </span>
-    </button>
+        <span
+          className={cn(
+            "shrink-0 text-[11px] tabular-nums text-muted-foreground",
+            onDismiss && "group-focus-within:opacity-0 group-hover:opacity-0"
+          )}
+        >
+          {taskTime(task.startedAt, locale)}
+        </span>
+      </button>
+      {onDismiss && (
+        <button
+          aria-label={t("Remove from list")}
+          className="absolute right-1.5 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-[7px] text-muted-foreground opacity-0 outline-none hover:bg-black/[0.055] hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring/25 group-hover:opacity-100 dark:hover:bg-white/[0.08]"
+          data-activity-dismiss={task.id}
+          onClick={() => onDismiss(task)}
+          title={t("Remove from list")}
+          type="button"
+        >
+          <X aria-hidden className="size-3.5" strokeWidth={2} />
+        </button>
+      )}
+    </div>
   );
 }
 
-export function BotActivityPanel({
+/** How many items the section shows before "Show all"; approvals come first. */
+const PENDING_PREVIEW = 3;
+
+/**
+ * The bot's "needs you" block on the profile page (above the routines).
+ * Renders nothing until there is something to show, so a quiet bot costs no
+ * space. Approvals can be reviewed and approved here; waiting and failed
+ * tasks open the task detail. Today's other runs live in the run log, a
+ * bar pinned to the bottom of the page that opens them in a popover.
+ */
+export function BotPendingSection({
   bot,
-  bots,
-  tab,
-  onTabChange,
-  onSelectBot,
-  onOpenGoal,
-  onClose,
+  openSection,
+  onSectionChange,
 }: {
   bot: BotView;
-  bots: BotView[];
-  tab: ActivityPanelTab;
-  onTabChange: (tab: ActivityPanelTab) => void;
-  onSelectBot: (botId: string) => void;
-  onOpenGoal: (goalId: string) => void;
-  onClose: () => void;
+  /** The section currently open on the page; the pending list and run log share it with the routines. */
+  openSection: ActivitySection | null;
+  onSectionChange: (section: ActivitySection | null) => void;
 }) {
   const { locale, t } = useI18n();
-  const { byBot, loaded: summaryLoaded, stale: summaryStale, refresh } = useActivityPanel();
+  const { refresh } = useActivityPanel();
   const [data, setData] = useState<BotPanelData | null>(null);
-  const [loadError, setLoadError] = useState(false);
-  const [dataStale, setDataStale] = useState(false);
-  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
+  const [expanded, setExpanded] = useState(false);
   const [openTask, setOpenTask] = useState<ActivityTask | null>(null);
   const [confirming, setConfirming] = useState<ActivityApproval | null>(null);
   const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
   const taskTriggerRef = useRef<HTMLElement | null>(null);
   const loadSeq = useRef(0);
-  const now = useNow(1000);
+  const now = useNow(30_000);
 
   // A sequence ticket guards every load: a slow earlier response (or one for
   // the previous bot) must never overwrite newer data or resurrect a decided
@@ -1295,22 +1034,16 @@ export function BotActivityPanel({
     activityPanelApi
       .botPanel(bot.id)
       .then((next) => {
-        if (loadSeq.current !== ticket) return;
-        setData(next);
-        setLoadError(false);
-        setDataStale(false);
+        if (loadSeq.current === ticket) setData(next);
       })
       .catch(() => {
-        if (loadSeq.current !== ticket) return;
-        setLoadError(true);
-        setDataStale(true);
+        // Keep whatever is shown; the next refresh retries.
       });
   }, [bot.id]);
 
   useEffect(() => {
     setData(null);
-    setLoadError(false);
-    setDataStale(false);
+    setExpanded(false);
     setOpenTask(null);
     setConfirming(null);
     load();
@@ -1319,34 +1052,23 @@ export function BotActivityPanel({
     };
   }, [load]);
 
-  // Keep the open panel fresh without stealing scroll or selection.
   useActivityLiveRefresh(load);
 
-  const summary = data?.summary ?? byBot.get(bot.id);
-  const status = summary?.headlineStatus ?? "idle";
   const approvals = data?.approvals ?? [];
   const today = useMemo(() => sortActivityTasks(data?.today ?? []), [data]);
   const earlier = useMemo(() => sortActivityTasks(data?.earlier ?? []), [data]);
   const allTasks = useMemo(() => [...today, ...earlier], [today, earlier]);
-  // Waiting tasks with no approval object: presented on the activity page,
-  // never counted as queue entries and never a reason to open an empty queue.
-  const waitingTasks = resolveWaitingTasks({
-    explicit: data?.waitingTasks ?? summary?.waitingTasks,
-    pendingApprovals: data ? (data.summary?.pendingApprovals ?? approvals.length) : undefined,
-    approvalCount: data ? approvals.length : undefined,
-    waitingTaskCount: allTasks.filter(
-      (task) => task.status === "waiting_approval" && !task.approvalId
-    ).length,
-  });
-  const panelStale =
-    (data !== null && dataStale) || (data === null && summaryStale && summaryLoaded);
-  const headlineUnknown = !summary && (!summaryLoaded || loadError);
-  const groupOpen = (key: string, fallback: boolean) => openGroups[`${bot.id}:${key}`] ?? fallback;
-  const toggleGroup = (key: string, fallback: boolean) =>
-    setOpenGroups((current) => ({
-      ...current,
-      [`${bot.id}:${key}`]: !(current[`${bot.id}:${key}`] ?? fallback),
-    }));
+  // Tasks the owner has to act on or look at: waiting with nothing to approve,
+  // and failures. Today's list already carries unresolved older work.
+  // An old failure is history, not a reason to look; the server sets the cutoff.
+  const failedSince = data?.failedSince ? Date.parse(data.failedSince) : Number.NEGATIVE_INFINITY;
+  const attention = today.filter(
+    (task) =>
+      (task.status === "waiting_approval" && !task.approvalId) ||
+      (task.status === "failed" && Date.parse(task.updatedAt) >= failedSince)
+  );
+  const runs = today.filter((task) => !attention.includes(task));
+  const total = approvals.length + attention.length;
 
   const decide = useCallback(
     async (approval: ActivityApproval, decision: "approve" | "reject") => {
@@ -1356,9 +1078,8 @@ export function BotActivityPanel({
         const result = await activityPanelApi.decideApproval(approval.id, decision);
         setConfirming(null);
         if (result.pending) {
-          // Still in the queue afterwards (an external draft mid-send, or
-          // reopened after a failed send): keep the entry and say so
-          // instead of reporting a send that has not landed.
+          // Still queued (an external draft mid-send, or reopened after a
+          // failed send): keep the entry and say so.
           toast.info(
             result.status === "sending"
               ? t("Sending…")
@@ -1368,8 +1089,7 @@ export function BotActivityPanel({
           refresh();
           return;
         }
-        // Drop it from the queue at once; the reload below confirms, and a
-        // failed reload must not resurrect a decided approval.
+        // Drop it at once; a failed reload must not resurrect a decided approval.
         setData((current) =>
           current
             ? {
@@ -1381,8 +1101,7 @@ export function BotActivityPanel({
         if (decision === "approve") {
           toast.success(t(approvedToastKey(result.kind || approval.kind)));
         } else {
-          // No undo action: the server cannot undo a decision (501), so the
-          // toast reports the rejection and nothing more.
+          // The server cannot undo a decision (501), so no undo action.
           toast.success(t("Rejected"));
         }
         load();
@@ -1401,8 +1120,7 @@ export function BotActivityPanel({
           );
         }
         if (errorStatus(error) === 409) {
-          // The object moved on (decided, expired, or not decidable here):
-          // close the confirm layer and resync the queue with the server.
+          // The object moved on (decided, expired, or not decidable here).
           setConfirming(null);
           load();
           refresh();
@@ -1414,456 +1132,173 @@ export function BotActivityPanel({
     [busyApprovalId, load, refresh, t]
   );
 
-  // Only the approval anchored to this exact task may ride in its dialog;
-  // a lone queue entry belonging to something else is never attached.
-  // The drawer header follows the live task row, not the click-time snapshot.
+  const dismiss = (task: ActivityTask) => {
+    // Optimistic: drop it now; put it back if the server refuses.
+    const before = data;
+    setData((current) =>
+      current
+        ? {
+            ...current,
+            today: current.today.filter((entry) => entry.id !== task.id),
+            earlier: current.earlier.filter((entry) => entry.id !== task.id),
+          }
+        : current
+    );
+    activityPanelApi.dismissTask(task.id).then(refresh, (error) => {
+      setData((current) => (current ? before : current));
+      toast.error(errorMessage(error) ?? t("Couldn't remove. Try again."));
+      load();
+    });
+  };
+
+  // New things needing the owner open their section, so they are not hidden
+  // behind another one the owner left open.
+  const lastTotal = useRef(0);
+  useEffect(() => {
+    if (total > lastTotal.current) onSectionChange("pending");
+    lastTotal.current = total;
+  }, [onSectionChange, total]);
+
+  if (!data || (total === 0 && runs.length === 0)) return null;
+
+  // Only the approval anchored to this exact task may ride in its dialog.
   const openTaskLive = openTask
     ? (allTasks.find((entry) => entry.id === openTask.id) ?? openTask)
     : null;
   const approvalForTask = openTaskLive?.approvalId
     ? (approvals.find((approval) => approval.id === openTaskLive.approvalId) ?? null)
     : null;
+  const open = (entry: ActivityTask, trigger: HTMLElement) => {
+    taskTriggerRef.current = trigger;
+    setOpenTask(entry);
+  };
+
+  const entries = [
+    ...approvals.map((approval) => ({ kind: "approval" as const, approval })),
+    ...attention.map((task) => ({ kind: "task" as const, task })),
+  ];
+  const visible = expanded ? entries : entries.slice(0, PENDING_PREVIEW);
 
   return (
-    <aside
-      aria-label={t("{name}'s activity", { name: bot.name })}
-      className="flex size-full max-w-full flex-col overflow-hidden bg-background"
-      data-activity-panel=""
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && !openTask && !confirming) {
-          event.stopPropagation();
-          onClose();
-        }
-      }}
-    >
-      {/* Small screens: switch bots without leaving the full-screen panel,
-          and always offer an explicit way out — touch has no Esc key. */}
-      <div className="hidden max-w-full shrink-0 items-center gap-1.5 px-3 pb-1 pt-12 max-[760px]:flex">
-        <div
-          aria-label={t("Switch bot")}
-          className="flex min-w-0 flex-1 gap-1.5 overflow-x-auto"
-          role="tablist"
+    <>
+      {total > 0 && (
+        <section
+          aria-label={t("{count} need you", { count: total })}
+          className={sectionClass(openSection === "pending")}
+          data-bot-pending=""
         >
-          {bots.map((candidate) => {
-            const candidateSummary = byBot.get(candidate.id);
-            const selected = candidate.id === bot.id;
-            return (
-              <button
-                aria-selected={selected}
-                className={cn(
-                  "flex min-h-11 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
-                  selected
-                    ? "border-transparent bg-foreground font-semibold text-background"
-                    : "border-border hover:bg-hover"
-                )}
-                key={candidate.id}
-                onClick={() => onSelectBot(candidate.id)}
-                role="tab"
-                type="button"
-              >
-                <span className="relative">
-                  <BotAvatar bot={candidate} className="!size-6" mode="still" />
-                  <span
-                    aria-hidden
-                    className={cn(
-                      "absolute -bottom-0.5 -right-0.5 size-2 rounded-full border border-background",
-                      statusDot(candidateSummary?.headlineStatus ?? "idle")
-                    )}
-                  />
-                </span>
-                <span className="max-w-[110px] truncate">{candidate.name}</span>
-              </button>
-            );
-          })}
-        </div>
-        <button
-          aria-label={t("Close")}
-          className="grid size-11 shrink-0 place-items-center rounded-full outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
-          data-activity-close=""
-          onClick={onClose}
-          type="button"
-        >
-          <X aria-hidden className="size-5" strokeWidth={1.8} />
-        </button>
-      </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-[22px] pb-6 pt-11 max-[760px]:pt-3">
-        <div className="flex flex-col items-center text-center">
-          <span className="relative">
-            <BotAvatar bot={bot} className="!size-[118px]" mode="still" />
-            <span
-              aria-hidden
-              className={cn(
-                "absolute bottom-1.5 right-1.5 size-4 rounded-full border-[2.5px] border-background",
-                statusDot(status),
-                isExceptionStatus(status) && "motion-safe:animate-pulse"
-              )}
-            />
-          </span>
-          <h2 className="mt-3 max-w-full truncate text-[26px] font-semibold leading-tight">
-            {bot.name}
-          </h2>
-          <p
-            className={cn(
-              "mt-1 max-w-full truncate text-[14px] tabular-nums",
-              status === "waiting_approval"
-                ? cn("rounded-full px-3 py-1 font-medium", WAITING_PILL)
-                : isExceptionStatus(status)
-                  ? cn("font-medium", statusTone(status))
-                  : "text-muted-foreground"
-            )}
-            title={headlineLine(summary, now, t, { unknown: headlineUnknown, stale: panelStale })}
-          >
-            {headlineLine(summary, now, t, { unknown: headlineUnknown, stale: panelStale })}
-          </p>
-          {data?.generatedAt && (
-            <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
-              {t("Updated {time}", { time: taskTime(data.generatedAt, locale) })}
-            </p>
-          )}
-        </div>
-
-        <div
-          aria-label={t("{name}'s activity", { name: bot.name })}
-          className="sticky top-0 z-10 mt-5 flex rounded-full bg-black/[0.05] p-1 dark:bg-white/[0.08]"
-          onKeyDown={(event) => {
-            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-            const index = TABS.findIndex((entry) => entry.id === tab);
-            const next =
-              TABS[(index + (event.key === "ArrowRight" ? 1 : TABS.length - 1)) % TABS.length]!;
-            event.preventDefault();
-            onTabChange(next.id);
-            event.currentTarget
-              .querySelector<HTMLElement>(`[data-activity-tab="${next.id}"]`)
-              ?.focus();
-          }}
-          role="tablist"
-        >
-          {TABS.map(({ id, labelKey, Icon }) => {
-            const selected = tab === id;
-            return (
-              <button
-                aria-selected={selected}
-                className={cn(
-                  "relative flex min-h-11 flex-1 flex-col items-center justify-center gap-0.5 rounded-full px-1 outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
-                  selected
-                    ? "bg-background shadow-sm dark:bg-[#333] dark:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.14)]"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
-                data-activity-tab={id}
-                key={id}
-                onClick={() => onTabChange(id)}
-                role="tab"
-                tabIndex={selected ? 0 : -1}
-                type="button"
-              >
-                <span className="relative">
-                  <Icon aria-hidden className="size-5" strokeWidth={1.8} />
-                  {id === "approvals" &&
-                    (data ? approvals.length : (summary?.pendingApprovals ?? 0)) > 0 && (
-                      <span className="absolute -right-3 -top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-0.5 text-[10px] font-semibold leading-none text-white">
-                        {(data ? approvals.length : (summary?.pendingApprovals ?? 0)) > 99
-                          ? "99+"
-                          : data
-                            ? approvals.length
-                            : summary?.pendingApprovals}
-                      </span>
-                    )}
-                </span>
-                <span className="text-[11px] font-medium leading-none">{t(labelKey)}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        {data && (panelStale || data.truncated) && (
-          <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[10px] bg-amber-500/[0.07] px-3 py-1.5 text-[12.5px] text-muted-foreground">
-            {panelStale && <span>{t("Refresh failed; showing the last loaded data.")}</span>}
-            {data.truncated && (
-              <span>{t("This list was truncated; only part of it is shown.")}</span>
-            )}
-            {panelStale && (
-              <button
-                className="min-h-11 rounded-full px-3 font-medium text-foreground outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
-                onClick={load}
-                type="button"
-              >
-                {t("Retry")}
-              </button>
-            )}
-          </div>
-        )}
-
-        {loadError && !data ? (
-          <div className="mt-8 text-center">
-            <p className="text-[13px] text-muted-foreground">
-              {t("Couldn't load {name}'s activity.", { name: bot.name })}
-            </p>
-            <button
-              className="mt-2 min-h-11 rounded-full px-4 text-[13px] font-medium outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
-              onClick={load}
-              type="button"
-            >
-              {t("Retry")}
-            </button>
-          </div>
-        ) : tab === "activity" ? (
-          <div className="mt-4">
-            {waitingTasks > 0 && (
-              <p
-                className={cn(
-                  "mb-2 rounded-[10px] px-3 py-2.5 text-[13px] leading-snug",
-                  WAITING_PILL
-                )}
-              >
-                {t(
-                  "{count} task(s) are waiting on you, with nothing to approve directly. They are listed below.",
-                  { count: waitingTasks }
-                )}
-              </p>
-            )}
-            <GroupHeading
-              onToggle={() => toggleGroup("scheduled", true)}
-              open={groupOpen("scheduled", true)}
-              title={t("{count} scheduled", { count: data?.scheduled.length ?? 0 })}
-            />
-            {groupOpen("scheduled", true) &&
-              ((data?.scheduled.length ?? 0) === 0 ? (
-                <p className="px-1 pb-2 text-[13px] text-muted-foreground">
-                  {t("Nothing scheduled.")}
-                </p>
-              ) : (
-                <ul>
-                  {data!.scheduled.map((entry) => {
-                    const lastLabel = lastResultLabelKey(entry.lastResult);
-                    const meta = [
-                      entry.scheduleText,
-                      lastLabel ? t("Last run: {result}", { result: t(lastLabel) }) : undefined,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ");
+          <SectionHeader
+            count={total}
+            onToggle={() => onSectionChange(openSection === "pending" ? null : "pending")}
+            open={openSection === "pending"}
+            title={t("Pending items")}
+          />
+          {openSection === "pending" && (
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <div className="grid gap-1">
+                {visible.map((entry) => {
+                  if (entry.kind === "task") {
                     return (
-                      <li
-                        className="flex min-h-11 items-center gap-2.5 rounded-[10px] px-2 py-2"
-                        key={entry.id}
-                      >
-                        <History
-                          aria-hidden
-                          className="size-4 shrink-0 text-muted-foreground"
-                          strokeWidth={1.8}
-                        />
-                        <span className="min-w-0 flex-1">
-                          <span className="flex items-center gap-2">
-                            <span className="min-w-0 truncate text-[14px] font-medium leading-tight">
-                              {entry.title}
-                            </span>
-                            {entry.paused && (
-                              <span className="shrink-0 rounded-full bg-black/[0.05] px-1.5 py-px text-[11px] font-medium leading-[15px] text-muted-foreground dark:bg-white/[0.08]">
-                                {t("Paused")}
-                              </span>
-                            )}
-                          </span>
-                          {meta && (
-                            <span className="mt-0.5 block truncate text-[12.5px] leading-tight text-muted-foreground">
-                              {meta}
-                            </span>
-                          )}
-                          {entry.lastDetail && (
-                            <span className="mt-0.5 block truncate text-[12.5px] leading-tight text-muted-foreground">
-                              {entry.lastDetail}
-                            </span>
-                          )}
-                        </span>
-                        {!entry.paused && entry.nextRunAt && (
-                          <span className="shrink-0 text-right text-[12px] tabular-nums text-muted-foreground">
-                            {t("Next {time}", { time: taskTime(entry.nextRunAt, locale) })}
-                          </span>
-                        )}
-                      </li>
+                      <TaskRow
+                        key={entry.task.id}
+                        onDismiss={dismiss}
+                        onOpen={open}
+                        task={entry.task}
+                      />
                     );
-                  })}
-                </ul>
-              ))}
-
-            <div className="mt-3">
-              <GroupHeading
-                onToggle={() => toggleGroup("today", true)}
-                open={groupOpen("today", true)}
-                title={`${t("Today")} · ${today.length}`}
-              />
-              {groupOpen("today", true) &&
-                (today.length === 0 ? (
-                  <p className="px-1 pb-2 text-[13px] text-muted-foreground">
-                    {t("No tasks today yet.")}
-                  </p>
-                ) : (
-                  today.map((task) => (
-                    <TaskRow
-                      key={task.id}
-                      onOpen={(entry, trigger) => {
-                        taskTriggerRef.current = trigger;
-                        setOpenTask(entry);
-                      }}
-                      task={task}
-                    />
-                  ))
-                ))}
-            </div>
-
-            {earlier.length > 0 && (
-              <div className="mt-3">
-                <GroupHeading
-                  onToggle={() => toggleGroup("earlier", false)}
-                  open={groupOpen("earlier", false)}
-                  title={`${t("Earlier")} · ${earlier.length}`}
-                />
-                {groupOpen("earlier", false) &&
-                  earlier.map((task) => (
-                    <TaskRow
-                      key={task.id}
-                      onOpen={(entry, trigger) => {
-                        taskTriggerRef.current = trigger;
-                        setOpenTask(entry);
-                      }}
-                      task={task}
-                    />
-                  ))}
-              </div>
-            )}
-          </div>
-        ) : tab === "approvals" ? (
-          <div className="mt-4">
-            {approvals.length === 0 ? (
-              <div className="px-1 py-6 text-center">
-                <p className="text-[13px] text-muted-foreground">
-                  {t("Nothing waiting for your approval.")}
-                </p>
-                {waitingTasks > 0 && (
-                  <>
-                    <p className="mt-2 text-[13px] leading-snug text-muted-foreground">
-                      {t("{count} task(s) are waiting on you, with nothing to approve directly.", {
-                        count: waitingTasks,
-                      })}
-                    </p>
-                    <button
-                      className="mt-1 min-h-11 rounded-full px-4 text-[13px] font-medium outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
-                      onClick={() => onTabChange("activity")}
-                      type="button"
+                  }
+                  const { approval } = entry;
+                  const waited = elapsedSeconds(approval.createdAt, now);
+                  return (
+                    <article
+                      className="rounded-[9px] bg-amber-500/[0.07] px-2.5 py-2"
+                      data-activity-approval={approval.id}
+                      key={approval.id}
                     >
-                      {t("View waiting tasks")}
-                    </button>
-                  </>
-                )}
-              </div>
-            ) : (
-              approvals.map((approval) => {
-                const waited = elapsedSeconds(approval.createdAt, now);
-                return (
-                  <article
-                    className="mb-2 rounded-[14px] border border-amber-500/30 bg-amber-500/[0.07] px-3.5 py-3"
-                    data-activity-approval={approval.id}
-                    key={approval.id}
-                  >
-                    <p className="text-[11px] font-medium uppercase tracking-wide text-amber-700 dark:text-amber-400">
-                      {t(approvalKindLabelKey(approval.kind))}
-                    </p>
-                    <h3 className="mt-0.5 break-words text-[14px] font-medium leading-snug">
-                      {approvalTitleText(approval.title, t)}
-                    </h3>
-                    {approval.detail && (
-                      <p className="mt-1 line-clamp-2 break-words text-[12.5px] text-muted-foreground">
-                        {approval.detail}
+                      <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                        {t(approvalKindLabelKey(approval.kind))}
                       </p>
-                    )}
-                    <p className="mt-1.5 text-[12px] tabular-nums text-muted-foreground">
-                      {taskTime(approval.createdAt, locale)}
-                      {waited !== null &&
-                        ` · ${t("waiting {duration}", { duration: formatElapsedCoarse(waited) })}`}
-                      {approval.expiresAt &&
-                        ` · ${t("Expires {time}", { time: taskTime(approval.expiresAt, locale) })}`}
-                    </p>
-                    <div className="mt-2 flex items-center gap-2">
-                      <button
-                        className="min-h-11 flex-1 rounded-full bg-foreground px-3 text-[13px] font-semibold text-background outline-none hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
-                        disabled={busyApprovalId !== null}
-                        onClick={() => setConfirming(approval)}
-                        type="button"
-                      >
-                        {t("Review and approve…")}
-                      </button>
-                      <button
-                        className="min-h-11 rounded-full px-3 text-[13px] font-medium text-red-600 outline-none hover:bg-red-500/10 focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50 dark:text-red-400"
-                        disabled={busyApprovalId !== null}
-                        onClick={() => void decide(approval, "reject")}
-                        type="button"
-                      >
-                        {t("Reject")}
-                      </button>
-                    </div>
-                  </article>
-                );
-              })
-            )}
-          </div>
-        ) : (
-          <div className="mt-4">
-            <h3 className="px-1 text-[18px] font-semibold leading-tight">
-              {t("{name}'s goals", { name: bot.name })}
-            </h3>
-            {(data?.goals.length ?? 0) === 0 ? (
-              <p className="px-1 py-6 text-center text-[13px] text-muted-foreground">
-                {t("No goals for this bot yet.")}
-              </p>
-            ) : (
-              data!.goals.map((goal) => {
-                const statusLabel = goalStatusLabelKey(goal.status);
-                const detail = goal.detailLine ?? goal.nextStep;
-                return (
-                  <button
-                    className="flex min-h-11 w-full items-center gap-2.5 rounded-[10px] px-2 py-2 text-left outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40"
-                    key={goal.id}
-                    onClick={() => onOpenGoal(goal.id)}
-                    type="button"
-                  >
-                    <Target
-                      aria-hidden
-                      className="size-4 shrink-0 text-muted-foreground"
-                      strokeWidth={1.8}
-                    />
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-center gap-2">
-                        <span className="min-w-0 truncate text-[14px] font-medium leading-tight">
-                          {goal.title}
-                        </span>
-                        {statusLabel && (
-                          <span className="shrink-0 rounded-full bg-black/[0.05] px-1.5 py-px text-[11px] font-medium leading-[15px] text-muted-foreground dark:bg-white/[0.08]">
-                            {t(statusLabel)}
-                          </span>
-                        )}
-                        {goal.shared && (
-                          <span className="shrink-0 rounded-full bg-black/[0.05] px-1.5 py-px text-[11px] font-medium leading-[15px] text-muted-foreground dark:bg-white/[0.08]">
-                            {t("Shared")}
-                          </span>
-                        )}
-                      </span>
-                      {detail && (
-                        <span className="mt-0.5 block truncate text-[12.5px] leading-tight text-muted-foreground">
-                          {detail}
-                        </span>
+                      <h4 className="mt-0.5 break-words text-[13px] font-medium leading-snug">
+                        {approvalTitleText(approval.title, t)}
+                      </h4>
+                      {approval.detail && (
+                        <p className="mt-0.5 line-clamp-2 break-words text-[11px] text-muted-foreground">
+                          {approval.detail}
+                        </p>
                       )}
-                    </span>
-                    {goal.updatedAt && (
-                      <span className="shrink-0 text-[12px] tabular-nums text-muted-foreground">
-                        {taskTime(goal.updatedAt, locale)}
-                      </span>
-                    )}
-                  </button>
-                );
-              })
-            )}
-          </div>
-        )}
-      </div>
+                      <p className="mt-1 text-[11px] tabular-nums text-muted-foreground">
+                        {taskTime(approval.createdAt, locale)}
+                        {waited !== null &&
+                          ` · ${t("waiting {duration}", { duration: formatElapsedCoarse(waited) })}`}
+                        {approval.expiresAt &&
+                          ` · ${t("Expires {time}", { time: taskTime(approval.expiresAt, locale) })}`}
+                      </p>
+                      <div className="mt-2 flex items-center gap-1.5">
+                        <Button
+                          className="flex-1"
+                          disabled={busyApprovalId !== null}
+                          onClick={() => setConfirming(approval)}
+                          size="sm"
+                        >
+                          {t("Review and approve…")}
+                        </Button>
+                        <Button
+                          className="text-destructive hover:text-destructive"
+                          disabled={busyApprovalId !== null}
+                          onClick={() => void decide(approval, "reject")}
+                          size="sm"
+                          variant="ghost"
+                        >
+                          {t("Reject")}
+                        </Button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+              {entries.length > PENDING_PREVIEW && (
+                <button
+                  aria-expanded={expanded}
+                  className="mt-1 h-8 w-full rounded-[9px] text-[12px] text-muted-foreground outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/25"
+                  onClick={() => setExpanded((value) => !value)}
+                  type="button"
+                >
+                  {expanded ? t("Show less") : t("Show all {count}", { count: entries.length })}
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {runs.length > 0 && (
+        <section
+          aria-label={t("Run log")}
+          className={sectionClass(openSection === "log", "order-last mt-auto")}
+          data-bot-run-log=""
+        >
+          <SectionHeader
+            count={runs.length}
+            onToggle={() => onSectionChange(openSection === "log" ? null : "log")}
+            open={openSection === "log"}
+            title={t("Run log")}
+          />
+          {openSection === "log" && (
+            <div className="grid min-h-0 flex-1 content-start gap-0.5 overflow-y-auto">
+              {runs.map((task) => (
+                <TaskRow
+                  key={task.id}
+                  onDismiss={
+                    task.status === "running" || task.status === "queued" ? undefined : dismiss
+                  }
+                  onOpen={open}
+                  task={task}
+                />
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {openTaskLive && (
         <ActivityTaskDialog
@@ -1889,6 +1324,6 @@ export function BotActivityPanel({
           onConfirm={() => void decide(confirming, "approve")}
         />
       )}
-    </aside>
+    </>
   );
 }
