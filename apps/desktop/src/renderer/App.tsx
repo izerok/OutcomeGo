@@ -1347,6 +1347,11 @@ export default function App() {
     },
     [index.botById, selectSidebarChannel]
   );
+  const openPendingOverview = useCallback(() => {
+    if (outcomesEnabled) {
+      setOutcomeTarget({ section: "overview" });
+    }
+  }, [outcomesEnabled]);
   const openTranscriptBotProfile = useCallback(
     (botId: string) => {
       const target = index.botById.get(botId);
@@ -1607,7 +1612,11 @@ export default function App() {
       runsByChannel={index.runsByChannel}
     >
       <TooltipProvider>
-        <ActivityPanelProvider onOpenBotPanel={openBotActivityPanel}>
+        <ActivityPanelProvider
+          onOpenBotPanel={openBotActivityPanel}
+          onOpenMessage={openChannelMessage}
+          onOpenOverview={outcomesEnabled ? openPendingOverview : undefined}
+        >
         <main className="relative flex h-screen overflow-hidden bg-background text-foreground">
           {notificationOpening && (
             <div
@@ -1778,7 +1787,6 @@ export default function App() {
                     if (open) setInspectorMode("summary");
                     setDetailsOpen(open);
                   }}
-                  onOpenPending={selectedBot ? () => openBotActivityPanel(selectedBot.id) : undefined}
                   onOpenChatGoals={outcomesEnabled && selectedBot?.status === "active" ? () => setChatGoalsBotId(selectedBot.id) : undefined}
                   onOpenGroupTasks={
                     selected?.kind === "group" ? () => setGroupTasksOpen(true) : undefined

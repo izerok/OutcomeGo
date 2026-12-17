@@ -4,7 +4,6 @@ import {
   ChevronLeft,
   ChevronsRight,
   ClipboardList,
-  Clock,
   Info,
   MessageCircle,
   Monitor,
@@ -14,50 +13,17 @@ import {
 import type { ReactNode } from "react";
 import { lazy, Suspense, useRef } from "react";
 import type { A2AExchangePhase } from "../../lib/a2a-exchange";
-import { pendingCountFor } from "../../lib/activity-panel";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { measureUntilNextPaint } from "../../lib/performance";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
-import { useActivityPanel } from "./activity-panel";
 import { BotAvatar, ChannelAvatar } from "./avatar";
 import { CoordinatedBadge } from "./group-coordination";
 
 const BotMemoryButton = lazy(() =>
   import("./bot-memory").then((module) => ({ default: module.BotMemoryButton }))
 );
-
-/** Amber clock with a count; only exists while the bot has something waiting on the owner. */
-function PendingButton({ bot, onOpen }: { bot: BotView; onOpen: () => void }) {
-  const { t } = useI18n();
-  const { byBot } = useActivityPanel();
-  const count = pendingCountFor(byBot.get(bot.id));
-  if (count <= 0) return null;
-  const label = t("{count} need you", { count });
-  return (
-    <div className="pointer-events-auto flex h-full shrink-0 items-center px-1">
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            aria-label={label}
-            className="relative rounded-full text-amber-700 dark:text-amber-400"
-            data-bot-pending-entry=""
-            onClick={onOpen}
-            size="icon-sm"
-            variant="ghost"
-          >
-            <Clock className="size-4" />
-            <span className="absolute -right-0.5 -top-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-amber-500 px-0.5 text-[9px] font-semibold leading-none text-white">
-              {count > 99 ? "99+" : count}
-            </span>
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>{label}</TooltipContent>
-      </Tooltip>
-    </div>
-  );
-}
 
 export function DesktopHeader({
   agentNameById,
@@ -73,7 +39,6 @@ export function DesktopHeader({
   onDetailsOpenChange,
   onOpenGroupTasks,
   onOpenChatGoals,
-  onOpenPending,
   onShowSettings,
   onShowSummary,
 }: {
@@ -94,7 +59,6 @@ export function DesktopHeader({
   onDetailsOpenChange: (open: boolean) => void;
   onOpenGroupTasks?: () => void;
   onOpenChatGoals?: () => void;
-  onOpenPending?: () => void;
   onShowSettings: () => void;
   onShowSummary: () => void;
 }) {
@@ -216,10 +180,6 @@ export function DesktopHeader({
               )}
             </h2>
           </div>
-
-          {selectedBot && selected.kind === "bot_dm" && onOpenPending && (
-            <PendingButton bot={selectedBot} onOpen={onOpenPending} />
-          )}
 
           {selected.kind === "bot_dm" && onOpenChatGoals && (
             <div className="pointer-events-auto flex h-full shrink-0 items-center px-1">

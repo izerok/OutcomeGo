@@ -1,7 +1,10 @@
 import type { BotView } from "@outcomego/contracts";
+import type { PanelApprovalItem } from "@outcomego/contracts/activity-panel";
+import type { NeedsMeItem } from "@outcomego/contracts/task-overview";
 import {
   Check,
   ChevronDown,
+  ChevronRight,
   CircleDashed,
   Clock,
   Copy,
@@ -30,11 +33,13 @@ import {
   EMPTY_PANEL_SUMMARY,
   type PanelSummary,
 } from "../../client/activity-panel-api";
+import { api } from "../../client/outcomego-api";
 import {
   isActivityStreamHealthy,
   subscribeActivityRefresh,
   subscribeActivityStreamHealth,
 } from "../../lib/activity-events";
+import { subscribeOutcomeListRefresh } from "../../lib/outcome-events";
 import {
   type ActivityStatus,
   approvalErrorGuidanceKey,
@@ -47,6 +52,7 @@ import {
   errorMessage,
   errorStatus,
   formatElapsedCoarse,
+  isChatCardActionKind,
   isExceptionStatus,
   networkModeLabelKey,
   opKindLabelKey,
@@ -60,7 +66,10 @@ import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
-import { SectionHeader, SectionTitle, sectionClass } from "./section-accordion";
+import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
+import { BotAvatar } from "./avatar";
+import { SectionHeader, sectionClass } from "./section-accordion";
 
 /* ------------------------------------------------------------------ */
 /* Shared summary state: one poll feeds the floating card, the sidebar */
@@ -76,6 +85,8 @@ interface ActivityPanelContextValue {
   stale: boolean;
   refresh: () => void;
   openBotPanel: (botId: string) => void;
+  openOverview?: () => void;
+  openMessage: (channelId: string, messageId?: string) => void;
 }
 
 const ActivityPanelContext = createContext<ActivityPanelContextValue>({
@@ -85,6 +96,8 @@ const ActivityPanelContext = createContext<ActivityPanelContextValue>({
   stale: false,
   refresh: () => undefined,
   openBotPanel: () => undefined,
+  openOverview: undefined,
+  openMessage: () => undefined,
 });
 
 export const useActivityPanel = (): ActivityPanelContextValue => useContext(ActivityPanelContext);
@@ -92,9 +105,13 @@ export const useActivityPanel = (): ActivityPanelContextValue => useContext(Acti
 export function ActivityPanelProvider({
   children,
   onOpenBotPanel,
+  onOpenOverview,
+  onOpenMessage,
 }: {
   children: ReactNode;
   onOpenBotPanel: (botId: string) => void;
+  onOpenOverview?: () => void;
+  onOpenMessage?: (channelId: string, messageId?: string) => void;
 }) {
   const [summary, setSummary] = useState<PanelSummary>(EMPTY_PANEL_SUMMARY);
   const [loaded, setLoaded] = useState(false);
@@ -142,8 +159,10 @@ export function ActivityPanelProvider({
       stale,
       refresh,
       openBotPanel: onOpenBotPanel,
+      openOverview: onOpenOverview,
+      openMessage: onOpenMessage ?? (() => undefined),
     }),
-    [summary, loaded, stale, refresh, onOpenBotPanel]
+    [summary, loaded, stale, refresh, onOpenBotPanel, onOpenOverview, onOpenMessage]
   );
   return <ActivityPanelContext.Provider value={value}>{children}</ActivityPanelContext.Provider>;
 }
@@ -260,7 +279,7 @@ const approvalTitleText = (title: string, t: Translate): string => {
 /** Global "needs you" entry at the top of the sidebar; hidden when clear. */
 export function ActivityPendingEntry({ compact = false }: { compact?: boolean }) {
   const { t } = useI18n();
-  const { summary, openBotPanel } = useActivityPanel();
+  const { summary, openBotPanel, openOverview } = useActivityPanel();
   const waitingTasks = summary.global.waitingTasks ?? 0;
   // The needs-you total covers actionable approvals and waiting tasks with
   // no approval object; never report less than their sum.
@@ -273,6 +292,10 @@ export function ActivityPendingEntry({ compact = false }: { compact?: boolean })
     summary.bots.find((bot) => bot.pendingApprovals > 0) ??
     summary.bots.find((bot) => (bot.waitingTasks ?? 0) > 0);
   const open = () => {
+    if (openOverview) {
+      openOverview();
+      return;
+    }
     if (first) openBotPanel(first.botId);
   };
   if (compact) {
@@ -319,6 +342,360 @@ export function ActivityPendingEntry({ compact = false }: { compact?: boolean })
         )}
       </button>
     </div>
+  );
+}
+
+const toActivityApproval = (item: PanelApprovalItem): ActivityApproval => ({
+  id: item.id,
+  botId: item.botId,
+  kind: item.kind,
+  title: item.title,
+  detail: item.detail,
+  createdAt: item.createdAt,
+  expiresAt: item.expiresAt ?? undefined,
+  taskId: item.taskId,
+  channelId: item.channelId,
+  messageId: item.messageId,
+  recipient: item.recipient,
+  subject: item.subject,
+  body: item.bodyPreview,
+  instanceName: item.instanceName,
+  candidateCount: item.candidateCount,
+  networkMode: item.networkMode,
+  rulesSummary: item.rulesSummary,
+  contractSummary: item.contractSummary,
+});
+
+/**
+ * Aggregated immediate bot pending-action trigger for the sidebar logo row.
+ * Hidden when clear; separate from Outcome's long-term goal badges so urgent
+ * bot prompts, forms, drafts and approvals across all bots stay one click away.
+ */
+export function GlobalBotPendingButton({
+  botById,
+  compact = false,
+}: {
+  botById: ReadonlyMap<string, BotView>;
+  compact?: boolean;
+}) {
+  const { t } = useI18n();
+  const { openMessage, openOverview, refresh: refreshActivity } = useActivityPanel();
+  const [open, setOpen] = useState(false);
+  const [approvals, setApprovals] = useState<PanelApprovalItem[]>([]);
+  const [requests, setRequests] = useState<NeedsMeItem[]>([]);
+  const [confirming, setConfirming] = useState<ActivityApproval | null>(null);
+  const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
+  const loadSeq = useRef(0);
+  const now = useNow(30_000);
+
+  const load = useCallback(() => {
+    if (!api.outcomes.needsMe) return;
+    const ticket = ++loadSeq.current;
+    api.outcomes
+      .needsMe()
+      .then((res) => {
+        if (loadSeq.current !== ticket) return;
+        const nextApprovals = res.approvals ?? [];
+        const coveredKeys = new Set(
+          nextApprovals.flatMap((item) => (item.taskId ? [`request:${item.taskId}`] : []))
+        );
+        const nextRequests = (res.items ?? []).filter(
+          (item) => item.zone === "blocked" && !coveredKeys.has(item.key)
+        );
+        setApprovals(nextApprovals);
+        setRequests(nextRequests);
+      })
+      .catch(() => {
+        // Keep last good state; next refresh retries.
+      });
+  }, []);
+
+  useActivityLiveRefresh(load);
+  useEffect(() => {
+    load();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    const unsubscribeOutcome = subscribeOutcomeListRefresh(load);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", load);
+    return () => {
+      loadSeq.current += 1;
+      unsubscribeOutcome();
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", load);
+    };
+  }, [load]);
+
+  const decide = useCallback(
+    async (item: { id: string; kind: string }, decision: "approve" | "reject") => {
+      if (busyApprovalId) return;
+      setBusyApprovalId(item.id);
+      try {
+        const result = await activityPanelApi.decideApproval(item.id, decision);
+        setConfirming(null);
+        if (result.pending) {
+          toast.info(
+            result.status === "sending"
+              ? t("Sending…")
+              : t("Send didn't finish. It's still waiting.")
+          );
+          load();
+          refreshActivity();
+          return;
+        }
+        setApprovals((current) => current.filter((entry) => entry.id !== item.id));
+        if (decision === "approve") {
+          toast.success(t(approvedToastKey(result.kind || item.kind)));
+        } else {
+          toast.success(
+            t((result.kind || item.kind) === "user_question" ? "Dismissed" : "Rejected")
+          );
+        }
+        load();
+        refreshActivity();
+      } catch (error) {
+        const guidance = approvalErrorGuidanceKey(error);
+        if (guidance) {
+          toast.error(t(guidance));
+        } else if (errorStatus(error) >= 400 && errorMessage(error)) {
+          toast.error(errorMessage(error) ?? "");
+        } else {
+          toast.error(
+            decision === "approve"
+              ? t("Couldn't approve. It's still waiting.")
+              : t("Couldn't reject. It's still waiting.")
+          );
+        }
+        if (errorStatus(error) === 409) {
+          setConfirming(null);
+          load();
+          refreshActivity();
+        }
+      } finally {
+        setBusyApprovalId(null);
+      }
+    },
+    [busyApprovalId, load, refreshActivity, t]
+  );
+
+  const total = approvals.length + requests.length;
+  if (total === 0 && !confirming) return null;
+  const label = t("{count} need you", { count: total });
+
+  return (
+    <>
+      {total > 0 && (
+        <Popover
+          onOpenChange={(next) => {
+            setOpen(next);
+            if (next) load();
+          }}
+          open={open}
+        >
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <PopoverTrigger asChild>
+                <button
+                  aria-label={label}
+                  className={cn(
+                    "electron-no-drag relative grid shrink-0 place-items-center rounded-lg text-amber-700 outline-none transition-colors hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/40 dark:text-amber-400",
+                    compact ? "mx-auto size-11" : "size-8"
+                  )}
+                  data-global-bot-pending=""
+                  type="button"
+                >
+                  <Clock
+                    aria-hidden
+                    className={compact ? "size-[18px]" : "size-[17px]"}
+                    strokeWidth={1.8}
+                  />
+                  <span className="pointer-events-none absolute right-0 top-0 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none tabular-nums text-white shadow-[0_0_0_1.5px_var(--sidebar)]">
+                    {total > 99 ? "99+" : total}
+                  </span>
+                </button>
+              </PopoverTrigger>
+            </TooltipTrigger>
+            <TooltipContent side={compact ? "right" : "bottom"}>{label}</TooltipContent>
+          </Tooltip>
+          <PopoverContent
+            align={compact ? "start" : "end"}
+            className="w-[320px] overflow-hidden rounded-[12px] p-0"
+            side={compact ? "right" : "bottom"}
+            sideOffset={6}
+          >
+            <div className="flex items-center justify-between border-b border-border px-3 py-2.5">
+              <span className="text-[13px] font-semibold">{label}</span>
+              {openOverview && (
+                <button
+                  className="text-[12px] text-muted-foreground outline-none hover:text-foreground focus-visible:underline"
+                  onClick={() => {
+                    setOpen(false);
+                    openOverview();
+                  }}
+                  type="button"
+                >
+                  {t("View all")}
+                </button>
+              )}
+            </div>
+            <div className="max-h-[360px] divide-y divide-border/60 overflow-y-auto">
+              {approvals.map((item) => {
+                const bot = botById.get(item.botId);
+                const chatCard = isChatCardActionKind(item.kind);
+                const waited = elapsedSeconds(item.createdAt, now);
+                const canDismiss = !chatCard || item.kind === "user_question";
+                const dismissLabel = item.kind === "user_question" ? t("Dismiss") : t("Reject");
+                return (
+                  <div
+                    className="group flex items-start gap-2 px-3 py-2.5 hover:bg-hover/60"
+                    data-global-pending-approval={item.id}
+                    key={item.id}
+                  >
+                    <button
+                      className="flex min-w-0 flex-1 items-start gap-2.5 text-left outline-none"
+                      disabled={busyApprovalId === item.id}
+                      onClick={() => {
+                        setOpen(false);
+                        if (chatCard) {
+                          if (item.channelId) openMessage(item.channelId, item.messageId);
+                          else if (bot) openMessage(bot.dmChannelId);
+                        } else {
+                          setConfirming(toActivityApproval(item));
+                        }
+                      }}
+                      type="button"
+                    >
+                      {bot ? (
+                        <BotAvatar bot={bot} className="mt-0.5 shrink-0" mode="still" size="xs" />
+                      ) : (
+                        <Clock
+                          aria-hidden
+                          className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+                        />
+                      )}
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                          <span className="font-medium text-amber-700 dark:text-amber-400">
+                            {t(approvalKindLabelKey(item.kind))}
+                          </span>
+                          {bot?.name && (
+                            <>
+                              <span aria-hidden>·</span>
+                              <span className="truncate">{bot.name}</span>
+                            </>
+                          )}
+                          {waited !== null && (
+                            <>
+                              <span aria-hidden>·</span>
+                              <span className="shrink-0 tabular-nums">
+                                {formatElapsedCoarse(waited)}
+                              </span>
+                            </>
+                          )}
+                        </span>
+                        <span className="mt-0.5 line-clamp-2 block break-words text-[13px] font-medium leading-snug text-foreground">
+                          {approvalTitleText(item.title, t)}
+                        </span>
+                        {item.detail && (
+                          <span className="mt-0.5 line-clamp-1 block break-words text-[11px] text-muted-foreground">
+                            {item.detail}
+                          </span>
+                        )}
+                      </span>
+                      <ChevronRight
+                        aria-hidden
+                        className="mt-1 size-3.5 shrink-0 text-muted-foreground/70"
+                      />
+                    </button>
+                    {canDismiss && (
+                      <button
+                        aria-label={dismissLabel}
+                        className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground outline-none hover:bg-black/[0.06] hover:text-destructive focus-visible:ring-2 focus-visible:ring-ring/40 dark:hover:bg-white/[0.08]"
+                        disabled={busyApprovalId !== null}
+                        onClick={() => void decide(item, "reject")}
+                        title={dismissLabel}
+                        type="button"
+                      >
+                        <X aria-hidden className="size-3.5" strokeWidth={2} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+              {requests.map((item) => {
+                const bot = botById.get(item.botId);
+                const waited = elapsedSeconds(item.since, now);
+                return (
+                  <button
+                    className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left outline-none hover:bg-hover/60"
+                    data-global-pending-request={item.key}
+                    key={item.key}
+                    onClick={() => {
+                      setOpen(false);
+                      if (item.link.type === "channel") openMessage(item.link.id);
+                      else if (bot) openMessage(bot.dmChannelId);
+                      else openOverview?.();
+                    }}
+                    type="button"
+                  >
+                    {bot ? (
+                      <BotAvatar bot={bot} className="mt-0.5 shrink-0" mode="still" size="xs" />
+                    ) : (
+                      <Clock
+                        aria-hidden
+                        className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+                      />
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <span className="font-medium text-amber-700 dark:text-amber-400">
+                          {t("Waiting for you")}
+                        </span>
+                        {bot?.name && (
+                          <>
+                            <span aria-hidden>·</span>
+                            <span className="truncate">{bot.name}</span>
+                          </>
+                        )}
+                        {waited !== null && (
+                          <>
+                            <span aria-hidden>·</span>
+                            <span className="shrink-0 tabular-nums">
+                              {formatElapsedCoarse(waited)}
+                            </span>
+                          </>
+                        )}
+                      </span>
+                      <span className="mt-0.5 line-clamp-2 block break-words text-[13px] font-medium leading-snug text-foreground">
+                        {item.title || t("Request")}
+                      </span>
+                      {item.reason && (
+                        <span className="mt-0.5 line-clamp-1 block break-words text-[11px] text-muted-foreground">
+                          {item.reason}
+                        </span>
+                      )}
+                    </span>
+                    <ChevronRight
+                      aria-hidden
+                      className="mt-1 size-3.5 shrink-0 text-muted-foreground/70"
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          </PopoverContent>
+        </Popover>
+      )}
+      {confirming && (
+        <ApprovalConfirmDialog
+          approval={confirming}
+          busy={busyApprovalId === confirming.id}
+          onCancel={() => setConfirming(null)}
+          onConfirm={() => void decide(confirming, "approve")}
+        />
+      )}
+    </>
   );
 }
 
@@ -631,6 +1008,7 @@ export function ActivityTaskDialog({
   onSelectTask,
   onApprove,
   onReject,
+  onOpenMessage,
 }: {
   botName: string;
   task: ActivityTask;
@@ -641,6 +1019,7 @@ export function ActivityTaskDialog({
   onSelectTask: (task: ActivityTask) => void;
   onApprove: (approval: ActivityApproval) => void;
   onReject: (approval: ActivityApproval) => void;
+  onOpenMessage?: (channelId: string, messageId?: string) => void;
 }) {
   const { locale, t } = useI18n();
   const [ops, setOps] = useState<ActivityOp[] | null>(null);
@@ -886,29 +1265,63 @@ export function ActivityTaskDialog({
           <div className="flex flex-wrap items-center gap-2 border-t border-border px-4 py-2.5">
             <span className="min-w-0 flex-1 truncate text-[13px]">
               <span className="font-medium text-emerald-700 dark:text-emerald-300">
-                {t("Waiting for your approval")}
+                {t(
+                  isChatCardActionKind(approval.kind)
+                    ? "Waiting for you"
+                    : "Waiting for your approval"
+                )}
               </span>
               <span className="text-muted-foreground">
                 {" "}
                 · {approvalTitleText(approval.title, t)}
               </span>
             </span>
-            <Button
-              className="text-destructive hover:text-destructive"
-              disabled={busyApprovalId !== null}
-              onClick={() => onReject(approval)}
-              size="sm"
-              variant="ghost"
-            >
-              {t("Reject")}
-            </Button>
-            <Button
-              disabled={busyApprovalId !== null}
-              onClick={() => onApprove(approval)}
-              size="sm"
-            >
-              {t("Review and approve…")}
-            </Button>
+            {isChatCardActionKind(approval.kind) ? (
+              <>
+                {approval.kind === "user_question" && (
+                  <Button
+                    className="text-destructive hover:text-destructive"
+                    disabled={busyApprovalId !== null}
+                    onClick={() => onReject(approval)}
+                    size="sm"
+                    variant="ghost"
+                  >
+                    {t("Dismiss")}
+                  </Button>
+                )}
+                {approval.channelId && onOpenMessage && (
+                  <Button
+                    disabled={busyApprovalId !== null}
+                    onClick={() => {
+                      onClose();
+                      onOpenMessage(approval.channelId!, approval.messageId);
+                    }}
+                    size="sm"
+                  >
+                    {t("Handle in chat")}
+                  </Button>
+                )}
+              </>
+            ) : (
+              <>
+                <Button
+                  className="text-destructive hover:text-destructive"
+                  disabled={busyApprovalId !== null}
+                  onClick={() => onReject(approval)}
+                  size="sm"
+                  variant="ghost"
+                >
+                  {t("Reject")}
+                </Button>
+                <Button
+                  disabled={busyApprovalId !== null}
+                  onClick={() => onApprove(approval)}
+                  size="sm"
+                >
+                  {t("Review and approve…")}
+                </Button>
+              </>
+            )}
           </div>
         )}
       </DialogContent>
@@ -995,15 +1408,12 @@ function TaskRow({
   );
 }
 
-/** How many items the section shows before "Show all"; approvals come first. */
-const PENDING_PREVIEW = 3;
-
 /**
- * The bot's "needs you" block on the profile page (above the routines).
- * Renders nothing until there is something to show, so a quiet bot costs no
- * space. Approvals can be reviewed and approved here; waiting and failed
- * tasks open the task detail. Today's other runs live in the run log, a
- * bar pinned to the bottom of the page that opens them in a popover.
+ * The bot's run log on the profile Activity tab (pinned below routines).
+ * Pending cards and approvals live in the Outcome "Needs your action" queue so
+ * the right column never duplicates a chat card already visible beside it;
+ * opening a run still surfaces its steps and any anchored approval in the task
+ * detail dialog.
  */
 export function BotPendingSection({
   bot,
@@ -1011,20 +1421,18 @@ export function BotPendingSection({
   onLogOpenChange,
 }: {
   bot: BotView;
-  /** The run log is open: it takes the page and the pending list folds away. */
+  /** The run log is open: it expands to take the page. */
   logOpen: boolean;
   onLogOpenChange: (open: boolean) => void;
 }) {
-  const { locale, t } = useI18n();
-  const { refresh } = useActivityPanel();
+  const { t } = useI18n();
+  const { refresh, openMessage } = useActivityPanel();
   const [data, setData] = useState<BotPanelData | null>(null);
-  const [expanded, setExpanded] = useState(false);
   const [openTask, setOpenTask] = useState<ActivityTask | null>(null);
   const [confirming, setConfirming] = useState<ActivityApproval | null>(null);
   const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
   const taskTriggerRef = useRef<HTMLElement | null>(null);
   const loadSeq = useRef(0);
-  const now = useNow(30_000);
 
   // A sequence ticket guards every load: a slow earlier response (or one for
   // the previous bot) must never overwrite newer data or resurrect a decided
@@ -1043,7 +1451,6 @@ export function BotPendingSection({
 
   useEffect(() => {
     setData(null);
-    setExpanded(false);
     setOpenTask(null);
     setConfirming(null);
     load();
@@ -1058,17 +1465,6 @@ export function BotPendingSection({
   const today = useMemo(() => sortActivityTasks(data?.today ?? []), [data]);
   const earlier = useMemo(() => sortActivityTasks(data?.earlier ?? []), [data]);
   const allTasks = useMemo(() => [...today, ...earlier], [today, earlier]);
-  // Tasks the owner has to act on or look at: waiting with nothing to approve,
-  // and failures. Today's list already carries unresolved older work.
-  // An old failure is history, not a reason to look; the server sets the cutoff.
-  const failedSince = data?.failedSince ? Date.parse(data.failedSince) : Number.NEGATIVE_INFINITY;
-  const attention = today.filter(
-    (task) =>
-      (task.status === "waiting_approval" && !task.approvalId) ||
-      (task.status === "failed" && Date.parse(task.updatedAt) >= failedSince)
-  );
-  const runs = today.filter((task) => !attention.includes(task));
-  const total = approvals.length + attention.length;
 
   const decide = useCallback(
     async (approval: ActivityApproval, decision: "approve" | "reject") => {
@@ -1102,7 +1498,9 @@ export function BotPendingSection({
           toast.success(t(approvedToastKey(result.kind || approval.kind)));
         } else {
           // The server cannot undo a decision (501), so no undo action.
-          toast.success(t("Rejected"));
+          toast.success(
+            t((result.kind || approval.kind) === "user_question" ? "Dismissed" : "Rejected")
+          );
         }
         load();
         refresh();
@@ -1151,7 +1549,7 @@ export function BotPendingSection({
     });
   };
 
-  if (!data || (total === 0 && runs.length === 0)) return null;
+  if (!data || today.length === 0) return null;
 
   // Only the approval anchored to this exact task may ride in its dialog.
   const openTaskLive = openTask
@@ -1165,127 +1563,34 @@ export function BotPendingSection({
     setOpenTask(entry);
   };
 
-  const entries = [
-    ...approvals.map((approval) => ({ kind: "approval" as const, approval })),
-    ...attention.map((task) => ({ kind: "task" as const, task })),
-  ];
-  const visible = expanded ? entries : entries.slice(0, PENDING_PREVIEW);
-
   return (
     <>
-      {total > 0 && (
-        <section
-          aria-label={t("{count} need you", { count: total })}
-          className="flex shrink-0 flex-col"
-          data-bot-pending=""
-        >
-          <SectionTitle title={t("{count} need you", { count: total })} />
-          {!logOpen && (
-            <div className="max-h-[220px] overflow-y-auto">
-              <div className="grid gap-1">
-                {visible.map((entry) => {
-                  if (entry.kind === "task") {
-                    return (
-                      <TaskRow
-                        key={entry.task.id}
-                        onDismiss={dismiss}
-                        onOpen={open}
-                        task={entry.task}
-                      />
-                    );
-                  }
-                  const { approval } = entry;
-                  const waited = elapsedSeconds(approval.createdAt, now);
-                  return (
-                    <article
-                      className="rounded-[9px] bg-amber-500/[0.07] px-2.5 py-2"
-                      data-activity-approval={approval.id}
-                      key={approval.id}
-                    >
-                      <p className="text-[11px] text-amber-700 dark:text-amber-400">
-                        {t(approvalKindLabelKey(approval.kind))}
-                      </p>
-                      <h4 className="mt-0.5 break-words text-[13px] font-medium leading-snug">
-                        {approvalTitleText(approval.title, t)}
-                      </h4>
-                      {approval.detail && (
-                        <p className="mt-0.5 line-clamp-2 break-words text-[11px] text-muted-foreground">
-                          {approval.detail}
-                        </p>
-                      )}
-                      <p className="mt-1 text-[11px] tabular-nums text-muted-foreground">
-                        {taskTime(approval.createdAt, locale)}
-                        {waited !== null &&
-                          ` · ${t("waiting {duration}", { duration: formatElapsedCoarse(waited) })}`}
-                        {approval.expiresAt &&
-                          ` · ${t("Expires {time}", { time: taskTime(approval.expiresAt, locale) })}`}
-                      </p>
-                      <div className="mt-2 flex items-center gap-1.5">
-                        <Button
-                          className="flex-1"
-                          disabled={busyApprovalId !== null}
-                          onClick={() => setConfirming(approval)}
-                          size="sm"
-                        >
-                          {t("Review and approve…")}
-                        </Button>
-                        <Button
-                          className="text-destructive hover:text-destructive"
-                          disabled={busyApprovalId !== null}
-                          onClick={() => void decide(approval, "reject")}
-                          size="sm"
-                          variant="ghost"
-                        >
-                          {t("Reject")}
-                        </Button>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-              {entries.length > PENDING_PREVIEW && (
-                <button
-                  aria-expanded={expanded}
-                  className="mt-1 h-8 w-full rounded-[9px] text-[12px] text-muted-foreground outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring/25"
-                  onClick={() => setExpanded((value) => !value)}
-                  type="button"
-                >
-                  {expanded ? t("Show less") : t("Show all {count}", { count: entries.length })}
-                </button>
-              )}
-            </div>
-          )}
-        </section>
-      )}
-
-      {runs.length > 0 && (
-        <section
-          aria-label={t("Run log")}
-          className={sectionClass(logOpen, "order-last mt-auto")}
-          data-bot-run-log=""
-        >
-          <SectionHeader
-            count={runs.length}
-            onToggle={() => onLogOpenChange(!logOpen)}
-            open={logOpen}
-            title={t("Run log")}
-          />
-          {logOpen && (
-            <div className="grid min-h-0 flex-1 content-start gap-0.5 overflow-y-auto">
-              {runs.map((task) => (
-                <TaskRow
-                  key={task.id}
-                  onDismiss={
-                    task.status === "running" || task.status === "queued" ? undefined : dismiss
-                  }
-                  onOpen={open}
-                  task={task}
-                />
-              ))}
-            </div>
-          )}
-        </section>
-      )}
+      <section
+        aria-label={t("Run log")}
+        className={sectionClass(logOpen, "order-last mt-auto")}
+        data-bot-run-log=""
+      >
+        <SectionHeader
+          count={today.length}
+          onToggle={() => onLogOpenChange(!logOpen)}
+          open={logOpen}
+          title={t("Run log")}
+        />
+        {logOpen && (
+          <div className="grid min-h-0 flex-1 content-start gap-0.5 overflow-y-auto">
+            {today.map((task) => (
+              <TaskRow
+                key={task.id}
+                onDismiss={
+                  task.status === "running" || task.status === "queued" ? undefined : dismiss
+                }
+                onOpen={open}
+                task={task}
+              />
+            ))}
+          </div>
+        )}
+      </section>
 
       {openTaskLive && (
         <ActivityTaskDialog
@@ -1297,6 +1602,7 @@ export function BotPendingSection({
             setOpenTask(null);
             taskTriggerRef.current?.focus({ preventScroll: true });
           }}
+          onOpenMessage={openMessage}
           onReject={(approval) => void decide(approval, "reject")}
           onSelectTask={setOpenTask}
           task={openTaskLive}
