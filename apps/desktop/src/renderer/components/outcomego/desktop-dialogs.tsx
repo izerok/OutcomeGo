@@ -1,4 +1,5 @@
 import type { BotTranscriptView, BotView, ChannelView } from "@outcomego/contracts";
+import type { GroupCoordinationInput } from "@outcomego/product-core/selection";
 import { lazy, Suspense } from "react";
 import {
   AlertDialog,
@@ -38,7 +39,7 @@ export function DesktopDialogs({
   rowTranscript: { bot: BotView; transcript: BotTranscriptView | null } | null;
   onConfirmDeleteBot: () => void;
   onConfirmDeleteGroup: () => void;
-  onCreateGroup: (name: string, botIds: string[]) => Promise<void>;
+  onCreateGroup: (name: string, botIds: string[], coordination: GroupCoordinationInput) => Promise<void>;
   onDeleteBotOpenChange: (open: boolean) => void;
   onDeleteGroupOpenChange: (open: boolean) => void;
   onNewGroupOpenChange: (open: boolean) => void;

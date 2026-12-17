@@ -43,6 +43,15 @@ import { ModelOverrideSelect } from "./settings/model-override-select";
 import { BotComputerSetting } from "./settings/bot-computer-select";
 import { BotImageGenerationSetting } from "./settings/bot-image-generation-setting";
 import { identityDraftConflict } from "../../lib/identity-conflict";
+import {
+  groupMemberLimit,
+  type GroupCoordinationInput,
+} from "@outcomego/product-core/selection";
+import {
+  CoordinatedBadge,
+  CoordinatorBadge,
+  GroupCoordinationFields,
+} from "./group-coordination";
 
 const AvatarPicker = lazy(() =>
   import("./avatar-picker").then((module) => ({ default: module.AvatarPicker }))
@@ -603,6 +612,23 @@ function BotSettings({
   );
 }
 
+function goalStatusLabel(status: string): string {
+  switch (status) {
+    case "drafting":
+      return "Drafting";
+    case "active":
+      return "In progress";
+    case "paused":
+      return "Paused";
+    case "complete":
+      return "Complete";
+    case "stopped":
+      return "Stopped";
+    default:
+      return status;
+  }
+}
+
 function GroupSettings({
   botById,
   channel,
@@ -622,6 +648,80 @@ function GroupSettings({
     description: channel.description,
   }));
   const [saveState, setSaveState] = useState<"idle" | "saving" | "error">("idle");
+  const isGroup = channel.kind === "group";
+  const [coordination, setCoordination] = useState<GroupCoordinationInput>(() => ({
+    groupMode: channel.groupMode ?? "relay",
+    coordinatorBotId: channel.coordinatorBotId ?? null,
+    wakePolicy: channel.wakePolicy ?? "chief_first",
+  }));
+  const [goalDraft, setGoalDraft] = useState({ title: "", criteria: "" });
+  const [goalBaseline, setGoalBaseline] = useState({ title: "", criteria: "" });
+  const [goalStatus, setGoalStatus] = useState<string | null>(null);
+  const [coordinationSave, setCoordinationSave] = useState<"idle" | "saving" | "error">("idle");
+  const memberBots = useMemo(
+    () =>
+      channel.members
+        .slice()
+        .sort((a, b) => a.ordinal - b.ordinal)
+        .map((member) => botById.get(member.botId))
+        .filter((bot): bot is BotView => Boolean(bot)),
+    [botById, channel.members]
+  );
+
+  // The channel view carries mode/coordinator/policy; the goal itself lives on
+  // the task board, so prefill the editor from there.
+  useEffect(() => {
+    setCoordination({
+      groupMode: channel.groupMode ?? "relay",
+      coordinatorBotId: channel.coordinatorBotId ?? null,
+      wakePolicy: channel.wakePolicy ?? "chief_first",
+    });
+    setCoordinationSave("idle");
+  }, [channel.coordinatorBotId, channel.groupMode, channel.id, channel.wakePolicy]);
+
+  useEffect(() => {
+    if (!isGroup) return;
+    const controller = new AbortController();
+    void api
+      .groupTasks(channel.id, false, controller.signal)
+      .then((board) => {
+        if (controller.signal.aborted) return;
+        const goal = board.goal;
+        const next = { title: goal?.title ?? "", criteria: goal?.criteria ?? "" };
+        setGoalDraft(next);
+        setGoalBaseline(next);
+        setGoalStatus(goal?.status ?? null);
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [channel.id, isGroup]);
+
+  const saveCoordination = async () => {
+    setCoordinationSave("saving");
+    try {
+      const coordinatorBotId =
+        coordination.groupMode === "coordinated"
+          ? coordination.coordinatorBotId &&
+            memberBots.some((member) => member.id === coordination.coordinatorBotId)
+            ? coordination.coordinatorBotId
+            : (memberBots[0]?.id ?? null)
+          : null;
+      await api.updateGroupCoordination(channel.id, {
+        groupMode: coordination.groupMode,
+        coordinatorBotId,
+        wakePolicy: coordination.wakePolicy,
+        ...(goalDraft.title !== goalBaseline.title ? { goalTitle: goalDraft.title } : {}),
+        ...(goalDraft.criteria !== goalBaseline.criteria
+          ? { goalCriteria: goalDraft.criteria }
+          : {}),
+      });
+      setCoordination((current) => ({ ...current, coordinatorBotId }));
+      setGoalBaseline(goalDraft);
+      setCoordinationSave("idle");
+    } catch {
+      setCoordinationSave("error");
+    }
+  };
   const [savingMute, setSavingMute] = useState(false);
   const draftRef = useRef(draft);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -726,6 +826,81 @@ function GroupSettings({
           <p className="text-xs text-destructive">
             {t("Could not save. Your draft is still here.")}
           </p>
+        )}
+        {isGroup && (
+          <section aria-label={t("Group coordination")} className="mt-4 grid gap-3 px-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[12px] font-medium text-foreground">
+                {t("Group coordination")}
+              </span>
+              {coordination.groupMode === "coordinated" && <CoordinatedBadge />}
+            </div>
+            <GroupCoordinationFields
+              disabled={coordinationSave === "saving"}
+              members={memberBots}
+              onChange={setCoordination}
+              value={coordination}
+            />
+            <div className="grid gap-[2px]">
+              <Label
+                className="text-[12px] font-normal leading-[18px] text-muted-foreground"
+                htmlFor={`group-goal-title-${channel.id}`}
+              >
+                {t("Goal")}
+                {goalStatus ? (
+                  <span className="ml-2 rounded-[4px] bg-subtle px-1.5 py-px text-[11px] text-foreground-secondary">
+                    {t(goalStatusLabel(goalStatus))}
+                  </span>
+                ) : null}
+              </Label>
+              <Input
+                className="h-9 rounded-[7px] border-input px-2.5 text-[14px] shadow-none focus-visible:ring-2 focus-visible:ring-ring/35"
+                id={`group-goal-title-${channel.id}`}
+                maxLength={200}
+                onChange={(event) =>
+                  setGoalDraft((current) => ({ ...current, title: event.target.value }))
+                }
+                placeholder={t("What this group must achieve")}
+                value={goalDraft.title}
+              />
+            </div>
+            <div className="grid gap-[2px]">
+              <Label
+                className="text-[12px] font-normal leading-[18px] text-muted-foreground"
+                htmlFor={`group-goal-criteria-${channel.id}`}
+              >
+                {t("Acceptance criteria")}
+              </Label>
+              <Textarea
+                className="min-h-20 resize-none rounded-[7px] border-input px-2.5 py-2 text-[14px] shadow-none focus-visible:ring-2 focus-visible:ring-ring/35"
+                id={`group-goal-criteria-${channel.id}`}
+                maxLength={4_000}
+                onChange={(event) =>
+                  setGoalDraft((current) => ({ ...current, criteria: event.target.value }))
+                }
+                placeholder={t("How the coordinator judges the work done")}
+                value={goalDraft.criteria}
+              />
+            </div>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <Button
+                className="h-9 w-full sm:w-auto"
+                disabled={
+                  coordinationSave === "saving" ||
+                  (coordination.groupMode === "coordinated" && memberBots.length === 0)
+                }
+                onClick={() => void saveCoordination()}
+                type="button"
+              >
+                {coordinationSave === "saving" ? t("Saving…") : t("Save coordination")}
+              </Button>
+              {coordinationSave === "error" && (
+                <p className="text-xs text-destructive">
+                  {t("Could not save coordination. Check your connection and try again.")}
+                </p>
+              )}
+            </div>
+          </section>
         )}
         {channel.kind === "group" && (
           <div className="flex items-center justify-between gap-3 px-2 py-2">
@@ -974,8 +1149,12 @@ export const Inspector = memo(function Inspector({
       ) : (
         <>
           <section aria-label={t("Members")} className="sand-group-members-section">
-            <div className="px-2 text-[12px] leading-5 text-foreground-secondary">
-              {t("Members")}
+            <div className="flex flex-wrap items-center gap-2 px-2 text-[12px] leading-5 text-foreground-secondary">
+              <span>{t("Members")}</span>
+              <span>
+                {members.length}/{groupMemberLimit(channel.groupMode)}
+              </span>
+              {channel.groupMode === "coordinated" && <CoordinatedBadge />}
             </div>
             <div className="mt-1">
               {members.map((member) => (
@@ -993,6 +1172,8 @@ export const Inspector = memo(function Inspector({
                     <span className="sand-group-member-name min-w-0 flex-1 truncate text-[13px]">
                       {member.name}
                     </span>
+                    {channel.groupMode === "coordinated" &&
+                      channel.coordinatorBotId === member.id && <CoordinatorBadge />}
                   </button>
                   <button
                     aria-label={t("Remove {name}", { name: member.name })}
@@ -1010,7 +1191,9 @@ export const Inspector = memo(function Inspector({
                   <button
                     className="sand-group-member-add-row sand-group-member-add mt-0.5 flex h-9 w-full items-center gap-2 rounded-[9px] px-2 text-left text-[13px] text-foreground-secondary outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/35 disabled:pointer-events-none disabled:opacity-45"
                     disabled={
-                      members.length >= 6 || addableMembers.length === 0 || memberMutationPending
+                      members.length >= groupMemberLimit(channel.groupMode) ||
+                      addableMembers.length === 0 ||
+                      memberMutationPending
                     }
                     type="button"
                   >

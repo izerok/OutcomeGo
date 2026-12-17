@@ -139,6 +139,38 @@ export type MessageRole = typeof MessageRole.Type;
 export const ChannelKind = Schema.Literal("bot_dm", "agent_dm", "group", "external_dm", "enterprise_channel");
 export type ChannelKind = typeof ChannelKind.Type;
 
+/** specs/021-统筹群模式: relay is the existing baton group; coordinated adds a coordinator. */
+export const GroupMode = Schema.Literal("relay", "coordinated");
+export type GroupMode = typeof GroupMode.Type;
+export const GroupWakePolicy = Schema.Literal("chief_first", "all_turns");
+export type GroupWakePolicy = typeof GroupWakePolicy.Type;
+export const GroupGoalStatus = Schema.Literal("drafting", "active", "paused", "complete", "stopped");
+export type GroupGoalStatus = typeof GroupGoalStatus.Type;
+export const GroupGoalStageStatus = Schema.Literal("pending", "passed", "rework");
+export type GroupGoalStageStatus = typeof GroupGoalStageStatus.Type;
+
+export interface GroupGoalStageView {
+  title: string;
+  status: GroupGoalStageStatus;
+  /** Evidence the coordinator accepted when passing the stage; null until passed. */
+  evidence: string | null;
+  /** What is missing, written when the stage was sent back for rework. */
+  reworkReason: string | null;
+}
+
+/** The one goal of a coordinated group (specs/021). Rides on GroupTaskBoard.goal. */
+export interface GroupGoalView {
+  id: string;
+  channelId: string;
+  title: string;
+  criteria: string;
+  status: GroupGoalStatus;
+  stages: GroupGoalStageView[];
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export const ChannelMessageSender = Schema.Literal("user", "agent", "system");
 export type ChannelMessageSender = typeof ChannelMessageSender.Type;
 
@@ -371,15 +403,34 @@ export type ReactToChannelMessageInput = typeof ReactToChannelMessageInput.Type;
 
 export const CreateGroupInput = Schema.Struct({
   name: Schema.String.pipe(Schema.minLength(1), Schema.maxLength(80)),
-  botIds: Schema.Array(Schema.String).pipe(Schema.minItems(1), Schema.maxItems(6)),
+  // The server enforces the per-mode cap: relay at most 6, coordinated at most 24.
+  botIds: Schema.Array(Schema.String).pipe(Schema.minItems(1), Schema.maxItems(24)),
+  groupMode: Schema.optional(GroupMode),
+  coordinatorBotId: Schema.optional(Schema.NullOr(Schema.String.pipe(Schema.minLength(1), Schema.maxLength(120)))),
+  wakePolicy: Schema.optional(GroupWakePolicy),
 });
 export type CreateGroupInput = typeof CreateGroupInput.Type;
 
 export const SetChannelMembersInput = Schema.Struct({
-  botIds: Schema.Array(Schema.String).pipe(Schema.minItems(1), Schema.maxItems(6)),
+  // The server enforces the cap for the group's mode (relay 6, coordinated 24).
+  botIds: Schema.Array(Schema.String).pipe(Schema.minItems(1), Schema.maxItems(24)),
   clientId: Schema.String.pipe(Schema.minLength(8), Schema.maxLength(120)),
 });
 export type SetChannelMembersInput = typeof SetChannelMembersInput.Type;
+
+/** specs/021: mode/coordinator/policy plus the user-editable goal title, criteria and status. */
+export const UpdateGroupCoordinationInput = Schema.Struct({
+  groupMode: Schema.optional(GroupMode),
+  coordinatorBotId: Schema.optional(
+    Schema.NullOr(Schema.String.pipe(Schema.minLength(1), Schema.maxLength(120)))
+  ),
+  wakePolicy: Schema.optional(GroupWakePolicy),
+  goalTitle: Schema.optional(Schema.String.pipe(Schema.maxLength(200))),
+  goalCriteria: Schema.optional(Schema.String.pipe(Schema.maxLength(4_000))),
+  goalStatus: Schema.optional(GroupGoalStatus),
+  clientId: Schema.String.pipe(Schema.minLength(8), Schema.maxLength(120)),
+});
+export type UpdateGroupCoordinationInput = typeof UpdateGroupCoordinationInput.Type;
 
 export const SetChannelHiddenInput = Schema.Struct({
   hidden: Schema.Boolean,
@@ -1641,6 +1692,10 @@ export const ComputerTurnRequest = Schema.Struct({
   outcomesEnabled: Schema.optional(Schema.Boolean),
   /** A member's turn in a group chat: the turn gets the group task board tools (specs/010-群任务看板). */
   groupTasksEnabled: Schema.optional(Schema.Boolean),
+  /** A member's turn in a coordinated group: the turn gets the coordination tools (specs/021). */
+  groupCoordinationEnabled: Schema.optional(Schema.Boolean),
+  /** This bot is the coordinated group's coordinator; coordinator-only tools are offered only then. */
+  isGroupCoordinator: Schema.optional(Schema.Boolean),
   /** Set by the worker only when a group room woke this bot; its messages are not a private chat turn, but the opening acknowledgement still applies. */
   groupTurn: Schema.optional(Schema.Boolean),
   model: Schema.String,
@@ -1885,6 +1940,10 @@ export interface ChannelView {
   hiddenFromSidebar?: boolean;
   /** Set on `external_dm` chats: the messaging platform the peer is on, e.g. `wechat`. */
   externalPlatform?: string;
+  /** specs/021: absent on older payloads, which are relay groups. */
+  groupMode?: GroupMode;
+  coordinatorBotId?: string | null;
+  wakePolicy?: GroupWakePolicy;
   members: ChannelMemberView[];
   /** Number of unread user-visible agent messages, synchronized across clients. */
   unreadCount?: number;
@@ -2263,6 +2322,7 @@ export * from "./messages-send";
 export * from "./outcomes";
 export * from "./library";
 export * from "./outcome-plan";
+export * from "./group-coordination";
 export * from "./group-tasks";
 export * from "./bot-recipe";
 

@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+  COORDINATED_GROUP_MAX_MEMBERS,
+  GROUP_MAX_MEMBERS,
+  groupMaxMembers,
   groupMemberMentionHandles,
+  resolveCoordinatedResponderIds,
+  resolveCoordinatedVoiceResponderIds,
+  matchVoiceResponders,
+  groupMemberTurnCap,
   groupVisibilityClauses,
   parseGroupMentions,
   resolveGroupResponderIds,
@@ -166,4 +173,107 @@ test("a turn is addressed when spoken, or when a user @-names the bot", () => {
   expect(isAddressedTurn({ rootIsVoice: false, triggerIsUser: true, triggerContent: "@everyone hi" }, bot)).toBe(true);
   expect(isAddressedTurn({ rootIsVoice: false, triggerIsUser: true, triggerContent: "大家好" }, bot)).toBe(false);
   expect(isAddressedTurn({ rootIsVoice: false, triggerIsUser: false, triggerContent: "@小菲 看看" }, bot)).toBe(false);
+});
+
+describe("coordinated group routing (specs/021)", () => {
+  test("member limits differ by mode", () => {
+    expect(GROUP_MAX_MEMBERS).toBe(6);
+    expect(COORDINATED_GROUP_MAX_MEMBERS).toBe(24);
+    expect(groupMaxMembers("relay")).toBe(6);
+    expect(groupMaxMembers("coordinated")).toBe(24);
+    expect(groupMaxMembers(undefined)).toBe(6);
+  });
+
+  test("chief_first wakes only the coordinator on a plain user message", () => {
+    expect(resolveCoordinatedResponderIds(members, "two", "chief_first", "Please review")).toEqual(["two"]);
+    expect(resolveCoordinatedResponderIds(members, "two", undefined, "Please review")).toEqual(["two"]);
+  });
+
+  test("all_turns wakes everyone on a plain user message", () => {
+    expect(resolveCoordinatedResponderIds(members, "two", "all_turns", "Please review")).toEqual([
+      "one",
+      "two",
+      "three",
+    ]);
+  });
+
+  test("@member wakes only the named members under either policy", () => {
+    expect(resolveCoordinatedResponderIds(members, "two", "chief_first", "@QA run it")).toEqual(["three"]);
+    expect(
+      resolveCoordinatedResponderIds(members, "two", "all_turns", "@Parity and @QA run it")
+    ).toEqual(["one", "three"]);
+    expect(resolveCoordinatedResponderIds(members, "two", "chief_first", "@Research Bot go")).toEqual(["two"]);
+  });
+
+  test("@all and @everyone wake everyone under either policy", () => {
+    expect(resolveCoordinatedResponderIds(members, "two", "chief_first", "@all look")).toEqual([
+      "one",
+      "two",
+      "three",
+    ]);
+    expect(resolveCoordinatedResponderIds(members, "two", "all_turns", "@everyone look")).toEqual([
+      "one",
+      "two",
+      "three",
+    ]);
+  });
+
+  test("a missing or non-member coordinator falls back to the first member", () => {
+    expect(resolveCoordinatedResponderIds(members, null, "chief_first", "hi")).toEqual(["one"]);
+    expect(resolveCoordinatedResponderIds(members, "gone", "chief_first", "hi")).toEqual(["one"]);
+    expect(resolveCoordinatedResponderIds([], "two", "chief_first", "hi")).toEqual([]);
+  });
+});
+
+describe("coordinated voice routing and message budget (specs/021)", () => {
+  const participants = [
+    { id: "chief", name: "Chief" },
+    { id: "fei", name: "小菲" },
+    { id: "qa", name: "QA" },
+  ];
+
+  test("matchVoiceResponders is empty when nobody is named", () => {
+    expect(matchVoiceResponders("please review this", participants)).toEqual([]);
+    expect(matchVoiceResponders("小菲你看一下", participants)).toEqual(["fei"]);
+    expect(matchVoiceResponders("大家一起看", participants)).toEqual(["chief", "fei", "qa"]);
+  });
+
+  test("chief_first voice wakes only the coordinator when nobody is named", () => {
+    expect(
+      resolveCoordinatedVoiceResponderIds("please review", participants, "chief", "chief_first", "qa")
+    ).toEqual(["chief"]);
+    // Naming a member wakes exactly them, even under chief_first.
+    expect(
+      resolveCoordinatedVoiceResponderIds("QA please check", participants, "chief", "chief_first", "chief")
+    ).toEqual(["qa"]);
+    // Naming the default bot explicitly is honoured, not rerouted to the coordinator.
+    expect(
+      resolveCoordinatedVoiceResponderIds("QA, you answer", participants, "chief", "chief_first", "qa")
+    ).toEqual(["qa"]);
+  });
+
+  test("all_turns voice wakes every participant when nobody is named", () => {
+    expect(
+      resolveCoordinatedVoiceResponderIds("status please", participants, "chief", "all_turns", "qa")
+    ).toEqual(["chief", "fei", "qa"]);
+  });
+
+  test("a coordinator outside the call falls back to the session bot, never a non-participant", () => {
+    const withoutChief = participants.slice(1);
+    expect(
+      resolveCoordinatedVoiceResponderIds("please review", withoutChief, "chief", "chief_first", "qa")
+    ).toEqual(["qa"]);
+    expect(
+      resolveCoordinatedVoiceResponderIds("please review", withoutChief, "chief", "chief_first", "gone")
+    ).toEqual(["fei"]);
+    expect(resolveCoordinatedVoiceResponderIds("hi", [], "chief", "chief_first", "qa")).toEqual([]);
+  });
+
+  test("the delivered-message cap scales with coordinated deliveries, relay stays flat", () => {
+    expect(groupMemberTurnCap("relay", 24)).toBe(10);
+    expect(groupMemberTurnCap(undefined, 24)).toBe(10);
+    expect(groupMemberTurnCap("coordinated", 1)).toBe(10);
+    expect(groupMemberTurnCap("coordinated", 6)).toBe(18);
+    expect(groupMemberTurnCap("coordinated", 24)).toBe(72);
+  });
 });

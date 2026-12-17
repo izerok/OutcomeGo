@@ -7,7 +7,15 @@ import {
 } from "@outcomego/contracts";
 import { COMPUTER_API_PATHS } from "@outcomego/contracts/service-protocol";
 import type { Prisma, PrismaClient } from "@outcomego/db";
-import { type AgentDataStore, type AgentMessaging, GROUP_MAX_MEMBERS } from "@outcomego/messaging";
+import {
+  advanceGroupRoundsBestEffort,
+  type AgentDataStore,
+  type AgentMessaging,
+  GROUP_MAX_MEMBERS,
+  groupMaxMembers,
+  releaseGroupTasksForBots,
+  resendSettledDelegationSummaries,
+} from "@outcomego/messaging";
 import { Effect } from "effect";
 import type { BotService } from "./bot-service";
 import { appendEvent, type ComputerFetch, hashRequest, toJson } from "./service-utils";
@@ -19,16 +27,27 @@ export const CHANNEL_UPDATE_NEEDS_MEMBER =
 export const channelNotFoundMessage = (channelId: string) =>
   `No channel found with id ${channelId}.`;
 
+/**
+ * The roster after an UpdateChannel call, remove-wins. Never truncated: the caller
+ * compares the length with the group's mode limit (relay 6, coordinated 24) and
+ * refuses the whole update when it would overflow, instead of silently dropping
+ * members off the end of a coordinated group.
+ */
 export const nextChannelMemberIds = (input: {
   current: readonly string[];
   validAdds: readonly string[];
   removes: readonly string[];
 }): string[] => {
   const removes = new Set(input.removes);
-  return [...new Set([...input.current, ...input.validAdds])]
-    .filter((id) => !removes.has(id))
-    .slice(0, GROUP_MAX_MEMBERS);
+  return [...new Set([...input.current, ...input.validAdds])].filter(
+    (id) => !removes.has(id)
+  );
 };
+
+export const channelUpdateTooLargeMessage = (groupMode: string, limit: number) =>
+  `A ${groupMode} channel can have at most ${limit} members, so this update was not applied. Remove some members first.`;
+export const CHANNEL_UPDATE_COORDINATOR_REMOVAL =
+  "The coordinator cannot be removed from a coordinated channel; reassign the coordinator in the group settings first. This update was not applied.";
 
 export class AdministrationService {
   constructor(
@@ -221,7 +240,7 @@ export class AdministrationService {
         include: { members: { orderBy: { ordinal: "asc" } } },
       });
       if (!channel)
-        return { acknowledgement: channelNotFoundMessage(input.channel_id), memberIds: [], affectedBotIds: [], changed: false };
+        return { acknowledgement: channelNotFoundMessage(input.channel_id), memberIds: [], affectedBotIds: [], changed: false, summaryRoundIds: [] as string[] };
 
       if (!(input.add_member_ids?.length || input.remove_member_ids?.length)) {
         return {
@@ -229,6 +248,7 @@ export class AdministrationService {
           memberIds: channel.members.map(({ botId }) => botId),
           affectedBotIds: [],
           changed: false,
+          summaryRoundIds: [] as string[],
         };
       }
 
@@ -254,6 +274,34 @@ export class AdministrationService {
           memberIds: channel.members.map(({ botId }) => botId),
           affectedBotIds: [],
           changed: false,
+          summaryRoundIds: [] as string[],
+        };
+      }
+      // specs/021: the cap follows the group mode and overflow refuses the whole
+      // update; the coordinator of a coordinated group cannot be removed here
+      // (reassign in settings first, which also resends owed summaries).
+      const memberLimit = groupMaxMembers(channel.groupMode);
+      if (memberIds.length > memberLimit) {
+        return {
+          acknowledgement: channelUpdateTooLargeMessage(channel.groupMode, memberLimit),
+          memberIds: channel.members.map(({ botId }) => botId),
+          affectedBotIds: [],
+          changed: false,
+          summaryRoundIds: [] as string[],
+        };
+      }
+      if (
+        channel.groupMode === "coordinated" &&
+        channel.coordinatorBotId &&
+        remove.has(channel.coordinatorBotId) &&
+        channel.members.some(({ botId }) => botId === channel.coordinatorBotId)
+      ) {
+        return {
+          acknowledgement: CHANNEL_UPDATE_COORDINATOR_REMOVAL,
+          memberIds: channel.members.map(({ botId }) => botId),
+          affectedBotIds: [],
+          changed: false,
+          summaryRoundIds: [] as string[],
         };
       }
       const previous = channel.members.map(({ botId }) => botId);
@@ -265,6 +313,12 @@ export class AdministrationService {
           ordinal,
         })),
       });
+      // Removed members cannot finish what they own: ordinary tasks release,
+      // delegated subtasks settle blocked and their fence is checked, exactly
+      // like the settings-page membership path (setGroupMembers).
+      const removedBotIds = previous.filter((botId) => !memberIds.includes(botId));
+      const { summaryRoundIds } = await releaseGroupTasksForBots(tx, removedBotIds, channel.id);
+      summaryRoundIds.push(...(await resendSettledDelegationSummaries(tx, channel.id)));
       await tx.channel.update({
         where: { id: channel.id },
         data: { updatedAt: new Date() },
@@ -291,9 +345,11 @@ export class AdministrationService {
         memberIds,
         affectedBotIds: [...new Set([...previous, ...memberIds])],
         changed: true,
+        summaryRoundIds,
       };
     });
     if (result.changed) {
+      await advanceGroupRoundsBestEffort(this.messaging, result.summaryRoundIds);
       for (const botId of result.affectedBotIds) {
         await this.agentData.writeGroupFilesForBot(botId);
       }

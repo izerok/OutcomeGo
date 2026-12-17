@@ -21,6 +21,9 @@ export function channelViews<
     directKey: string | null;
     workingDirectory: string | null;
     hiddenFromSidebar: boolean;
+    groupMode?: string;
+    coordinatorBotId?: string | null;
+    wakePolicy?: string;
     externalMapping?: { platform: string } | null;
     members: Array<{ botId: string; ordinal: number }>;
     createdAt: Date;
@@ -41,6 +44,9 @@ export function channelViews<
     directKey: channel.directKey,
     workingDirectory: channel.workingDirectory,
     hiddenFromSidebar: channel.kind === "agent_dm",
+    groupMode: (channel.groupMode ?? "relay") as Snapshot["channels"][number]["groupMode"],
+    coordinatorBotId: channel.coordinatorBotId ?? null,
+    wakePolicy: (channel.wakePolicy === "all_turns" ? "all_turns" : "chief_first") as Snapshot["channels"][number]["wakePolicy"],
     ...(channel.externalMapping ? { externalPlatform: channel.externalMapping.platform } : {}),
     members: channel.members.map((member) => ({ botId: member.botId, ordinal: member.ordinal })),
     unreadCount:

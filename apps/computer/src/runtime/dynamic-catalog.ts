@@ -4,6 +4,11 @@ import { READ_AGENT_ACTIVITY_TOOL, parseReadAgentActivityInput } from "@outcomeg
 import { OUTCOME_CHAT_TOOLS, decodeOutcomeChatInput } from "@outcomego/contracts/outcome-chat";
 import { goalThreadToolsForPurpose } from "@outcomego/contracts/outcome-thread";
 import { GROUP_TASK_TOOLS, decodeGroupTaskInput } from "@outcomego/contracts/group-tasks";
+import {
+  GROUP_COORDINATION_TOOLS,
+  decodeGroupCoordinationInput,
+  visibleGroupCoordinationToolNames,
+} from "@outcomego/contracts/group-coordination";
 import { isReadonlyConnectorRead } from "@outcomego/contracts/plugin-namespaces";
 import { allowsCursorTool } from "./access-mode";
 import { normalizeMainToolArguments } from "@outcomego/contracts/reference-main-parsers";
@@ -220,6 +225,23 @@ export function dynamicCatalog(
           inputSchema: tool.inputSchema as unknown as Readonly<Record<string, unknown>>,
           source: "first-party",
           decodeArguments: (args) => decodeGroupTaskInput(tool.name, args),
+          execute: (turn, callId, args, signal) =>
+            callControlPlaneTool(turn, callId, tool.name, args, signal),
+        }))
+      : []),
+    // Coordinated-group tools (specs/021): the coordinator gets all five, an ordinary
+    // member only ReportGroupWork; never workers, routines or read-only runs.
+    ...(active.groupCoordinationEnabled && active.runtimeProfile !== "subagent" && active.requestSource !== "automation" && (active.accessMode ?? "full") === "full" && !active.goalThread
+      ? GROUP_COORDINATION_TOOLS.filter((tool) =>
+          visibleGroupCoordinationToolNames({
+            groupCoordinationEnabled: true,
+            isGroupCoordinator: active.isGroupCoordinator === true,
+          }).includes(tool.name)
+        ).map((tool): RuntimeDynamicTool => ({
+          ...tool,
+          inputSchema: tool.inputSchema as unknown as Readonly<Record<string, unknown>>,
+          source: "first-party",
+          decodeArguments: (args) => decodeGroupCoordinationInput(tool.name, args),
           execute: (turn, callId, args, signal) =>
             callControlPlaneTool(turn, callId, tool.name, args, signal),
         }))

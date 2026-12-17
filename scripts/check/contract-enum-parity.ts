@@ -9,6 +9,7 @@ const names = [
   { contract: "ConversationContinuity", prisma: "ConversationContinuity", database: "outcomego_conversation_continuity" },
   { contract: "MessageRole", prisma: "MessageRole", database: "outcomego_message_role" },
   { contract: "ChannelKind", prisma: "ChannelKind", database: "outcomego_channel_kind" },
+  { contract: "GroupMode", prisma: "GroupMode", database: "outcomego_group_mode" },
   { contract: "ChannelMessageSender", prisma: "ChannelMessageSender", database: "outcomego_channel_message_sender" },
   { contract: "RunOrigin", prisma: "RunOrigin", database: "outcomego_run_origin" },
   { contract: "RunStatus", prisma: "RunStatus", database: "outcomego_run_status" },

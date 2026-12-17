@@ -104,6 +104,7 @@ import type {
   SystemActivityView,
   UpdateBotInput,
   UpdateChannelProfileInput,
+  UpdateGroupCoordinationInput,
   UpdateRoutineInput,
   UploadAssetInput,
 } from "@outcomego/contracts";
@@ -773,6 +774,18 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
         method: "PUT",
         body: JSON.stringify({ pngBase64, clientId: createId() }),
       }),
+    /** specs/021: mode/coordinator/policy and the user-editable goal of a group. */
+    updateGroupCoordination: (
+      channelId: string,
+      input: Omit<UpdateGroupCoordinationInput, "clientId"> & { clientId?: string }
+    ) =>
+      transport.request<ChannelView>(
+        `/api/v0/channels/${encodeURIComponent(channelId)}/coordination`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ ...input, clientId: input.clientId ?? createId() }),
+        }
+      ),
     setChannelMembers: (channelId: string, botIds: string[]) => {
       const input: SetChannelMembersInput = { botIds, clientId: createId() };
       return transport.request<ChannelView>(

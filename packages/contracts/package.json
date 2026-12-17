@@ -80,6 +80,7 @@
     "./outcome-chat": "./src/outcome-chat.ts",
     "./outcome-chat-card": "./src/outcome-chat-card.ts",
     "./group-tasks": "./src/group-tasks.ts",
+    "./group-coordination": "./src/group-coordination.ts",
     "./outcome-thread": "./src/outcome-thread.ts",
     "./outcome-inbox": "./src/outcome-inbox.ts",
     "./outcome-inbox-categories": "./src/outcome-inbox-categories.ts",

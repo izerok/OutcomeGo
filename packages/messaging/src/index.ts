@@ -125,23 +125,56 @@ import { fromPrisma, type PgBoss } from "pg-boss";
 import { AgentDataStore, type AgentPromptContext } from "./agent-data";
 import { AssetStore, MAX_MESSAGE_ASSETS, inlineTurnImages } from "./asset-store";
 import {
-  GROUP_MAX_MEMBER_TURNS,
-  GROUP_MAX_MEMBERS,
+  COORDINATED_GROUP_MAX_MEMBERS,
   GROUP_MAX_MESSAGES_PER_TURN,
   GROUP_MAX_ROUNDS,
+  groupMemberTurnCap,
   groupVisibilityClauses,
   isAddressedTurn,
+  resolveCoordinatedResponderIds,
   resolveGroupResponderIds,
   resolveRelayResponders,
   rotateGroupResponders,
 } from "./group-routing";
+import {
+  GroupCoordinationService,
+  renderGroupCoordinationAmbient,
+  toGroupGoalView,
+} from "./group-coordination";
 import { appendRoutineRunLedger, followUserTimeZone, pinRoutinesToScheduledZone } from "./routines";
 import { groupMessageCount, stageFallbackMessage, stageGroupMessage, settleGroupOutbox } from "./group-outbox";
 import { groupRoutineState } from "./group-routine-state";
 import { lockGroupExecution, lockGroupRound, lockGroupDelivery } from "./group-supersession";
 export { lockGroupExecution, stopGroupRoundChain, supersedeGroupUserTurns, type StoppedGroupRoundChain, type StopGroupRoundResult } from "./group-supersession";
 export { groupRoutineState } from "./group-routine-state";
-export { GroupTaskService, releaseGroupTasksForBots, type CreateGroupTaskInput, type UpdateGroupTaskInput, type ListGroupTasksInput, type GroupTaskRunScope } from "./group-tasks";
+export { GroupTaskService, delegationTriggerTaskId, releaseGroupTasksForBots, type CreateGroupTaskInput, type ReleaseGroupTasksResult, type UpdateGroupTaskInput, type ListGroupTasksInput, type GroupTaskRunScope } from "./group-tasks";
+export {
+  GroupCoordinationService,
+  GROUP_COORDINATION_CHANGED_TOPIC,
+  COORDINATION_MEMORY_MAX_LENGTH,
+  GROUP_GOAL_LIMITS,
+  LEFT_MEMBER_NOTE,
+  UNREPORTED_NOTE,
+  activeCoordinatorBotId,
+  advanceGroupRoundsBestEffort,
+  checkDelegationFence,
+  fenceReady,
+  isFenceSettledStatus,
+  nextGoalStatus,
+  normalizeGoalStages,
+  parseGroupGoalStages,
+  planGoalStageReview,
+  renderGroupCoordinationAmbient,
+  resendSettledDelegationSummaries,
+  toGroupGoalView,
+  type DelegateGroupWorkInput,
+  type DelegateGroupWorkResult,
+  type GroupCoordinationHost,
+  type ReportGroupWorkInput,
+  type ReportGroupWorkResult,
+  type ReviewGroupStageInput,
+  type SetGroupGoalInput,
+} from "./group-coordination";
 import {
   AUTOMATION_DELEGATING_SECTION,
   DELEGATING_SECTION,
@@ -244,6 +277,10 @@ export interface PlatformPrompt {
   outcomesEnabled?: boolean;
   /** The turn is a member's turn in a group chat: the worker forwards it so the computer offers the group task tools (specs/010). */
   groupTasksEnabled?: boolean;
+  /** The turn is in a coordinated group (specs/021): the worker forwards it so the computer offers the coordination tools. */
+  groupCoordinationEnabled?: boolean;
+  /** This bot coordinates that group; coordinator-only tools are offered only then. */
+  isGroupCoordinator?: boolean;
   acknowledgement?: {
     sections: PromptSectionReceipt[];
     memory?: MemoryContextReceipt;
@@ -960,6 +997,8 @@ export async function groupRootVoice(
 export class AgentMessaging {
   readonly agentData: AgentDataStore;
   readonly assets: AssetStore;
+  /** specs/021 coordinated-group delegation, reports, fence, goal and shared memory. */
+  readonly groupCoordination: GroupCoordinationService;
 
   constructor(
     readonly prisma: PrismaClient,
@@ -968,6 +1007,7 @@ export class AgentMessaging {
     assets?: AssetStore
   ) {
     this.agentData = agentData ?? new AgentDataStore(prisma);
+    this.groupCoordination = new GroupCoordinationService(prisma, this);
     this.assets =
       assets ??
       new AssetStore({
@@ -1558,9 +1598,28 @@ export class AgentMessaging {
       select: { sender: true, content: true },
     });
     const eligible = allMembers.filter((member) => member.botId !== input.initiatorBotId);
+    // specs/021: in a coordinated group a user (or system seed) message wakes by policy,
+    // a bot's visible reply wakes nobody, and explicit responderIds (delegation, summary,
+    // voice) are honoured as given. Relay routing below is unchanged.
+    const coordination = input.responderIds
+      ? null
+      : await tx.channel.findUnique({
+          where: { id: input.channelId },
+          select: { groupMode: true, coordinatorBotId: true, wakePolicy: true },
+        });
+    const coordinated = coordination?.groupMode === "coordinated";
     const responderIds = input.responderIds
       ? [...input.responderIds]
-      : resolveGroupResponderIds(
+      : coordinated
+        ? triggerMessage.sender === "agent"
+          ? []
+          : resolveCoordinatedResponderIds(
+              eligible.map((member) => ({ id: member.bot.id, name: member.bot.name })),
+              coordination.coordinatorBotId,
+              coordination.wakePolicy === "all_turns" ? "all_turns" : "chief_first",
+              triggerMessage.content
+            )
+        : resolveGroupResponderIds(
           eligible.map((member) => ({ id: member.bot.id, name: member.bot.name })),
           history.map((message) => ({
             sender: message.sender,
@@ -1576,7 +1635,7 @@ export class AgentMessaging {
           }
         );
     const membersById = new Map(eligible.map((member) => [member.botId, member] as const));
-    const members = (input.responderIds ? responderIds : rotateGroupResponders(responderIds, roundIndex))
+    const members = (input.responderIds || coordinated ? responderIds : rotateGroupResponders(responderIds, roundIndex))
       .flatMap((botId) => {
         const member = membersById.get(botId);
         return member ? [member] : [];
@@ -1650,7 +1709,15 @@ export class AgentMessaging {
         if (round.deliveries.some((delivery) => ["queued", "processing"].includes(delivery.status)))
           return false;
         const deliveredMessages = await groupMessageCount(tx, round.channelId, round.rootMessageId);
-        if (deliveredMessages >= GROUP_MAX_MEMBER_TURNS) {
+        // specs/021: the delivered-message budget is shared with settleGroupOutbox
+        // (groupMemberTurnCap) so a 24-member all_turns round is not truncated by
+        // one side while the other still expects replies.
+        const coordinated = round.channel.groupMode === "coordinated";
+        const memberTurnCap = groupMemberTurnCap(
+          round.channel.groupMode,
+          round.deliveries.length
+        );
+        if (deliveredMessages >= memberTurnCap) {
           await tx.channelDelivery.updateMany({ where: { roundId, status: "pending" }, data: { status: "skipped", completedAt: new Date() } });
           for (const pending of round.deliveries) if (pending.status === "pending") pending.status = "skipped";
         }
@@ -1724,11 +1791,13 @@ export class AgentMessaging {
             });
           };
           const rootVoice = await groupRootVoice(tx, round.rootMessageId);
-          if (rootVoice) {
+          if (rootVoice && !coordinated) {
             // A spoken room has no free-running follow-up rounds. A reply that @-names another
             // participant hands that member the next turn. It starts as soon as the reply is
             // published, while the voice session is still speaking it, so thinking and speech overlap.
-            if (round.roundIndex + 1 >= GROUP_MAX_ROUNDS || deliveredMessages >= GROUP_MAX_MEMBER_TURNS) return null;
+            // specs/021: coordinated groups never relay — a bot reply wakes nobody,
+            // voice included; only the user or DelegateGroupWork wakes the next turn.
+            if (round.roundIndex + 1 >= GROUP_MAX_ROUNDS || deliveredMessages >= memberTurnCap) return null;
             const runIds = round.deliveries.flatMap((candidate) => (candidate.run ? [candidate.run.id] : []));
             const reply = runIds.length
               ? await tx.channelMessage.findFirst({
@@ -1756,9 +1825,15 @@ export class AgentMessaging {
             });
             return relay.status === "completed" ? null : relay.id;
           }
+          if (coordinated) {
+            // specs/021 three-state wake: the round ends here. Only a user message or an
+            // explicit delegation wakes anyone next.
+            await finishGroupRoutine();
+            return null;
+          }
           if (
             round.roundIndex + 1 >= GROUP_MAX_ROUNDS ||
-            deliveredMessages >= GROUP_MAX_MEMBER_TURNS || round.channel.members.length === 1
+            deliveredMessages >= memberTurnCap || round.channel.members.length === 1
           ) {
             await finishGroupRoutine();
             return null;
@@ -1802,7 +1877,12 @@ export class AgentMessaging {
             where: { id: delivery.id },
             data: { status: "skipped", completedAt: new Date() },
           });
-          return round.id;
+          const summaryRoundId = await this.groupCoordination.settleUnreportedInTx(tx, {
+            channelId: round.channelId,
+            botId: delivery.botId,
+            triggerMetadata: round.triggerMessage.metadata,
+          });
+          return summaryRoundId ? [round.id, summaryRoundId] : round.id;
         }
         const rootSequence = await tx.channelMessage
           .findUniqueOrThrow({ where: { id: round.rootMessageId } })
@@ -1901,7 +1981,7 @@ export class AgentMessaging {
               : null,
           };
         });
-        const remainingMemberTurns = GROUP_MAX_MEMBER_TURNS - deliveredMessages;
+        const remainingMemberTurns = memberTurnCap - deliveredMessages;
         const routineTask = await tx.routineExecution.findUnique({ where: { channelMessageId: round.rootMessageId }, include: { routineRevision: true, routine: { select: { name: true } } } });
         const content = buildGroupTurnPrompt({
           groupName: round.channel.name,
@@ -1944,7 +2024,11 @@ export class AgentMessaging {
         return null;
       });
       if (settledRoutine) await this.onGroupRoutineSettled?.(settledRoutine);
-      if (shouldAdvanceAgain) await this.advanceRound(shouldAdvanceAgain);
+      if (shouldAdvanceAgain)
+        for (const nextRoundId of Array.isArray(shouldAdvanceAgain)
+          ? shouldAdvanceAgain
+          : [shouldAdvanceAgain])
+          await this.advanceRound(nextRoundId);
     } catch (error) {
       if ((error as { code?: string }).code !== "P2002") throw error;
     }
@@ -1953,6 +2037,7 @@ export class AgentMessaging {
   async retryInterruptedGroupDelivery(deliveryId: string, runId: string): Promise<void> {
     let roundId: string | null = null;
     let settledRunId: string | null = null;
+    let summaryRoundId: string | null = null;
     await this.prisma.$transaction(async (tx) => {
       await lockGroupDelivery(tx, deliveryId);
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`delivery:${deliveryId}`}))`;
@@ -1971,6 +2056,7 @@ export class AgentMessaging {
         });
         const members = await tx.channelMember.findMany({ where: { channelId: prepared[0]!.channelId }, select: { botId: true } });
         await this.scheduleTranscriptProjection(tx, members.map(member => member.botId));
+        summaryRoundId = await this.settleUnreportedForDelivery(tx, delivery);
         roundId = delivery.roundId;
         settledRunId = runId;
         return;
@@ -1986,6 +2072,7 @@ export class AgentMessaging {
       if (priorWakeCount >= 3) {
         await tx.channelDelivery.update({ where: { id: deliveryId }, data: { status: "failed", completedAt: new Date(),
           error: { code: "group_redelivery_limit", message: "The room turn was interrupted three times" } } });
+        summaryRoundId = await this.settleUnreportedForDelivery(tx, delivery);
         roundId = delivery.roundId;
         return;
       }
@@ -2018,6 +2105,7 @@ export class AgentMessaging {
     if (roundId) {
       if (settledRunId) await this.notifyGroupDeliverySettled({ runId: settledRunId, roundId });
       await this.advanceRound(roundId);
+      if (summaryRoundId) await this.advanceRound(summaryRoundId);
     }
   }
 
@@ -2064,6 +2152,27 @@ export class AgentMessaging {
     await stageFallbackMessage(tx, delivery.id, delivery.run.id, normalized.content);
   }
 
+  /**
+   * specs/021 delivery hook: a delegated member whose delivery settled without a report
+   * has their subtask settled as blocked (unreported) and the fence checked, inside the
+   * delivery transaction. Returns the summary round to advance after commit.
+   */
+  private async settleUnreportedForDelivery(
+    tx: Prisma.TransactionClient,
+    delivery: { botId: string; roundId: string }
+  ): Promise<string | null> {
+    const round = await tx.channelRound.findUnique({
+      where: { id: delivery.roundId },
+      select: { channelId: true, triggerMessage: { select: { metadata: true } } },
+    });
+    if (!round) return null;
+    return this.groupCoordination.settleUnreportedInTx(tx, {
+      channelId: round.channelId,
+      botId: delivery.botId,
+      triggerMetadata: round.triggerMessage.metadata,
+    });
+  }
+
   async completeDelivery(
     deliveryId: string,
     status: "completed" | "failed" | "skipped",
@@ -2079,6 +2188,7 @@ export class AgentMessaging {
       return;
     }
     let settledRunId: string | null = null;
+    let summaryRoundId: string | null = null;
     await this.prisma.$transaction(async (tx) => {
       await lockGroupDelivery(tx, deliveryId);
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`delivery:${deliveryId}`}))`;
@@ -2107,9 +2217,11 @@ export class AgentMessaging {
           payload: json({ deliveryId, roundId: delivery.roundId, status }),
         },
       });
+      summaryRoundId = await this.settleUnreportedForDelivery(tx, current);
     });
     if (settledRunId) await this.notifyGroupDeliverySettled({ runId: settledRunId, roundId: delivery.roundId });
     await this.advanceRound(delivery.roundId);
+    if (summaryRoundId) await this.advanceRound(summaryRoundId);
   }
 
   async recoverRounds(): Promise<void> {
@@ -2292,6 +2404,35 @@ export class AgentMessaging {
       }));
     // Null outside a group the bot belongs to; an automation or goal run never sees the shared board.
     const groupBoard = !automation && channelId ? await new GroupTaskService(this.prisma).snapshotFor(botId, channelId) : null;
+    // specs/021: coordinated groups add an ambient coordination block and the tool flags.
+    const coordination = groupBoard !== null && channelId
+      ? await this.prisma.channel.findFirst({
+          where: { id: channelId, kind: "group", archivedAt: null, groupMode: "coordinated" },
+          select: {
+            name: true,
+            coordinatorBotId: true,
+            wakePolicy: true,
+            coordinationMemory: true,
+            groupGoal: true,
+            members: {
+              where: { bot: { status: "active" } },
+              select: { bot: { select: { id: true, name: true } } },
+            },
+          },
+        })
+      : null;
+    const coordinationAmbient = coordination
+      ? renderGroupCoordinationAmbient({
+          groupName: coordination.name,
+          coordinatorName:
+            coordination.members.find((member) => member.bot.id === coordination.coordinatorBotId)
+              ?.bot.name ?? null,
+          isCoordinator: coordination.coordinatorBotId === botId,
+          wakePolicy: coordination.wakePolicy === "all_turns" ? "all_turns" : "chief_first",
+          goal: coordination.groupGoal ? toGroupGoalView(coordination.groupGoal) : null,
+          memory: coordination.coordinationMemory,
+        })
+      : null;
     const [agentPrompt, taskConfiguration] = await Promise.all([
       this.agentData.promptContext(botId, contextSessionId, channelId),
       taskConfigurationSnapshot ?? this.agentData.loadTaskConfiguration(),
@@ -2324,7 +2465,7 @@ export class AgentMessaging {
                 bot: { status: "active", subagentIdentity: { is: null } },
               },
               orderBy: { ordinal: "asc" },
-              take: GROUP_MAX_MEMBERS,
+              take: COORDINATED_GROUP_MAX_MEMBERS,
               select: {
                 bot: { select: { id: true, name: true, description: true, hiddenFromSidebar: true } },
               },
@@ -2497,10 +2638,17 @@ export class AgentMessaging {
       outcomesEnabled,
       // Present only for a group turn, so every other platform prompt is exactly what it was.
       ...(groupBoard !== null ? { groupTasksEnabled: true } : {}),
+      ...(coordination
+        ? {
+            groupCoordinationEnabled: true,
+            isGroupCoordinator: coordination.coordinatorBotId === botId,
+          }
+        : {}),
       automationStatus: frozen.automationStatus?.note ?? null,
       ambientContext: outcomeContext ?? (automation ? null : [
         dismissedWidgetPrompts.length > 0 ? buildDismissedQuestionsNote(dismissedWidgetPrompts) : "",
         groupBoard ?? "",
+        coordinationAmbient ?? "",
         ...richMessagePrompts,
         ...automationResults.map((result) => {
           const routine = resultRoutines.get(result.runId);

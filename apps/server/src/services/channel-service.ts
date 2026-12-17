@@ -437,6 +437,8 @@ export class ChannelService {
 
   setGroupMembers = forwardServiceMethod(() => this.groups.setGroupMembers);
 
+  updateGroupCoordination = forwardServiceMethod(() => this.groups.updateGroupCoordination);
+
   sendGroupMessage = (
     channelId: string,
     input: SendMessageInput,

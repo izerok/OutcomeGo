@@ -1,7 +1,24 @@
 export const GROUP_MAX_MEMBERS = 6;
+/** specs/021-统筹群模式: coordinated groups seat more members; relay stays at GROUP_MAX_MEMBERS. */
+export const COORDINATED_GROUP_MAX_MEMBERS = 24;
+export const groupMaxMembers = (mode: "relay" | "coordinated" | null | undefined): number =>
+  mode === "coordinated" ? COORDINATED_GROUP_MAX_MEMBERS : GROUP_MAX_MEMBERS;
 export const GROUP_MAX_ROUNDS = 3;
 export const GROUP_MAX_MEMBER_TURNS = 10;
 export const GROUP_MAX_MESSAGES_PER_TURN = 3;
+/**
+ * Delivered-message budget for one root message, shared by advanceRound (which skips
+ * pending deliveries past it) and settleGroupOutbox (which drops staged replies past
+ * it): a coordinated round may seat 24 members, so its budget scales with the round's
+ * deliveries; the relay budget is the flat GROUP_MAX_MEMBER_TURNS.
+ */
+export const groupMemberTurnCap = (
+  mode: "relay" | "coordinated" | null | undefined,
+  deliveryCount: number
+): number =>
+  mode === "coordinated"
+    ? Math.max(GROUP_MAX_MEMBER_TURNS, deliveryCount * GROUP_MAX_MESSAGES_PER_TURN)
+    : GROUP_MAX_MEMBER_TURNS;
 export const EVERYONE_MENTION_ID = "__everyone__";
 
 export interface GroupMentionMember {
@@ -105,6 +122,28 @@ export const resolveGroupResponderIds = (
   return mentions.memberIds;
 };
 
+/**
+ * specs/021: who a user message wakes in a coordinated group. @all/@everyone wakes everyone,
+ * @member wakes only the named members, and a plain message follows the wake policy:
+ * chief_first wakes only the coordinator, all_turns wakes everyone. A coordinator who is
+ * not among the (active) members falls back to the first member so the user is not left
+ * without an answer. Bot replies are visible only and never reach this function.
+ */
+export const resolveCoordinatedResponderIds = (
+  members: readonly GroupMentionMember[],
+  coordinatorBotId: string | null | undefined,
+  wakePolicy: "chief_first" | "all_turns" | null | undefined,
+  text: string
+): string[] => {
+  if (members.length === 0) return [];
+  const mentions = parseGroupMentions(text, members);
+  if (mentions.isEveryone) return members.map((member) => member.id);
+  if (mentions.memberIds.length > 0) return mentions.memberIds;
+  if (wakePolicy === "all_turns") return members.map((member) => member.id);
+  const coordinator = members.find((member) => member.id === coordinatorBotId);
+  return [coordinator?.id ?? members[0]!.id];
+};
+
 export const rotateGroupResponders = (
   memberIds: readonly string[],
   roundIndex: number
@@ -136,10 +175,14 @@ const foldHomophones = (value: string) => [...value].map((char) => HOMOPHONES.ge
 const COLLECTIVE_PHRASES_ZH = ["所有人", "大家", "你们", "你俩", "两位", "各位", "诸位"];
 const COLLECTIVE_PHRASES_EN = ["everyone", "everybody", "you two", "you both", "both of you", "you all", "all of you", "y'all"];
 
-export const resolveVoiceResponders = (
+/**
+ * Participants a spoken transcript names (collective address names everyone), in
+ * participant order; empty when it names nobody. Callers decide the fallback:
+ * relay voice falls back to the session bot, coordinated voice to the wake policy.
+ */
+export const matchVoiceResponders = (
   text: string,
-  participants: readonly GroupMentionMember[],
-  defaultBotId: string
+  participants: readonly GroupMentionMember[]
 ): string[] => {
   const normalized = normalizeHandle(text);
   if (
@@ -165,7 +208,40 @@ export const resolveVoiceResponders = (
   );
   return longestMatches.length > 0
     ? participants.filter((participant) => longestMatches.some((match) => match.participant.id === participant.id)).map((participant) => participant.id)
-    : [defaultBotId];
+    : [];
+};
+
+export const resolveVoiceResponders = (
+  text: string,
+  participants: readonly GroupMentionMember[],
+  defaultBotId: string
+): string[] => {
+  const matched = matchVoiceResponders(text, participants);
+  return matched.length > 0 ? matched : [defaultBotId];
+};
+
+/**
+ * specs/021: who a spoken transcript wakes in a coordinated group. Naming a
+ * participant (or everyone) wakes exactly them, like a text @; a transcript that
+ * names nobody follows the wake policy among the voice participants: all_turns
+ * wakes every participant, chief_first wakes the coordinator when they are in the
+ * call and otherwise the session's default bot (never a non-participant).
+ */
+export const resolveCoordinatedVoiceResponderIds = (
+  text: string,
+  participants: readonly GroupMentionMember[],
+  coordinatorBotId: string | null | undefined,
+  wakePolicy: "chief_first" | "all_turns" | null | undefined,
+  defaultBotId: string
+): string[] => {
+  if (participants.length === 0) return [];
+  const matched = matchVoiceResponders(text, participants);
+  if (matched.length > 0) return matched;
+  if (wakePolicy === "all_turns") return participants.map((participant) => participant.id);
+  const coordinator = participants.find((participant) => participant.id === coordinatorBotId);
+  if (coordinator) return [coordinator.id];
+  const fallback = participants.find((participant) => participant.id === defaultBotId);
+  return [fallback?.id ?? participants[0]!.id];
 };
 
 /**
