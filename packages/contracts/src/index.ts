@@ -167,7 +167,8 @@ export const RuntimeRequestSource = Schema.Literal(
   "handoff-resume",
   "broadcast",
   "connector",
-  "voice-call"
+  "voice-call",
+  "voice-digest-silent"
 );
 export type RuntimeRequestSource = typeof RuntimeRequestSource.Type;
 
@@ -1598,6 +1599,7 @@ export const ComputerTurnRequest = Schema.Struct({
   todoUpdate: Schema.optional(Schema.NullOr(Schema.String)),
   resetSelfSummaryCount: Schema.optional(Schema.Boolean),
   requestSource: Schema.optional(RuntimeRequestSource),
+  disableHostScreen: Schema.optional(Schema.Boolean),
   /** Set by the worker only for an Outcome sub-thread; routine and ordinary turns omit it. */
   outcomeThread: Schema.optional(Schema.Struct({ workItemId: Schema.String })),
   /** Set by the worker only for a turn of a goal's own thread (specs/004.8, 004.9). */

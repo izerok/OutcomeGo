@@ -17,7 +17,7 @@ interface ObjectSchema {
   description?: string;
 }
 
-const AX_ACTION_NAMES = ["ax_press", "ax_focus", "ax_insert_text"] as const;
+const AX_ACTION_NAMES = ["ax_press", "ax_focus", "ax_insert_text", "focus_app"] as const;
 
 const computerSchema = COMPUTER_USE_TOOL.inputSchema as ObjectSchema;
 
@@ -91,6 +91,23 @@ const hostScreenInputSchema: ObjectSchema = {
     then: extendThenSchema(computerSchema.properties.then ?? {}),
     target: axTargetPropertySchema,
     replace: replacePropertySchema,
+    app: {
+      type: "string",
+      minLength: 1,
+      maxLength: 128,
+      description: "For focus_app: target application name (e.g. Microsoft Edge, Safari, Finder).",
+    },
+    bundleId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 256,
+      description: "For focus_app: target macOS bundle identifier (e.g. com.microsoft.edgemac).",
+    },
+    pid: {
+      type: "integer",
+      minimum: 1,
+      description: "For focus_app: target application process ID.",
+    },
     machineId: {
       type: "string",
       minLength: 1,
@@ -173,19 +190,40 @@ export const HostScreenAxActionInput = Schema.Struct({
 );
 export type HostScreenAxActionInput = typeof HostScreenAxActionInput.Type;
 
-/** Single HostScreen action: either a Drive/Computer action or a Background Accessibility action. */
-export const HostScreenActionInput = Schema.Union(ComputerUseActionInput, HostScreenAxActionInput);
+/** App/window activation action: brings a running or installed Mac app to the front without guessing coordinates. */
+export const HostScreenFocusAppActionInput = Schema.Struct({
+  action: Schema.Literal("focus_app"),
+  app: Schema.optional(Schema.String.pipe(Schema.minLength(1), Schema.maxLength(128))),
+  bundleId: Schema.optional(Schema.String.pipe(Schema.minLength(1), Schema.maxLength(256))),
+  pid: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.greaterThan(0))),
+}).pipe(
+  Schema.filter(
+    (input) =>
+      input.app !== undefined || input.bundleId !== undefined || input.pid !== undefined,
+    { message: () => "focus_app requires at least one of app, bundleId, or pid" }
+  )
+);
+export type HostScreenFocusAppActionInput = typeof HostScreenFocusAppActionInput.Type;
+
+/** Single HostScreen action: Drive/Computer action, Background Accessibility action, or app activation. */
+export const HostScreenActionInput = Schema.Union(
+  ComputerUseActionInput,
+  HostScreenAxActionInput,
+  HostScreenFocusAppActionInput
+);
 export type HostScreenActionInput = typeof HostScreenActionInput.Type;
 
 const HostScreenFollowUp = Schema.Array(HostScreenActionInput).pipe(
   Schema.minItems(1),
-  Schema.maxItems(9),
+  Schema.maxItems(31),
   Schema.filter((actions) => actions.every((action) => action.action !== "screenshot"), {
     message: () => "Batched follow-up actions cannot take intermediate screenshots",
   })
 );
 
 const HostScreenEnvelope = Schema.Struct({
+  voiceSessionId: Schema.optional(Schema.String.pipe(Schema.minLength(1))),
+  voiceAuthEpoch: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.positive())),
   then: Schema.optional(HostScreenFollowUp),
   description: Schema.optional(Schema.String),
   machineId: Schema.optional(Schema.String.pipe(Schema.minLength(1), Schema.maxLength(128))),
@@ -195,7 +233,13 @@ const HostScreenEnvelope = Schema.Struct({
 /** Backward-compatible HostScreen input: all Computer actions plus Background Accessibility actions and routing fields. */
 export const HostScreenInput = Schema.Union(
   Schema.extend(ComputerUseActionInput, HostScreenEnvelope),
-  Schema.extend(HostScreenAxActionInput, HostScreenEnvelope)
+  Schema.extend(HostScreenAxActionInput, HostScreenEnvelope),
+  Schema.extend(HostScreenFocusAppActionInput, HostScreenEnvelope)
+).pipe(
+  Schema.filter(
+    (input) => !input.then || Boolean(input.voiceSessionId) || input.then.length <= 9,
+    { message: () => "Non-voice HostScreen calls allow at most 9 follow-up actions" }
+  )
 );
 export type HostScreenInput = typeof HostScreenInput.Type;
 
@@ -215,6 +259,71 @@ export interface HostScreenFrame {
   width: number;
   height: number;
   displays: number;
+}
+
+export interface VoiceScreenAuthorization {
+  voiceSessionId?: string;
+  voiceAuthEpoch?: number;
+}
+
+export interface HostScreenVoiceSessionRequest {
+  voiceAuthEpoch?: number;
+  voiceSessionId: string;
+  action: "start" | "stop" | "emergency_stop";
+}
+
+export interface HostScreenVoiceSessionResponse {
+  authEpoch?: number;
+  ok: true;
+  state: "idle" | "active" | "stopped";
+}
+
+type ScreenFrameGeometry = Pick<HostScreenFrame, "display" | "width" | "height">;
+
+export interface HostScreenSyncFrameRequest extends ScreenFrameGeometry, VoiceScreenAuthorization {
+  botId: string;
+  frameSeq: number;
+}
+
+export interface HostScreenSyncFrameResponse {
+  ok: true;
+  frame: HostScreenFrame;
+}
+
+export interface HostScreenAxListRequest extends VoiceScreenAuthorization {
+  app?: string;
+  bundleId?: string;
+  pid?: number;
+  /** Defaults to 40 and cannot exceed 40. */
+  maxItems?: number;
+}
+
+export interface HostScreenAxListItem {
+  idx: number;
+  role: string;
+  title?: string;
+  identifier?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  secure: boolean;
+}
+
+export interface HostScreenRunningApp {
+  appName: string;
+  bundleId?: string;
+  pid: number;
+  active: boolean;
+}
+
+export interface HostScreenAxListResponse {
+  appName?: string;
+  bundleId?: string;
+  pid?: number;
+  frame: ScreenFrameGeometry;
+  items: HostScreenAxListItem[];
+  runningApps?: HostScreenRunningApp[];
 }
 
 /** Bridge response for a successful HostScreen call; failures use the bridge's `{ error }` body. */
@@ -244,6 +353,7 @@ export const HOST_SCREEN_STREAM_MAX_FRAME_BYTES = 250 * 1024;
 
 export type HostScreenStreamEndReason =
   | "idle"
+  | "user_took_over"
   | "user_stopped"
   | "screen_off"
   | "system_suspend"
@@ -272,7 +382,16 @@ export interface HostScreenStreamSessionEndMessage {
   reason?: HostScreenStreamEndReason;
 }
 
+export interface ScreenConfirmationEvent {
+  type: "voice_confirmation";
+  voiceSessionId: string;
+  callId: string;
+  category: string;
+  status: "pending" | "resolved";
+}
+
 export type HostScreenStreamDeviceMessage =
+  | ScreenConfirmationEvent
   | HostScreenStreamFrameMessage
   | HostScreenStreamSessionEndMessage;
 
@@ -295,6 +414,7 @@ export interface HostScreenLatestFrame {
 
 const VALID_END_REASONS = new Set<HostScreenStreamEndReason>([
   "idle",
+  "user_took_over",
   "user_stopped",
   "screen_off",
   "system_suspend",
@@ -318,6 +438,13 @@ export function parseHostScreenStreamDeviceMessage(
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
 
+  if (record.type === "voice_confirmation") {
+    const { voiceSessionId, callId, category, status } = record;
+    if (typeof voiceSessionId !== "string" || typeof callId !== "string" || typeof category !== "string" ||
+        [voiceSessionId, callId, category].some(v => !v || v.length > 256) ||
+        (status !== "pending" && status !== "resolved")) return null;
+    return { type: "voice_confirmation", voiceSessionId, callId, category, status };
+  }
   if (record.type === "session_end") {
     if (record.reason !== undefined) {
       if (

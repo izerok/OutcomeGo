@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, expectTypeOf, test } from "bun:test";
 import { COMPUTER_USE_TOOL } from "../src/index";
+import { HOST_BRIDGE_PATHS } from "../src/service-protocol";
 import { DESKTOP_CAPABILITY_TOOLS, DESKTOP_MESSAGES_TOOLS } from "../src/desktop-capabilities";
 import {
   HOST_SCREEN_STREAM_MAX_FPS,
@@ -9,9 +10,63 @@ import {
   HOST_SCREEN_TOOL_NAME,
   parseHostScreenInput,
   parseHostScreenStreamDeviceMessage,
+  type HostScreenAxListItem,
+  type HostScreenAxListRequest,
+  type HostScreenAxListResponse,
+  type HostScreenRunningApp,
   type HostScreenResponse,
   type HostScreenStreamFrameMessage,
+  type HostScreenSyncFrameRequest,
+  type HostScreenSyncFrameResponse,
+  type HostScreenVoiceSessionRequest,
+  type HostScreenVoiceSessionResponse,
 } from "../src/host-screen";
+
+describe("HostScreen voice bridge", () => {
+  test("voice authorization survives parsing and confirmations require valid status", () => {
+    const input = { action: "click", voiceSessionId: "session", voiceAuthEpoch: 7 } as const;
+    expect(parseHostScreenInput(input)).toEqual(input);
+    const event = { type: "voice_confirmation", voiceSessionId: "session", callId: "call", category: "send", status: "pending" } as const;
+    expect(parseHostScreenStreamDeviceMessage(event)).toEqual(event);
+    expect(parseHostScreenStreamDeviceMessage({ ...event, status: "approve" })).toBeNull();
+  });
+
+  test("exposes the desktop routes for voice control", () => {
+    expect(HOST_BRIDGE_PATHS).toMatchObject({
+      screenVoiceSession: "/v1/screen/voice-session",
+      screenSyncFrame: "/v1/screen/sync-frame",
+      screenAxList: "/v1/screen/ax-list",
+    });
+  });
+
+  test("pins the shared request and response shapes for the server and desktop", () => {
+    type Frame = { display: number; width: number; height: number };
+    expectTypeOf<HostScreenVoiceSessionRequest>().toEqualTypeOf<{
+      voiceSessionId: string; voiceAuthEpoch?: number; action: "start" | "stop" | "emergency_stop";
+    }>();
+    expectTypeOf<HostScreenVoiceSessionResponse>().toEqualTypeOf<{
+      ok: true; authEpoch?: number; state: "idle" | "active" | "stopped";
+    }>();
+    expectTypeOf<HostScreenSyncFrameRequest>().toEqualTypeOf<{
+      voiceSessionId?: string; voiceAuthEpoch?: number;
+      botId: string; frameSeq: number; display: number; width: number; height: number;
+    }>();
+    expectTypeOf<HostScreenSyncFrameResponse>().toEqualTypeOf<{
+      ok: true; frame: { display: number; width: number; height: number; displays: number };
+    }>();
+    expectTypeOf<HostScreenAxListRequest>().toEqualTypeOf<{
+      voiceSessionId?: string; voiceAuthEpoch?: number;
+      app?: string; bundleId?: string; pid?: number; maxItems?: number;
+    }>();
+    expectTypeOf<HostScreenAxListItem>().toEqualTypeOf<{
+      idx: number; role: string; title?: string; identifier?: string;
+      x: number; y: number; width: number; height: number; secure: boolean;
+    }>();
+    expectTypeOf<HostScreenAxListResponse>().toEqualTypeOf<{
+      appName?: string; bundleId?: string; pid?: number; frame: Frame; items: HostScreenAxListItem[]; runningApps?: HostScreenRunningApp[];
+    }>();
+  });
+});
 
 describe("HostScreen tool definition", () => {
   test("is named HostScreen and stays out of the main bot's desktop capability catalog", () => {
@@ -38,13 +93,13 @@ describe("HostScreen tool definition", () => {
       required: string[];
     };
     expect(Object.keys(schema.properties).sort()).toEqual(
-      [...Object.keys(computer.properties), "machineId", "display", "target", "replace"].sort()
+      [...Object.keys(computer.properties), "machineId", "display", "target", "replace", "app", "bundleId", "pid"].sort()
     );
     expect(schema.required).toEqual(computer.required);
     expect(schema.properties.machineId).toMatchObject({ type: "string", minLength: 1, maxLength: 128 });
     expect(schema.properties.display).toMatchObject({ type: "integer", minimum: 0 });
     expect(schema.properties.action?.enum).toEqual(
-      expect.arrayContaining(["screenshot", "click", "ax_press", "ax_focus", "ax_insert_text"])
+      expect.arrayContaining(["screenshot", "click", "ax_press", "ax_focus", "ax_insert_text", "focus_app"])
     );
     expect(schema.properties.target).toMatchObject({ type: "object" });
     expect(schema.properties.replace).toMatchObject({ type: "boolean" });
@@ -120,6 +175,18 @@ describe("parseHostScreenInput", () => {
     });
   });
 
+  test("accepts focus_app by app, bundleId, or pid and rejects empty focus_app", () => {
+    expect(parseHostScreenInput({ action: "focus_app", app: "Microsoft Edge" })).toEqual({
+      action: "focus_app",
+      app: "Microsoft Edge",
+    });
+    expect(parseHostScreenInput({ action: "focus_app", bundleId: "com.microsoft.edgemac" })).toEqual({
+      action: "focus_app",
+      bundleId: "com.microsoft.edgemac",
+    });
+    expect(() => parseHostScreenInput({ action: "focus_app" })).toThrow();
+  });
+
   test("rejects invalid Drive and Background Accessibility actions", () => {
     for (const bad of [
       {},
@@ -150,10 +217,26 @@ describe("parseHostScreenInput", () => {
     }
   });
 
-  test("limits then to 1–9 follow-up actions without screenshots", () => {
+  test("limits then to 1–9 follow-up actions for normal calls and up to 31 for voice sessions without screenshots", () => {
     const step = { action: "key", key: "Tab" };
     expect(parseHostScreenInput({ action: "click", x: 1, y: 1, then: Array(9).fill(step) }).then).toHaveLength(9);
     expect(() => parseHostScreenInput({ action: "click", x: 1, y: 1, then: Array(10).fill(step) })).toThrow();
+    expect(
+      parseHostScreenInput({
+        action: "key",
+        key: "1",
+        voiceSessionId: "voice-1",
+        then: Array(26).fill(step),
+      }).then
+    ).toHaveLength(26);
+    expect(() =>
+      parseHostScreenInput({
+        action: "key",
+        key: "1",
+        voiceSessionId: "voice-1",
+        then: Array(32).fill(step),
+      })
+    ).toThrow();
     expect(() => parseHostScreenInput({ action: "click", x: 1, y: 1, then: [] })).toThrow();
     expect(() =>
       parseHostScreenInput({ action: "click", x: 1, y: 1, then: [step, { action: "screenshot" }] })

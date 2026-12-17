@@ -87,6 +87,9 @@ export const HOST_BRIDGE_PATHS = {
   transfer: "/v1/file-transfer",
   machines: "/v1/machines",
   capabilities: "/v1/capabilities",
+  screenVoiceSession: "/v1/screen/voice-session",
+  screenSyncFrame: "/v1/screen/sync-frame",
+  screenAxList: "/v1/screen/ax-list",
 } as const;
 
 export const HOST_INLINE_OUTPUT_MAX_BYTES = 100_000;
