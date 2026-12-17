@@ -339,6 +339,7 @@ class HttpMobileGateway internal constructor(
                 enterpriseName = effectiveEnterpriseName,
                 message = "Your enterprise session has been revoked. Sign in again to continue.",
                 errorCode = "enterprise_session_revoked",
+                userId = saved.userId,
             )
         }
         if (policyState == EnterprisePolicyState.PAUSED_UNVERIFIED.wireValue) {
@@ -501,6 +502,19 @@ class HttpMobileGateway internal constructor(
             )
         }.getOrElse { error ->
             return enterpriseValidationRejection(partitionHash, target, error)
+        }
+        val sessionUser = sessionResponse.body.objectAt("user")
+        val hasUserIdentity = listOf(
+            sessionUser.string("id"),
+            sessionUser.string("username"),
+            sessionUser.string("name"),
+        ).any(String::isNotBlank)
+        if (!hasUserIdentity) {
+            sessions.expire(partitionHash)
+            return SpaceSwitchValidation.Rejected(
+                message = "Your saved sign-in for that space expired. Sign in again to continue.",
+                needsSignIn = true,
+            )
         }
         val policyState = sessionResponse.body["spaceContext"]?.jsonObjectOrNull()
             ?.string("policyState")?.takeIf(String::isNotBlank)
@@ -1692,6 +1706,7 @@ class HttpMobileGateway internal constructor(
                         "Your enterprise session is no longer valid. Sign in again."
                     },
                     errorCode = normalizedCode ?: "enterprise_session_revoked",
+                    userId = saved.userId,
                 )
             }
         }

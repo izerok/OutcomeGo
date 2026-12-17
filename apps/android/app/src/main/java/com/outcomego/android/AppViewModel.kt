@@ -552,6 +552,10 @@ class AppViewModel @JvmOverloads constructor(
                         loading = false,
                         enterprisePausedOffline = null,
                         enterpriseBlockedUpgrade = null,
+                        activeRuns = emptyList(),
+                        stoppingByChannel = emptyMap(),
+                        stoppedNotices = emptyMap(),
+                        stopWarning = null,
                         signInPrefillServer = restoreResult.server,
                         signInPrefillEnterprise = restoreResult.isEnterprise,
                         signInPrefillUsername = restoreResult.userId.takeIf(String::isNotBlank),
@@ -575,6 +579,7 @@ class AppViewModel @JvmOverloads constructor(
             }
             is SessionRestoreResult.EnterpriseRevoked -> {
                 activeGateway = gateway
+                retireSessionGeneration()
                 syncJob?.cancel()
                 outboxJob?.cancel()
                 mutableState.update {
@@ -585,8 +590,13 @@ class AppViewModel @JvmOverloads constructor(
                         loading = false,
                         enterprisePausedOffline = null,
                         enterpriseBlockedUpgrade = null,
+                        activeRuns = emptyList(),
+                        stoppingByChannel = emptyMap(),
+                        stoppedNotices = emptyMap(),
+                        stopWarning = null,
                         signInPrefillServer = restoreResult.server,
                         signInPrefillEnterprise = true,
+                        signInPrefillUsername = restoreResult.userId.takeIf(String::isNotBlank),
                         validatedServer = null,
                         validatedConnectToEnterprise = true,
                         validatedEnterpriseName = restoreResult.enterpriseName,
@@ -658,11 +668,21 @@ class AppViewModel @JvmOverloads constructor(
         if (current.session?.partitionHash == partitionHash) return
         val target = current.savedSpaces.firstOrNull { it.partitionHash == partitionHash }
         if (target?.needsSignIn == true) {
-            switchSpaceToSignIn(
-                prefillServer = target.server,
-                prefillEnterprise = target.isEnterprise,
-                prefillUsername = target.userId.takeIf(String::isNotBlank),
-            )
+            if (current.session == null) {
+                switchSpaceToSignIn(
+                    prefillServer = target.server,
+                    prefillEnterprise = target.isEnterprise,
+                    prefillUsername = target.userId.takeIf(String::isNotBlank),
+                )
+            } else {
+                // Keep the active session intact when signed in; surface why the
+                // target cannot be switched to directly.
+                mutableState.update {
+                    it.copy(
+                        error = "Your saved sign-in for that space expired. Sign in again to continue.",
+                    )
+                }
+            }
             return
         }
         mutableState.update { it.copy(switchingSpace = true, error = null) }

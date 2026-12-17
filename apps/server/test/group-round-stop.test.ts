@@ -165,6 +165,8 @@ function fixture(
       },
     },
     channelDelivery: {
+      count: async ({ where }: any) =>
+        deliveries.filter((candidate) => matches(candidate, where)).length,
       findUnique: async ({ where }: any) => {
         const delivery = deliveries.find((candidate) => candidate.id === where.id);
         if (!delivery) return null;

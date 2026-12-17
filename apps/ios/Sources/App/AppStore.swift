@@ -1849,10 +1849,15 @@ final class AppStore {
     guard !testing, !switchingSpace else { return }
     if target.partitionHash == record?.partitionHash { return }
     if target.needsSignIn {
-      routeToPrefilledSignIn(
-        target,
-        message: L10n.text("Your saved sign-in for that space expired. Sign in again to continue.")
-      )
+      let expiredMessage = L10n.text(
+        "Your saved sign-in for that space expired. Sign in again to continue.")
+      if phase == .ready, record != nil {
+        // Keep the current active session intact; only route straight to
+        // prefilled re-login when there is no live session to preserve.
+        error = expiredMessage
+      } else {
+        routeToPrefilledSignIn(target, message: expiredMessage)
+      }
       return
     }
     switchingSpace = true
@@ -1860,7 +1865,35 @@ final class AppStore {
     Task { [weak self] in
       guard let self else { return }
       defer { switchingSpace = false }
+      let surfaceRejection: (String) -> Void = { message in
+        if self.phase == .ready, self.record != nil {
+          self.error = message
+        } else {
+          self.authError = message
+        }
+      }
       do {
+        if target.isEnterprise {
+          let probe = try API(server: target.server, timeout: 15, spaceIntent: .enterprise)
+          let config = try await probe.probeAuthConfig(timeout: 15)
+          guard epoch == generation, !Task.isCancelled else { return }
+          try validateEnterpriseEndpointIntent(connectToEnterprise: true, authConfig: config)
+          let compatibility = ServerUpdatePolicy.evaluateEnterprise(
+            clientVersion: API.defaultClientVersion,
+            employeeInstance: nil,
+            hubRequirement: config.compatibility,
+            hubRelease: nil
+          )
+          if !compatibility.allowed {
+            let block = buildEnterpriseBlock(
+              server: probe.baseURL.absoluteString,
+              enterpriseName: config.space?.enterpriseName ?? target.enterpriseName,
+              result: compatibility
+            )
+            surfaceRejection(block.message)
+            return
+          }
+        }
         let outcome = try await target.refreshIdentityOutcome(
           fetch: {
             try await API(
@@ -1880,31 +1913,46 @@ final class AppStore {
           commitSpaceSwitch(verified)
         case .enterprisePausedOffline(_, let reason):
           // Fail-closed target: stay in the current session and say why.
-          if phase == .ready {
-            error = reason
-          } else {
-            authError = reason
-          }
+          surfaceRejection(reason)
         }
       } catch {
         guard epoch == generation, !Task.isCancelled else { return }
-        let status = (error as? APIError)?.status ?? 0
-        if [401, 403].contains(status) {
+        if let mismatch = error as? EndpointValidationFailure {
+          surfaceRejection(mismatch.message)
+          return
+        }
+        let apiError = error as? APIError
+        if let apiError, target.isEnterprise,
+          let block = enterpriseBlockFrom(
+            apiError,
+            server: target.server,
+            enterpriseName: target.enterpriseName
+          )
+        {
+          // Capability/upgrade blocks keep the target token intact.
+          surfaceRejection(block.message)
+          return
+        }
+        let isEnterpriseRevocation =
+          target.isEnterprise && apiError?.status == 403
+          && (apiError?.enterpriseCode == nil
+            || apiError?.enterpriseCode == .enterpriseSessionRevoked
+            || apiError?.enterpriseCode == .enterpriseMemberBlocked)
+        let isDefinitiveExpiry =
+          apiError?.unauthorized == true
+          || isEnterpriseRevocation
+          || (!target.isEnterprise && apiError?.status == 403)
+        if isDefinitiveExpiry {
           try? SecureSession.expire(partitionHash: target.partitionHash)
+          let expiredMessage = L10n.text(
+            "Your saved sign-in for that space expired. Sign in again to continue.")
           if phase == .ready, record != nil {
-            self.error = L10n.text(
-              "Your saved sign-in for that space expired. Sign in again to continue.")
+            self.error = expiredMessage
           } else {
-            routeToPrefilledSignIn(
-              target,
-              message: L10n.text(
-                "Your saved sign-in for that space expired. Sign in again to continue.")
-            )
+            routeToPrefilledSignIn(target, message: expiredMessage)
           }
-        } else if phase == .ready {
-          self.error = UserFacingError.message(error)
         } else {
-          authError = UserFacingError.message(error)
+          surfaceRejection(UserFacingError.message(error))
         }
       }
     }

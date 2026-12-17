@@ -793,7 +793,7 @@ export class ModelExecutionGateway {
               : defaultMimeType;
         return {
           invocationId,
-          bytes: new Uint8Array(await downloadRes.arrayBuffer()),
+          bytes: Buffer.from(await downloadRes.arrayBuffer()),
           mimeType: resolvedMime,
         };
       }

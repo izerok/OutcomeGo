@@ -155,10 +155,15 @@ export async function settleGroupOutbox(
   // Same budget advanceRound enforces (groupMemberTurnCap): a coordinated
   // all_turns round with up to 24 deliveries must not have its later replies
   // silently dropped here at the relay cap of 10.
-  const deliveryCount = await tx.channelDelivery.count({ where: { roundId: delivery.roundId } });
   const remaining =
     publish && channel
-      ? Math.max(0, groupMemberTurnCap(channel.groupMode, deliveryCount) - count)
+      ? Math.max(
+          0,
+          groupMemberTurnCap(
+            channel.groupMode,
+            await tx.channelDelivery.count({ where: { roundId: delivery.roundId } })
+          ) - count
+        )
       : 0;
   const createdAt = new Date();
   // The turn's last delivered message is its settlement once the run completed and no worker still

@@ -525,6 +525,7 @@ sealed interface SessionRestoreResult {
         val enterpriseName: String?,
         val message: String,
         val errorCode: String = "enterprise_session_revoked",
+        val userId: String = "",
     ) : SessionRestoreResult
     data class EnterprisePausedOffline(
         val session: MobileSession,
