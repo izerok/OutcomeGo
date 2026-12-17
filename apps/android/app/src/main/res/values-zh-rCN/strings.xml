@@ -223,7 +223,12 @@
     <string name="activity_kind_network_policy">网络策略</string>
     <string name="activity_kind_goal_approval">目标批准</string>
     <string name="activity_kind_goal_decision">目标决定</string>
+    <string name="activity_kind_goal_review">目标验收</string>
     <string name="activity_kind_needs_you">需要你处理</string>
+    <string name="activity_kind_needs_choice">请你选择</string>
+    <string name="activity_kind_secret_needed">需要密钥</string>
+    <string name="activity_kind_form_to_fill">需要填表</string>
+    <string name="activity_kind_computer_handoff">接管电脑</string>
     <string name="activity_kind_request">批准请求</string>
     <string name="activity_op_command">命令</string>
     <string name="activity_op_tool">工具调用</string>
@@ -249,7 +254,10 @@
     <string name="activity_guide_needs_verification">请先在聊天中的批准卡上核对确切规则，再在此批准。</string>
     <string name="activity_guide_reject_unsupported">这里不能拒绝。请在目标页修改或取消。</string>
     <string name="activity_guide_needs_choice">此目标需要在选项之间做选择。请在目标页决定。</string>
+    <string name="activity_guide_needs_review">此目标正在等你验收。请在目标页检查并验收。</string>
     <string name="activity_guide_needs_human_action">此目标在等一件只有你能做的事。请在目标页完成。</string>
+    <string name="activity_guide_needs_chat_choice">请在聊天的选择卡片上进行选择。</string>
+    <string name="activity_guide_needs_chat_action">请在聊天的对应卡片上处理这项请求。</string>
     <string name="activity_guide_expired">此批准已过期。请让机器人重新请求。</string>
     <string name="activity_guide_already_decided">此批准已被处理。</string>
     <string name="activity_guide_not_pending">此目标不再等待批准。</string>

@@ -818,8 +818,18 @@ internal fun ActivityApprovalConfirmSheet(
                                     R.string.activity_kind_goal_approval
                                 PanelApprovalKindLabel.GoalDecision ->
                                     R.string.activity_kind_goal_decision
+                                PanelApprovalKindLabel.GoalReview ->
+                                    R.string.activity_kind_goal_review
                                 PanelApprovalKindLabel.NeedsYou ->
                                     R.string.activity_kind_needs_you
+                                PanelApprovalKindLabel.NeedsChoice ->
+                                    R.string.activity_kind_needs_choice
+                                PanelApprovalKindLabel.SecretNeeded ->
+                                    R.string.activity_kind_secret_needed
+                                PanelApprovalKindLabel.FormToFill ->
+                                    R.string.activity_kind_form_to_fill
+                                PanelApprovalKindLabel.ComputerHandoff ->
+                                    R.string.activity_kind_computer_handoff
                                 PanelApprovalKindLabel.Request ->
                                     R.string.activity_kind_request
                             },

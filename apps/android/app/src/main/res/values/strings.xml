@@ -223,7 +223,12 @@
     <string name="activity_kind_network_policy">Network policy</string>
     <string name="activity_kind_goal_approval">Goal approval</string>
     <string name="activity_kind_goal_decision">Goal decision</string>
+    <string name="activity_kind_goal_review">Goal review</string>
     <string name="activity_kind_needs_you">Needs you</string>
+    <string name="activity_kind_needs_choice">Needs your choice</string>
+    <string name="activity_kind_secret_needed">Secret needed</string>
+    <string name="activity_kind_form_to_fill">Form to fill</string>
+    <string name="activity_kind_computer_handoff">Computer handoff</string>
     <string name="activity_kind_request">Approval request</string>
     <string name="activity_op_command">Command</string>
     <string name="activity_op_tool">Tool call</string>
@@ -249,7 +254,10 @@
     <string name="activity_guide_needs_verification">Verify the exact rules on the approval card in chat first, then approve here.</string>
     <string name="activity_guide_reject_unsupported">This can’t be rejected here. Edit or cancel it on the goal page.</string>
     <string name="activity_guide_needs_choice">This goal needs a choice between options. Decide it on the goal page.</string>
+    <string name="activity_guide_needs_review">This goal is waiting for your review. Inspect and accept it on the goal page.</string>
     <string name="activity_guide_needs_human_action">This goal is waiting on an action only you can do. Complete it on the goal page.</string>
+    <string name="activity_guide_needs_chat_choice">Choose an option on the card in chat.</string>
+    <string name="activity_guide_needs_chat_action">Handle this request on the card in chat.</string>
     <string name="activity_guide_expired">This approval has expired. Ask the bot to request it again.</string>
     <string name="activity_guide_already_decided">This approval was already decided.</string>
     <string name="activity_guide_not_pending">This goal is no longer waiting for approval.</string>

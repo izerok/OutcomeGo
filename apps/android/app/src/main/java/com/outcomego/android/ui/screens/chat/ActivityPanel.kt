@@ -970,7 +970,10 @@ private fun panelNoticeText(notice: PanelNotice): String = when (notice) {
             PanelApprovalGuidance.NeedsVerification -> R.string.activity_guide_needs_verification
             PanelApprovalGuidance.RejectUnsupported -> R.string.activity_guide_reject_unsupported
             PanelApprovalGuidance.NeedsChoice -> R.string.activity_guide_needs_choice
+            PanelApprovalGuidance.NeedsReview -> R.string.activity_guide_needs_review
             PanelApprovalGuidance.NeedsHumanAction -> R.string.activity_guide_needs_human_action
+            PanelApprovalGuidance.NeedsChatChoice -> R.string.activity_guide_needs_chat_choice
+            PanelApprovalGuidance.NeedsChatAction -> R.string.activity_guide_needs_chat_action
             PanelApprovalGuidance.Expired -> R.string.activity_guide_expired
             PanelApprovalGuidance.AlreadyDecided -> R.string.activity_guide_already_decided
             PanelApprovalGuidance.NotPending -> R.string.activity_guide_not_pending
@@ -1375,7 +1378,12 @@ private fun PanelApprovalCard(
                     PanelApprovalKindLabel.NetworkPolicy -> R.string.activity_kind_network_policy
                     PanelApprovalKindLabel.GoalApproval -> R.string.activity_kind_goal_approval
                     PanelApprovalKindLabel.GoalDecision -> R.string.activity_kind_goal_decision
+                    PanelApprovalKindLabel.GoalReview -> R.string.activity_kind_goal_review
                     PanelApprovalKindLabel.NeedsYou -> R.string.activity_kind_needs_you
+                    PanelApprovalKindLabel.NeedsChoice -> R.string.activity_kind_needs_choice
+                    PanelApprovalKindLabel.SecretNeeded -> R.string.activity_kind_secret_needed
+                    PanelApprovalKindLabel.FormToFill -> R.string.activity_kind_form_to_fill
+                    PanelApprovalKindLabel.ComputerHandoff -> R.string.activity_kind_computer_handoff
                     PanelApprovalKindLabel.Request -> R.string.activity_kind_request
                 },
             ).uppercase(),
