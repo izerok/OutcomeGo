@@ -216,6 +216,8 @@
     <string name="activity_send_unfinished">Send didn\'t finish. It\'s still waiting.</string>
     <string name="activity_couldnt_approve">Couldn’t approve. It’s still waiting.</string>
     <string name="activity_couldnt_reject">Couldn’t reject. It’s still waiting.</string>
+    <string name="activity_remove_from_list">Remove from list</string>
+    <string name="activity_couldnt_remove">Couldn’t remove. Try again.</string>
     <string name="activity_kind_external_send">External send</string>
     <string name="activity_kind_credential_read">Credential read</string>
     <string name="activity_kind_network_policy">Network policy</string>

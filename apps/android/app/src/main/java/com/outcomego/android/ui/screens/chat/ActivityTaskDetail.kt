@@ -196,7 +196,7 @@ internal fun ActivityTaskDetailSheet(
                     Text("·", color = colors.textSecondary, fontSize = 12.sp)
                     PanelStatusIcon(task.status, Modifier.size(14.dp))
                     Text(
-                        text = panelStatusLabel(task.status),
+                        text = panelTaskStatusLabel(task),
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
@@ -211,7 +211,7 @@ internal fun ActivityTaskDetailSheet(
                     )
                 }
                 val detailLine = task.detailLine?.let { panelTemplateText(it) }
-                if (detailLine != null && detailLine != panelStatusLabel(task.status)) {
+                if (detailLine != null && detailLine != panelTaskStatusLabel(task)) {
                     Text(
                         text = detailLine,
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),

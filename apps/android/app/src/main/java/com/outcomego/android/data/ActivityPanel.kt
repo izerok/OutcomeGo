@@ -23,6 +23,19 @@ enum class PanelStatus {
     WaitingApproval, Failed, Running, Verifying, Submitted, Idle, Done, Queued, Stopped,
 }
 
+/**
+ * A task waits for one of two reasons: an approval object is anchored to it (the owner can approve it), or the
+ * bot is blocked on the owner's input with nothing to approve. Only the first is an approval.
+ */
+internal fun panelTaskWaitsOnApproval(task: PanelTask): Boolean =
+    task.status == PanelStatus.WaitingApproval && task.approvalId != null
+
+/** A live task is stopped, not removed; every finished or waiting state can be removed from the panel. */
+internal fun panelTaskDismissable(status: PanelStatus): Boolean = when (status) {
+    PanelStatus.Running, PanelStatus.Verifying, PanelStatus.Queued -> false
+    else -> true
+}
+
 internal fun panelStatusOf(value: String?, fallback: PanelStatus): PanelStatus = when (value) {
     "waiting_approval" -> PanelStatus.WaitingApproval
     "failed" -> PanelStatus.Failed

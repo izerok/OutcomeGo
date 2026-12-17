@@ -33,6 +33,7 @@ import com.outcomego.android.data.MobileGateway
 import com.outcomego.android.data.PanelApproval
 import com.outcomego.android.data.PanelApprovalGuidance
 import com.outcomego.android.data.PanelBotData
+import com.outcomego.android.data.PanelTask
 import com.outcomego.android.data.PanelTaskDetail
 import com.outcomego.android.data.panelApprovalGuidance
 import com.outcomego.android.data.parsePanelApprovalDecision
@@ -291,6 +292,7 @@ sealed interface PanelNotice {
     data class Guidance(override val id: Long, val guidance: PanelApprovalGuidance) : PanelNotice
     data class ServerError(override val id: Long, val message: String) : PanelNotice
     data class DecideFailed(override val id: Long, val approve: Boolean) : PanelNotice
+    data class RemoveFailed(override val id: Long) : PanelNotice
 
     /** Still in the queue after deciding (draft mid-send or reopened). */
     data class StillPending(override val id: Long, val sending: Boolean) : PanelNotice
@@ -1493,6 +1495,56 @@ class AppViewModel @JvmOverloads constructor(
                     if (state.activityPanel.busyApprovalId != approval.id) state
                     else state.copy(activityPanel = state.activityPanel.copy(busyApprovalId = null))
                 }
+            }
+        }
+    }
+
+    /**
+     * Removes a finished task from the panel. It leaves the list at once; when
+     * the server refuses (still running, not yours) the row comes back with a
+     * notice, and the next refresh settles whatever the server holds.
+     */
+    fun dismissActivityTask(task: PanelTask) {
+        val api = activeGateway as? MobileFeatureApi ?: return
+        val generation = sessionGeneration
+        val before = mutableState.value.activityPanel.data
+        mutableState.update { state ->
+            val panel = state.activityPanel
+            state.copy(
+                activityPanel = panel.copy(
+                    data = panel.data?.copy(
+                        today = panel.data.today.filterNot { it.id == task.id },
+                        earlier = panel.data.earlier.filterNot { it.id == task.id },
+                    ),
+                ),
+            )
+        }
+        viewModelScope.launch {
+            try {
+                api.request(
+                    HttpMethod.POST,
+                    "/api/activity/panel/tasks/${panelPathSegment(task.id)}/dismiss",
+                    JsonObject(emptyMap()),
+                )
+                if (generation == sessionGeneration) scheduleActivityPanelRefresh()
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (generation != sessionGeneration) return@launch
+                val message = (error as? OutcomeGoRequestException)?.error?.message.orEmpty()
+                mutableState.update { state ->
+                    state.copy(
+                        activityPanel = state.activityPanel.copy(
+                            data = before ?: state.activityPanel.data,
+                            notice = if (message.isNotBlank()) {
+                                PanelNotice.ServerError(++panelNoticeSeq, message)
+                            } else {
+                                PanelNotice.RemoveFailed(++panelNoticeSeq)
+                            },
+                        ),
+                    )
+                }
+                scheduleActivityPanelRefresh()
             }
         }
     }

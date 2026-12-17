@@ -216,6 +216,8 @@
     <string name="activity_send_unfinished">发送未完成，仍在等待处理。</string>
     <string name="activity_couldnt_approve">批准失败，仍在等待。</string>
     <string name="activity_couldnt_reject">拒绝失败，仍在等待。</string>
+    <string name="activity_remove_from_list">从列表移除</string>
+    <string name="activity_couldnt_remove">无法移除，请重试。</string>
     <string name="activity_kind_external_send">对外发送</string>
     <string name="activity_kind_credential_read">读取凭据</string>
     <string name="activity_kind_network_policy">网络策略</string>

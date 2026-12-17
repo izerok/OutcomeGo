@@ -3,7 +3,9 @@ package com.outcomego.android.ui.screens.chat
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +39,8 @@ import androidx.compose.material.icons.outlined.PauseCircle
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.TrackChanges
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -93,6 +97,8 @@ import com.outcomego.android.data.panelGoalStatusLabel
 import com.outcomego.android.data.panelHeadline
 import com.outcomego.android.data.panelLastResultIsSkipped
 import com.outcomego.android.data.panelLastResultStatus
+import com.outcomego.android.data.panelTaskDismissable
+import com.outcomego.android.data.panelTaskWaitsOnApproval
 import com.outcomego.android.data.panelTemplateChinese
 import com.outcomego.android.data.resolvePanelWaitingTasks
 import com.outcomego.android.data.sortPanelTasks
@@ -144,6 +150,15 @@ internal fun panelApprovalTitleText(title: String): String {
     if (LocalAppLanguage.current != AppSettings.Language.Chinese) return title
     return if (rest.isEmpty()) chinesePrefix else "$chinesePrefix · $rest"
 }
+
+/** A wait with no approval object reads "Waiting for you", never "Waiting for your approval". */
+@Composable
+internal fun panelTaskStatusLabel(task: PanelTask): String =
+    if (task.status == PanelStatus.WaitingApproval && !panelTaskWaitsOnApproval(task)) {
+        stringResource(R.string.activity_waiting_for_you)
+    } else {
+        panelStatusLabel(task.status)
+    }
 
 @Composable
 internal fun panelStatusLabel(status: PanelStatus): String = stringResource(
@@ -431,6 +446,7 @@ internal fun ActivityPanelSheet(
     onRefresh: () -> Unit,
     onLoadTask: suspend (String) -> Result<PanelTaskDetail>,
     onDecide: suspend (PanelApproval, Boolean) -> Boolean,
+    onDismissTask: (PanelTask) -> Unit,
     onClearNotice: (Long) -> Unit,
     onOpenGoal: (String) -> Unit,
 ) {
@@ -750,7 +766,11 @@ internal fun ActivityPanelSheet(
                             }
                         }
                         items(today, key = { "today-${it.id}" }) { task ->
-                            PanelTaskRow(task = task, nowMs = now) { openTask = task }
+                            PanelTaskRow(
+                                task = task,
+                                nowMs = now,
+                                onDismiss = { onDismissTask(task) },
+                            ) { openTask = task }
                         }
                         if (earlier.isNotEmpty()) {
                             item(key = "earlier-heading") {
@@ -771,7 +791,11 @@ internal fun ActivityPanelSheet(
                                 // Earlier stays folded until its heading opens it; the
                                 // heading owns the fold state through composition.
                                 if (earlierOpen) {
-                                    PanelTaskRow(task = task, nowMs = now) { openTask = task }
+                                    PanelTaskRow(
+                                        task = task,
+                                        nowMs = now,
+                                        onDismiss = { onDismissTask(task) },
+                                    ) { openTask = task }
                                 }
                             }
                         }
@@ -939,6 +963,7 @@ private fun panelNoticeText(notice: PanelNotice): String = when (notice) {
     is PanelNotice.DecideFailed -> stringResource(
         if (notice.approve) R.string.activity_couldnt_approve else R.string.activity_couldnt_reject,
     )
+    is PanelNotice.RemoveFailed -> stringResource(R.string.activity_couldnt_remove)
     is PanelNotice.Guidance -> stringResource(
         when (notice.guidance) {
             PanelApprovalGuidance.NeedsSelection -> R.string.activity_guide_needs_selection
@@ -1216,9 +1241,17 @@ internal fun PanelPill(text: String, background: Color, textColor: Color, border
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PanelTaskRow(task: PanelTask, nowMs: Long, onOpen: () -> Unit) {
+private fun PanelTaskRow(
+    task: PanelTask,
+    nowMs: Long,
+    onDismiss: () -> Unit,
+    onOpen: () -> Unit,
+) {
     val colors = SpatialTheme.colors
+    var menuOpen by remember { mutableStateOf(false) }
+    val canDismiss = panelTaskDismissable(task.status)
     val waiting = task.status == PanelStatus.WaitingApproval
     // Only a server-reported wait start may be called waiting time.
     val waited = if (waiting) panelElapsedSeconds(task.waitingSince, nowMs) else null
@@ -1228,7 +1261,7 @@ private fun PanelTaskRow(task: PanelTask, nowMs: Long, onOpen: () -> Unit) {
         null
     }
     val elapsed = waited ?: ranFor
-    val statusText = panelStatusLabel(task.status)
+    val statusText = panelTaskStatusLabel(task)
     val detailText = task.detailLine
         ?.let { panelTemplateText(it) }
         ?.takeIf { it != statusText }
@@ -1237,7 +1270,11 @@ private fun PanelTaskRow(task: PanelTask, nowMs: Long, onOpen: () -> Unit) {
             .fillMaxWidth()
             .heightIn(min = 57.dp)
             .clip(RoundedCornerShape(10.dp))
-            .clickable(role = Role.Button, onClick = onOpen)
+            .combinedClickable(
+                role = Role.Button,
+                onClick = onOpen,
+                onLongClick = if (canDismiss) ({ menuOpen = true }) else null,
+            )
             .padding(horizontal = 8.dp, vertical = 8.dp)
             .testTag("activity-task-${task.id}"),
         verticalAlignment = Alignment.CenterVertically,
@@ -1296,6 +1333,17 @@ private fun PanelTaskRow(task: PanelTask, nowMs: Long, onOpen: () -> Unit) {
             style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
             color = colors.textSecondary,
         )
+        // Long-press menu: removing a finished task from the list.
+        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.activity_remove_from_list)) },
+                onClick = {
+                    menuOpen = false
+                    onDismiss()
+                },
+                modifier = Modifier.testTag("activity-dismiss-${task.id}"),
+            )
+        }
     }
 }
 

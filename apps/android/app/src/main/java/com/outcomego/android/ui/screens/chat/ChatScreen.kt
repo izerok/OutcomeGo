@@ -90,6 +90,7 @@ import com.outcomego.android.data.ChatMessage
 import com.outcomego.android.data.ChatRow
 import com.outcomego.android.data.Conversation
 import com.outcomego.android.data.PanelApproval
+import com.outcomego.android.data.PanelTask
 import com.outcomego.android.data.PanelTaskDetail
 import com.outcomego.android.data.ReplyPreview
 import com.outcomego.android.data.ReplyPreviewSnapshot
@@ -186,6 +187,7 @@ internal fun ChatScreen(
         Result.failure(IllegalStateException("Activity needs a connected server."))
     },
     onDecideActivityApproval: suspend (PanelApproval, Boolean) -> Boolean = { _, _ -> false },
+    onDismissActivityTask: (PanelTask) -> Unit = {},
     onClearActivityPanelNotice: (Long) -> Unit = {},
     stopAvailable: Boolean = false,
     stopping: Boolean = false,
@@ -753,6 +755,7 @@ internal fun ChatScreen(
                 onRefresh = onRefreshActivityPanel,
                 onLoadTask = onLoadActivityTask,
                 onDecide = onDecideActivityApproval,
+                onDismissTask = onDismissActivityTask,
                 onClearNotice = onClearActivityPanelNotice,
                 onOpenGoal = onOpenOutcome,
             )

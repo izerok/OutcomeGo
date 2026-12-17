@@ -849,6 +849,7 @@ fun OutcomeGoApp(
                         onRefreshActivityPanel = appViewModel::refreshActivityPanel,
                         onLoadActivityTask = appViewModel::loadActivityTaskDetail,
                         onDecideActivityApproval = appViewModel::decideActivityApproval,
+                        onDismissActivityTask = appViewModel::dismissActivityTask,
                         onClearActivityPanelNotice = appViewModel::clearActivityPanelNotice,
                         stopAvailable = conversation != null &&
                             state.activeConversationId == id &&

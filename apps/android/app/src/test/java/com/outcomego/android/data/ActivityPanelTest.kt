@@ -345,4 +345,26 @@ class ActivityPanelTest {
         assertFalse(decision.pending)
         assertTrue(decision.idempotent)
     }
+
+    @Test
+    fun waitWithoutApprovalIsNotAnApproval() {
+        fun task(approvalId: String?) = PanelTask(
+            id = "t1", botId = "b", title = "x", status = PanelStatus.WaitingApproval,
+            startedAt = "2026-12-17T00:00:00Z", updatedAt = "2026-12-17T00:00:00Z",
+            detailLine = null, approvalId = approvalId, outcomeId = null, waitingSince = null,
+        )
+        assertFalse(panelTaskWaitsOnApproval(task(null)))
+        assertTrue(panelTaskWaitsOnApproval(task("a1")))
+    }
+
+    @Test
+    fun onlyFinishedStatesAreDismissable() {
+        listOf(PanelStatus.Running, PanelStatus.Verifying, PanelStatus.Queued).forEach {
+            assertFalse("$it is live", panelTaskDismissable(it))
+        }
+        listOf(
+            PanelStatus.Failed, PanelStatus.Done, PanelStatus.Stopped,
+            PanelStatus.Submitted, PanelStatus.WaitingApproval, PanelStatus.Idle,
+        ).forEach { assertTrue("$it is finished", panelTaskDismissable(it)) }
+    }
 }
