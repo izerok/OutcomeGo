@@ -654,7 +654,7 @@ public struct ActivityHeadline: Equatable, Sendable {
 // MARK: - Approval kinds and refused-decision guidance
 
 private let externalApprovalKinds: Set<String> = [
-  "external_send", "external_message", "external_draft",
+  "external_send", "external_message", "external_draft", "imessage_send",
   "message_send", "send_message", "draft_send",
 ]
 
@@ -693,7 +693,12 @@ public func activityApprovalKindLabelKey(kind: String?) -> String {
   case "network_policy": return "Network policy"
   case "outcome_approval": return "Goal approval"
   case "outcome_decision": return "Goal decision"
+  case "outcome_review": return "Goal review"
   case "human_action": return "Needs you"
+  case "user_question": return "Needs your choice"
+  case "secret_request": return "Secret needed"
+  case "user_form": return "Form to fill"
+  case "computer_handoff": return "Computer handoff"
   default: return "Approval request"
   }
 }
@@ -715,8 +720,14 @@ public func activityApprovalGuidanceKey(code: String?) -> String? {
     return "This can't be rejected here. Edit or cancel it on the goal page."
   case "needs_choice":
     return "This goal needs a choice between options. Decide it on the goal page."
+  case "needs_review":
+    return "This goal is waiting for your review. Inspect and accept it on the goal page."
   case "needs_human_action":
     return "This goal is waiting on an action only you can do. Complete it on the goal page."
+  case "needs_chat_choice":
+    return "Choose an option on the card in chat."
+  case "needs_chat_action":
+    return "Handle this request on the card in chat."
   case "expired":
     return "This approval has expired. Ask the bot to request it again."
   case "already_decided":
@@ -874,7 +885,9 @@ public func activityPanelTemplateKey(text: String) -> String? {
 
 private let activityApprovalTitlePrefixes: Set<String> = [
   "Approve credential read", "Approve network policy change", "Approve goal",
-  "Goal needs a decision", "Goal needs your action", "Review message draft",
+  "Goal needs a decision", "Goal needs your review", "Goal needs your action",
+  "Review message draft", "Review text message", "Choose an option",
+  "Provide secret", "Fill out form", "Take over computer",
 ]
 
 /// Split a templated approval title ("Approve goal · <masked name>") into
