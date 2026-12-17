@@ -4680,7 +4680,7 @@ export const sourceTranslations: Record<string, string> = {
   "Review delivery summary and accept or request rework.": "请审阅交付摘要并选择验收或要求返工。",
   "Sanitized cross-employee delivery awaiting initiator acceptance.":
     "脱敏后的跨员工交付结果正等待发起方验收。",
-  "Saved spaces": "已保存的空间",
+  "Click to switch space": "点击以切换空间",
   "Sign in to Enterprise": "登录企业空间",
   "Sign in to {enterprise}": "登录 {enterprise}",
   "Sign in with your enterprise account.": "请使用您的企业账号登录。",

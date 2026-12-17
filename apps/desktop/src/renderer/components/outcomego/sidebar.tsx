@@ -51,7 +51,6 @@ import notionLogo from "../../assets/apps/notion.svg?url";
 import slackLogo from "../../assets/apps/slack.svg?url";
 import {
   ACTIVE_SPACE_CHANGED_EVENT,
-  changeServer,
   getActiveSpace,
   getSavedSpaces,
   getSpaceDisplayName,
@@ -510,7 +509,7 @@ export function AccountMenu({
             <>
               <DropdownMenuSeparator className="mx-1 my-1.5" />
               <div className="px-2.5 py-1 text-[11px] font-medium text-foreground-secondary">
-                {t("Saved spaces")}
+                {t("Click to switch space")}
               </div>
               {savedSpaces.map((space) => {
                 const isCurrent = space.partitionHash === activeSpace.partitionHash;
@@ -571,12 +570,6 @@ export function AccountMenu({
                 );
               })}
             </>
-          ) : null}
-          {!hostedWeb ? (
-            <DropdownMenuItem className={menuItem} onSelect={() => changeServer()}>
-              <ArrowRightLeft className="size-4" strokeWidth={1.85} />
-              {t("Switch space")}
-            </DropdownMenuItem>
           ) : null}
           <DropdownMenuSeparator className="mx-1 my-1.5" />
           <DropdownMenuItem className={menuItem} onSelect={() => setSignOutOpen(true)}>
