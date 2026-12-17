@@ -144,10 +144,15 @@ export function needsMeQueue(
   const seen = new Set<string>();
   const unique = <T extends { key: string }>(entries: readonly T[]) => entries.filter((entry) => !seen.has(entry.key) && !!seen.add(entry.key));
   const steps = unique(rows).map((row): QueueEntry => ({ kind: "step", key: row.key, row }));
+  const stepOutcomeIds = new Set(rows.map((row) => row.outcomeId));
   const approvalRequestKeys = new Set(
     approvals.flatMap((approval) => (approval.taskId ? [`request:${approval.taskId}`] : []))
   );
-  const filteredRequests = requests.filter((item) => !approvalRequestKeys.has(item.key));
+  const filteredRequests = requests.filter(
+    (item) =>
+      !approvalRequestKeys.has(item.key) &&
+      !(item.zone === "blocked" && item.outcomeId && stepOutcomeIds.has(item.outcomeId))
+  );
   const approvalSortRows = approvals.map((item) => ({
     key: `approval:${item.id}`,
     source: "approval" as const,

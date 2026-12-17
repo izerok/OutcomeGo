@@ -235,7 +235,11 @@ test("pending chat approvals join the blocked zone and deduplicate their anchore
   ];
   const entries = needsMeQueue(
     [row("step-1", on("03"))],
-    [asked("request:run-1", "blocked", on("02")), asked("request:run-2", "blocked", on("04"))],
+    [
+      asked("request:run-1", "blocked", on("02")),
+      { ...asked("request:run-goal", "blocked", on("03")), outcomeId: "step-1" },
+      asked("request:run-2", "blocked", on("04")),
+    ],
     [],
     [],
     approvals
