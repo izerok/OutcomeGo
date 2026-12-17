@@ -28,6 +28,40 @@ const dedupePersona = (name?: string | null, description?: string | null, instru
   return parts.join("\n");
 };
 
+const DEFAULT_DISPATCH_TIMEOUT_MS = 15 * 60_000;
+
+export interface LiveBackendOptions {
+  dispatchTimeoutMs?: number;
+}
+
+const formatCapabilitiesSummary = (
+  connections: ReadonlyArray<{ name: string; alias: string; connectorKey: string }>,
+  privateSkills: ReadonlyArray<{ name: string }>
+): string => {
+  const parts: string[] = [];
+  if (connections.length > 0) {
+    const names = [
+      ...new Set(
+        connections
+          .map((connection) => {
+            const label = (connection.name || connection.connectorKey).trim();
+            if (!label) return "";
+            const alias = connection.alias && connection.alias !== "default" ? ` (${connection.alias})` : "";
+            return label + alias;
+          })
+          .filter(Boolean)
+      ),
+    ];
+    if (names.length > 0) parts.push(`Connected services: ${names.join(", ")}`);
+  }
+  if (privateSkills.length > 0) {
+    const skills = [...new Set(privateSkills.map((skill) => skill.name.trim()).filter(Boolean))];
+    if (skills.length > 0) parts.push(`Skills: ${skills.join(", ")}`);
+  }
+  if (parts.length === 0) return "";
+  return `Background agent (dispatch_background_task) has workspace files, shell, web search, memory, and: ${parts.join("; ")}.`;
+};
+
 export async function liveSeed(db: PrismaClient, { botId, channelId, language }: Target) {
   const bot = await db.bot.findUniqueOrThrow({
     where: { id: botId },
@@ -38,7 +72,7 @@ export async function liveSeed(db: PrismaClient, { botId, channelId, language }:
       ownershipEpoch: true,
     },
   });
-  const [facts, recent, owner] = await Promise.all([
+  const [facts, recent, owner, connections, privateSkills] = await Promise.all([
     db.memoryFact.findMany({
       where: {
         namespace: "agent:" + botId,
@@ -60,6 +94,18 @@ export async function liveSeed(db: PrismaClient, { botId, channelId, language }:
     (db.user?.findFirst?.({ select: { name: true, username: true }, orderBy: { createdAt: "asc" } }) ??
       Promise.resolve(null)
     ).catch(() => null),
+    (db.pluginConnection?.findMany?.({
+      where: { status: "ready", installation: { status: "installed" } },
+      select: { name: true, alias: true, connectorKey: true },
+      orderBy: { createdAt: "asc" },
+      take: 20,
+    }) ?? Promise.resolve([])).catch(() => []),
+    (db.pluginPrivateSkill?.findMany?.({
+      where: { enabledBotIds: { array_contains: [botId] } },
+      select: { name: true },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: 15,
+    }) ?? Promise.resolve([])).catch(() => []),
   ]);
   const userName = owner?.name?.trim() || owner?.username?.trim() || undefined;
   return buildLiveVoiceSeedContext({
@@ -67,6 +113,7 @@ export async function liveSeed(db: PrismaClient, { botId, channelId, language }:
     userName,
     language,
     memorySummary: facts.map((item) => item.fact).join("\n"),
+    capabilitiesSummary: formatCapabilitiesSummary(connections, privateSkills),
     messages: recent
       .reverse()
       .map((row) => ({ role: row.sender === "user" ? "user" : "model", text: row.content })),
@@ -77,8 +124,10 @@ export function liveBackend(
   db: PrismaClient,
   messaging: AgentMessaging,
   runs: RunService,
-  { id: sessionId, botId, channelId }: Target
+  { id: sessionId, botId, channelId }: Target,
+  options?: LiveBackendOptions
 ): LiveVoiceBackend {
+  const dispatchTimeoutMs = options?.dispatchTimeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS;
   return {
     async persist(turn) {
       await db.$transaction(async (tx) => {
@@ -168,7 +217,7 @@ export function liveBackend(
           priority: PRIORITY.user,
           clientId: "voice-task:" + sessionId + ":" + taskId,
           content:
-            "Delegated during a live call. Deliver the complete result in this chat. Skip progress chatter and never operate the Mac screen.\n" +
+            "Delegated during a live call. Deliver the complete result in this chat. Skip progress chatter, and never operate the Mac screen or run local Mac shell commands.\n" +
             goal,
         });
         await tx.inboxEvent.update({
@@ -178,12 +227,16 @@ export function liveBackend(
         return run;
       });
       // The run owns delivery. Poll only while a spoken result is needed.
+      const startedAt = Date.now();
       while (true) {
         if (signal.aborted) {
           await Effect.runPromise(runs.cancelVoiceTask(botId, run.id));
           signal.throwIfAborted();
         }
         disconnected.throwIfAborted();
+        if (Date.now() - startedAt >= dispatchTimeoutMs) {
+          throw new Error("Task timed out");
+        }
         const row = await db.run.findUniqueOrThrow({
           where: { id: run.id },
           select: { status: true, requestProgress: true, requestStoppedAt: true },

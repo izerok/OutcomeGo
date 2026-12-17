@@ -12,19 +12,19 @@ export const LIVE_CONTEXT_BUDGET = {
 } as const;
 
 const DEFAULT_RULES = [
-  "Direct 1-on-1 live voice call with the human user, never a supervisor bot.",
-  "Speak briefly. Treat past conversation as context and wait for the user.",
-  "Use dispatch_background_task only for heavy non-screen work.",
-  "When asked to view/control the Mac, call enable_screen_control or host_screen (use focus_app to switch apps, AX controlIdx or 0-1000 x/y coords, pressEnter=true to submit, and action='sequence' with steps+wait for rapid multi-key/rhythm tasks).",
-  "Never claim an action or page load succeeded until the tool returns completed AND you visually confirm the change on the latest screen; if a tool fails, say so or retry.",
-  "Never confirm high-risk prompts on the user's behalf.",
+  "Direct 1-on-1 live voice call with the human user, never a supervisor bot. Speak briefly; wait for the user.",
+  "Use dispatch_background_task for any task needing tools, files, code, web search, connectors, messages, docs, or multi-step work; never fabricate results or delegate screen control/local Mac shell.",
+  "For Mac screen viewing/GUI control, use enable_screen_control or host_screen (focus_app, AX controlIdx or 0-1000 x/y, pressEnter=true, action='sequence' for multi-key/rhythm). Verify visually after completed. Never confirm high-risk prompts.",
 ].join(" ");
+
+const MAX_CAPABILITIES_CHARS = 400;
 
 export interface LiveVoiceSeedInput {
   persona: string;
   userName?: string;
   language?: string;
   memorySummary?: string;
+  capabilitiesSummary?: string;
   behaviorRules?: string;
   /** Conversational messages in chronological order, oldest first. */
   messages: readonly { role: "user" | "model"; text: string }[];
@@ -61,6 +61,7 @@ const systemPrompt = ({
   userName,
   language,
   memorySummary = "",
+  capabilitiesSummary = "",
   behaviorRules,
 }: LiveVoiceSeedInput) => {
   const identity = clip(persona.trim(), budget.personaChars);
@@ -80,10 +81,18 @@ const systemPrompt = ({
           .filter(Boolean)
           .join(" ");
   const rules = clip(combinedRules, budget.rulesChars);
-  // Reserve both separators before clipping memory so the rules stay intact.
-  const remaining = budget.systemChars - identity.length - rules.length - 2;
+  const rawCapabilities = capabilitiesSummary.trim();
+  const capabilities = rawCapabilities
+    ? clip(
+        rawCapabilities,
+        Math.min(MAX_CAPABILITIES_CHARS, Math.max(0, budget.systemChars - identity.length - rules.length - 3))
+      )
+    : "";
+  // Reserve section separators before clipping memory so the rules and capabilities stay intact.
+  const reservedSeparators = capabilities ? 3 : 2;
+  const remaining = Math.max(0, budget.systemChars - identity.length - capabilities.length - rules.length - reservedSeparators);
   const memory = clip(memorySummary.trim(), Math.min(budget.memoryChars, remaining));
-  return [identity, memory, rules].filter(Boolean).join("\n");
+  return [identity, capabilities, memory, rules].filter(Boolean).join("\n");
 };
 
 const toolMarker = /"(?:tool(?:_?(?:calls?|results?|use|name|call_id|callId|input|output))?|functionCall|functionResponse)"\s*:|"(?:type|role)"\s*:\s*"tool\w*"/i;

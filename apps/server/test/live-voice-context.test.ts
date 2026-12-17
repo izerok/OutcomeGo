@@ -95,4 +95,20 @@ describe("live voice seed context", () => {
       { role: "user", parts: [{ text: "before" }, { text: "after" }, { text: '{"theme":"dark"}' }] },
     ]);
   });
+
+  test("includes capabilitiesSummary within the 3500-char budget and preserves default rules with caller and zh preference", () => {
+    const result = buildLiveVoiceSeedContext({
+      persona: "助手".repeat(800),
+      userName: "Jackson",
+      language: "zh-CN",
+      memorySummary: "记".repeat(2000),
+      capabilitiesSummary: "Background agent has Gmail, Slack, GitHub and Skills: deploy.",
+      messages: [],
+    });
+    expect(result.systemInstruction.length).toBeLessThanOrEqual(3500);
+    expect(result.systemInstruction).toContain("Gmail, Slack, GitHub");
+    expect(result.systemInstruction).toContain("dispatch_background_task");
+    expect(result.systemInstruction).toContain("Never confirm high-risk prompts");
+    expect(result.systemInstruction).toContain("Simplified Chinese");
+  });
 });
