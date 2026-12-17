@@ -52,7 +52,7 @@ export function DesktopHeader({
     phase: A2AExchangePhase;
   };
   inspectorWidth: number;
-  inspectorMode: "summary" | "settings" | "routine";
+  inspectorMode: "summary" | "settings" | "routine" | "activity";
   selected: ChannelView | null;
   selectedBot?: BotView;
   liveVoice?: ReactNode;
@@ -114,7 +114,15 @@ export function DesktopHeader({
 
   return (
     // The whole bar moves the window; buttons opt out via the global no-drag rule.
-    <header className="electron-drag pointer-events-none absolute inset-x-0 top-0 z-30 flex h-11 items-center bg-background">
+    <header
+      className={cn(
+        "electron-drag pointer-events-none absolute inset-x-0 top-0 z-30 flex h-11 items-center",
+        // Bot chats have no title bar: the floating card is the only bot
+        // identity, and a transparent header lets messages fade under its
+        // blur mask with no hard bottom edge.
+        selected?.kind === "bot_dm" ? "bg-transparent" : "bg-background"
+      )}
+    >
       {selected ? (
         <>
           <div
@@ -149,24 +157,7 @@ export function DesktopHeader({
                     directTail
                   )}
                 </div>
-              ) : selected.kind === "bot_dm" ? (
-                <button
-                  aria-label={t("View conversation details")}
-                  className="electron-no-drag inline-flex min-w-0 items-center gap-1.5 rounded-[5px] outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
-                  onClick={() => {
-                    changeDetails(true);
-                    showSettings();
-                  }}
-                  type="button"
-                >
-                  {selectedBot ? (
-                    <BotAvatar bot={selectedBot} size="xs" />
-                  ) : (
-                    <MessageCircle className="size-4 text-violet-500" />
-                  )}
-                  <span className="truncate text-[13px] font-medium">{selected.name}</span>
-                </button>
-              ) : (
+              ) : selected.kind === "bot_dm" ? null : (
                 <button
                   aria-label={t("View conversation details")}
                   className="electron-no-drag inline-flex min-w-0 items-center gap-1.5 rounded-[5px] outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
@@ -194,7 +185,13 @@ export function DesktopHeader({
             <div className="pointer-events-auto flex h-full shrink-0 items-center px-1">
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button aria-label={t("Goals with {name}", { name: selected.name })} className="rounded-full text-foreground-tertiary" onClick={onOpenChatGoals} size="icon-sm" variant="ghost">
+                  <Button
+                    aria-label={t("Goals with {name}", { name: selected.name })}
+                    className="rounded-full text-foreground-tertiary"
+                    onClick={onOpenChatGoals}
+                    size="icon-sm"
+                    variant="ghost"
+                  >
                     <Target className="size-4" />
                   </Button>
                 </TooltipTrigger>
@@ -230,7 +227,10 @@ export function DesktopHeader({
 
           <div
             className={cn(
-              "pointer-events-auto relative h-full shrink-0 overflow-hidden",
+              // Shrinkable and capped: at small widths the inspector segment
+              // is viewport-wide, and it must give way instead of pushing
+              // its close button off the right edge.
+              "pointer-events-auto relative h-full min-w-0 max-w-full shrink overflow-hidden",
               !detailsOpen && !selectedBot && selected.kind !== "group" && "w-0"
             )}
             style={{
@@ -248,7 +248,7 @@ export function DesktopHeader({
                 detailsOpen ? "opacity-100" : "pointer-events-none opacity-0"
               )}
               inert={!detailsOpen}
-              style={{ width: inspectorWidth }}
+              style={{ width: "100%", maxWidth: inspectorWidth }}
             >
               {inspectorMode === "settings" ? (
                 <>
@@ -289,7 +289,8 @@ export function DesktopHeader({
                 </>
               )}
               <div className="flex items-center justify-end">
-                {inspectorMode === "summary" && (selectedBot || selected.kind === "group") ? (
+                {(inspectorMode === "summary" || inspectorMode === "activity") &&
+                (selectedBot || selected.kind === "group") ? (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
@@ -315,7 +316,12 @@ export function DesktopHeader({
                 ) : null}
                 {selectedBot && inspectorMode === "settings" && (
                   <Suspense fallback={null}>
-                    <BotMemoryButton key={selectedBot.id} bot={selectedBot} active={detailsOpen} iconOnly />
+                    <BotMemoryButton
+                      key={selectedBot.id}
+                      bot={selectedBot}
+                      active={detailsOpen}
+                      iconOnly
+                    />
                   </Suspense>
                 )}
                 <Tooltip>
@@ -351,6 +357,7 @@ export function DesktopHeader({
                           ? t("View conversation details")
                           : t("OutcomeGo's Computer")
                       }
+                      aria-pressed={detailsOpen}
                       className="rounded-full text-foreground-tertiary"
                       ref={computerRef}
                       onClick={() => changeDetails(true)}

@@ -17,6 +17,8 @@ struct ChatView: View {
   @Environment(\.topBarTrailingInset) private var topBarTrailingInset
   let channel: Channel
   @State private var details = false
+  @State private var showingActivity = false
+  @State private var activityTab: ActivityPanelTab = .activity
   @State private var pickingVoiceMembers = false
   @State private var replyFocusRequest = UUID()
   @State private var computerBot: Bot?
@@ -239,6 +241,20 @@ struct ChatView: View {
     .navigationDestination(item: $exchange) { peer in BotExchangeView(channel: channel, peer: peer) }
     .messageModalHost(modals)
     .fullScreenCover(item: $computerBot) { bot in ComputerView(bot: bot) }
+    .fullScreenCover(isPresented: $showingActivity) {
+      if let bot = activityBot {
+        ActivityPanelSheet(
+          channel: channel, bot: bot, tab: $activityTab,
+          onEditProfile: { details = true },
+          onOpenGoal: { id in
+            guard UUID(uuidString: id) != nil else { return }
+            Task {
+              await store.deepLink(
+                OutcomeLinkTarget(outcomeId: id, decisionId: nil).url)
+            }
+          })
+      }
+    }
     .navigationDestination(item: $thread) { message in
       ThreadView(root: message, channel: channel, initialFocus: threadFocus, branchesReplies: branchesReplies)
         .onDisappear { threadFocus = nil }
@@ -472,11 +488,35 @@ struct ChatView: View {
   /// Beside a side region the conversation's name stays a horizontal title, as
   /// text does in system bars, and its buttons move to the region.
   private var titleBar: some View {
-    HStack {
-      titleButton
-      Spacer(minLength: 0)
+    Group {
+      if activityBot != nil {
+        HStack(spacing: 8) {
+          Spacer(minLength: 0)
+          activityCard
+          Spacer(minLength: 0)
+        }
+      } else {
+        HStack {
+          titleButton
+          Spacer(minLength: 0)
+        }
+      }
     }.padding(.horizontal, 14).modifier(TopBarClearance(SideChrome.topBarPadding)).padding(.bottom, 6)
       .foregroundStyle(NativePalette.text)
+  }
+  /// A direct bot chat's header identity is the activity floating card; it
+  /// replaces the old title pill so the bot head never appears twice. The
+  /// profile editor stays reachable from the panel's edit button.
+  private var activityBot: Bot? {
+    channel.isGroup ? nil : store.bot(for: channel)
+  }
+  @ViewBuilder private var activityCard: some View {
+    if let bot = activityBot {
+      ActivityFloatingCard(channel: channel, bot: bot) { tab in
+        activityTab = tab
+        showingActivity = true
+      }
+    }
   }
   private var sideControls: some View {
     VStack(spacing: 12) {
@@ -538,7 +578,25 @@ struct ChatView: View {
     }.buttonStyle(.plain).accessibilityIdentifier("conversation-details")
   }
   @ViewBuilder var header: some View {
-    if leadingChatTitle {
+    if activityBot != nil {
+      // Centered floating card; the call and screen buttons stay at the side.
+      HStack(spacing: 6) {
+        if sideChrome == nil, !leadingChatTitle || !conversationListVisible {
+          leadingButton
+        } else {
+          Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
+        }
+        Spacer(minLength: 0)
+        activityCard
+        Spacer(minLength: 0)
+        realtimeVoiceButton
+        if sideChrome == nil || leadingChatTitle {
+          computerButton
+        }
+      }.padding(.horizontal, 10).padding(.trailing, topBarTrailingInset)
+        .modifier(TopBarClearance(SideChrome.topBarPadding)).padding(.bottom, 6)
+        .foregroundStyle(NativePalette.text)
+    } else if leadingChatTitle {
       HStack(spacing: 8) {
         if !conversationListVisible { leadingButton }
         titleButton

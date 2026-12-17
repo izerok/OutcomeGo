@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -81,12 +82,15 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.outcomego.android.ActivityPanelUiState
 import com.outcomego.android.R
 import com.outcomego.android.data.ChannelActivity
 import com.outcomego.android.data.ChatHistoryPage
 import com.outcomego.android.data.ChatMessage
 import com.outcomego.android.data.ChatRow
 import com.outcomego.android.data.Conversation
+import com.outcomego.android.data.PanelApproval
+import com.outcomego.android.data.PanelTaskDetail
 import com.outcomego.android.data.ReplyPreview
 import com.outcomego.android.data.ReplyPreviewSnapshot
 import com.outcomego.android.data.toChatRows
@@ -176,6 +180,13 @@ internal fun ChatScreen(
     threadContextTruncated: Boolean,
     activity: ChannelActivity? = null,
     bot: Conversation? = null,
+    activityPanel: ActivityPanelUiState = ActivityPanelUiState(),
+    onRefreshActivityPanel: () -> Unit = {},
+    onLoadActivityTask: suspend (String) -> Result<PanelTaskDetail> = {
+        Result.failure(IllegalStateException("Activity needs a connected server."))
+    },
+    onDecideActivityApproval: suspend (PanelApproval, Boolean) -> Boolean = { _, _ -> false },
+    onClearActivityPanelNotice: (Long) -> Unit = {},
     stopAvailable: Boolean = false,
     stopping: Boolean = false,
     stopIsGroup: Boolean = false,
@@ -458,6 +469,10 @@ internal fun ChatScreen(
         }
     }
     var pickingVoiceMembers by remember { mutableStateOf(false) }
+    var activityPanelTab by remember(conversationId) {
+        mutableStateOf<ActivityPanelTab?>(null)
+    }
+    val showActivityCard = bot?.isBot == true && !bot.botId.isNullOrBlank()
     if (pickingVoiceMembers) {
         VoiceMemberPickerDialog(
             members = groupMembers,
@@ -498,7 +513,11 @@ internal fun ChatScreen(
                 onClick = onBack,
                 testTag = "back-to-conversations",
             )
-            SpatialGlassSurface(
+            if (showActivityCard) {
+                // The centred floating card below replaces the bot header pill;
+                // back, voice call and bot details keep their places.
+                Spacer(Modifier.weight(1f))
+            } else SpatialGlassSurface(
                 tier = GlassTier.Floating,
                 shape = CircleShape,
                 shadowElevation = 6.dp,
@@ -639,6 +658,7 @@ internal fun ChatScreen(
                 composerFocusedState = composerFocusedState,
                 onDismissComposerFocus = onDismissComposerFocus,
                 conversations = conversations,
+                topContentPadding = if (showActivityCard) 108.dp else 0.dp,
                 onOpenAgentExchange = { exchange ->
                     openedAgentExchange = exchange
                     focusedAgentMessageId = null
@@ -652,6 +672,20 @@ internal fun ChatScreen(
                     )
                 },
             )
+            if (showActivityCard && bot != null) {
+                ActivityFloatingCard(
+                    bot = bot,
+                    accountName = accountName,
+                    panel = activityPanel,
+                    onOpen = { tab ->
+                        onRefreshActivityPanel()
+                        activityPanelTab = tab
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(horizontal = 16.dp),
+                )
+            }
         }
 
         openedAgentExchange?.let { exchange ->
@@ -707,6 +741,21 @@ internal fun ChatScreen(
             )
         }
             }
+        }
+        val panelTab = activityPanelTab
+        if (showActivityCard && bot != null && panelTab != null) {
+            ActivityPanelSheet(
+                bot = bot,
+                accountName = accountName,
+                panel = activityPanel,
+                initialTab = panelTab,
+                onClose = { activityPanelTab = null },
+                onRefresh = onRefreshActivityPanel,
+                onLoadTask = onLoadActivityTask,
+                onDecide = onDecideActivityApproval,
+                onClearNotice = onClearActivityPanelNotice,
+                onOpenGoal = onOpenOutcome,
+            )
         }
     }
 }
@@ -798,6 +847,7 @@ private fun ChatMessageList(
     composerFocusedState: State<Boolean>,
     onDismissComposerFocus: () -> Unit,
     conversations: List<Conversation>,
+    topContentPadding: androidx.compose.ui.unit.Dp = 0.dp,
     onOpenAgentExchange: (ChatRow.AgentExchange) -> Unit,
     onPreviewAttachment: (messageId: String, attachmentIndex: Int, attachment: Attachment) -> Unit,
 ) {
@@ -812,6 +862,7 @@ private fun ChatMessageList(
     }
     LazyColumn(
         state = listState,
+        contentPadding = PaddingValues(top = topContentPadding),
         modifier = modifier
             .padding(horizontal = SpatialSpacing.md)
             .testTag("chat-message-list")

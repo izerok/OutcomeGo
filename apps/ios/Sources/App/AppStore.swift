@@ -203,6 +203,11 @@ final class AppStore {
   private(set) var memoryVersions: [String: String] = [:]
   private(set) var unseenMemoryBots: Set<String> = []
   private(set) var memoryReconnect = 0
+  /// Bumped when a product event that can change the activity panel arrives
+  /// on the existing event channel (or the channel reconnects), so activity
+  /// surfaces refresh from events instead of polling. While `online` is
+  /// false they fall back to a 3-second poll.
+  private(set) var activityRevision = 0
   private(set) var api: API?
   let mobileNetworkProvider = MobileNetworkProvider()
   private(set) var liveVoiceSession: LiveVoiceSession?
@@ -1514,6 +1519,11 @@ final class AppStore {
           }
           if reconnectSync != nil || batch.events.contains(where: { $0.topic == "snapshot.required" }) {
             memoryReconnect += 1
+          }
+          if reconnectSync != nil
+            || batch.events.contains(where: { shouldRefreshActivity(topic: $0.topic) })
+          {
+            activityRevision += 1
           }
           if reconnectSync != nil || !batch.events.isEmpty
             || activeChannel.map({ historyLoadFailures.contains($0) }) == true
