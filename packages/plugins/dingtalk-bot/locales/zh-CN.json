@@ -1,9 +1,9 @@
 {
   "DingTalk App Bot": "钉钉应用机器人",
   "Connect a DingTalk app bot": "连接钉钉应用机器人",
-  "Chat with your Bot in DingTalk, receive notifications in a direct chat, and trigger routines from new messages.": "在钉钉中与机器人单聊、接收通知，并通过新消息触发例行任务。",
+  "Chat with your Bot in DingTalk, receive notifications in a direct chat, and trigger routines from new messages.": "在钉钉中与机器人单聊、接收通知，并通过新消息触发定时任务。",
   "Bind and enable an OutcomeGo Bot before connecting. Use one connection per app.": "先绑定并启用 OutcomeGo 机器人，再连接应用。一个应用对应一个连接。",
-  "Check pairing or find observed DingTalk chats for routine subscriptions.": "检查配对状态，或查找可供例行任务订阅的已观察钉钉会话。",
+  "Check pairing or find observed DingTalk chats for routine subscriptions.": "检查配对状态，或查找可供定时任务订阅的已观察钉钉会话。",
   "Create and publish an internal app with a robot, enable Stream mode, and grant the required messaging permissions.": "创建并发布带机器人的企业内部应用，启用Stream 模式并授予所需的消息权限。",
   "Select the OutcomeGo Bot to bind and enable conversations. Fill in the app credentials, then connect.": "选择要绑定的 OutcomeGo 机器人并启用对话。填写应用凭据后连接。",
   "Ask the bound Bot in OutcomeGo for the pairing code. Send the exact code in a DingTalk direct chat with the app bot.": "在 OutcomeGo 中向已绑定的机器人索取配对码，再到钉钉单聊中向应用机器人发送完整配对码。",

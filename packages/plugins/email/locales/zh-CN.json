@@ -1,17 +1,17 @@
 {
   "Email": "邮件",
   "Inbox & Collaboration": "收件箱与协作",
-  "Give your Bots an inbox over IMAP and SMTP: search threads, read conversations and attachments, reply through review cards, and run routines when mail arrives.": "通过 IMAP 和 SMTP 为 Bot 提供收件箱：搜索邮件线程、阅读对话和附件、通过审核卡片回复，并在收到邮件时运行例程。",
+  "Give your Bots an inbox over IMAP and SMTP: search threads, read conversations and attachments, reply through review cards, and run routines when mail arrives.": "通过 IMAP 和 SMTP 为 Bot 提供收件箱：搜索邮件线程、阅读对话和附件、通过审核卡片回复，并在收到邮件时运行定时任务。",
   "Install this plugin from the registry.": "从插件注册表安装此插件。",
   "Open account settings, enter the mailbox address and app password, and choose Connect. Add more accounts for more mailboxes.": "打开账户设置，输入邮箱地址和应用 password，然后选择连接。要使用更多邮箱，请添加更多账户。",
-  "Confirm the account is Connected. Every Bot can use it; mail wakes a Bot only through a routine with an email trigger.": "确认账户已连接。所有 Bot 都可以使用它；只有带邮件触发器的例程才能通过邮件唤醒 Bot。",
+  "Confirm the account is Connected. Every Bot can use it; mail wakes a Bot only through a routine with an email trigger.": "确认账户已连接。所有 Bot 都可以使用它；只有带邮件触发器的定时任务才能通过邮件唤醒 Bot。",
   "Connect a mailbox": "连接邮箱",
   "Use any mailbox that supports IMAP and SMTP: a new Gmail or iCloud account, a Google Workspace user on your domain, Fastmail, Purelymail, Yahoo, Zoho, or your own mail server. A dedicated mailbox for the Bot is safest.": "使用任何支持 IMAP 和 SMTP 的邮箱：新的 Gmail 或 iCloud 账户、你域名下的 Google Workspace 用户、Fastmail、Purelymail、Yahoo、Zoho，或你自己的邮件服务器。为 Bot 使用专用邮箱最安全。",
   "Create or choose the mailbox the Bot will use. A separate account keeps your personal mail out of the Bot's reach.": "创建或选择 Bot 要使用的邮箱。使用单独账户可以避免 Bot 接触你的个人邮件。",
   "Turn on 2-Step Verification for that account, then create an app password (Google: myaccount.google.com/apppasswords; iCloud: account.apple.com, Sign-In and Security, App-Specific Passwords; Yahoo and Fastmail have the same option).": "为该账户开启两步验证，然后创建应用 password（Google：myaccount.google.com/apppasswords；iCloud：account.apple.com →“登录与安全性”→“特定于 App 的密码”；Yahoo 和 Fastmail 也有相同选项）。",
   "Enter the full email address and the app password. Leave the servers on auto; OutcomeGo finds them from the address. For your own server or Proton Mail Bridge, enter the IMAP and SMTP addresses.": "输入完整邮箱地址和应用 password。服务器保持自动；OutcomeGo 会根据邮箱地址查找服务器。如果使用自己的服务器或 Proton Mail Bridge，请输入 IMAP 和 SMTP 地址。",
   "Choose Connect. OutcomeGo signs in to check the password, then the account shows Connected.": "选择连接。OutcomeGo 会登录并检查 password，然后账户会显示为已连接。",
-  "Ask a Bot to set up a routine that watches this mailbox, for example: reply to mail from my address. List that address under Your own addresses so the Bot reads it as yours. Replies wait on a draft card for you to send. To let a Bot email someone without asking, choose Always allow in the card's approval menu.": "让 Bot 设置一个监视此邮箱的例程，例如回复来自我的地址的邮件。在“你的地址”中列出该地址，这样 Bot 会将其识别为你的地址。回复会等待你在草稿卡片中发送。若要允许 Bot 无需询问就给他人发邮件，请在卡片的审批菜单中选择“始终允许”。",
+  "Ask a Bot to set up a routine that watches this mailbox, for example: reply to mail from my address. List that address under Your own addresses so the Bot reads it as yours. Replies wait on a draft card for you to send. To let a Bot email someone without asking, choose Always allow in the card's approval menu.": "让 Bot 设置一个监视此邮箱的定时任务，例如回复来自我的地址的邮件。在“你的地址”中列出该地址，这样 Bot 会将其识别为你的地址。回复会等待你在草稿卡片中发送。若要允许 Bot 无需询问就给他人发邮件，请在卡片的审批菜单中选择“始终允许”。",
   "Email address": "邮箱地址",
   "The mailbox the Bot reads and sends from.": "Bot 读取和发信的邮箱。",
   "App password": "应用 password",
@@ -25,5 +25,5 @@
   "auto detects it from the address. Otherwise host or host:port (465 uses TLS, 587 STARTTLS), or smtp://host:port for a local bridge.": "auto 会根据地址自动检测。也可以输入主机或 host:port（465 使用 TLS，587 使用 STARTTLS），或用于本地桥接的 smtp://host:port。",
   "Your own addresses": "你的地址",
   "The addresses you email the Bot from, separated by commas. Mail from them that passes the sender check (DMARC) is marked as from you; all other mail is marked external. none marks all mail external.": "你发送邮件给 Bot 时使用的地址，用逗号分隔。通过发件人检查（DMARC）的邮件会标记为来自你；其他邮件都会标记为外部邮件。none 会将所有邮件标记为外部邮件。",
-  "When reading, answering, sending, or searching mail in a connected Email plugin inbox, or setting up a routine that watches one.": "在已连接的邮件插件收件箱中阅读、回复、发送或搜索邮件，或设置监视邮箱的例程时使用。"
+  "When reading, answering, sending, or searching mail in a connected Email plugin inbox, or setting up a routine that watches one.": "在已连接的邮件插件收件箱中阅读、回复、发送或搜索邮件，或设置监视邮箱的定时任务时使用。"
 }
