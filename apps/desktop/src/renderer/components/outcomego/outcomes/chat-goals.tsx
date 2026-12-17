@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, Clock3, Plus, Target } from "lucide-react";
+import { ArrowLeft, ChevronRight, Clock3, Plus, Target, X } from "lucide-react";
 import type { BotView } from "@outcomego/contracts";
-import type { OutcomeStatus } from "@outcomego/contracts/outcome-view";
 import type { OutcomeListPage } from "@outcomego/contracts/outcomes";
 import { api } from "../../../client/outcomego-api";
+import { cn } from "../../../lib/cn";
 import { useI18n } from "../../../lib/i18n";
 import { subscribeOutcomeListRefresh } from "../../../lib/outcome-events";
 import { FINISHED_GOAL_STATUSES, GOAL_OUTCOME_KINDS, OPEN_GOAL_STATUSES } from "../../../lib/outcome-kinds";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../ui/dialog";
 import { Switch } from "../../ui/switch";
-import { OutcomeButton, OutcomeEmptyState } from "./outcome-ui";
+import { BotAvatar } from "../avatar";
+import { OutcomeButton } from "./outcome-ui";
 import { outcomeStatusLabels } from "./outcome-status-labels";
 import { NewOutcomeForm } from "./thread/new-outcome-form";
 import { OutcomeRouteView, type OutcomeDetailRoute } from "./inbox/outcome-route-view";
@@ -90,76 +91,141 @@ export default function ChatGoals({
 
   const visibleItems =
     page?.items.filter((goal) => showCompleted || !FINISHED_GOAL_STATUSES.has(goal.status)) ?? [];
+  const isEmpty = Boolean(page && visibleItems.length === 0);
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent
-        className="outcome-modal outcome-page"
-        overlayClassName="outcome-modal-overlay"
+        className={cn("chat-goals-modal outcome-page", !listing && "chat-goals-modal-wide")}
+        overlayClassName="chat-goals-modal-overlay"
+        showCloseButton={false}
+        surface="transparent"
         onCloseAutoFocus={(event) => {
           if (movingToComposer.current) event.preventDefault();
         }}
       >
-        <DialogTitle className="sr-only">{t("Goals with {name}", { name: bot.name })}</DialogTitle>
-        <DialogDescription className="sr-only">{t("Review the goal and handle current decisions.")}</DialogDescription>
-        <div className="outcome-page-content outcome-modal-body space-y-4">
+        <DialogDescription className="sr-only">
+          {t("Review the goal and handle current decisions.")}
+        </DialogDescription>
+
+        <header className="chat-goals-header">
+          {listing ? (
+            <div className="flex min-w-0 items-center gap-2.5">
+              <BotAvatar bot={bot} mode="still" size="xs" />
+              <DialogTitle className="truncate text-[15px] font-semibold tracking-[-0.01em] text-foreground">
+                {t("Goals with {name}", { name: bot.name })}
+              </DialogTitle>
+            </div>
+          ) : (
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                className="chat-goals-back"
+                onClick={back}
+              >
+                <ArrowLeft aria-hidden="true" className="size-3.5" />
+                <span>{t("Back to all goals")}</span>
+              </button>
+              <DialogTitle className="sr-only">
+                {t("Goals with {name}", { name: bot.name })}
+              </DialogTitle>
+            </div>
+          )}
+
+          <div className="flex shrink-0 items-center gap-2">
+            {listing && (
+              <>
+                <label className="chat-goals-switch-pill">
+                  <Switch
+                    checked={showCompleted}
+                    onCheckedChange={(checked) => {
+                      setCursor(undefined);
+                      setPage(undefined);
+                      setShowCompleted(checked);
+                    }}
+                  />
+                  <span>{t("Show completed goals")}</span>
+                </label>
+                {!isEmpty && (
+                  <OutcomeButton
+                    className="chat-goals-primary-btn"
+                    variant="default"
+                    onClick={handleNewGoal}
+                  >
+                    <Plus aria-hidden="true" className="size-3.5" />
+                    {t("New Outcome")}
+                  </OutcomeButton>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              aria-label={t("Close")}
+              className="chat-goals-close"
+              onClick={onClose}
+            >
+              <X aria-hidden="true" className="size-4" />
+            </button>
+          </div>
+        </header>
+
+        <div className="chat-goals-body">
           {listing ? (
             <>
-              <header className="flex flex-wrap items-center justify-between gap-3 pr-8">
-                <h2 className="text-base font-medium">{t("Goals with {name}", { name: bot.name })}</h2>
-                <div className="flex flex-wrap items-center gap-3">
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-foreground-secondary select-none">
-                    <Switch
-                      checked={showCompleted}
-                      onCheckedChange={(checked) => {
-                        setCursor(undefined);
-                        setPage(undefined);
-                        setShowCompleted(checked);
-                      }}
-                    />
-                    <span>{t("Show completed goals")}</span>
-                  </label>
-                  <OutcomeButton variant="default" onClick={handleNewGoal}>
-                    <Plus aria-hidden="true" className="size-3.5" />
-                    {t("New Outcome")}
-                  </OutcomeButton>
+              {!page && !error && (
+                <div className="chat-goals-empty" role="status">
+                  <p className="text-[13px] text-foreground-secondary">{t("Loading goals…")}</p>
                 </div>
-              </header>
-              {!page && !error && <p role="status">{t("Loading goals…")}</p>}
-              {error && (
-                <p role="alert">
-                  {t("Could not load goals. Try again.")}{" "}
-                  <button type="button" className="underline" onClick={() => setRetry((n) => n + 1)}>
-                    {t("Retry")}
-                  </button>
-                </p>
               )}
-              {page && visibleItems.length === 0 && (
-                <OutcomeEmptyState
-                  icon={Target}
-                  title={showCompleted ? "No goals yet." : "No goals in progress."}
-                  description={
-                    showCompleted
-                      ? "Turn a task into a clear goal. Plan it with your Bot and follow its progress here."
-                      : 'Turn on "Show completed goals" to view accepted or cancelled goals.'
-                  }
-                >
-                  <OutcomeButton variant="default" onClick={handleNewGoal}>
-                    <Plus aria-hidden="true" className="size-3.5" />
-                    {t("New Outcome")}
-                  </OutcomeButton>
-                </OutcomeEmptyState>
+              {error && (
+                <div className="chat-goals-empty" role="alert">
+                  <p className="text-[13px] text-destructive">
+                    {t("Could not load goals. Try again.")}{" "}
+                    <button
+                      type="button"
+                      className="font-medium underline underline-offset-2"
+                      onClick={() => setRetry((n) => n + 1)}
+                    >
+                      {t("Retry")}
+                    </button>
+                  </p>
+                </div>
+              )}
+              {isEmpty && (
+                <div className="chat-goals-empty">
+                  <div className="chat-goals-empty-icon" aria-hidden="true">
+                    <Target className="size-5" strokeWidth={1.6} />
+                  </div>
+                  <h3>{t(showCompleted ? "No goals yet." : "No goals in progress.")}</h3>
+                  <p>
+                    {t(
+                      showCompleted
+                        ? "Turn a task into a clear goal. Plan it with your Bot and follow its progress here."
+                        : 'Turn on "Show completed goals" to view accepted or cancelled goals.'
+                    )}
+                  </p>
+                  <div className="mt-5">
+                    <OutcomeButton
+                      className="chat-goals-primary-btn"
+                      variant="default"
+                      onClick={handleNewGoal}
+                    >
+                      <Plus aria-hidden="true" className="size-3.5" />
+                      {t("New Outcome")}
+                    </OutcomeButton>
+                  </div>
+                </div>
               )}
               {visibleItems.length > 0 && (
-                <ul className="outcome-rows">
+                <ul className="chat-goals-list">
                   {visibleItems.map((goal) => (
                     <li key={goal.id}>
                       <button
                         type="button"
-                        className="outcome-row"
+                        className="chat-goals-row"
                         onClick={() => setRoute({ kind: "outcome", id: goal.id })}
                       >
-                        <span className="outcome-row-icon">
+                        <span className="chat-goals-row-icon">
                           <Target aria-hidden="true" className="size-4" strokeWidth={1.6} />
                         </span>
                         <span className="min-w-0 flex-1">
@@ -193,23 +259,24 @@ export default function ChatGoals({
                 </ul>
               )}
               {page?.nextCursor && (
-                <OutcomeButton
-                  disabled={page.nextCursor === cursor}
-                  onClick={() => setCursor(page.nextCursor!)}
-                >
-                  {t("Load more")}
-                </OutcomeButton>
+                <div className="mt-3 flex justify-center">
+                  <OutcomeButton
+                    disabled={page.nextCursor === cursor}
+                    onClick={() => setCursor(page.nextCursor!)}
+                  >
+                    {t("Load more")}
+                  </OutcomeButton>
+                </div>
               )}
             </>
           ) : (
-            <>
-              <OutcomeButton variant="ghost" onClick={back}>{t("Back to all goals")}</OutcomeButton>
+            <div className="space-y-4">
               {creating ? (
                 <NewOutcomeForm client={api.outcomes} bots={[bot]} botId={bot.id} onCreated={onClose} />
               ) : (
                 route && <OutcomeRouteView route={route} bots={bots} onOpen={setRoute} />
               )}
-            </>
+            </div>
           )}
         </div>
       </DialogContent>
