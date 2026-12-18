@@ -178,6 +178,7 @@ export {
 import {
   AUTOMATION_DELEGATING_SECTION,
   DELEGATING_SECTION,
+  ENTERPRISE_TEMPLATES_SECTION,
   PARALLEL_TOOL_CALLS,
   ROUTINES_SECTION,
   renderAgentProfileFiles,
@@ -196,6 +197,7 @@ import { renderMemoryContextBlock } from "./memory-rendering";
 
 export type { BotFileTarget } from "./agent-data";
 export { AgentDataStore, renderAgentProfileUpdate } from "./agent-data";
+export { ENTERPRISE_TEMPLATES_SECTION } from "./platform-system-prompt";
 export {
   cachedPluginPackage,
   pluginPackageRevision,
@@ -2596,6 +2598,10 @@ export class AgentMessaging {
       frozen.sections.other_conversations,
       ROUTINES_SECTION,
       renderSkillsSection(this.agentData.root),
+      bot.spaceType === "enterprise" ||
+      process.env.OUTCOMEGO_SERVER_KIND?.trim().toLowerCase() === "enterprise_employee_instance"
+        ? ENTERPRISE_TEMPLATES_SECTION
+        : "",
       frozen.sections.disconnected_connectors,
       // OutcomeGo's peer messages and rooms; the reference keeps its rules in SendToAgent and the room wake.
       `${frozen.sections.agent_directory}\n\n${A2A_PLATFORM_INSTRUCTIONS}`,

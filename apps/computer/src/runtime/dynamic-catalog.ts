@@ -9,6 +9,11 @@ import {
   decodeGroupCoordinationInput,
   visibleGroupCoordinationToolNames,
 } from "@outcomego/contracts/group-coordination";
+import {
+  ENTERPRISE_TEMPLATE_TOOLS,
+  decodeEnterpriseTemplateToolInput,
+} from "@outcomego/contracts/enterprise-template-tools";
+import { isEnterpriseComputerMode } from "../model-execution-gateway";
 import { isReadonlyConnectorRead } from "@outcomego/contracts/plugin-namespaces";
 import { allowsCursorTool } from "./access-mode";
 import { normalizeMainToolArguments } from "@outcomego/contracts/reference-main-parsers";
@@ -242,6 +247,25 @@ export function dynamicCatalog(
           inputSchema: tool.inputSchema as unknown as Readonly<Record<string, unknown>>,
           source: "first-party",
           decodeArguments: (args) => decodeGroupCoordinationInput(tool.name, args),
+          execute: (turn, callId, args, signal) =>
+            callControlPlaneTool(turn, callId, tool.name, args, signal),
+        }))
+      : []),
+    // Enterprise-mode-only template & skill tools: strictly hidden in personal mode.
+    ...(isEnterpriseComputerMode(active.enterprisePolicy) &&
+    active.runtimeProfile !== "subagent" &&
+    !active.goalThread
+      ? ENTERPRISE_TEMPLATE_TOOLS.filter((tool) =>
+          active.requestSource === "automation"
+            ? tool.name === "SearchEnterpriseTemplates" ||
+              tool.name === "GetEnterpriseTemplate" ||
+              tool.name === "InvokeEnterpriseTemplate"
+            : true
+        ).map((tool): RuntimeDynamicTool => ({
+          ...tool,
+          inputSchema: tool.inputSchema as unknown as Readonly<Record<string, unknown>>,
+          source: "first-party",
+          decodeArguments: (args) => decodeEnterpriseTemplateToolInput(tool.name, args),
           execute: (turn, callId, args, signal) =>
             callControlPlaneTool(turn, callId, tool.name, args, signal),
         }))

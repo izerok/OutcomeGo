@@ -286,7 +286,7 @@ export const isGroupTaskTool = (name: string): name is GroupTaskToolName =>
   (GROUP_TASK_TOOL_NAMES as readonly string[]).includes(name);
 
 const groupConversationTools = new Set([
-  "GetDynamicTools", "ReadTranscript", "ReadAgentActivity", "RecallMemory", "UpdateMemory", "ListSections", "ReactToMessage",
+  "GetDynamicTools", "ReadTranscript", "ReadAgentActivity", "RecallMemory", "UpdateMemory", "ListSections", "ReactToMessage", "SearchEnterpriseTemplates", "GetEnterpriseTemplate",
 ]);
 
 export function requiresGroupTaskClaim(tool: string, args: unknown, channelId: string): boolean {

@@ -94,7 +94,8 @@
     "./bot-ownership": "./src/bot-ownership.ts",
     "./execution-environment": "./src/execution-environment.ts",
     "./enterprise-collaboration": "./src/enterprise-collaboration.ts",
-    "./workflow-template": "./src/workflow-template.ts"
+    "./workflow-template": "./src/workflow-template.ts",
+    "./enterprise-template-tools": "./src/enterprise-template-tools.ts"
   },
   "scripts": {
     "build": "bun build src/index.ts --outdir dist --target bun",
