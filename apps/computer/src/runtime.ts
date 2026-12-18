@@ -7,6 +7,8 @@ import { prepareCompactionHistory, recoverStagedPiCompaction } from "./runtime/c
 import type {
   ComputerEnterprisePolicyEnvelope,
   ComputerInferenceRequest,
+  ComputerStreamInferenceEvent,
+  ComputerStreamInferenceRequest,
 } from "@outcomego/contracts/service-protocol";
 import { prepareUserImages } from "./runtime/image-input";
 import { clampThinkingLevel, InMemoryCredentialStore } from "@earendil-works/pi-ai";
@@ -1334,6 +1336,249 @@ export class ComputerRuntime {
         outcome: timedOut ? "timeout" : request.signal?.aborted ? "canceled" : outcome,
         ...usage,
       }));
+    }
+  }
+
+  async *streamInfer(
+    request: ComputerStreamInferenceRequest & { cwd: string; signal?: AbortSignal }
+  ): AsyncGenerator<ComputerStreamInferenceEvent, void, void> {
+    if (request.signal?.aborted) {
+      yield { type: "error", code: "aborted", message: "Stream inference canceled" };
+      return;
+    }
+    const gateway = this.getModelGateway();
+    if (gateway.isEnterpriseMode()) {
+      yield {
+        type: "error",
+        code: "enterprise_stream_unsupported",
+        message: "Personal stream inference is unavailable in enterprise mode",
+      };
+      return;
+    }
+    await this.start();
+    if (!request.model) {
+      await this.refreshAuthentication().catch(() => undefined);
+    }
+    const modelRef: PiModelRef = request.model
+      ? parsePiModelRef(request.model)
+      : this.inferenceSettings;
+    if (!modelRef.modelId) {
+      yield {
+        type: "error",
+        code: "model_unconfigured",
+        message: "Default inference model is not configured",
+      };
+      return;
+    }
+    const modelRuntime = this.requireModelRuntime();
+    const hasImages = request.messages.some((message) => (message.images?.length ?? 0) > 0);
+    const slot = gateway.accountPool.selectSlot(modelRef.providerId, {
+      capability: "chat",
+      requiresImageInput: hasImages,
+    });
+    const slotCredential: ResolvedAccountSlotCredential | null =
+      await resolveAccountSlotCredential(slot, {
+        agentDir: this.agentDir,
+        authPath: this.authPath,
+      });
+    const hasSlotCredential = Boolean(
+      slotCredential &&
+        slotCredential.source !== "legacy_default" &&
+        (slotCredential.apiKey || slotCredential.headers)
+    );
+    if (!hasSlotCredential && !(await modelRuntime.checkAuth(modelRef.providerId))) {
+      yield {
+        type: "error",
+        code: "model_unconfigured",
+        message: `Pi inference provider ${modelRef.providerId} is not configured`,
+      };
+      return;
+    }
+    let baseModel;
+    try {
+      baseModel = this.resolveModel(modelRef);
+    } catch (error) {
+      yield {
+        type: "error",
+        code: "model_unconfigured",
+        message: error instanceof Error ? error.message : String(error),
+      };
+      return;
+    }
+    const model = slotCredential?.baseUrl ? { ...baseModel, baseUrl: slotCredential.baseUrl } : baseModel;
+    if (hasImages && !model.input?.includes("image")) {
+      yield {
+        type: "error",
+        code: "vision_unsupported",
+        message: "Selected inference model does not support image input",
+      };
+      return;
+    }
+    const controller = new AbortController();
+    const signal = request.signal
+      ? AbortSignal.any([controller.signal, request.signal])
+      : controller.signal;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, request.timeoutMs);
+    timer.unref();
+    const connection =
+      model.api === "openai-codex-responses"
+        ? this.inferenceConnections.acquire(
+            JSON.stringify([modelRef.providerId, slot?.profileId ?? "default", model.id, model.baseUrl])
+          )
+        : undefined;
+    let reusable = false;
+    const startedAt = performance.now();
+    let outcome = "error";
+    let firstTextDeltaMs: number | null = null;
+    let usage: {
+      inputTokens?: number;
+      cachedInputTokens?: number;
+      outputTokens?: number;
+      reasoningTokens?: number;
+    } = {};
+    try {
+      signal.throwIfAborted();
+      const streamOpts = {
+        signal,
+        ...inferenceReasoningOptions(model, request.reasoning),
+        ...(hasSlotCredential && slotCredential?.apiKey ? { apiKey: slotCredential.apiKey } : {}),
+        ...(hasSlotCredential && slotCredential?.headers ? { headers: slotCredential.headers } : {}),
+        ...(request.maxTokens ? { maxTokens: request.maxTokens } : {}),
+        ...(model.provider === "opencode" || isOpenCodeUrl(model.baseUrl)
+          ? ({ opencodeCwd: request.cwd } satisfies OpenCodeRequestOptions)
+          : {}),
+        ...(connection?.sessionId
+          ? {
+              sessionId: connection.sessionId,
+              transport: "websocket" as const,
+            }
+          : {}),
+      };
+      const now = Date.now();
+      const context = {
+        systemPrompt: request.instructions,
+        messages: request.messages.map((message, index) =>
+          message.role === "user"
+            ? {
+                role: "user" as const,
+                content: [
+                  ...(message.text ? [{ type: "text" as const, text: message.text }] : []),
+                  ...(message.images ?? []).map((image) => ({
+                    type: "image" as const,
+                    data: image.data,
+                    mimeType: image.mimeType,
+                  })),
+                ],
+                timestamp: now + index,
+              }
+            : {
+                role: "assistant" as const,
+                content: [{ type: "text" as const, text: message.text }],
+                api: model.api,
+                provider: model.provider,
+                model: model.id,
+                usage: {
+                  input: 0,
+                  output: 0,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  totalTokens: 0,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                },
+                stopReason: "stop" as const,
+                timestamp: now + index,
+              }
+        ) as never,
+        tools: [],
+      };
+      const stream =
+        model.provider !== "opencode" && isOpenCodeUrl(model.baseUrl)
+          ? runOpenCodeStream(
+              (adaptedModel, adaptedContext, adaptedOptions) =>
+                modelRuntime.streamSimple(adaptedModel, adaptedContext, adaptedOptions),
+              model,
+              context,
+              streamOpts
+            )
+          : modelRuntime.streamSimple(model, context, streamOpts);
+      let assembled = "";
+      for await (const event of stream) {
+        if (signal.aborted) break;
+        if (event.type === "text_delta" && event.delta.length > 0) {
+          firstTextDeltaMs ??= Math.round(performance.now() - startedAt);
+          assembled += event.delta;
+          yield { type: "delta", text: event.delta };
+        }
+      }
+      const result = await stream.result();
+      usage = {
+        inputTokens: result.usage?.input,
+        cachedInputTokens: result.usage?.cacheRead,
+        outputTokens: result.usage?.output,
+        reasoningTokens: result.usage?.reasoning,
+      };
+      if (signal.aborted) {
+        yield {
+          type: "error",
+          code: timedOut ? "timeout" : "aborted",
+          message: timedOut ? "Stream inference timed out" : "Stream inference canceled",
+        };
+        return;
+      }
+      if (result.stopReason === "error" || result.stopReason === "aborted") {
+        yield {
+          type: "error",
+          code: "inference_failed",
+          message: result.errorMessage || `Stream inference ${result.stopReason}`,
+        };
+        return;
+      }
+      const finalText = assembled || textFromContent(result.content);
+      reusable = true;
+      outcome = "success";
+      yield {
+        type: "done",
+        text: finalText,
+        providerId: modelRef.providerId,
+        modelId: modelRef.modelId,
+        usage: {
+          status:
+            typeof usage.inputTokens === "number" || typeof usage.outputTokens === "number"
+              ? "known"
+              : "unknown",
+          inputTokens: usage.inputTokens ?? null,
+          cachedInputTokens: usage.cachedInputTokens ?? null,
+          outputTokens: usage.outputTokens ?? null,
+          reasoningTokens: usage.reasoningTokens ?? null,
+        },
+      };
+    } catch (error) {
+      yield {
+        type: "error",
+        code: timedOut ? "timeout" : request.signal?.aborted ? "aborted" : "inference_failed",
+        message: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      clearTimeout(timer);
+      connection?.release(reusable && !signal.aborted);
+      // Metadata only: never emit prompts, images, responses, or credentials.
+      console.info(
+        JSON.stringify({
+          event: "voice_stream_inference.metrics",
+          firstTextDeltaMs,
+          provider: modelRef.providerId,
+          model: modelRef.modelId,
+          reasoning: request.reasoning,
+          hasImages,
+          durationMs: Math.round(performance.now() - startedAt),
+          outcome: timedOut ? "timeout" : request.signal?.aborted ? "canceled" : outcome,
+          ...usage,
+        })
+      );
     }
   }
 

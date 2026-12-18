@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Schema } from "effect";
 import { ComputerTurnRequest } from "../src/index";
+import { COMPUTER_API_PATHS, parseComputerStreamInferenceRequest } from "../src/service-protocol";
 import {
   decodeVoiceFrame,
   encodeVoiceFrame,
@@ -31,7 +32,7 @@ describe("realtime voice contracts", () => {
     const decode = Schema.decodeUnknownSync(VoiceSettingsInput);
     expect(decode(settings)).toEqual(settings);
     expect(decode(settings).realtimeMode ?? VOICE_DEFAULT_REALTIME_MODE).toBe("auto");
-    for (const realtimeMode of ["auto", "live", "classic"] as const) {
+    for (const realtimeMode of ["auto", "live", "cascaded", "classic"] as const) {
       expect(decode({ ...settings, realtimeMode }).realtimeMode).toBe(realtimeMode);
     }
     expect(() => decode({ ...settings, realtimeMode: "unsupported" })).toThrow();
@@ -67,6 +68,59 @@ describe("realtime voice contracts", () => {
     }
     expect(Schema.is(VoiceBackgroundTaskSchema)({ ...task, status: "unknown" })).toBe(false);
     expect(Schema.is(VoiceBackgroundTaskSchema)({ type: task.type, status: "running" })).toBe(false);
+  });
+
+  test("validates streaming multimodal inference request contracts", () => {
+    expect(COMPUTER_API_PATHS.inferenceStream).toBe("/v1/infer/stream");
+    const parsed = parseComputerStreamInferenceRequest({
+      instructions: "Control Mac screen",
+      messages: [
+        {
+          role: "user",
+          text: "Click submit",
+          images: [{ mimeType: "image/jpeg", data: "ZmFrZQ==" }],
+        },
+      ],
+    });
+    expect(parsed.reasoning).toBe("off");
+    expect(parsed.timeoutMs).toBe(30_000);
+    expect(parsed.messages).toHaveLength(1);
+    expect(parsed.messages[0]!.images).toEqual([{ mimeType: "image/jpeg", data: "ZmFrZQ==" }]);
+
+    expect(() =>
+      parseComputerStreamInferenceRequest({
+        instructions: "System",
+        messages: [
+          {
+            role: "assistant",
+            text: "hi",
+            images: [{ mimeType: "image/jpeg", data: "ZmFrZQ==" }],
+          },
+        ],
+      })
+    ).toThrow();
+    expect(() =>
+      parseComputerStreamInferenceRequest({
+        instructions: "System",
+        messages: [
+          {
+            role: "user",
+            text: "too many images",
+            images: [
+              { mimeType: "image/jpeg", data: "a" },
+              { mimeType: "image/jpeg", data: "b" },
+              { mimeType: "image/jpeg", data: "c" },
+            ],
+          },
+        ],
+      })
+    ).toThrow();
+    expect(() =>
+      parseComputerStreamInferenceRequest({
+        instructions: "System",
+        messages: [{ role: "user", text: "bad mime", images: [{ mimeType: "image/gif", data: "a" }] }],
+      })
+    ).toThrow();
   });
 });
 
