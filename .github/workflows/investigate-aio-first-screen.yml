@@ -72,7 +72,7 @@ jobs:
             if (b) { b.click(); return b.innerText; } return null;
           });
           console.log("clicked", clicked);
-          await new Promise(r=>setTimeout(r,10000));
+          for (let i=0;i<6;i++){ await new Promise(r=>setTimeout(r,8000)); const t=await page.evaluate(()=>document.body.innerText); console.log("wait-login",i,t.slice(0,80).replace(/\n/g," ")); if(!/Sign in to your server/.test(t)) break; }
           await dump("03-after-login");
           // click a Continue/Next/Get started style button if present (onboarding health -> model)
           for (let step=4; step<=10; step++) {
