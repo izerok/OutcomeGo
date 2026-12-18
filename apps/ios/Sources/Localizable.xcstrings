@@ -10974,12 +10974,12 @@
         }
       }
     },
-    "Scan with the phone that has your account, or open OpenTeam on another screen." : {
+    "Scan with the phone that has your account, or open OutcomeGo on another screen." : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用已登录该账号的手机扫码，或在另一块屏幕上打开 OpenTeam。"
+            "value" : "使用已登录该账号的手机扫码，或在另一块屏幕上打开 OutcomeGo。"
           }
         }
       }
