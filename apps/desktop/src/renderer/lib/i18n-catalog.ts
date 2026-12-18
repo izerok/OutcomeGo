@@ -1200,6 +1200,7 @@ export const sourceTranslations: Record<string, string> = {
   "Review the transcript before sending.": "录音转成文字，确认后发送。",
   "Realtime voice": "实时语音",
   "Realtime mode": "实时语音模式",
+  "Default LLM + Voice": "默认 LLM + 实时语音",
   "Classic": "经典",
   Server: "服务器",
   Providers: "服务商",

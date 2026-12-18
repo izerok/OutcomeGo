@@ -596,6 +596,9 @@ describe("Spec 002.2 enterprise hiding and legacy server payload compatibility",
     const payload = buildVoiceSettingsPayload(view, draft, removals);
     expect(payload.enabled).toBe(false);
     expect(payload.realtimeMode).toBe("live");
+    draft.realtimeMode = "cascaded";
+    expect(buildVoiceSettingsPayload(view, draft, removals).realtimeMode).toBe("cascaded");
+    draft.realtimeMode = "live";
     expect(payload.geminiApiKey).toBe("example-key");
     expect(payload.routing?.transcribeNotes).toBe(true);
     expect(payload.routing?.stt).toEqual({ kind: "gemini", model: "gemini-transcribe-live-1", language: "" });
