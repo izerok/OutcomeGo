@@ -30,6 +30,7 @@ import { createOutcomeCredentialApprovalTool } from "./services/outcome-credenti
 import { OutcomeChatTools } from "./services/outcome-chat-tools";
 import { GroupTaskTools } from "./services/group-task-tools";
 import { GroupCoordinationTools } from "./services/group-coordination-tools";
+import { EnterpriseTemplateTools } from "./services/enterprise-template-tools";
 import { OutcomeChatCards } from "./services/outcome-chat-cards";
 import { OutcomeInboxService } from "./services/outcome-inbox-service";
 import { createHumanWorkServices } from "./services/human-work-factory";
@@ -780,7 +781,13 @@ export class AppService {
       ),
       new GroupTaskTools(this.groupTasks),
       this.replyPreviews,
-      new GroupCoordinationTools(this.messaging.groupCoordination)
+      new GroupCoordinationTools(this.messaging.groupCoordination),
+      new EnterpriseTemplateTools({
+        prisma: this.prisma,
+        templates: this.enterpriseTemplates.templates,
+        skills: this.enterpriseTemplates.skills,
+        agentData: this.agentData,
+      })
     );
     this.boss.on("error", (error) => console.error("pg-boss", error));
 

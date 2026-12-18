@@ -266,6 +266,55 @@ export interface HubTemplateDirectiveEvent {
   publishedAt?: string | null;
 }
 
+export interface HubTemplateCatalogDetailResponse {
+  templateId: string;
+  templateKind: "enterprise_bot" | "outcome_workflow";
+  slug: string;
+  title: string;
+  summary: string;
+  version: string;
+  latestPublishedVersion: string | null;
+  policyVersion: string;
+  latestMandatoryPolicyVersion: string;
+  instructions: string;
+  roleTitle: string;
+  responsibilities: string[];
+  operatingRules: string[];
+  skills: Array<{
+    slug?: string;
+    name: string;
+    description: string;
+    body: string;
+    supportingFiles?: Record<string, string>;
+  }>;
+  skillRefs: Array<{
+    assetId?: string;
+    assetKey: string;
+    required?: boolean;
+  }>;
+  requiredPlugins: Array<{
+    assetKey: string;
+    pluginId: string;
+    kind?: string;
+    required?: boolean;
+    liveApprovalState?: string;
+  }>;
+  knowledgeRefs: Array<{
+    assetId?: string;
+    assetKey: string;
+    required?: boolean;
+    liveApprovalState?: string;
+  }>;
+  knowledgeFiles: HubKnowledgeFileRef[];
+  workflowNodes: Array<Record<string, unknown>>;
+  acceptanceCriteria: string[];
+  approvalGates: Array<Record<string, unknown>>;
+  capabilityHints: string[];
+  suspendedAssetKeys: string[];
+  publishedAt?: string | null;
+  updatedAt?: string | null;
+}
+
 export interface HubTemplateDirectivesResponse {
   directives: HubTemplateDirectiveEvent[];
   latestMandatoryPolicyVersion?: string | null;
@@ -285,6 +334,10 @@ export interface EnterpriseHubTemplateGateway {
     query: { templateKind?: "enterprise_bot" | "outcome_workflow" | null; query?: string | null },
     auth: HubTemplateAuthContext
   ): Promise<HubTemplateCatalogResponse>;
+  getCatalogTemplateDetail?(
+    input: { templateId: string; templateVersion?: string | null },
+    auth: HubTemplateAuthContext
+  ): Promise<HubTemplateCatalogDetailResponse>;
   instantiationCheck(
     input: { templateId: string; templateVersion?: string | null },
     auth: HubTemplateAuthContext
@@ -693,6 +746,137 @@ export function createEnterpriseHubTemplateClient(
       return {
         items,
         ...(typeof raw.policyVersion === "string" ? { policyVersion: raw.policyVersion } : {}),
+      };
+    },
+    getCatalogTemplateDetail: async (input, auth) => {
+      const params = new URLSearchParams();
+      if (input.templateVersion?.trim()) {
+        params.set("version", input.templateVersion.trim());
+      }
+      const qs = params.toString();
+      const raw = await requestHub<Record<string, unknown>>(
+        "GET",
+        `/api/v1/templates/catalog/${encodeURIComponent(input.templateId)}${qs ? `?${qs}` : ""}`,
+        auth
+      );
+      const rawKind = raw.templateKind ?? raw.templateType;
+      const templateKind: "enterprise_bot" | "outcome_workflow" =
+        rawKind === "role_bot" || rawKind === "enterprise_bot"
+          ? "enterprise_bot"
+          : "outcome_workflow";
+      const layer = metadataRecord(raw.professionalCapabilityLayer);
+      const rawSkills = Array.isArray(layer.skills) ? layer.skills : [];
+      const skills = rawSkills
+        .map((s) => {
+          const sr = metadataRecord(s);
+          const name = typeof sr.name === "string" ? sr.name.trim() : "";
+          if (!name) return null;
+          return {
+            ...(typeof sr.slug === "string" && sr.slug.trim() ? { slug: sr.slug.trim() } : {}),
+            name,
+            description: typeof sr.description === "string" ? sr.description : "",
+            body:
+              typeof sr.body === "string"
+                ? sr.body
+                : typeof sr.content === "string"
+                  ? sr.content
+                  : "",
+            ...(sr.supportingFiles &&
+            typeof sr.supportingFiles === "object" &&
+            !Array.isArray(sr.supportingFiles)
+              ? { supportingFiles: sr.supportingFiles as Record<string, string> }
+              : {}),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      const rawSkillRefs = Array.isArray(layer.skillRefs) ? layer.skillRefs : [];
+      const skillRefs = rawSkillRefs
+        .map((s) => {
+          const sr = metadataRecord(s);
+          const assetKey = typeof sr.assetKey === "string" ? sr.assetKey.trim() : "";
+          if (!assetKey) return null;
+          return {
+            ...(typeof sr.assetId === "string" && sr.assetId.trim() ? { assetId: sr.assetId.trim() } : {}),
+            assetKey,
+            required: sr.required !== false,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      const rawPlugins = Array.isArray(raw.requiredPlugins) ? raw.requiredPlugins : [];
+      const requiredPlugins = rawPlugins
+        .map((p) => {
+          const pr = metadataRecord(p);
+          const assetKey = String(pr.assetKey ?? pr.pluginId ?? "").trim();
+          if (!assetKey) return null;
+          return {
+            assetKey,
+            pluginId: String(pr.pluginId ?? assetKey),
+            ...(typeof pr.kind === "string" ? { kind: pr.kind } : {}),
+            required: pr.required !== false,
+            ...(typeof pr.liveApprovalState === "string"
+              ? { liveApprovalState: pr.liveApprovalState }
+              : {}),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      const rawKnowledgeRefs = Array.isArray(raw.knowledgeRefs) ? raw.knowledgeRefs : [];
+      const knowledgeRefs = rawKnowledgeRefs
+        .map((k) => {
+          const kr = metadataRecord(k);
+          const assetKey = typeof kr.assetKey === "string" ? kr.assetKey.trim() : "";
+          if (!assetKey) return null;
+          return {
+            ...(typeof kr.assetId === "string" && kr.assetId.trim() ? { assetId: kr.assetId.trim() } : {}),
+            assetKey,
+            required: kr.required !== false,
+            ...(typeof kr.liveApprovalState === "string"
+              ? { liveApprovalState: kr.liveApprovalState }
+              : {}),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      return {
+        templateId: String(raw.templateId ?? input.templateId),
+        templateKind,
+        slug: String(raw.slug ?? ""),
+        title: String(raw.title ?? raw.name ?? layer.roleTitle ?? "Enterprise Template"),
+        summary: String(raw.summary ?? raw.description ?? ""),
+        version: String(raw.version ?? raw.latestPublishedVersion ?? input.templateVersion ?? "1"),
+        latestPublishedVersion:
+          raw.latestPublishedVersion !== undefined && raw.latestPublishedVersion !== null
+            ? String(raw.latestPublishedVersion)
+            : null,
+        policyVersion: String(raw.mandatoryPolicyVersion ?? raw.policyVersion ?? "1"),
+        latestMandatoryPolicyVersion: String(
+          raw.latestMandatoryPolicyVersion ?? raw.mandatoryPolicyVersion ?? "1"
+        ),
+        instructions: String(layer.systemInstructions ?? raw.instructions ?? ""),
+        roleTitle: String(layer.roleTitle ?? raw.name ?? ""),
+        responsibilities: extractStringArray(layer.responsibilities),
+        operatingRules: extractStringArray(layer.operatingRules),
+        skills,
+        skillRefs,
+        requiredPlugins,
+        knowledgeRefs,
+        knowledgeFiles: Array.isArray(raw.knowledgeFiles)
+          ? (raw.knowledgeFiles as HubKnowledgeFileRef[])
+          : [],
+        workflowNodes: Array.isArray(layer.workflowNodes)
+          ? (layer.workflowNodes.filter((n) => n && typeof n === "object") as Array<
+              Record<string, unknown>
+            >)
+          : [],
+        acceptanceCriteria: extractStringArray(layer.acceptanceCriteria),
+        approvalGates: Array.isArray(layer.approvalGates)
+          ? (layer.approvalGates.filter((g) => g && typeof g === "object") as Array<
+              Record<string, unknown>
+            >)
+          : [],
+        capabilityHints: extractStringArray(raw.capabilityHints),
+        suspendedAssetKeys: extractStringArray(raw.suspendedAssetKeys),
+        publishedAt: typeof raw.publishedAt === "string" ? raw.publishedAt : null,
+        updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : null,
       };
     },
     instantiationCheck: async (input, auth) => {
