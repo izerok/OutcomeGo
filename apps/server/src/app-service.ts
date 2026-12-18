@@ -1,3 +1,7 @@
+import {
+  COMPUTER_API_PATHS,
+  type ComputerStreamInferenceEvent,
+} from "@outcomego/contracts/service-protocol";
 import { PluginNotificationDispatcher } from "./services/plugin-notifications/dispatcher";
 import { PluginNotificationSubscriptionService } from "./services/plugin-notifications/subscriptions";
 import type { PluginNotificationSubscriptionUpdate } from "@outcomego/contracts";
@@ -604,8 +608,12 @@ export class AppService {
       }),
     );
     this.voice = new VoiceService(this.prisma, this.channels, this.runs, {
+      streamInfer: {
+        stream: (request, signal) => this.computerStreamInfer(request, signal),
+      },
       settingsOptions: {
         workspaceMode: () => (this.modelGovernance.isEnterprise() ? "enterprise" : "personal"),
+        cascadedAvailable: () => !this.modelGovernance.isEnterprise(),
         enterpriseVoiceAuthorized: () =>
           this.modelGovernance.isCapabilityEnabledSync("realtime_stt") &&
           this.modelGovernance.isCapabilityEnabledSync("realtime_tts"),
@@ -1557,5 +1565,51 @@ export class AppService {
       );
     }
     return (await response.json()) as T;
+  }
+
+  private async *computerStreamInfer(
+    request: object,
+    signal: AbortSignal
+  ): AsyncGenerator<ComputerStreamInferenceEvent, void, void> {
+    const response = await this.computerFetch(COMPUTER_API_PATHS.inferenceStream, {
+      method: "POST",
+      body: JSON.stringify(request),
+      signal,
+    });
+    if (!response.ok || !response.body) {
+      const text = await response.text().catch(() => "");
+      yield {
+        type: "error",
+        code: "inference_failed",
+        message: text || `Stream inference request failed (${response.status})`,
+      };
+      return;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl = buffer.indexOf("\n");
+        while (nl >= 0) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (line) {
+            yield JSON.parse(line) as ComputerStreamInferenceEvent;
+          }
+          nl = buffer.indexOf("\n");
+        }
+      }
+      buffer += decoder.decode();
+      const tail = buffer.trim();
+      if (tail) {
+        yield JSON.parse(tail) as ComputerStreamInferenceEvent;
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 }

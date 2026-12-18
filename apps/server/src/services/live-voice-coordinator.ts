@@ -187,6 +187,7 @@ interface Options {
   botId: string;
   channelId: string;
   enterprise: boolean;
+  engine?: "gemini_live" | "cascaded_llm";
   bridge?: LiveScreenBridge;
   brain: RealtimeVoiceBrain;
   backend: LiveVoiceBackend;
@@ -246,7 +247,7 @@ export class LiveVoiceCoordinator implements RealtimeVoiceEvents {
     console.info({
       sessionId: this.options.sessionId,
       turnId: this.turn?.id,
-      engine: "gemini_live",
+      engine: this.options.engine ?? "gemini_live",
       ...data,
     });
   }

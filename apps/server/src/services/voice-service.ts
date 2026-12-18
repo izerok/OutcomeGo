@@ -54,6 +54,10 @@ import { liveSeed } from "./live-voice-backend";
 import { LiveVoicePlayback } from "./live-voice-playback";
 import type { LiveScreenBridge } from "./live-voice-screen";
 import { GeminiLiveSession } from "./voice-providers/gemini-live-session";
+import {
+  CascadedVoiceBrain,
+  type CascadedInferenceClient,
+} from "./voice-providers/cascaded-voice-brain";
 import type { RealtimeVoiceBrain } from "./realtime-voice-brain";
 import { NativeOpusCodec } from "./native-opus";
 import { normalizeVoiceText, stripVoiceMentions, unspokenRemainder } from "./voice-text";
@@ -85,6 +89,7 @@ type Ticket = {
 
 interface SessionSnapshot {
   live?: { apiKey: string; voice: string; language?: string };
+  cascaded?: boolean;
   route: ResolvedVoiceRoute;
   settingsEpoch: number;
   voice: string;
@@ -124,6 +129,7 @@ const buildVoiceLeaseHeaders = (auth: {
 
 export interface VoiceServiceOptions {
   createBrain?: (config: { apiKey: string; voice: string; language?: string }) => RealtimeVoiceBrain;
+  streamInfer?: CascadedInferenceClient;
   settingsOptions?: VoiceSettingsServiceOptions;
   localClientOptions?: VoiceLocalClientOptions;
   fetchImpl?: FetchLike;
@@ -149,6 +155,7 @@ const greeted = new Set<string>();
 export class VoiceService {
   screenBridge?: LiveScreenBridge;
   private readonly createBrain: NonNullable<VoiceServiceOptions["createBrain"]>;
+  private readonly streamInfer?: CascadedInferenceClient;
   readonly settings: VoiceSettingsService;
   readonly localModels: VoiceLocalClient;
   readonly providers: VoiceProviderRegistry;
@@ -182,6 +189,7 @@ export class VoiceService {
     options: VoiceServiceOptions = {},
   ) {
     this.createBrain = options.createBrain ?? (config => new GeminiLiveSession({ ...config, model: process.env.OUTCOMEGO_GEMINI_LIVE_MODEL?.trim() || undefined }));
+    this.streamInfer = options.streamInfer;
     this.confirmEnterpriseVoicePolicy = options.confirmEnterpriseVoicePolicy;
     this.authorizeEnterpriseVoice = options.authorizeEnterpriseVoice;
     this.localModels = new VoiceLocalClient({
@@ -190,6 +198,7 @@ export class VoiceService {
     });
     this.settings = new VoiceSettingsService(prisma, {
       ...options.settingsOptions,
+      cascadedAvailable: options.settingsOptions?.cascadedAvailable ?? (() => Boolean(this.streamInfer)),
       managedV1BaseUrl: options.settingsOptions?.managedV1BaseUrl ?? (() => this.localModels.v1BaseUrl()),
       managedToken: options.settingsOptions?.managedToken ?? (() => this.localModels.internalToken()),
     });
@@ -621,7 +630,14 @@ export class VoiceService {
     });
     if (route && (!route.effectiveRoute.stt.available || !route.effectiveRoute.tts.available)) {
       const personal = !enterprise && this.settings.runtime();
-      if (!personal || channel?.kind !== "bot_dm" || route.localOnly || !personal.geminiApiKey || personal.realtimeMode === "classic")
+      if (
+        !personal ||
+        channel?.kind !== "bot_dm" ||
+        route.localOnly ||
+        !personal.geminiApiKey ||
+        personal.realtimeMode === "classic" ||
+        personal.realtimeMode === "cascaded"
+      )
         throw new ApiError(409, "voice_provider_unconfigured", "The selected voice STT or TTS route is not configured");
     }
     const directBot = channel?.members.find((member) => member.botId === input.botId)?.bot;
@@ -742,20 +758,34 @@ export class VoiceService {
       },
     });
     const epoch = this.settingsEpoch;
-    const settings = !enterprise && channel.kind === "bot_dm" && !resolvedRoute.localOnly ? this.settings.runtime() : null;
-    const live = settings?.geminiApiKey && settings.realtimeMode !== "classic"
+    const personalSettings = !enterprise && channel.kind === "bot_dm" ? this.settings.runtime() : null;
+    const canGeminiLive = Boolean(
+      personalSettings &&
+        !resolvedRoute.localOnly &&
+        personalSettings.geminiApiKey &&
+        (personalSettings.realtimeMode === "auto" || personalSettings.realtimeMode === "live")
+    );
+    const live = canGeminiLive && personalSettings
       ? {
-          apiKey: settings.geminiApiKey,
+          apiKey: personalSettings.geminiApiKey,
           voice: [bot.voice, effectiveVoice].find(v => GEMINI_VOICE_NAMES.includes(v)) ?? GEMINI_VOICE_DEFAULTS.voice,
           language: resolvedRoute.stt.language?.trim() || undefined,
         }
       : undefined;
+    const cascaded = Boolean(
+      !live &&
+        personalSettings &&
+        this.streamInfer &&
+        resolvedRoute.effectiveRoute.stt.available &&
+        resolvedRoute.effectiveRoute.tts.available &&
+        (personalSettings.realtimeMode === "auto" || personalSettings.realtimeMode === "cascaded")
+    );
     const expiry = setTimeout(() => void this.closeSession(session.id, "Voice session expired")
       .catch(() => console.warn({ sessionId: session.id, reasonCode: "voice_close_failed" })),
       Math.max(0, session.expiresAt.getTime() - Date.now()));
     expiry.unref?.();
     this.expirations.set(session.id, expiry);
-    this.sessionSnapshots.set(session.id, { route: resolvedRoute, settingsEpoch: epoch, voice: effectiveVoice, live });
+    this.sessionSnapshots.set(session.id, { route: resolvedRoute, settingsEpoch: epoch, voice: effectiveVoice, live, cascaded });
     return this.ticketView(session, origin, epoch);
   }
 
@@ -1168,6 +1198,7 @@ export class VoiceService {
     };
     let live: LiveVoiceCoordinator | undefined;
     let brain: RealtimeVoiceBrain | undefined;
+    let cascadedBrain: CascadedVoiceBrain | undefined;
     let mode: "open" | "hold" = "open";
     // A cancelled push-to-talk recording must never reach the provider.
     let press: { id: string; frames: Int16Array[] } | undefined;
@@ -1204,20 +1235,61 @@ export class VoiceService {
         const initialInputMode =
           negotiatedFeatures.has("pushToTalk") && helloMessage.inputMode === "hold" ? "hold" : "open";
         mode = initialInputMode;
-        if (snapshot.live && !this.settings.isEnterpriseWorkspace()) {
+        if ((snapshot.live || snapshot.cascaded) && !this.settings.isEnterpriseWorkspace()) {
           try {
-            const seed = await liveSeed(this.prisma, { ...session, language: snapshot.live.language });
+            const seed = await liveSeed(this.prisma, {
+              ...session,
+              language: snapshot.live?.language ?? (language.trim() || undefined),
+            });
             if (connection.isClosed) return;
-            const inferredLanguage =
-              snapshot.live.language ||
-              (/[\u4e00-\u9fff]/.test(seed.systemInstruction) ? "zh-Hans" : undefined);
-            brain = this.createBrain({ ...snapshot.live, language: inferredLanguage });
+            const engine = snapshot.live ? "gemini_live" : "cascaded_llm";
+            if (snapshot.live) {
+              const inferredLanguage =
+                snapshot.live.language ||
+                (/[\u4e00-\u9fff]/.test(seed.systemInstruction) ? "zh-Hans" : undefined);
+              brain = this.createBrain({ ...snapshot.live, language: inferredLanguage });
+            } else {
+              cascadedBrain = new CascadedVoiceBrain({
+                sessionId,
+                infer: this.streamInfer!,
+                sttFactory,
+                ttsFactory,
+                language,
+                ttsLanguage,
+                voice: snapshot.voice,
+                routeDefaultVoice: snapshot.route.tts.voice,
+                interaction,
+                initialInputMode,
+                isPlaybackActive: () => connection.media.bufferedMs > 0,
+                getOutputGeneration: () => connection.media.currentGeneration,
+                isEchoCancellationEnabled: () => echoCancellation,
+                supportsPauseOutput: () => negotiatedFeatures.has("pauseOutput"),
+                onCandidateHold: (generation, turnId) => {
+                  if (generation !== connection.media.currentGeneration) return;
+                  connection.holdOutput();
+                  connection.send({ type: "output.hold", generation, turnId });
+                },
+                onCandidateResume: (generation, turnId) => {
+                  if (generation !== connection.media.currentGeneration) return;
+                  connection.resumeOutput();
+                  connection.send({ type: "output.resume", generation, turnId });
+                },
+                onWarmManagedTts: () => {
+                  void warmManagedModel("tts");
+                },
+                onError: (code, message, retryable) => {
+                  connection.send({ type: "error", code, message, retryable });
+                },
+              });
+              brain = cascadedBrain;
+            }
             const playback = new LiveVoicePlayback(connection, outputCodec);
             const bridge = session.clientPlatform === "macos" && helloMessage.features?.includes("screenControl")
               ? this.screenBridge : undefined;
             live = new LiveVoiceCoordinator({
               sessionId, botId: session.botId, channelId: session.channelId, enterprise: false,
-              bridge, brain, backend: this.channels.liveVoiceBackend(session, this.runs),
+              engine,
+              bridge, brain, backend: this.channels.liveVoiceBackend(session, this.runs, { engine }),
               send: message => connection.send(message),
               generation: () => connection.media.currentGeneration,
               play: (pcm, _turnId, flush) => playback.push(pcm, flush),
@@ -1226,7 +1298,7 @@ export class VoiceService {
                 if (!live || connection.isClosed) return;
                 live.interrupted();
                 void live.close();
-                live = brain = undefined;
+                live = brain = cascadedBrain = undefined;
                 if (negotiatedFeatures.delete("screenControl")) connection.send({
                   type: "screen_control.state", enabled: false, state: "off", reasonCode: "live_brain_unavailable",
                 });
@@ -1234,11 +1306,14 @@ export class VoiceService {
               },
             });
             await live.connect(seed);
+            if (cascadedBrain) {
+              await warmManagedModel("stt");
+            }
             if (bridge) negotiatedFeatures.add("screenControl");
           } catch {
             void live?.close();
             brain?.close();
-            live = brain = undefined;
+            live = brain = cascadedBrain = undefined;
             console.warn({ sessionId, engine: "classic", reasonCode: "live_brain_unavailable" });
           }
         }
@@ -1250,15 +1325,18 @@ export class VoiceService {
           where: { id: sessionId, status: { in: ["created", "active"] } }, data: { status: "active" },
         });
         const featuresList = Array.from(negotiatedFeatures);
+        const activeVadMode = cascadedBrain?.vadMode ?? turnController?.vadEngine.activeMode;
+        const activeVadFallbackReason =
+          cascadedBrain?.vadFallbackReason ?? turnController?.vadEngine.fallbackReason;
         connection.send({
           type: "ready",
           input: voiceInputConfig(),
           output: voiceOutputConfig(),
           echoCancellation,
           ...(featuresList.length > 0 ? { features: featuresList, inputMode: initialInputMode } : {}),
-          vadMode: turnController?.vadEngine.activeMode,
-          ...(turnController?.vadEngine.fallbackReason
-            ? { vadFallbackReason: turnController.vadEngine.fallbackReason }
+          vadMode: activeVadMode,
+          ...(activeVadFallbackReason
+            ? { vadFallbackReason: activeVadFallbackReason }
             : {}),
         });
       },
@@ -1273,19 +1351,45 @@ export class VoiceService {
           if (message.type === "client_ready") return;
           if (message.type === "cancel_turn") return live.interrupt();
           if (negotiatedFeatures.has("pushToTalk")) {
-            if (message.type === "input.mode") {
-              mode = message.mode;
-              press = undefined;
-              connection.send({ type: "input.mode_ack", mode, accepted: true });
-            }
-            if (mode === "hold" && message.type === "ptt.start" && !press) press = { id: message.pressId, frames: [] };
-            if ((message.type === "ptt.end" || message.type === "ptt.cancel") && press && press.id === message.pressId) {
-              const frames = press.frames;
-              press = undefined;
-              if (message.type === "ptt.end" && frames.length) {
-                const activeBrain = brain;
-                for (const pcm of frames) activeBrain.pushInputPcm(pcm);
-                activeBrain.endInput();
+            if (cascadedBrain) {
+              if (message.type === "input.mode") {
+                const result = cascadedBrain.setInputMode(message.mode);
+                mode = result.mode;
+                connection.send({
+                  type: "input.mode_ack",
+                  mode: result.mode,
+                  accepted: result.accepted,
+                  ...(result.reason ? { reason: result.reason } : {}),
+                });
+                return;
+              }
+              if (message.type === "ptt.start") {
+                await cascadedBrain.pttStart(message.pressId);
+                return;
+              }
+              if (message.type === "ptt.end") {
+                cascadedBrain.pttEnd(message.pressId);
+                return;
+              }
+              if (message.type === "ptt.cancel") {
+                await cascadedBrain.pttCancel(message.pressId);
+                return;
+              }
+            } else {
+              if (message.type === "input.mode") {
+                mode = message.mode;
+                press = undefined;
+                connection.send({ type: "input.mode_ack", mode, accepted: true });
+              }
+              if (mode === "hold" && message.type === "ptt.start" && !press) press = { id: message.pressId, frames: [] };
+              if ((message.type === "ptt.end" || message.type === "ptt.cancel") && press && press.id === message.pressId) {
+                const frames = press.frames;
+                press = undefined;
+                if (message.type === "ptt.end" && frames.length) {
+                  const activeBrain = brain;
+                  for (const pcm of frames) activeBrain.pushInputPcm(pcm);
+                  activeBrain.endInput();
+                }
               }
             }
           }
@@ -1343,6 +1447,10 @@ export class VoiceService {
         const pcm = await inputCodec.decode(frame.payload);
         const sttPcm = resamplePcm16(pcm, VOICE_INPUT_SAMPLE_RATE, 16_000);
         if (brain) {
+          if (cascadedBrain) {
+            cascadedBrain.pushInputPcm(sttPcm);
+            return;
+          }
           if (mode === "open") {
             uplinkFrames += 1;
             for (let i = 0; i < sttPcm.length; i += 4) {

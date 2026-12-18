@@ -116,6 +116,7 @@ export interface VoiceSettingsServiceOptions {
   secret?: () => string | undefined;
   workspaceMode?: () => "personal" | "enterprise";
   enterpriseVoiceAuthorized?: () => boolean;
+  cascadedAvailable?: () => boolean;
   managedV1BaseUrl?: () => string;
   managedToken?: () => string;
 }
@@ -406,7 +407,7 @@ function parseInput(input: unknown): ParsedSettings {
     throw invalid("Choose a supported voice provider.");
 
   const mode = value.realtimeMode;
-  if (mode !== undefined && mode !== "auto" && mode !== "classic" && mode !== "live") {
+  if (mode !== undefined && mode !== "auto" && mode !== "classic" && mode !== "live" && mode !== "cascaded") {
     throw invalid("Unsupported realtime voice mode.");
   }
   const parsed: ParsedSettings = {
@@ -507,6 +508,7 @@ export class VoiceSettingsService {
   private readonly secret: () => string | undefined;
   private readonly workspaceMode: () => "personal" | "enterprise";
   private readonly enterpriseVoiceAuthorized: () => boolean;
+  private readonly cascadedAvailable: () => boolean;
   private readonly managedV1BaseUrl: () => string;
   private readonly managedToken: () => string;
 
@@ -525,6 +527,7 @@ export class VoiceSettingsService {
           : "personal");
     this.enterpriseVoiceAuthorized =
       opts.enterpriseVoiceAuthorized ?? (() => process.env.OUTCOMEGO_ENTERPRISE_VOICE_AUTHORIZED !== "false");
+    this.cascadedAvailable = opts.cascadedAvailable ?? (() => false);
     this.managedV1BaseUrl =
       opts.managedV1BaseUrl ??
       (() => `${(process.env.OUTCOMEGO_VOICE_LOCAL_URL || "http://voice-local:8795").replace(/\/+$/, "")}/v1`);
@@ -580,7 +583,10 @@ export class VoiceSettingsService {
     const encryptedGeminiKey = (rowRecord.routing as { encryptedGeminiApiKey?: unknown } | null)?.encryptedGeminiApiKey;
     const mode = (rowRecord.interaction as { realtimeMode?: unknown } | null)?.realtimeMode;
     return {
-      realtimeMode: mode === "live" || mode === "classic" ? mode : VOICE_DEFAULT_REALTIME_MODE,
+      realtimeMode:
+        mode === "live" || mode === "cascaded" || mode === "classic"
+          ? mode
+          : VOICE_DEFAULT_REALTIME_MODE,
       enabled: row.enabled,
       defaultProvider: row.provider === "deepgram" ? "deepgram" : "volcengine",
       volcengineApiKey: row.encryptedVolcengineApiKey
@@ -972,6 +978,18 @@ export class VoiceSettingsService {
       });
     }
     const resolved = this.resolveEffectiveRoute(settings);
+    const geminiLiveReady = !resolved.localOnly && Boolean(settings.geminiApiKey);
+    const cascadedReady =
+      this.cascadedAvailable() &&
+      resolved.effectiveRoute.stt.available &&
+      resolved.effectiveRoute.tts.available;
+    const screenControl =
+      settings.realtimeMode !== "classic" &&
+      (settings.realtimeMode === "cascaded"
+        ? cascadedReady
+        : settings.realtimeMode === "live"
+          ? geminiLiveReady
+          : geminiLiveReady || cascadedReady);
     return {
       enabled: settings.enabled,
       realtimeMode: settings.realtimeMode,
@@ -988,7 +1006,7 @@ export class VoiceSettingsService {
       narrationModel: settings.narrationModel,
       capabilities: {
         ...this.capabilities(),
-        screenControl: !!settings.geminiApiKey && settings.realtimeMode !== "classic" && !resolved.localOnly,
+        screenControl,
       },
       interaction: { ...settings.interaction },
       routing: this.routingView(settings),
@@ -1108,7 +1126,10 @@ export class VoiceSettingsService {
 
     // Validate effective route on save when enabled (never requiring unrelated cloud keys!).
     const effective = this.resolveEffectiveRoute(next);
-    const live = !effective.localOnly && next.geminiApiKey && next.realtimeMode !== "classic";
+    const live =
+      !effective.localOnly &&
+      Boolean(next.geminiApiKey) &&
+      (next.realtimeMode === "auto" || next.realtimeMode === "live");
     if ((next.enabled && !live) || next.routing?.transcribeNotes) {
       if (!effective.effectiveRoute.stt.available) {
         throw invalid(`Voice STT (${effective.stt.kind}) is not configured (${effective.effectiveRoute.stt.reason ?? "missing credentials"}).`);

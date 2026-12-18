@@ -32,6 +32,7 @@ const DEFAULT_DISPATCH_TIMEOUT_MS = 15 * 60_000;
 
 export interface LiveBackendOptions {
   dispatchTimeoutMs?: number;
+  engine?: "gemini_live" | "cascaded_llm";
 }
 
 const formatCapabilitiesSummary = (
@@ -165,7 +166,7 @@ export function liveBackend(
             generation: turn.generation,
             status: turn.interrupted ? "interrupted" : "completed",
             completedAt: new Date(),
-            providerMetadata: { engine: "gemini_live" },
+            providerMetadata: { engine: options?.engine ?? "gemini_live" },
           },
         });
         await tx.channel.update({ where: { id: channelId }, data: { updatedAt: new Date() } });
