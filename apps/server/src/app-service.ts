@@ -112,7 +112,7 @@ import { WebProviderSettingsService } from "./services/web-provider-settings";
 import { ImageGenerationSettingsService } from "./services/image-generation-settings";
 import { SettingsService } from "./services/settings-service";
 import { SnapshotService } from "./services/snapshot-service";
-import { recover } from "./services/startup-recovery";
+import { reconcileEnterpriseBotOwnership, recover } from "./services/startup-recovery";
 import { SubagentService } from "./services/subagent/service";
 import { TodoService } from "./services/todo-service";
 import { DurableStateService } from "./update-state";
@@ -231,6 +231,8 @@ export class AppService {
   readonly eventWakeup: EventWakeup;
   private queueReady = false;
   private deliveryRecoveryTimer: ReturnType<typeof setInterval> | null = null;
+  private ownershipReconcileTimer: ReturnType<typeof setInterval> | null = null;
+  private ownershipReconcileInFlight = false;
   private eventPruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly pluginEvents: PluginEventPoller;
   readonly pluginWorkSyncer: PluginWorkSyncer;
@@ -388,8 +390,11 @@ export class AppService {
     this.enterpriseTemplates = createEnterpriseTemplateServices({
       prisma: this.prisma,
       bots: this.bots,
+      agentData: this.agentData,
       delegations: enterpriseDelegations,
     });
+    void this.enterpriseTemplates.skills.reconcileOnStartup().catch(() => {});
+    this.enterpriseTemplates.policyGuard.startPeriodicSync();
     this.snapshots = new SnapshotService(
       this.prisma,
       this.workspaceRoot,
@@ -837,6 +842,14 @@ export class AppService {
           .catch((error) => console.error("delivery recovery", error));
       }, 30_000);
       this.deliveryRecoveryTimer.unref?.();
+      if (this.modelGovernance.isEnterprise()) {
+        // Auto-heal enterprise bots that were paused fail-closed with `authority_unverified`
+        // when Hub was momentarily unreachable or restarting during container boot.
+        this.ownershipReconcileTimer = setInterval(() => {
+          void this.reconcileUnverifiedEnterpriseBots();
+        }, 15_000);
+        this.ownershipReconcileTimer.unref?.();
+      }
       this.pluginEvents.start();
       this.pluginWorkSyncer.start();
       this.externalPoller.start();
@@ -897,6 +910,10 @@ export class AppService {
       if (this.deliveryRecoveryTimer) {
         clearInterval(this.deliveryRecoveryTimer);
         this.deliveryRecoveryTimer = null;
+      }
+      if (this.ownershipReconcileTimer) {
+        clearInterval(this.ownershipReconcileTimer);
+        this.ownershipReconcileTimer = null;
       }
       if (this.eventPruneTimer) {
         clearInterval(this.eventPruneTimer);
@@ -1410,6 +1427,27 @@ export class AppService {
       (path, init) => this.computerFetch(path, init),
       { revocation: this.botRevocation }
     );
+  }
+
+  private async reconcileUnverifiedEnterpriseBots(): Promise<void> {
+    if (this.ownershipReconcileInFlight) return;
+    this.ownershipReconcileInFlight = true;
+    try {
+      const pendingCount = await this.prisma.bot.count({
+        where: {
+          spaceType: "enterprise",
+          subagentIdentity: { is: null },
+          enterpriseLifecycleStatus: "frozen",
+          frozenReason: "authority_unverified",
+        },
+      });
+      if (pendingCount === 0) return;
+      await reconcileEnterpriseBotOwnership(this.prisma, this.botRevocation);
+    } catch (error) {
+      console.error("ownership reconcile retry", error);
+    } finally {
+      this.ownershipReconcileInFlight = false;
+    }
   }
 
   async browserNetworkQuality(computerId?: string | null) {

@@ -93,6 +93,86 @@ export interface HubTemplateSubmitResponse {
   submittedAt?: string;
 }
 
+export interface HubKnowledgeFileRef {
+  fileId: string;
+  originalFilename: string;
+  normalizedFilename: string;
+  normalizedFormat: "md" | "csv" | "json" | "yaml";
+  conversionMethod: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  downloadPath: string;
+}
+
+export interface HubTemplatePermissionsResponse {
+  canSubmitTemplate: boolean;
+  isEnterpriseAdmin: boolean;
+  inSubmitterAllowlist: boolean;
+  memberStatus: string;
+  memberType: string;
+  reason: string;
+}
+
+export interface HubEnterpriseAssetItem {
+  assetId: string;
+  enterpriseId: string;
+  assetKey: string;
+  kind: "knowledge" | "skill" | "mcp" | "plugin";
+  name: string;
+  description: string;
+  version: string;
+  approvalState: "APPROVED" | "SUSPENDED" | "DEPRECATED";
+  riskLevel: "low" | "medium" | "high";
+  audienceScopeType: string;
+  usageGuidelines: string;
+  handoverRetainable: boolean;
+  hasSkillBody?: boolean;
+  skillBody?: string | null;
+  contentSha256?: string | null;
+  knowledgeFiles?: HubKnowledgeFileRef[];
+}
+
+export interface HubMySubmissionItem {
+  templateId: string;
+  templateType: "role_bot" | "outcome_workflow";
+  slug: string;
+  name: string;
+  description: string;
+  versionId: string;
+  version: number;
+  state: "DRAFT" | "IN_REVIEW" | "PUBLISHED" | "REJECTED" | "REVOKED";
+  changeSummary: string;
+  upgradeImpact: string;
+  audienceScopeType: string;
+  sanitizationPassed: boolean;
+  reviewComment: string | null;
+  revokedReason: string | null;
+  submittedAt: string;
+  reviewedAt: string | null;
+  publishedAt: string | null;
+  knowledgeFileIds: string[];
+}
+
+export interface HubSkillInstallCheckResponse {
+  decision: "ALLOW";
+  asset: {
+    assetId: string;
+    assetKey: string;
+    name: string;
+    description: string;
+    version: string;
+    riskLevel: "low" | "medium" | "high";
+    skillBody: string;
+    skillFrontmatter: Record<string, unknown>;
+    supportingFiles: Record<string, string>;
+    contentSha256: string;
+    handoverRetainable: boolean;
+  };
+  mandatoryPolicyVersion: number;
+  independentAuthorizationNotice: string;
+}
+
 export interface HubTemplateCatalogItem {
   templateId: string;
   templateKind: "enterprise_bot" | "outcome_workflow";
@@ -103,9 +183,12 @@ export interface HubTemplateCatalogItem {
   status: "published" | "revoked";
   revokedReason?: string | null;
   audienceScope?: string | null;
-  requiredPlugins?: Array<{ pluginId: string; scopeHint?: string }>;
+  requiredPlugins?: Array<{ pluginId: string; assetKey?: string; kind?: string; scopeHint?: string }>;
+  knowledgeRefs?: Array<{ assetKey: string; minVersion?: string; required?: boolean }>;
+  knowledgeFiles?: HubKnowledgeFileRef[];
   capabilityHints?: string[];
   roleSlots?: RoleSlotSpec[];
+  professionalCapabilityLayer?: Record<string, unknown>;
   updatedAt?: string;
 }
 
@@ -129,6 +212,7 @@ export interface HubTemplateInstantiationCheckResponse {
   policyVersion: string;
   latestMandatoryPolicyVersion?: string | null;
   payload: Record<string, unknown>;
+  knowledgeFiles?: HubKnowledgeFileRef[];
   mandatoryPolicies?: TemplatePolicyDirective[];
 }
 
@@ -176,6 +260,7 @@ export interface HubTemplateDirectiveEvent {
   forceBlockRunning?: boolean;
   affectedPluginIds?: string[];
   affectedAssetIds?: string[];
+  affectedAssetKeys?: string[];
   mandatoryPolicies?: TemplatePolicyDirective[];
   reason?: string | null;
   publishedAt?: string | null;
@@ -209,9 +294,33 @@ export interface EnterpriseHubTemplateGateway {
     auth?: HubTemplateAuthContext
   ): Promise<HubTemplatePreflightResponse>;
   pullDirectives(
-    input: { enterpriseId: string; afterDirectiveId?: string | null },
+    input: { enterpriseId: string; afterDirectiveId?: string | null; sincePolicyVersion?: number },
     auth?: HubTemplateAuthContext
   ): Promise<HubTemplateDirectivesResponse>;
+  getPermissions?(auth: HubTemplateAuthContext): Promise<HubTemplatePermissionsResponse>;
+  listAssets?(
+    query: { kind?: "knowledge" | "skill" | "mcp" | "plugin" | null },
+    auth: HubTemplateAuthContext
+  ): Promise<{ items: HubEnterpriseAssetItem[]; notice?: string; mandatoryPolicyVersion?: number }>;
+  listMySubmissions?(auth: HubTemplateAuthContext): Promise<{ items: HubMySubmissionItem[] }>;
+  uploadKnowledgeFile?(
+    params: { filename: string; mimeType: string; buffer: Buffer; assetId?: string },
+    auth: HubTemplateAuthContext
+  ): Promise<{ file: HubKnowledgeFileRef }>;
+  downloadKnowledgeFile?(
+    fileId: string,
+    auth: HubTemplateAuthContext
+  ): Promise<{
+    buffer: Buffer;
+    contentType: string;
+    contentDisposition: string | null;
+    sha256: string | null;
+  }>;
+  checkSkillInstall?(
+    assetId: string,
+    input: { targetBotId?: string; localPolicyVersion?: number },
+    auth: HubTemplateAuthContext
+  ): Promise<HubSkillInstallCheckResponse>;
 }
 
 export interface EnterpriseHubTemplateClientOptions {
@@ -275,12 +384,7 @@ export function createEnterpriseHubTemplateClient(
     return null;
   }
 
-  const requestHub = async <T>(
-    method: "GET" | "POST",
-    path: string,
-    auth: HubTemplateAuthContext | undefined,
-    body?: unknown
-  ): Promise<T> => {
+  const buildHubHeaders = (auth: HubTemplateAuthContext | undefined): { space: ServerSpaceConfig; headers: Record<string, string> } => {
     const space: ServerSpaceConfig = getServerSpaceConfig(resolveEnv());
     if (space.spaceKind !== "enterprise") {
       throw new ApiError(
@@ -316,6 +420,16 @@ export function createEnterpriseHubTemplateClient(
     const token = userBearer || internalToken;
     if (token) headers.authorization = `Bearer ${token}`;
     if (internalToken) headers["x-hub-internal-token"] = internalToken;
+    return { space, headers };
+  };
+
+  const requestHub = async <T>(
+    method: "GET" | "POST",
+    path: string,
+    auth: HubTemplateAuthContext | undefined,
+    body?: unknown
+  ): Promise<T> => {
+    const { space, headers } = buildHubHeaders(auth);
     if (body !== undefined) headers["content-type"] = "application/json";
 
     const url = `${space.hubUrl}${path}`;
@@ -352,8 +466,161 @@ export function createEnterpriseHubTemplateClient(
   };
 
   return {
-    submitForReview: (payload, auth) =>
-      requestHub<HubTemplateSubmitResponse>("POST", "/api/v1/templates/submissions", auth, payload),
+    submitForReview: async (payload, auth) => {
+      const draftObj = metadataRecord(payload.draft);
+      const profileObj = metadataRecord(draftObj.profile);
+      const rawPlugins = Array.isArray(draftObj.requiredPlugins)
+        ? draftObj.requiredPlugins
+        : Array.isArray(draftObj.plugins)
+          ? draftObj.plugins
+          : [];
+      const requiredPlugins = rawPlugins
+        .map((item) => {
+          if (typeof item === "string" && item.trim()) {
+            return { assetKey: item.trim(), kind: "plugin", required: true };
+          }
+          const rec = metadataRecord(item);
+          const key =
+            (typeof rec.assetKey === "string" && rec.assetKey.trim()) ||
+            (typeof rec.pluginId === "string" && rec.pluginId.trim());
+          if (!key) return null;
+          return {
+            ...(typeof rec.assetId === "string" ? { assetId: rec.assetId } : {}),
+            assetKey: key,
+            kind:
+              rec.kind === "mcp" || rec.kind === "skill" || rec.kind === "plugin"
+                ? rec.kind
+                : "plugin",
+            ...(typeof rec.minVersion === "string" ? { minVersion: rec.minVersion } : {}),
+            required: rec.required !== false,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      const rawKnowledgeRefs = Array.isArray(draftObj.knowledgeRefs) ? draftObj.knowledgeRefs : [];
+      const knowledgeRefs = rawKnowledgeRefs
+        .map((item) => {
+          if (typeof item === "string" && item.trim()) {
+            return { assetKey: item.trim(), required: true };
+          }
+          const rec = metadataRecord(item);
+          const key = typeof rec.assetKey === "string" ? rec.assetKey.trim() : "";
+          if (!key) return null;
+          return {
+            ...(typeof rec.assetId === "string" ? { assetId: rec.assetId } : {}),
+            assetKey: key,
+            required: rec.required !== false,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      const rawSkills = Array.isArray(draftObj.skills) ? draftObj.skills : [];
+      const skills = rawSkills
+        .map((item) => {
+          const rec = metadataRecord(item);
+          const name = typeof rec.name === "string" ? rec.name.trim() : "";
+          if (!name) return null;
+          return {
+            ...(typeof rec.slug === "string" ? { slug: rec.slug } : {}),
+            name,
+            description: typeof rec.description === "string" ? rec.description : "",
+            body:
+              typeof rec.body === "string"
+                ? rec.body
+                : typeof rec.content === "string"
+                  ? rec.content
+                  : "",
+            supportingFiles:
+              rec.supportingFiles && typeof rec.supportingFiles === "object" && !Array.isArray(rec.supportingFiles)
+                ? (rec.supportingFiles as Record<string, string>)
+                : {},
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      const rawSkillRefs = Array.isArray(draftObj.skillRefs) ? draftObj.skillRefs : [];
+      const skillRefs = rawSkillRefs
+        .map((item) => {
+          if (typeof item === "string" && item.trim()) return { assetKey: item.trim(), required: true };
+          const rec = metadataRecord(item);
+          const key = typeof rec.assetKey === "string" ? rec.assetKey.trim() : "";
+          if (!key) return null;
+          return {
+            ...(typeof rec.assetId === "string" ? { assetId: rec.assetId } : {}),
+            assetKey: key,
+            required: rec.required !== false,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      const knowledgeFileIds = Array.isArray(draftObj.knowledgeFileIds)
+        ? draftObj.knowledgeFileIds.filter((id): id is string => typeof id === "string" && UUID_PATTERN.test(id))
+        : [];
+
+      const audienceHint = metadataRecord(payload.audienceHint);
+      const rawScopeType =
+        typeof audienceHint.audienceScopeType === "string"
+          ? audienceHint.audienceScopeType.toUpperCase()
+          : typeof draftObj.audienceScopeType === "string"
+            ? draftObj.audienceScopeType.toUpperCase()
+            : "ENTERPRISE";
+      const audienceScopeType =
+        rawScopeType === "DEPARTMENT" || rawScopeType === "PROJECT" ? rawScopeType : "ENTERPRISE";
+
+      const hubBody = {
+        ...(typeof draftObj.templateId === "string" && UUID_PATTERN.test(draftObj.templateId)
+          ? { templateId: draftObj.templateId }
+          : {}),
+        templateType: payload.templateKind === "enterprise_bot" ? "role_bot" : "outcome_workflow",
+        name: payload.title,
+        description: payload.summary,
+        sourceSpaceKind: "enterprise",
+        audienceScopeType,
+        changeSummary: typeof draftObj.changeSummary === "string" ? draftObj.changeSummary : "",
+        upgradeImpact: typeof draftObj.upgradeImpact === "string" ? draftObj.upgradeImpact : "",
+        professionalCapabilityLayer: {
+          roleTitle:
+            (typeof profileObj.title === "string" && profileObj.title.trim()) ||
+            (typeof draftObj.roleTitle === "string" && draftObj.roleTitle.trim()) ||
+            payload.title,
+          responsibilities: Array.isArray(draftObj.responsibilities) ? draftObj.responsibilities : [],
+          operatingRules: Array.isArray(draftObj.operatingRules) ? draftObj.operatingRules : [],
+          systemInstructions:
+            (typeof draftObj.instructions === "string" && draftObj.instructions) ||
+            (typeof draftObj.systemInstructions === "string" && draftObj.systemInstructions) ||
+            payload.summary,
+          acceptanceCriteria: Array.isArray(draftObj.acceptanceCriteria) ? draftObj.acceptanceCriteria : [],
+          approvalGates: Array.isArray(draftObj.approvalGates) ? draftObj.approvalGates : [],
+          workflowNodes: Array.isArray(draftObj.workflowNodes) ? draftObj.workflowNodes : [],
+          skills,
+          skillRefs,
+        },
+        requiredPlugins,
+        knowledgeRefs,
+        knowledgeFileIds,
+        capabilityHints: Array.isArray(draftObj.capabilityHints) ? draftObj.capabilityHints : [],
+      };
+
+      const raw = await requestHub<Record<string, unknown>>(
+        "POST",
+        "/api/v1/templates/submissions",
+        auth,
+        hubBody
+      );
+      const state = String(raw.state ?? raw.status ?? "IN_REVIEW").toUpperCase();
+      return {
+        submissionId: String(raw.submissionId ?? raw.versionId ?? raw.templateId ?? ""),
+        templateId: typeof raw.templateId === "string" ? raw.templateId : null,
+        status:
+          state === "PUBLISHED" || state === "APPROVED"
+            ? "approved"
+            : state === "REJECTED"
+              ? "rejected"
+              : "pending_review",
+        digest: payload.digest,
+        submittedAt: typeof raw.submittedAt === "string" ? raw.submittedAt : new Date().toISOString(),
+      };
+    },
     listCatalog: async (query, auth) => {
       const params = new URLSearchParams();
       if (query.templateKind) {
@@ -382,6 +649,18 @@ export function createEnterpriseHubTemplateClient(
           rawKind === "role_bot" || rawKind === "enterprise_bot"
             ? "enterprise_bot"
             : "outcome_workflow";
+        const normalizedPlugins = Array.isArray(rec.requiredPlugins)
+          ? rec.requiredPlugins.map((p) => {
+              const pr = metadataRecord(p);
+              const pluginId = String(pr.pluginId ?? pr.assetKey ?? "");
+              return {
+                pluginId,
+                ...(typeof pr.assetKey === "string" ? { assetKey: pr.assetKey } : {}),
+                ...(typeof pr.kind === "string" ? { kind: pr.kind } : {}),
+                ...(typeof pr.scopeHint === "string" ? { scopeHint: pr.scopeHint } : {}),
+              };
+            })
+          : undefined;
         return {
           templateId: String(rec.templateId ?? rec.id ?? ""),
           templateKind,
@@ -392,16 +671,22 @@ export function createEnterpriseHubTemplateClient(
           status:
             rec.status === "revoked" || rec.reviewStatus === "REVOKED"
               ? "revoked"
-              : rec.status === "pending_review"
-                ? "pending_review"
-                : rec.status === "rejected"
-                  ? "rejected"
-                  : "published",
+              : "published",
           revokedReason: typeof rec.revokedReason === "string" ? rec.revokedReason : null,
-          audienceScope: typeof rec.audienceScope === "string" ? rec.audienceScope : typeof rec.audienceScopeType === "string" ? rec.audienceScopeType : null,
-          ...(Array.isArray(rec.requiredPlugins) ? { requiredPlugins: rec.requiredPlugins } : {}),
+          audienceScope:
+            typeof rec.audienceScope === "string"
+              ? rec.audienceScope
+              : typeof rec.audienceScopeType === "string"
+                ? rec.audienceScopeType
+                : null,
+          ...(normalizedPlugins ? { requiredPlugins: normalizedPlugins } : {}),
+          ...(Array.isArray(rec.knowledgeRefs) ? { knowledgeRefs: rec.knowledgeRefs } : {}),
+          ...(Array.isArray(rec.knowledgeFiles) ? { knowledgeFiles: rec.knowledgeFiles } : {}),
           ...(Array.isArray(rec.capabilityHints) ? { capabilityHints: rec.capabilityHints } : {}),
           ...(Array.isArray(rec.roleSlots) ? { roleSlots: rec.roleSlots } : {}),
+          ...(rec.professionalCapabilityLayer && typeof rec.professionalCapabilityLayer === "object"
+            ? { professionalCapabilityLayer: rec.professionalCapabilityLayer as Record<string, unknown> }
+            : {}),
           ...(typeof rec.updatedAt === "string" ? { updatedAt: rec.updatedAt } : {}),
         } as HubTemplateCatalogItem;
       });
@@ -410,14 +695,80 @@ export function createEnterpriseHubTemplateClient(
         ...(typeof raw.policyVersion === "string" ? { policyVersion: raw.policyVersion } : {}),
       };
     },
-    instantiationCheck: (input, auth) => {
+    instantiationCheck: async (input, auth) => {
       const version = input.templateVersion?.trim() || "1";
-      return requestHub<HubTemplateInstantiationCheckResponse>(
+      const raw = await requestHub<Record<string, unknown>>(
         "POST",
         `/api/v1/templates/${encodeURIComponent(input.templateId)}/versions/${encodeURIComponent(version)}/instantiation-check`,
         auth,
-        { templateVersion: version }
+        {
+          templateVersion: version,
+          reauth: {
+            executionEnvironment: { environmentId: "enterprise-managed-instance", verified: true },
+          },
+        }
       );
+      // Pass through if already in normalized OutcomeGo format (e.g. unit tests)
+      if (typeof raw.allowed === "boolean" && typeof raw.templateKind === "string") {
+        return raw as unknown as HubTemplateInstantiationCheckResponse;
+      }
+      const decision = String(raw.decision ?? "BLOCK").toUpperCase();
+      const rawKind = raw.templateKind ?? raw.templateType;
+      const templateKind: "enterprise_bot" | "outcome_workflow" =
+        rawKind === "role_bot" || rawKind === "enterprise_bot"
+          ? "enterprise_bot"
+          : "outcome_workflow";
+      const layer = metadataRecord(raw.professionalCapabilityLayer);
+      const rawSkills = Array.isArray(layer.skills) ? layer.skills : [];
+      const adaptedSkills = rawSkills.map((s) => {
+        const sr = metadataRecord(s);
+        return {
+          name: String(sr.name ?? "Enterprise Skill"),
+          description: String(sr.description ?? ""),
+          content: String(sr.body ?? sr.content ?? ""),
+        };
+      });
+      const rawPlugins = Array.isArray(raw.requiredPlugins) ? raw.requiredPlugins : [];
+      const adaptedPlugins = rawPlugins
+        .map((p) => {
+          const pr = metadataRecord(p);
+          const pluginId = String(pr.pluginId ?? pr.assetKey ?? "").trim();
+          return pluginId ? { pluginId } : null;
+        })
+        .filter((x): x is { pluginId: string } => x !== null);
+
+      const payload: Record<string, unknown> = {
+        profile: {
+          name: String(layer.roleTitle ?? raw.name ?? "Enterprise Assistant"),
+          title: String(layer.roleTitle ?? ""),
+          description: String(layer.systemInstructions ?? "").slice(0, 240),
+        },
+        instructions: String(layer.systemInstructions ?? ""),
+        skills: adaptedSkills,
+        requiredPlugins: adaptedPlugins,
+        capabilityHints: Array.isArray(metadataRecord(raw.modelPolicy).capabilityHints)
+          ? metadataRecord(raw.modelPolicy).capabilityHints
+          : [],
+        workflowNodes: Array.isArray(layer.workflowNodes) ? layer.workflowNodes : [],
+        acceptanceCriteria: Array.isArray(layer.acceptanceCriteria) ? layer.acceptanceCriteria : [],
+      };
+
+      return {
+        allowed: decision === "ALLOW",
+        revoked: String(raw.reasonCode ?? "") === "TEMPLATE_REVOKED",
+        revokedReason: typeof raw.revokedReason === "string" ? raw.revokedReason : null,
+        audienceAllowed: decision === "ALLOW",
+        forbiddenReason: decision !== "ALLOW" ? String(raw.reasonCode ?? "instantiation_blocked") : null,
+        templateId: String(raw.templateId ?? input.templateId),
+        templateVersion: String(raw.templateVersion ?? version),
+        templateKind,
+        policyVersion: String(raw.mandatoryPolicyVersion ?? "1"),
+        latestMandatoryPolicyVersion: String(raw.mandatoryPolicyVersion ?? "1"),
+        payload,
+        knowledgeFiles: Array.isArray(raw.knowledgeFiles)
+          ? (raw.knowledgeFiles as HubKnowledgeFileRef[])
+          : [],
+      };
     },
     preflightCheck: (input, auth) =>
       requestHub<HubTemplatePreflightResponse>("POST", "/api/v1/templates/preflight-check", auth, input),
@@ -425,6 +776,9 @@ export function createEnterpriseHubTemplateClient(
       const params = new URLSearchParams();
       params.set("enterpriseId", input.enterpriseId);
       if (input.afterDirectiveId) params.set("afterDirectiveId", input.afterDirectiveId);
+      if (input.sincePolicyVersion !== undefined) {
+        params.set("sincePolicyVersion", String(input.sincePolicyVersion));
+      }
       const raw = await requestHub<Record<string, unknown>>(
         "GET",
         `/api/v1/templates/directives?${params.toString()}`,
@@ -461,6 +815,7 @@ export function createEnterpriseHubTemplateClient(
             rec.mandatoryPolicyVersion !== undefined ? String(rec.mandatoryPolicyVersion) : null,
           forceBlockRunning: String(rec.action ?? "") === "PAUSE_RUNNING",
           affectedAssetIds: extractStringArray(filters.assetIds),
+          affectedAssetKeys: extractStringArray(filters.assetKeys),
           affectedPluginIds: affectedPluginKeys,
           reason: typeof rec.reason === "string" ? rec.reason : null,
           publishedAt: typeof rec.createdAt === "string" ? rec.createdAt : null,
@@ -474,6 +829,88 @@ export function createEnterpriseHubTemplateClient(
             : null,
       };
     },
+    getPermissions: (auth) =>
+      requestHub<HubTemplatePermissionsResponse>("GET", "/api/v1/templates/permissions", auth),
+    listAssets: (query, auth) => {
+      const params = new URLSearchParams();
+      if (query.kind) params.set("kind", query.kind);
+      const qs = params.toString();
+      return requestHub<{ items: HubEnterpriseAssetItem[]; notice?: string; mandatoryPolicyVersion?: number }>(
+        "GET",
+        `/api/v1/templates/assets${qs ? `?${qs}` : ""}`,
+        auth
+      );
+    },
+    listMySubmissions: (auth) =>
+      requestHub<{ items: HubMySubmissionItem[] }>("GET", "/api/v1/templates/submissions/mine", auth),
+    uploadKnowledgeFile: async (params, auth) => {
+      const { space, headers } = buildHubHeaders(auth);
+      const formData = new FormData();
+      formData.append(
+        "file",
+        new File([new Uint8Array(params.buffer)], params.filename, { type: params.mimeType })
+      );
+      if (params.assetId) formData.append("assetId", params.assetId);
+
+      const url = `${space.hubUrl}/api/v1/templates/knowledge-files`;
+      let response: Response;
+      try {
+        response = await fetchImpl(url, {
+          method: "POST",
+          headers,
+          body: formData,
+          signal: AbortSignal.timeout(Math.max(timeoutMs, 30_000)),
+        });
+      } catch (error) {
+        throw new ApiError(
+          503,
+          "hub_unreachable",
+          error instanceof Error ? `Enterprise Hub unreachable: ${error.message}` : "Enterprise Hub unreachable"
+        );
+      }
+      if (!response.ok) {
+        const parsed = await parseHubErrorEnvelope(response);
+        throw new ApiError(response.status >= 500 ? 503 : response.status, parsed.code, parsed.message, parsed.details);
+      }
+      return (await response.json()) as { file: HubKnowledgeFileRef };
+    },
+    downloadKnowledgeFile: async (fileId, auth) => {
+      const { space, headers } = buildHubHeaders(auth);
+      headers.accept = "*/*";
+      const url = `${space.hubUrl}/api/v1/templates/knowledge-files/${encodeURIComponent(fileId)}/download`;
+      let response: Response;
+      try {
+        response = await fetchImpl(url, {
+          method: "GET",
+          headers,
+          signal: AbortSignal.timeout(Math.max(timeoutMs, 30_000)),
+        });
+      } catch (error) {
+        throw new ApiError(
+          503,
+          "hub_unreachable",
+          error instanceof Error ? `Enterprise Hub unreachable: ${error.message}` : "Enterprise Hub unreachable"
+        );
+      }
+      if (!response.ok) {
+        const parsed = await parseHubErrorEnvelope(response);
+        throw new ApiError(response.status >= 500 ? 503 : response.status, parsed.code, parsed.message, parsed.details);
+      }
+      const buffer = Buffer.from(await response.arrayBuffer());
+      return {
+        buffer,
+        contentType: response.headers.get("content-type") || "text/markdown; charset=utf-8",
+        contentDisposition: response.headers.get("content-disposition"),
+        sha256: response.headers.get("x-content-sha256"),
+      };
+    },
+    checkSkillInstall: (assetId, input, auth) =>
+      requestHub<HubSkillInstallCheckResponse>(
+        "POST",
+        `/api/v1/templates/assets/${encodeURIComponent(assetId)}/install-check`,
+        auth,
+        input
+      ),
   };
 }
 
@@ -544,6 +981,14 @@ const extractStringArray = (value: unknown): string[] =>
  * - `template.mandatory_policy_changed` / `asset.suspended` (pauses matching in-flight Outcomes/Routines without deleting memories/outputs; fails closed on unknown mandatory policy)
  * - `verifyScheduledRunPreflight` (4-condition fail-closed check before scheduled Routine/Outcome dispatch)
  */
+export type AssetSuspendedHook = (params: {
+  enterpriseId: string;
+  assetIds: string[];
+  assetKeys: string[];
+  reason: string;
+  policyVersion: string;
+}) => Promise<void>;
+
 export type AppPluginPolicyChangedHook = (params: {
   enterpriseId: string;
   pluginKeys: string[];
@@ -552,17 +997,49 @@ export type AppPluginPolicyChangedHook = (params: {
 }) => Promise<void>;
 
 export class PolicyAndScheduleGuard {
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private onAssetSuspended?: AssetSuspendedHook;
   private onAppPluginPolicyChanged?: AppPluginPolicyChangedHook;
 
   constructor(
     private readonly prisma: PrismaClient,
     private readonly resolveHubClient: () => EnterpriseHubTemplateGateway | null = () =>
       createEnterpriseHubTemplateClient(),
-    private readonly resolveEnv: () => NodeJS.ProcessEnv = () => process.env
-  ) {}
+    private readonly resolveEnv: () => NodeJS.ProcessEnv = () => process.env,
+    onAssetSuspended?: AssetSuspendedHook
+  ) {
+    this.onAssetSuspended = onAssetSuspended;
+  }
+
+  setAssetSuspendedHook(hook: AssetSuspendedHook): void {
+    this.onAssetSuspended = hook;
+  }
 
   setAppPluginPolicyChangedHook(hook: AppPluginPolicyChangedHook): void {
     this.onAppPluginPolicyChanged = hook;
+  }
+
+  startPeriodicSync(intervalMs?: number): void {
+    if (this.pollTimer) return;
+    const env = this.resolveEnv();
+    const space = getServerSpaceConfig(env);
+    if (space.spaceKind !== "enterprise") return;
+    const rawInterval = Number(env.OUTCOMEGO_ENTERPRISE_POLICY_POLL_MS ?? intervalMs ?? 30_000);
+    if (!Number.isFinite(rawInterval) || rawInterval <= 0) return;
+    const safeInterval = Math.max(5_000, Math.floor(rawInterval));
+    this.pollTimer = setInterval(() => {
+      void this.pullAndApplyDirectives().catch(() => {
+        /* Fail-closed checks will re-verify before execution. */
+      });
+    }, safeInterval);
+    this.pollTimer.unref?.();
+  }
+
+  stopPeriodicSync(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
   }
 
   private requireEnterpriseSpace(): { enterpriseId: string } {
@@ -834,6 +1311,25 @@ export class PolicyAndScheduleGuard {
         },
       });
     });
+
+    if (directive.eventType === "asset.suspended" && this.onAssetSuspended) {
+      const assetIds = extractStringArray(directive.affectedAssetIds);
+      const assetKeys = Array.from(
+        new Set([
+          ...extractStringArray(directive.affectedAssetKeys),
+          ...extractStringArray(directive.affectedPluginIds),
+        ])
+      );
+      if (assetIds.length > 0 || assetKeys.length > 0) {
+        await this.onAssetSuspended({
+          enterpriseId,
+          assetIds,
+          assetKeys,
+          reason: directive.reason?.trim() || "enterprise_asset_suspended",
+          policyVersion: directive.mandatoryPolicyVersion?.trim() || "1",
+        });
+      }
+    }
 
     if (
       (directive.eventType === "app_plugin.policy_changed" ||

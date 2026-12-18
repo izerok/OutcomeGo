@@ -905,6 +905,16 @@ export class AgentDataStore {
     return join(this.root, "workflows");
   }
 
+  enterpriseSkillsDirectory(botId?: string | null): string {
+    return botId
+      ? join(this.botDirectory(botId), "enterprise-skills")
+      : join(this.root, "enterprise-skills");
+  }
+
+  enterpriseKnowledgeDirectory(botId: string): string {
+    return join(this.botDirectory(botId), "enterprise-knowledge");
+  }
+
   managedSkillsDirectory(): string {
     return join(this.root, "managed-skills");
   }
@@ -2128,7 +2138,7 @@ export class AgentDataStore {
     }
     if (await this.directoryExists(root)) {
       await tx.savedSkill.deleteMany({
-        where: { botId: null, slug: { notIn: [...seen] } },
+        where: { botId: null, managedByEnterprise: false, slug: { notIn: [...seen] } },
       });
     }
   }
@@ -3256,7 +3266,10 @@ export class AgentDataStore {
   /** The shared skill library with each skill's supporting text files, for the management UI. */
   async listSkills() {
     await this.withRootFileMutation("workflows", (tx) => this.reconcileSkills(tx, []));
-    const skills = await this.prisma.savedSkill.findMany({ orderBy: { name: "asc" } });
+    const skills = await this.prisma.savedSkill.findMany({
+      where: { managedByEnterprise: false },
+      orderBy: { name: "asc" },
+    });
     return Promise.all(
       skills.map(async (skill) => ({
         id: skill.id,
@@ -3341,12 +3354,17 @@ export class AgentDataStore {
           })
         : null;
       if (input.id && !existing) throw new Error("Skill not found");
-      if (!existing && (await tx.savedSkill.count()) >= MAX_SAVED_SKILLS) {
+      if (existing?.managedByEnterprise) {
+        throw new Error(
+          "Managed enterprise skills cannot be edited locally. Use the Enterprise Skills catalog to upgrade or uninstall."
+        );
+      }
+      if (!existing && (await tx.savedSkill.count({ where: { managedByEnterprise: false } })) >= MAX_SAVED_SKILLS) {
         throw new Error(`The global workflow library may have at most ${MAX_SAVED_SKILLS} skills`);
       }
-      // One name, one skill in the shared library (bot-scoped enterprise template skills stay isolated).
+      // One name, one skill in the shared library (bot-scoped & managed enterprise skills stay isolated).
       const library = await tx.savedSkill.findMany({
-        where: { botId: null },
+        where: { botId: null, managedByEnterprise: false },
         select: { id: true, slug: true, name: true, description: true },
       });
       if (!options.allowDuplicateName) {
@@ -3419,6 +3437,7 @@ export class AgentDataStore {
       where: UUID_FOLDER.test(id) ? { OR: [{ id }, { slug: id }] } : { slug: id },
     });
     if (!skill) return false;
+    if (skill.managedByEnterprise) return false;
     await deleteSkillFolder(this.workflowsDirectory(), skill.slug);
     await tx.savedSkill.delete({ where: { id: skill.id } });
     return true;
@@ -3898,10 +3917,12 @@ export class AgentDataStore {
       }),
       this.prisma.savedSkill.count({ where: scopeWhere }),
     ]);
-    const path = (skill: { slug: string; botId: string | null }) =>
-      skill.botId
-        ? join(this.botDirectory(skill.botId), "template-skills", skill.slug, "SKILL.md")
-        : join(this.workflowsDirectory(), skill.slug, "SKILL.md");
+    const path = (skill: { slug: string; botId: string | null; managedByEnterprise?: boolean }) =>
+      skill.managedByEnterprise
+        ? join(this.enterpriseSkillsDirectory(skill.botId), skill.slug, "SKILL.md")
+        : skill.botId
+          ? join(this.botDirectory(skill.botId), "template-skills", skill.slug, "SKILL.md")
+          : join(this.workflowsDirectory(), skill.slug, "SKILL.md");
     const blocks = skills.slice(0, MAX_SAVED_SKILLS).map((skill) => agentSkillItem(path(skill), skill.description, { id: skill.slug, name: skill.name }));
     const omitted = Math.max(0, total - blocks.length);
     if (omitted > 0) blocks.push(omittedSkillsNotice(omitted, omittedSkillDirectories(skills.slice(MAX_SAVED_SKILLS).map((skill) => path(skill)))));

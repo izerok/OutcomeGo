@@ -715,12 +715,15 @@ model SavedSkill {
   frontmatter Json     @default("{}")
   sourceTemplateId String?
   sourceTemplateVersion String?
+  enterpriseAssetId String?
+  managedByEnterprise Boolean @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([name], map: "outcomego_saved_skill_name_idx")
   @@index([updatedAt], map: "outcomego_saved_skill_updated_at_idx")
   @@index([sourceTemplateId, sourceTemplateVersion], map: "outcomego_saved_skill_source_template_idx")
+  @@index([enterpriseAssetId], map: "outcomego_saved_skill_enterprise_asset_idx")
   @@map("outcomego_saved_skill")
 }
 
@@ -3316,4 +3319,58 @@ model GroupGoal {
   updatedAt DateTime @updatedAt
 
   @@map("outcomego_group_goal")
+}
+
+/// Spec 017.7.1: Independent enterprise skill installations synchronized from Hub 006.1.
+/// Managed skills live in isolated `enterprise-skills/` directories and are physically removed
+/// immediately when Hub publishes a TOOL_SUSPENDED PolicyDirective.
+model EnterpriseSkillInstallation {
+  id String @id @default(uuid()) @db.Uuid
+  enterpriseId String
+  ownerUserId String
+  assetId String
+  assetKey String
+  assetName String
+  assetVersion String
+  scopeType String
+  botId String? @db.Uuid
+  savedSkillSlug String @unique
+  contentSha256 String
+  policyStatus String @default("active")
+  suspendedReason String?
+  lastPolicyVersion String @default("1")
+  installedAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([enterpriseId, policyStatus], map: "outcomego_ent_skill_inst_ent_status_idx")
+  @@index([enterpriseId, assetId], map: "outcomego_ent_skill_inst_ent_asset_idx")
+  @@index([enterpriseId, assetKey], map: "outcomego_ent_skill_inst_ent_key_idx")
+  @@index([botId], map: "outcomego_ent_skill_inst_bot_idx")
+  @@map("outcomego_enterprise_skill_installation")
+}
+
+/// Spec 017.7.1: Read-only normalized enterprise knowledge pack files downloaded from Hub 006.1
+/// and mounted into `<botDir>/enterprise-knowledge/` for Agent retrieval & Read.
+model EnterpriseKnowledgeMount {
+  id String @id @default(uuid()) @db.Uuid
+  enterpriseId String
+  botId String @db.Uuid
+  assetId String?
+  assetKey String?
+  fileId String
+  originalFilename String
+  normalizedFilename String
+  normalizedFormat String @default("md")
+  localRelPath String
+  sha256 String
+  policyStatus String @default("active")
+  suspendedReason String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([enterpriseId, botId, policyStatus], map: "outcomego_ent_knowledge_mount_bot_status_idx")
+  @@index([enterpriseId, assetId], map: "outcomego_ent_knowledge_mount_asset_idx")
+  @@index([enterpriseId, assetKey], map: "outcomego_ent_knowledge_mount_key_idx")
+  @@index([enterpriseId, fileId], map: "outcomego_ent_knowledge_mount_file_idx")
+  @@map("outcomego_enterprise_knowledge_mount")
 }

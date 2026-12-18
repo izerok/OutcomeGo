@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join, relative, resolve, sep } from "node:path";
 import {
   ApiError,
   parseBotRecipe,
@@ -10,18 +13,24 @@ import {
   type WorkflowReauthInput,
 } from "@outcomego/contracts";
 import { Prisma, type PrismaClient } from "@outcomego/db";
+import type { AgentDataStore } from "@outcomego/messaging";
 import { Effect } from "effect";
 import { getServerSpaceConfig } from "../space-mode";
 import type { BotService } from "./bot-service";
 import type { EnterpriseCollabActor } from "./enterprise-channel-service";
+import { EnterpriseSkillService } from "./enterprise-skill-service";
 import type { DelegationView, OutcomeDelegationService } from "./outcome-delegation-service";
 import {
   createEnterpriseHubTemplateClient,
   findUnknownMandatoryPolicies,
   PolicyAndScheduleGuard,
   type EnterpriseHubTemplateGateway,
+  type HubEnterpriseAssetItem,
+  type HubKnowledgeFileRef,
+  type HubMySubmissionItem,
   type HubTemplateAuthContext,
   type HubTemplateCatalogItem,
+  type HubTemplatePermissionsResponse,
   type TemplateProvenanceView,
 } from "./policy-schedule-guard";
 import { appendEvent, hashRequest, metadataRecord, toJson } from "./service-utils";
@@ -65,7 +74,7 @@ export interface ExportTemplatePreviewResult {
 export interface SubmitEnterpriseTemplateInput {
   clientRequestId: string;
   sourceType: "bot" | "outcome";
-  sourceId: string;
+  sourceId?: string | null;
   confirmedDraft: Record<string, unknown>;
   audienceHint?: Record<string, unknown> | null;
   sensitiveTerms?: string[];
@@ -126,6 +135,10 @@ export interface InstantiateWorkflowOutcomeResult {
 export interface EnterpriseTemplateServiceDeps {
   prisma: PrismaClient;
   bots: Pick<BotService, "create">;
+  agentData?: Pick<
+    AgentDataStore,
+    "root" | "botDirectory" | "enterpriseSkillsDirectory" | "enterpriseKnowledgeDirectory" | "projectBot"
+  >;
   delegations?: Pick<OutcomeDelegationService, "createDelegation">;
   hubClient?: EnterpriseHubTemplateGateway | null;
   resolveHubClient?: () => EnterpriseHubTemplateGateway | null;
@@ -434,8 +447,9 @@ export class EnterpriseTemplateService {
     if (input.sourceType !== "bot" && input.sourceType !== "outcome") {
       throw new ApiError(400, "invalid_request", "sourceType must be 'bot' or 'outcome'");
     }
-    if (!input.sourceId?.trim() || !UUID_PATTERN.test(input.sourceId.trim())) {
-      throw new ApiError(400, "invalid_request", "sourceId must be a valid UUID");
+    const trimmedSourceId = input.sourceId?.trim() || null;
+    if (trimmedSourceId && !UUID_PATTERN.test(trimmedSourceId)) {
+      throw new ApiError(400, "invalid_request", "sourceId must be a valid UUID when provided");
     }
     if (!input.confirmedDraft || typeof input.confirmedDraft !== "object" || Array.isArray(input.confirmedDraft)) {
       throw new ApiError(400, "invalid_request", "confirmedDraft must be a JSON object");
@@ -444,7 +458,7 @@ export class EnterpriseTemplateService {
     const scope = `enterprise-template:submit:${enterpriseId}:${actor.userId}`;
     const requestHash = hashRequest({
       sourceType: input.sourceType,
-      sourceId: input.sourceId.trim(),
+      sourceId: trimmedSourceId ?? "blank-draft",
       confirmedDraft: input.confirmedDraft,
       audienceHint: input.audienceHint ?? null,
     });
@@ -462,10 +476,10 @@ export class EnterpriseTemplateService {
       return prior.response as unknown as SubmitEnterpriseTemplateResult;
     }
 
-    // Verify source entity belongs to this enterprise workspace and meets export preconditions.
-    if (input.sourceType === "outcome") {
+    // Verify source entity belongs to this enterprise workspace and meets export preconditions (when linked to an existing entity).
+    if (trimmedSourceId && input.sourceType === "outcome") {
       const outcome = await this.deps.prisma.outcome.findUnique({
-        where: { id: input.sourceId.trim() },
+        where: { id: trimmedSourceId },
         select: { id: true, enterpriseId: true, acceptedAt: true, status: true },
       });
       if (!outcome) {
@@ -486,9 +500,9 @@ export class EnterpriseTemplateService {
           { outcomeId: outcome.id, status: outcome.status }
         );
       }
-    } else {
+    } else if (trimmedSourceId && input.sourceType === "bot") {
       const bot = await this.deps.prisma.bot.findUnique({
-        where: { id: input.sourceId.trim() },
+        where: { id: trimmedSourceId },
         select: { id: true, spaceType: true, enterpriseId: true, ownerUserId: true },
       });
       if (!bot) {
@@ -584,7 +598,7 @@ export class EnterpriseTemplateService {
         },
         update: {},
       });
-      await appendEvent(tx, "enterprise.template.submitted", input.sourceId.trim(), {
+      await appendEvent(tx, "enterprise.template.submitted", trimmedSourceId ?? null, {
         actorUserId: actor.userId,
         sourceType: input.sourceType,
         templateKind,
@@ -595,6 +609,84 @@ export class EnterpriseTemplateService {
     });
 
     return response;
+  }
+
+  /** Queries Hub 006.1 whether the current member is authorized to submit enterprise templates. */
+  async getPermissions(actor: EnterpriseTemplateActor): Promise<HubTemplatePermissionsResponse> {
+    this.requireEnterprise();
+    if (!actor.userId?.trim()) {
+      throw new ApiError(401, "unauthorized", "Enterprise user identity is required");
+    }
+    const hub = this.requireHub();
+    if (!hub.getPermissions) {
+      return {
+        canSubmitTemplate: false,
+        isEnterpriseAdmin: false,
+        inSubmitterAllowlist: false,
+        memberStatus: "ACTIVE",
+        memberType: "EMPLOYEE",
+        reason: "Hub permissions endpoint is unavailable",
+      };
+    }
+    return hub.getPermissions(this.toHubAuth(actor));
+  }
+
+  /** Lists APPROVED enterprise assets (mcp, plugin, skill, knowledge) visible to this member. */
+  async listEnterpriseAssets(
+    query: { kind?: "knowledge" | "skill" | "mcp" | "plugin" | null },
+    actor: EnterpriseTemplateActor
+  ): Promise<{ items: HubEnterpriseAssetItem[]; notice?: string; mandatoryPolicyVersion?: number }> {
+    this.requireEnterprise();
+    if (!actor.userId?.trim()) {
+      throw new ApiError(401, "unauthorized", "Enterprise user identity is required");
+    }
+    const hub = this.requireHub();
+    if (!hub.listAssets) {
+      return { items: [] };
+    }
+    return hub.listAssets(query, this.toHubAuth(actor));
+  }
+
+  /** Lists the current member's template submissions and their Hub review status/comments. */
+  async listMySubmissions(actor: EnterpriseTemplateActor): Promise<{ items: HubMySubmissionItem[] }> {
+    this.requireEnterprise();
+    if (!actor.userId?.trim()) {
+      throw new ApiError(401, "unauthorized", "Enterprise user identity is required");
+    }
+    const hub = this.requireHub();
+    if (!hub.listMySubmissions) {
+      return { items: [] };
+    }
+    return hub.listMySubmissions(this.toHubAuth(actor));
+  }
+
+  /** Proxies a knowledge pack file upload to Hub 006.1 (converted to md/csv/json/yaml on Hub). */
+  async uploadKnowledgeFile(
+    params: { filename: string; mimeType: string; buffer: Buffer; assetId?: string },
+    actor: EnterpriseTemplateActor
+  ): Promise<{ file: HubKnowledgeFileRef }> {
+    this.requireEnterprise();
+    if (!actor.userId?.trim()) {
+      throw new ApiError(401, "unauthorized", "Enterprise user identity is required");
+    }
+    const hub = this.requireHub();
+    if (!hub.uploadKnowledgeFile) {
+      throw new ApiError(503, "hub_capability_missing", "Hub knowledge upload endpoint is unavailable");
+    }
+    return hub.uploadKnowledgeFile(params, this.toHubAuth(actor));
+  }
+
+  /** Proxies a controlled knowledge pack file download from Hub 006.1. */
+  async downloadKnowledgeFile(fileId: string, actor: EnterpriseTemplateActor) {
+    this.requireEnterprise();
+    if (!actor.userId?.trim()) {
+      throw new ApiError(401, "unauthorized", "Enterprise user identity is required");
+    }
+    const hub = this.requireHub();
+    if (!hub.downloadKnowledgeFile) {
+      throw new ApiError(503, "hub_capability_missing", "Hub knowledge download endpoint is unavailable");
+    }
+    return hub.downloadKnowledgeFile(fileId, this.toHubAuth(actor));
   }
 
   /** Lists approved enterprise templates from Hub 006 (fail-closed if Hub unreachable). */
@@ -798,6 +890,48 @@ export class EnterpriseTemplateService {
 
       return prov;
     });
+
+    // Spec 017.7.1: Download and mount normalized read-only knowledge pack files into `<botDir>/enterprise-knowledge/`
+    const knowledgeFiles = check.knowledgeFiles ?? [];
+    if (knowledgeFiles.length > 0 && this.deps.agentData && hub.downloadKnowledgeFile) {
+      const botDir = this.deps.agentData.botDirectory(createdBot.id);
+      const knowledgeRoot = this.deps.agentData.enterpriseKnowledgeDirectory(createdBot.id);
+      await mkdir(knowledgeRoot, { recursive: true });
+      for (const kf of knowledgeFiles) {
+        const downloaded = await hub.downloadKnowledgeFile(kf.fileId, this.toHubAuth(actor));
+        const actualSha = createHash("sha256").update(downloaded.buffer).digest("hex");
+        if (kf.sha256 && actualSha !== kf.sha256) {
+          throw new ApiError(
+            502,
+            "asset_integrity_mismatch",
+            `Downloaded knowledge file "${kf.normalizedFilename}" failed SHA-256 verification`
+          );
+        }
+        const safeName = kf.normalizedFilename.replace(/[/\\\0]/g, "_");
+        const relDir = join("enterprise-knowledge", kf.fileId);
+        const targetDir = resolve(botDir, relDir);
+        const relCheck = relative(resolve(botDir), targetDir);
+        if (!relCheck || relCheck.startsWith("..") || relCheck.startsWith(sep)) {
+          throw new ApiError(400, "invalid_path", "Invalid enterprise knowledge mount path");
+        }
+        await mkdir(targetDir, { recursive: true });
+        const fullFilePath = join(targetDir, safeName);
+        await writeFile(fullFilePath, downloaded.buffer, { mode: 0o444 });
+        await this.deps.prisma.enterpriseKnowledgeMount.create({
+          data: {
+            enterpriseId,
+            botId: createdBot.id,
+            fileId: kf.fileId,
+            originalFilename: kf.originalFilename,
+            normalizedFilename: kf.normalizedFilename,
+            normalizedFormat: kf.normalizedFormat,
+            localRelPath: join(relDir, safeName),
+            sha256: actualSha,
+            policyStatus: "active",
+          },
+        });
+      }
+    }
 
     const result: ImportRoleTemplateResult = {
       botId: createdBot.id,
@@ -1451,10 +1585,11 @@ export class EnterpriseTemplateService {
 export interface EnterpriseTemplateServices {
   readonly templates: EnterpriseTemplateService;
   readonly policyGuard: PolicyAndScheduleGuard;
+  readonly skills: EnterpriseSkillService;
 }
 
 /**
- * Wiring factory for mounting Spec 017.7 into `app-service.ts`, `main.ts`, and `worker.ts`.
+ * Wiring factory for mounting Spec 017.7 & 017.7.1 into `app-service.ts`, `main.ts`, and `worker.ts`.
  */
 export function createEnterpriseTemplateServices(
   deps: EnterpriseTemplateServiceDeps
@@ -1467,12 +1602,25 @@ export function createEnterpriseTemplateServices(
         ? deps.hubClient
         : createEnterpriseHubTemplateClient({ env: resolveEnv }));
 
-  const policyGuard = new PolicyAndScheduleGuard(deps.prisma, resolveHubClient, resolveEnv);
+  const skills = new EnterpriseSkillService({
+    prisma: deps.prisma,
+    agentData: deps.agentData,
+    resolveHubClient,
+    resolveEnv,
+  });
+  const policyGuard = new PolicyAndScheduleGuard(
+    deps.prisma,
+    resolveHubClient,
+    resolveEnv,
+    async (params) => {
+      await skills.suspendAssetsByPolicy(params);
+    }
+  );
   const templates = new EnterpriseTemplateService({
     ...deps,
     resolveEnv,
     resolveHubClient,
   });
 
-  return { templates, policyGuard };
+  return { templates, policyGuard, skills };
 }
