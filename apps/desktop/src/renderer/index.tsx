@@ -57,7 +57,6 @@ function Workspace() {
   return <App />;
 }
 
-
 // A workspace chunk that fails to load or render (for example a browser that
 // cannot parse the Electron-targeted bundle) must never unmount the whole
 // tree: an empty #root revives the boot-shell logo and hides the error.
@@ -115,13 +114,13 @@ createRoot(root).render(
       theme="system"
     />
     <I18nProvider>
-      <DesktopUpdateDialog />
       <RootErrorBoundary>
-      <AuthGate>
-        <WindowResourceActivity>
-          <Workspace />
-        </WindowResourceActivity>
-      </AuthGate>
+        <DesktopUpdateDialog />
+        <AuthGate>
+          <WindowResourceActivity>
+            <Workspace />
+          </WindowResourceActivity>
+        </AuthGate>
       </RootErrorBoundary>
     </I18nProvider>
   </StrictMode>
