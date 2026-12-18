@@ -72,6 +72,35 @@ export function classifyVoiceServerError(message: {
   return { recoverable, resetPtt };
 }
 
+export function formatVoiceScreenErrorNotice(reasonCode?: string): string | null {
+  if (!reasonCode || reasonCode === "user_stopped" || reasonCode === "user_took_over") return null;
+  switch (reasonCode) {
+    case "input_monitor_unavailable":
+      return translateCurrent(
+        "Could not enable screen control: grant Accessibility and Input Monitoring permissions in System Settings ({code}).",
+        { code: reasonCode }
+      );
+    case "permission_missing":
+      return translateCurrent(
+        "Could not enable screen control: Screen Recording and Accessibility permissions are required."
+      );
+    case "screen_off":
+      return translateCurrent(
+        "Screen control is turned off in Settings → Computer."
+      );
+    case "screen_space_unsupported":
+      return translateCurrent(
+        "Screen control is only available in a personal space."
+      );
+    case "live_brain_unavailable":
+      return translateCurrent(
+        "Realtime screen control stopped because Gemini Live became unavailable."
+      );
+    default:
+      return translateCurrent("Could not enable screen control ({code}).", { code: reasonCode });
+  }
+}
+
 export function isStaleVoiceGeneration(
   generation: number,
   stoppedGeneration: number
@@ -363,6 +392,9 @@ export function useLiveVoice(botId: string, channelId: string, participantBotIds
           if (transport.current !== next || message.sessionId !== ticket.id) return;
           if (message.type === "screen_control.state") {
             if (machineId && (!message.machineId || message.machineId === machineId)) {
+              const failureNotice =
+                message.state === "off" ? formatVoiceScreenErrorNotice(message.reasonCode) : null;
+              if (failureNotice) setNotice(failureNotice);
               if (message.reasonCode === "live_brain_unavailable" || message.reasonCode === "screen_off" ||
                   message.reasonCode === "screen_space_unsupported" || message.reasonCode === "permission_missing") {
                 releaseScreen(ticket.id);

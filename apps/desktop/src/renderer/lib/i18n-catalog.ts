@@ -5076,6 +5076,17 @@ export const sourceTranslations: Record<string, string> = {
     "开发模式：请在系统设置中为「{app}」（或启动它的终端）授权，而非已安装的 OutcomeGo 应用。",
   "Screen Recording and Accessibility are allowed": "已授予「屏幕录制」与「辅助功能」权限",
   "Screen control is stopped": "本机屏幕控制已停止",
+  "Could not enable screen control: grant Accessibility and Input Monitoring permissions in System Settings ({code}).":
+    "无法开启实时控屏：请在系统设置中授予「辅助功能」和「输入监控」权限（{code}）。",
+  "Could not enable screen control: Screen Recording and Accessibility permissions are required.":
+    "无法开启实时控屏：需要授予「屏幕录制」和「辅助功能」权限。",
+  "Screen control is turned off in Settings → Computer.":
+    "本机屏幕控制已在「设置 → 电脑」中关闭。",
+  "Screen control is only available in a personal space.":
+    "实时控屏仅支持在个人空间使用。",
+  "Realtime screen control stopped because Gemini Live became unavailable.":
+    "由于 Gemini Live 暂不可用，实时控屏已停止。",
+  "Could not enable screen control ({code}).": "无法开启实时控屏（{code}）。",
   "You stopped bot control on this Mac. Resume when you want to allow it again.":
     "你已中止机器人对这台 Mac 的屏幕控制。需要再次允许时请点击「恢复」。",
   "Bot is controlling this Mac": "机器人正在控制此电脑",

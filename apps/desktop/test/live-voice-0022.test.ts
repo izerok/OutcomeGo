@@ -38,6 +38,7 @@ import { defaultVoiceLabel, voiceName, voiceOptionLabel, volcengineVoiceLabel } 
 import { VOLCENGINE_VOICES } from "../src/renderer/lib/volcengine-voices";
 import {
   classifyVoiceServerError,
+  formatVoiceScreenErrorNotice,
   isStaleVoiceGeneration,
 } from "../src/renderer/hooks/use-live-voice";
 
@@ -940,4 +941,14 @@ test("voice screen switch requires a personal Mac, local readiness and server ne
   });
   transport.sendFrame(new Uint8Array([2]));
   expect(socket.sent.at(-1)).toEqual(new Uint8Array([2]));
+});
+
+test("formatVoiceScreenErrorNotice surfaces actionable notices for failure reasonCodes only", () => {
+  expect(formatVoiceScreenErrorNotice(undefined)).toBeNull();
+  expect(formatVoiceScreenErrorNotice("user_stopped")).toBeNull();
+  expect(formatVoiceScreenErrorNotice("user_took_over")).toBeNull();
+  expect(formatVoiceScreenErrorNotice("screen_failed")).toContain("screen_failed");
+  expect(formatVoiceScreenErrorNotice("input_monitor_unavailable")).toContain("input_monitor_unavailable");
+  expect(formatVoiceScreenErrorNotice("permission_missing")).toBeTruthy();
+  expect(formatVoiceScreenErrorNotice("screen_off")).toBeTruthy();
 });
