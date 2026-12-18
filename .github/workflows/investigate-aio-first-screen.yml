@@ -1,6 +1,7 @@
 name: Investigate AIO first screen
 on:
-  workflow_dispatch:
+  push:
+    branches: [investigate/aio-first-screen]
 permissions:
   contents: read
   packages: read
