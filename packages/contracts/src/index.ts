@@ -1048,6 +1048,23 @@ export interface PluginConnectionView extends PluginWorkWebhookView {
   tools: PluginCatalogToolView[];
 }
 
+export interface EnterprisePluginGovernanceSummaryView {
+  managed: boolean;
+  enforcementMode: "hub_allowlist_default_deny";
+  policyStatus: "synced" | "unavailable";
+  policyVersion: number | null;
+  allowCustomMcp: boolean;
+  allowCustomPluginSources: boolean;
+  message?: string;
+}
+
+export interface PluginInstallEnterpriseGovernanceView {
+  state: "allowed" | "revoked" | "policy_unavailable";
+  reason?: string;
+  usageGuidelines?: string;
+  canUninstall: boolean;
+}
+
 export interface PluginInstallView {
   catalog?: PluginCatalogItemView;
   packageDigest?: string;
@@ -1063,6 +1080,7 @@ export interface PluginInstallView {
   /** Environment variable names whose setup secrets are stored; never their values. */
   configuredEnvironment: string[];
   connections: PluginConnectionView[];
+  enterpriseGovernance?: PluginInstallEnterpriseGovernanceView;
 }
 
 export interface PluginActivityView {
@@ -1080,6 +1098,7 @@ export interface PluginSettingsView {
   installs: PluginInstallView[];
   botCount: number;
   activity: PluginActivityView[];
+  enterprisePluginGovernance?: EnterprisePluginGovernanceSummaryView;
 }
 
 export interface PluginConnectionStatusView extends PluginWorkWebhookView {

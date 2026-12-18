@@ -167,7 +167,8 @@ export interface HubTemplateDirectiveEvent {
     | "template.version_published"
     | "template.revoked"
     | "template.mandatory_policy_changed"
-    | "asset.suspended";
+    | "asset.suspended"
+    | "app_plugin.policy_changed";
   templateId?: string | null;
   templateVersion?: string | null;
   latestVersion?: string | null;
@@ -420,15 +421,58 @@ export function createEnterpriseHubTemplateClient(
     },
     preflightCheck: (input, auth) =>
       requestHub<HubTemplatePreflightResponse>("POST", "/api/v1/templates/preflight-check", auth, input),
-    pullDirectives: (input, auth) => {
+    pullDirectives: async (input, auth) => {
       const params = new URLSearchParams();
       params.set("enterpriseId", input.enterpriseId);
       if (input.afterDirectiveId) params.set("afterDirectiveId", input.afterDirectiveId);
-      return requestHub<HubTemplateDirectivesResponse>(
+      const raw = await requestHub<Record<string, unknown>>(
         "GET",
         `/api/v1/templates/directives?${params.toString()}`,
         auth
       );
+      if (Array.isArray(raw.directives)) {
+        return raw as unknown as HubTemplateDirectivesResponse;
+      }
+      const rawItems = Array.isArray(raw.items) ? raw.items : [];
+      const directives: HubTemplateDirectiveEvent[] = rawItems.map((entry) => {
+        const rec = metadataRecord(entry);
+        const policyType = String(rec.policyType ?? "GENERAL_COMPLIANCE").toUpperCase();
+        const filters = metadataRecord(rec.affectedFilters);
+        let eventType: HubTemplateDirectiveEvent["eventType"] = "template.mandatory_policy_changed";
+        if (policyType === "APP_PLUGIN_POLICY_CHANGED") {
+          eventType = "app_plugin.policy_changed";
+        } else if (policyType === "TOOL_SUSPENDED" || policyType === "KNOWLEDGE_SUSPENDED") {
+          eventType = "asset.suspended";
+        } else if (policyType === "TEMPLATE_REVOKED_FORCE_STOP") {
+          eventType = "template.revoked";
+        }
+        const affectedPluginKeys = Array.from(
+          new Set([
+            ...extractStringArray(filters.assetKeys),
+            ...extractStringArray(filters.pluginKeys),
+          ])
+        );
+        return {
+          directiveId: String(rec.directiveId ?? ""),
+          enterpriseId: typeof rec.enterpriseId === "string" ? rec.enterpriseId : input.enterpriseId,
+          eventType,
+          templateId: Array.isArray(filters.templateIds) ? String(filters.templateIds[0] ?? "") || null : null,
+          mandatoryPolicyVersion:
+            rec.mandatoryPolicyVersion !== undefined ? String(rec.mandatoryPolicyVersion) : null,
+          forceBlockRunning: String(rec.action ?? "") === "PAUSE_RUNNING",
+          affectedAssetIds: extractStringArray(filters.assetIds),
+          affectedPluginIds: affectedPluginKeys,
+          reason: typeof rec.reason === "string" ? rec.reason : null,
+          publishedAt: typeof rec.createdAt === "string" ? rec.createdAt : null,
+        };
+      });
+      return {
+        directives,
+        latestMandatoryPolicyVersion:
+          raw.latestMandatoryPolicyVersion !== undefined
+            ? String(raw.latestMandatoryPolicyVersion)
+            : null,
+      };
     },
   };
 }
@@ -500,13 +544,26 @@ const extractStringArray = (value: unknown): string[] =>
  * - `template.mandatory_policy_changed` / `asset.suspended` (pauses matching in-flight Outcomes/Routines without deleting memories/outputs; fails closed on unknown mandatory policy)
  * - `verifyScheduledRunPreflight` (4-condition fail-closed check before scheduled Routine/Outcome dispatch)
  */
+export type AppPluginPolicyChangedHook = (params: {
+  enterpriseId: string;
+  pluginKeys: string[];
+  reason: string;
+  policyVersion: string;
+}) => Promise<void>;
+
 export class PolicyAndScheduleGuard {
+  private onAppPluginPolicyChanged?: AppPluginPolicyChangedHook;
+
   constructor(
     private readonly prisma: PrismaClient,
     private readonly resolveHubClient: () => EnterpriseHubTemplateGateway | null = () =>
       createEnterpriseHubTemplateClient(),
     private readonly resolveEnv: () => NodeJS.ProcessEnv = () => process.env
   ) {}
+
+  setAppPluginPolicyChangedHook(hook: AppPluginPolicyChangedHook): void {
+    this.onAppPluginPolicyChanged = hook;
+  }
 
   private requireEnterpriseSpace(): { enterpriseId: string } {
     const space = getServerSpaceConfig(this.resolveEnv());
@@ -777,6 +834,20 @@ export class PolicyAndScheduleGuard {
         },
       });
     });
+
+    if (
+      (directive.eventType === "app_plugin.policy_changed" ||
+        directive.eventType === "asset.suspended" ||
+        directive.eventType === "template.mandatory_policy_changed") &&
+      this.onAppPluginPolicyChanged
+    ) {
+      await this.onAppPluginPolicyChanged({
+        enterpriseId,
+        pluginKeys: extractStringArray(directive.affectedPluginIds),
+        reason: directive.reason?.trim() || "app_plugin_policy_changed",
+        policyVersion: directive.mandatoryPolicyVersion?.trim() || "1",
+      });
+    }
 
     return {
       directiveId: directive.directiveId,

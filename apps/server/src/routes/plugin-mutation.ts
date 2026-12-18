@@ -1,4 +1,8 @@
-import { assertEnterpriseConnectionAllowed, pluginManagementRoutes } from "./plugin-management";
+import {
+  assertEnterpriseConnectionAllowed,
+  assertEnterprisePluginActionAllowed,
+  pluginManagementRoutes,
+} from "./plugin-management";
 import { PluginOAuthStartInput, PluginOAuthCallbackInput, PluginOAuthManualInput } from "@outcomego/contracts/plugin-management";
 import { pluginOAuthPage } from "./plugin-oauth-page";
 import {
@@ -117,7 +121,7 @@ export async function pluginMutationRoutes(context: RouteContext): Promise<Respo
 
   const pluginEnvironmentMatch = path.match(/^\/api\/plugins\/([^/]+)\/environment$/);
   if (request.method === "PUT" && pluginEnvironmentMatch?.[1]) {
-    assertEnterprisePluginAllowed(decodeURIComponent(pluginEnvironmentMatch[1]));
+    await assertEnterprisePluginActionAllowed(app, decodeURIComponent(pluginEnvironmentMatch[1]));
   }
   const connectionWriteMatch = path.match(/^\/api\/plugin-connections\/([^/]+)\/(configure|restart)$/);
   if (request.method === "POST" && connectionWriteMatch?.[1]) {
@@ -142,7 +146,9 @@ const routes = [
     "/api/plugins/install",
     InstallPluginInput,
     ({ app }, id, input) => {
-      assertEnterprisePluginAllowed(input.pluginKey);
+      if (!app.plugins.enterprisePluginPolicy.isEnterpriseManaged()) {
+        assertEnterprisePluginAllowed(input.pluginKey);
+      }
       return app.installPlugin(input.pluginKey, input.values);
     },
     201
@@ -152,7 +158,9 @@ const routes = [
     "/api/plugins/custom-mcp",
     AddCustomMcpInput,
     ({ app }, id, input) => {
-      assertEnterpriseCustomMcpAllowed();
+      if (!app.plugins.enterprisePluginPolicy.isEnterpriseManaged()) {
+        assertEnterpriseCustomMcpAllowed();
+      }
       return app.addCustomMcp(input);
     },
     201

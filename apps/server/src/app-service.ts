@@ -449,6 +449,12 @@ export class AppService {
       this.agentData,
       this.agentData
     );
+    this.enterpriseTemplates.policyGuard.setAppPluginPolicyChangedHook(async () => {
+      await this.plugins.enterprisePluginPolicy.handlePolicyDirective();
+    });
+    if (this.plugins.enterprisePluginPolicy.isEnterpriseManaged()) {
+      void this.plugins.syncEnterpriseCatalog().catch(() => undefined);
+    }
     this.externalCalendar = new ExternalCalendarService(
       this.prisma,
       (connection, toolName, args) => this.plugins.callHostTool(connection, toolName, args),
