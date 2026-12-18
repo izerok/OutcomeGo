@@ -2285,7 +2285,6 @@ if (!hasSingleInstanceLock) {
       // Screenshots and attachments half-written when the app last stopped can't be sent.
       void sweepIncompleteDeliveryStages(deliveryStageDirectory()).catch(() => undefined);
       scheduleDesktopUpdateChecks();
-      const port = Number(process.env.OUTCOMEGO_HOST_BRIDGE_PORT ?? 8791);
       const token = resolveControlToken({
         environmentToken: process.env.OUTCOMEGO_CONTROL_TOKEN,
         cwd: process.cwd(),
@@ -2295,6 +2294,11 @@ if (!hasSingleInstanceLock) {
       });
       const legacyBridge = token !== "local-compose-only-change-me";
       const bridgeToken = legacyBridge ? token : randomBytes(32).toString("base64url");
+      const port = process.env.OUTCOMEGO_HOST_BRIDGE_PORT
+        ? Number(process.env.OUTCOMEGO_HOST_BRIDGE_PORT)
+        : legacyBridge
+          ? 8791
+          : 0;
       if (screenBackend) {
         screenControlOverlay = new ElectronScreenControlOverlay({
           preloadPath: join(import.meta.dirname, "screen-control-overlay-preload.cjs"),
@@ -2364,11 +2368,14 @@ if (!hasSingleInstanceLock) {
           },
         });
       }
-      const startBridge = (bridgePort: number) =>
+      const startBridge = (
+        bridgePort: number,
+        hostname = legacyBridge ? "0.0.0.0" : "127.0.0.1"
+      ) =>
         startHostBridge({
           token: bridgeToken,
           port: bridgePort,
-          hostname: legacyBridge ? "0.0.0.0" : "127.0.0.1",
+          hostname,
           terminalDir: join(app.getPath("userData"), "host-terminals"),
           computerSettings: computerSettings!,
           machineId: localMachine.machineId,
@@ -2401,7 +2408,7 @@ if (!hasSingleInstanceLock) {
         hostBridge = await startBridge(port);
       } catch (error) {
         if (!isAddressInUseError(error)) throw error;
-        hostBridge = await startBridge(0);
+        hostBridge = await startBridge(0, "127.0.0.1");
       }
       const address = hostBridge.address();
       if (!address || typeof address === "string")
