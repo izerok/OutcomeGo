@@ -79,8 +79,10 @@ export default defineConfig({
   optimizeDeps: { include: ["mammoth", "xlsx"] },
   worker: { format: "es" },
   build: {
-    target: "chrome140",
-    modulePreload: { polyfill: false },
+    // The same bundle is hosted as the Web UI, so it must parse on Safari too,
+    // not only in Electron's Chromium.
+    target: ["chrome120", "safari16.4"],
+    modulePreload: { polyfill: true },
     manifest: "manifest.json",
     outDir: "dist",
     // Let lifecycle/resource modules follow automatic chunking. Fixed groups can

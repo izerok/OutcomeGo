@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useState, type ComponentType } from "react";
+import { Component, StrictMode, useEffect, useState, type ComponentType, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Toaster } from "sonner";
 import { AuthGate } from "./components/outcomego/auth-gate";
@@ -41,7 +41,7 @@ function Workspace() {
       stopScreenBot?.();
     };
   }, []);
-  if (loaded && "error" in loaded) throw loaded.error;
+  if (loaded && "error" in loaded) return <LoadFailure error={loaded.error} />;
   // A first run keeps setup's empty frame up while the workspace loads (first-run-shell.tsx).
   if (!loaded && isFirstRun()) return <FirstRunShell serverCheck />;
   if (!loaded)
@@ -55,6 +55,44 @@ function Workspace() {
     );
   const App = loaded.component;
   return <App />;
+}
+
+
+// A workspace chunk that fails to load or render (for example a browser that
+// cannot parse the Electron-targeted bundle) must never unmount the whole
+// tree: an empty #root revives the boot-shell logo and hides the error.
+function LoadFailure({ error }: { error: unknown }) {
+  const { t } = useI18n();
+  const detail = error instanceof Error ? error.message : String(error);
+  return (
+    <main className="grid h-dvh place-items-center bg-background p-6 text-foreground">
+      <div className="w-full max-w-md space-y-3 text-center">
+        <h1 className="text-base font-semibold">{t("Load failed")}</h1>
+        <p className="break-words font-mono text-xs text-muted-foreground">{detail}</p>
+        <button
+          className="h-9 rounded-lg bg-foreground px-4 text-sm font-medium text-background hover:opacity-90"
+          onClick={() => window.location.reload()}
+          type="button"
+        >
+          {t("Try again")}
+        </button>
+      </div>
+    </main>
+  );
+}
+
+class RootErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: unknown }
+> {
+  state: { error: unknown } = { error: null };
+  static getDerivedStateFromError(error: unknown) {
+    return { error };
+  }
+  override render() {
+    if (this.state.error) return <LoadFailure error={this.state.error} />;
+    return this.props.children;
+  }
 }
 
 installRandomUuidPolyfill();
@@ -78,11 +116,13 @@ createRoot(root).render(
     />
     <I18nProvider>
       <DesktopUpdateDialog />
+      <RootErrorBoundary>
       <AuthGate>
         <WindowResourceActivity>
           <Workspace />
         </WindowResourceActivity>
       </AuthGate>
+      </RootErrorBoundary>
     </I18nProvider>
   </StrictMode>
 );
