@@ -29,6 +29,12 @@ jobs:
             sleep 10
           done
           curl -fsS http://127.0.0.1:8787/api/v0/health; echo
+          for i in $(seq 1 30); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8787/api/auth/login -H 'content-type: application/json' -H 'origin: http://127.0.0.1:8787' -d '{"username":"smoke","password":"smoke-password-123"}' || echo 000)
+            echo "api login try $i -> $code"
+            if [ "$code" = "200" ]; then break; fi
+            sleep 5
+          done
       - name: Screenshot login and first screen
         run: |
           set -euo pipefail
