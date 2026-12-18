@@ -3824,7 +3824,7 @@ export const Sidebar = memo(function Sidebar({
             }}
             open
           >
-            <DialogContent className="max-h-[86vh] max-w-3xl overflow-y-auto">
+            <DialogContent className="max-h-[86vh] max-w-4xl overflow-y-auto">
               <DialogTitle className="sr-only">
                 {enterprisePanel === "collab"
                   ? t("Enterprise collaboration")
@@ -3854,6 +3854,8 @@ export const Sidebar = memo(function Sidebar({
                     client={outcomeGoClient.enterpriseTemplates}
                     currentUserId={auth.user?.id ?? ""}
                     enterpriseName={enterpriseName}
+                    listLocalSkills={async () => (await outcomeGoClient.pluginManagement()).skills}
+                    ownedBots={ownedBotsList}
                     spaceKind="enterprise"
                   />
                 )}

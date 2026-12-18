@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle,
   Ban,
   Bot,
   CheckCircle2,
-  FileWarning,
+  ClipboardList,
   Layers,
   RefreshCw,
   ShieldAlert,
@@ -16,8 +15,8 @@ import {
   validateWorkflowReauthInput,
   type EnterpriseTemplateCatalogItem,
   type EnterpriseTemplateClient,
-  type EnterpriseTemplateExportPreviewResult,
   type EnterpriseTemplateKind,
+  type EnterpriseTemplatePermissionsView,
   type EnterpriseTemplatePoliciesResponse,
 } from "@outcomego/client-core/enterprise-template-client";
 import type { SpaceKind } from "@outcomego/contracts/space-access";
@@ -29,15 +28,23 @@ import type {
 import { useI18n } from "../../../lib/i18n";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
+import { EnterpriseSkillsTab, type OwnedBotOption } from "./EnterpriseSkillsTab";
+import { MySubmissionsTab } from "./MySubmissionsTab";
+import {
+  TemplateSubmissionWizardTab,
+  type LocalSkillOption,
+} from "./TemplateSubmissionWizardTab";
 
 export interface EnterpriseTemplateCenterProps {
   spaceKind: SpaceKind;
   enterpriseName?: string | null;
   currentUserId?: string;
+  ownedBots?: readonly OwnedBotOption[];
+  listLocalSkills?: () => Promise<LocalSkillOption[]>;
   client: EnterpriseTemplateClient;
 }
 
-type TemplateTab = "catalog" | "export";
+type TemplateTab = "catalog" | "skills" | "export" | "submissions";
 
 export const buildInitialWorkflowReauth = (
   ownerId: string,
@@ -47,7 +54,10 @@ export const buildInitialWorkflowReauth = (
   ownerId,
   roleAssignments: slots.map((slot) => ({
     slotKey: slot.slotKey,
-    assigneeType: slot.collaborationMode === "cross_employee_delegation" ? "colleague_delegation" : "self_human",
+    assigneeType:
+      slot.collaborationMode === "cross_employee_delegation"
+        ? "colleague_delegation"
+        : "self_human",
     botId: null,
     userId: slot.collaborationMode === "cross_employee_delegation" ? "" : ownerId,
   })),
@@ -62,13 +72,16 @@ export const buildInitialWorkflowReauth = (
 });
 
 /**
- * Enterprise role & Outcome workflow template center (Spec 017.7 Task 3.1).
+ * Enterprise role & Outcome workflow template center + standalone enterprise skill catalog
+ * (Spec 017.7 & Spec 017.7.1).
  * Strictly hidden in personal spaces; contains ZERO model selectors, provider names, prices, or budgets.
  */
 export function EnterpriseTemplateCenter({
   spaceKind,
   enterpriseName,
   currentUserId = "",
+  ownedBots = [],
+  listLocalSkills,
   client,
 }: EnterpriseTemplateCenterProps) {
   const { t } = useI18n();
@@ -77,9 +90,11 @@ export function EnterpriseTemplateCenter({
   const [query, setQuery] = useState("");
   const [templates, setTemplates] = useState<EnterpriseTemplateCatalogItem[]>([]);
   const [policies, setPolicies] = useState<EnterpriseTemplatePoliciesResponse | null>(null);
+  const [permissions, setPermissions] = useState<EnterpriseTemplatePermissionsView | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [detailTemplateId, setDetailTemplateId] = useState<string | null>(null);
 
   // Bot import state
   const [botNameOverrides, setBotNameOverrides] = useState<Record<string, string>>({});
@@ -90,13 +105,14 @@ export function EnterpriseTemplateCenter({
     buildInitialWorkflowReauth(currentUserId)
   );
 
-  // Export & deterministic sanitization state
-  const [exportSourceType, setExportSourceType] = useState<"bot" | "outcome">("bot");
-  const [exportSourceId, setExportSourceId] = useState("");
-  const [audienceHint, setAudienceHint] = useState("");
-  const [preview, setPreview] = useState<EnterpriseTemplateExportPreviewResult | null>(null);
-  const [acknowledgedItems, setAcknowledgedItems] = useState<Record<string, boolean>>({});
-  const [exportConfirmed, setExportConfirmed] = useState(false);
+  const loadPermissions = useCallback(async () => {
+    try {
+      const res = await client.getPermissions();
+      setPermissions(res);
+    } catch {
+      /* Leave null if server version does not expose permissions yet. */
+    }
+  }, [client]);
 
   const loadCatalog = useCallback(async () => {
     setLoading(true);
@@ -112,11 +128,18 @@ export function EnterpriseTemplateCenter({
       setTemplates(catalogRes.templates);
       setPolicies(policiesRes);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("Could not load enterprise template catalog."));
+      setError(
+        err instanceof Error ? err.message : t("Could not load enterprise template catalog.")
+      );
     } finally {
       setLoading(false);
     }
   }, [client, kindFilter, query, t]);
+
+  useEffect(() => {
+    if (spaceKind !== "enterprise") return;
+    void loadPermissions();
+  }, [loadPermissions, spaceKind]);
 
   useEffect(() => {
     if (spaceKind !== "enterprise") return;
@@ -162,12 +185,15 @@ export function EnterpriseTemplateCenter({
         botNameOverride: botNameOverrides[item.templateId]?.trim() || undefined,
       });
       setNotice(
-        t("Imported independent Bot ({botId}). Personal model bindings were stripped automatically.", {
-          botId: result.botId,
-        })
+        t(
+          "Imported independent Bot ({botId}). Personal model bindings were stripped automatically.",
+          { botId: result.botId }
+        )
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("Failed to import enterprise Bot template."));
+      setError(
+        err instanceof Error ? err.message : t("Failed to import enterprise Bot template.")
+      );
     } finally {
       setLoading(false);
     }
@@ -206,68 +232,6 @@ export function EnterpriseTemplateCenter({
     }
   };
 
-  const handlePreviewExport = async () => {
-    if (!exportSourceId.trim()) {
-      setError(t("Enter a Bot or accepted Outcome ID to preview export."));
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const result = await client.previewExport({
-        sourceType: exportSourceType,
-        sourceId: exportSourceId.trim(),
-      });
-      setPreview(result);
-      setAcknowledgedItems({});
-      setExportConfirmed(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t("Export sanitization preview failed."));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const allWarningsAcknowledged =
-    !preview ||
-    preview.sanitizationReport.warnings.every(
-      (issue) => acknowledgedItems[`${issue.code}:${issue.fieldPath}`]
-    );
-  const canSubmitExport = Boolean(
-    preview &&
-      preview.draft &&
-      preview.canSubmit &&
-      preview.sanitizationReport.blockers.length === 0 &&
-      allWarningsAcknowledged &&
-      exportConfirmed
-  );
-
-  const handleSubmitExport = async () => {
-    if (!preview || !preview.draft || !canSubmitExport) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await client.submitForReview({
-        clientRequestId: crypto.randomUUID(),
-        sourceType: exportSourceType,
-        sourceId: exportSourceId.trim(),
-        confirmedDraft: preview.draft,
-        audienceHint: audienceHint.trim() || undefined,
-      });
-      setNotice(
-        t("Submitted template for enterprise review ({submissionId}).", {
-          submissionId: res.submissionId,
-        })
-      );
-      setPreview(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t("Failed to submit template for review."));
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const updateSlotAssignment = (
     slotKey: string,
     patch: Partial<WorkflowRoleAssignmentInput>
@@ -293,7 +257,7 @@ export function EnterpriseTemplateCenter({
             </p>
           </div>
         </div>
-        <div className="flex gap-1.5">
+        <div className="flex flex-wrap gap-1.5">
           <Button
             onClick={() => setTab("catalog")}
             size="sm"
@@ -304,13 +268,31 @@ export function EnterpriseTemplateCenter({
             {t("Template catalog")}
           </Button>
           <Button
+            onClick={() => setTab("skills")}
+            size="sm"
+            type="button"
+            variant={tab === "skills" ? "default" : "outline"}
+          >
+            <Sparkles className="mr-1.5 size-3.5" />
+            企业技能
+          </Button>
+          <Button
             onClick={() => setTab("export")}
             size="sm"
             type="button"
             variant={tab === "export" ? "default" : "outline"}
           >
             <Upload className="mr-1.5 size-3.5" />
-            {t("Sanitized export")}
+            提交模板
+          </Button>
+          <Button
+            onClick={() => setTab("submissions")}
+            size="sm"
+            type="button"
+            variant={tab === "submissions" ? "default" : "outline"}
+          >
+            <ClipboardList className="mr-1.5 size-3.5" />
+            我的提交
           </Button>
         </div>
       </div>
@@ -329,7 +311,9 @@ export function EnterpriseTemplateCenter({
               })}
             </div>
             <p>
-              {t("Active plans and personal memory were preserved. Complete policy review and reauthorization before resuming.")}
+              {t(
+                "Active plans and personal memory were preserved. Complete policy review and reauthorization before resuming."
+              )}
             </p>
           </div>
         </div>
@@ -375,7 +359,13 @@ export function EnterpriseTemplateCenter({
                 {label}
               </Button>
             ))}
-            <Button disabled={loading} onClick={() => void loadCatalog()} size="sm" type="button" variant="ghost">
+            <Button
+              disabled={loading}
+              onClick={() => void loadCatalog()}
+              size="sm"
+              type="button"
+              variant="ghost"
+            >
               <RefreshCw className="size-3.5" />
             </Button>
           </div>
@@ -388,6 +378,13 @@ export function EnterpriseTemplateCenter({
             ) : (
               templates.map((item) => {
                 const revoked = item.status === "revoked";
+                const showDetail = detailTemplateId === item.templateId;
+                const layer = item.professionalCapabilityLayer as
+                  | {
+                      systemInstructions?: string;
+                      skills?: Array<{ name: string; description?: string }>;
+                    }
+                  | undefined;
                 return (
                   <div
                     key={item.templateId}
@@ -396,7 +393,7 @@ export function EnterpriseTemplateCenter({
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {item.templateKind === "enterprise_bot" ? (
                             <Bot className="size-4 text-primary" />
                           ) : (
@@ -414,7 +411,72 @@ export function EnterpriseTemplateCenter({
                         </div>
                         <p className="mt-1 text-xs text-foreground-secondary">{item.summary}</p>
                       </div>
+                      <Button
+                        onClick={() => setDetailTemplateId(showDetail ? null : item.templateId)}
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                      >
+                        {showDetail ? "收起详情" : "查看详情"}
+                      </Button>
                     </div>
+
+                    {showDetail && (
+                      <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-3 text-xs">
+                        {layer?.systemInstructions && (
+                          <div>
+                            <div className="font-medium text-foreground">岗位指令 / 规范</div>
+                            <pre className="mt-1 max-h-36 overflow-y-auto whitespace-pre-wrap text-foreground-secondary">
+                              {layer.systemInstructions}
+                            </pre>
+                          </div>
+                        )}
+                        {(layer?.skills?.length ?? 0) > 0 && (
+                          <div>
+                            <div className="font-medium text-foreground">
+                              内嵌技能（{layer!.skills!.length}）
+                            </div>
+                            <ul className="mt-1 list-disc pl-4 text-foreground-secondary">
+                              {layer!.skills!.map((sk, idx) => (
+                                <li key={idx}>
+                                  {sk.name}
+                                  {sk.description ? ` — ${sk.description}` : ""}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {(item.knowledgeFiles?.length ?? 0) > 0 && (
+                          <div>
+                            <div className="font-medium text-foreground">
+                              知识包文件（{item.knowledgeFiles!.length}，已转为 Agent 友好格式）
+                            </div>
+                            <ul className="mt-1 list-disc pl-4 text-foreground-secondary">
+                              {item.knowledgeFiles!.map((kf) => (
+                                <li key={kf.fileId}>
+                                  {kf.normalizedFilename} ({kf.normalizedFormat})
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {(item.requiredPlugins?.length ?? 0) > 0 && (
+                          <div>
+                            <div className="font-medium text-foreground">依赖 MCP / 插件</div>
+                            <div className="mt-1 flex flex-wrap gap-1.5">
+                              {item.requiredPlugins!.map((p) => (
+                                <span
+                                  key={p.pluginId}
+                                  className="rounded bg-muted px-2 py-0.5 text-[11px]"
+                                >
+                                  {p.pluginId}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {item.hasNewerVersion && !revoked && (
                       <div
@@ -422,7 +484,9 @@ export function EnterpriseTemplateCenter({
                         data-template-update-banner="true"
                       >
                         <Sparkles className="size-3.5 shrink-0" />
-                        {t("New version available for new creations only; active plans and personal memory stay unchanged.")}
+                        {t(
+                          "New version available for new creations only; active plans and personal memory stay unchanged."
+                        )}
                       </div>
                     )}
 
@@ -432,7 +496,9 @@ export function EnterpriseTemplateCenter({
                         data-template-revoked-banner="true"
                       >
                         <Ban className="size-3.5 shrink-0" />
-                        {t("This template has been revoked by enterprise policy and cannot be imported.")}
+                        {t(
+                          "This template has been revoked by enterprise policy and cannot be imported."
+                        )}
                         {item.revokedReason ? ` (${item.revokedReason})` : ""}
                       </div>
                     )}
@@ -499,7 +565,9 @@ export function EnterpriseTemplateCenter({
                   {t("Outcome workflow reauthorization wizard")}: {reauthTemplate.title}
                 </h4>
                 <p className="text-xs text-foreground-secondary">
-                  {t("Confirm owner, role slots, plugin/data grants, execution environment, chargeback project, and approvals. Enterprise model routing is managed centrally by Hub.")}
+                  {t(
+                    "Confirm owner, role slots, plugin/data grants, execution environment, chargeback project, and approvals. Enterprise model routing is managed centrally by Hub."
+                  )}
                 </p>
               </div>
 
@@ -543,7 +611,8 @@ export function EnterpriseTemplateCenter({
                           className="rounded border border-input bg-background px-2 py-1 text-xs"
                           onChange={(e) =>
                             updateSlotAssignment(slot.slotKey, {
-                              assigneeType: e.target.value as WorkflowRoleAssignmentInput["assigneeType"],
+                              assigneeType: e.target
+                                .value as WorkflowRoleAssignmentInput["assigneeType"],
                             })
                           }
                           value={current?.assigneeType ?? "self_human"}
@@ -554,26 +623,43 @@ export function EnterpriseTemplateCenter({
                             {t("Cross-employee delegation (requires confirmation)")}
                           </option>
                         </select>
-                        <Input
-                          onChange={(e) =>
-                            updateSlotAssignment(
-                              slot.slotKey,
+                        {current?.assigneeType === "self_bot" && ownedBots.length > 0 ? (
+                          <select
+                            className="rounded border border-input bg-background px-2 py-1 text-xs"
+                            onChange={(e) =>
+                              updateSlotAssignment(slot.slotKey, { botId: e.target.value })
+                            }
+                            value={current?.botId ?? ""}
+                          >
+                            <option value="">选择您的企业机器人…</option>
+                            {ownedBots.map((bot) => (
+                              <option key={bot.id} value={bot.id}>
+                                {bot.name}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <Input
+                            onChange={(e) =>
+                              updateSlotAssignment(
+                                slot.slotKey,
+                                current?.assigneeType === "self_bot"
+                                  ? { botId: e.target.value }
+                                  : { userId: e.target.value }
+                              )
+                            }
+                            placeholder={
                               current?.assigneeType === "self_bot"
-                                ? { botId: e.target.value }
-                                : { userId: e.target.value }
-                            )
-                          }
-                          placeholder={
-                            current?.assigneeType === "self_bot"
-                              ? t("Your Bot ID")
-                              : t("Participant user ID")
-                          }
-                          value={
-                            current?.assigneeType === "self_bot"
-                              ? (current?.botId ?? "")
-                              : (current?.userId ?? "")
-                          }
-                        />
+                                ? t("Your Bot ID")
+                                : t("Participant user ID")
+                            }
+                            value={
+                              current?.assigneeType === "self_bot"
+                                ? (current?.botId ?? "")
+                                : (current?.userId ?? "")
+                            }
+                          />
+                        )}
                       </div>
                     );
                   })}
@@ -626,7 +712,9 @@ export function EnterpriseTemplateCenter({
                   type="checkbox"
                 />
                 <span>
-                  {t("I confirm all approval gates will be re-evaluated for this new Outcome without inheriting historical approvals.")}
+                  {t(
+                    "I confirm all approval gates will be re-evaluated for this new Outcome without inheriting historical approvals."
+                  )}
                 </span>
               </label>
 
@@ -664,127 +752,28 @@ export function EnterpriseTemplateCenter({
         </div>
       )}
 
-      {tab === "export" && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap gap-2">
-            <select
-              className="rounded-md border border-input bg-background px-2.5 py-1.5 text-xs"
-              onChange={(e) => setExportSourceType(e.target.value as "bot" | "outcome")}
-              value={exportSourceType}
-            >
-              <option value="bot">{t("Enterprise Bot")}</option>
-              <option value="outcome">{t("Accepted Outcome")}</option>
-            </select>
-            <Input
-              className="min-w-[200px] flex-1"
-              onChange={(e) => setExportSourceId(e.target.value)}
-              placeholder={t("Source Bot ID or accepted Outcome ID")}
-              value={exportSourceId}
-            />
-            <Input
-              className="w-44"
-              onChange={(e) => setAudienceHint(e.target.value)}
-              placeholder={t("Target audience (optional)")}
-              value={audienceHint}
-            />
-            <Button disabled={loading} onClick={() => void handlePreviewExport()} size="sm" type="button">
-              {t("Run sanitization scan")}
-            </Button>
-          </div>
-
-          {preview && (
-            <div className="space-y-3 rounded-xl border border-border p-4" data-sanitization-report="true">
-              <div className="flex items-center justify-between">
-                <h4 className="font-semibold text-foreground">{t("Deterministic sanitization report")}</h4>
-                <span className="text-xs text-foreground-secondary">
-                  {preview.canSubmit ? t("Ready after confirmation") : t("Blocked by findings")}
-                </span>
-              </div>
-
-              {preview.sanitizationReport.strippedFields.length > 0 && (
-                <div className="rounded-lg bg-muted/40 p-2.5 text-xs">
-                  <div className="font-medium text-foreground">{t("Automatically stripped fields")}</div>
-                  <p className="mt-1 text-foreground-secondary">
-                    {preview.sanitizationReport.strippedFields.join(", ")}
-                  </p>
-                </div>
-              )}
-
-              {preview.sanitizationReport.blockers.length > 0 && (
-                <div
-                  className="space-y-1.5 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
-                  data-sanitization-blockers="true"
-                >
-                  <div className="flex items-center gap-1.5 font-semibold">
-                    <FileWarning className="size-4" />
-                    {t("Blocking findings — must resolve before submitting")}
-                  </div>
-                  <ul className="list-disc pl-4">
-                    {preview.sanitizationReport.blockers.map((issue) => (
-                      <li key={`${issue.code}:${issue.fieldPath}`}>
-                        {issue.fieldPath}: {issue.message}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {preview.sanitizationReport.warnings.length > 0 && (
-                <div className="space-y-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs">
-                  <div className="flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
-                    <AlertTriangle className="size-3.5" />
-                    {t("Confirm each warning before submitting")}
-                  </div>
-                  {preview.sanitizationReport.warnings.map((issue) => {
-                    const key = `${issue.code}:${issue.fieldPath}`;
-                    return (
-                      <label key={key} className="flex items-start gap-2">
-                        <input
-                          checked={Boolean(acknowledgedItems[key])}
-                          className="mt-0.5"
-                          onChange={(e) =>
-                            setAcknowledgedItems((prev) => ({
-                              ...prev,
-                              [key]: e.target.checked,
-                            }))
-                          }
-                          type="checkbox"
-                        />
-                        <span>
-                          {issue.fieldPath}: {issue.message}
-                        </span>
-                      </label>
-                    );
-                  })}
-                </div>
-              )}
-
-              <label className="flex items-start gap-2 rounded-lg border border-border p-2.5 text-xs">
-                <input
-                  checked={exportConfirmed}
-                  className="mt-0.5"
-                  onChange={(e) => setExportConfirmed(e.target.checked)}
-                  type="checkbox"
-                />
-                <span>
-                  {t("I reviewed the sanitized draft and confirm no private chats, credentials, or confidential client identifiers remain.")}
-                </span>
-              </label>
-
-              <div className="flex justify-end">
-                <Button
-                  disabled={loading || !canSubmitExport}
-                  onClick={() => void handleSubmitExport()}
-                  size="sm"
-                  type="button"
-                >
-                  {t("Submit to enterprise Hub review")}
-                </Button>
-              </div>
-            </div>
-          )}
-        </div>
+      {tab === "skills" && (
+        <EnterpriseSkillsTab
+          client={client}
+          onError={setError}
+          onNotice={setNotice}
+          ownedBots={ownedBots}
+        />
       )}
+
+      {tab === "export" && (
+        <TemplateSubmissionWizardTab
+          client={client}
+          listLocalSkills={listLocalSkills}
+          onError={setError}
+          onNotice={setNotice}
+          onSubmitted={() => setTab("submissions")}
+          ownedBots={ownedBots}
+          permissions={permissions}
+        />
+      )}
+
+      {tab === "submissions" && <MySubmissionsTab client={client} onError={setError} />}
     </div>
   );
 }
