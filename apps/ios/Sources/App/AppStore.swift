@@ -851,10 +851,15 @@ final class AppStore {
         do {
           try await NativeNotifications.shared.retire()
           guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
-        } catch {
+        } catch is CancellationError {
           NativeNotifications.shared.bind(previous)
           Task { await NativeNotifications.shared.resume() }
-          throw error
+          throw CancellationError()
+        } catch {
+          // Retiring the old server's push registration is best-effort: an
+          // unreachable old server must not block signing in to a new one.
+          // The stale registration expires server-side; bind() below
+          // repoints notifications at the new session.
         }
       }
     #endif
@@ -918,6 +923,9 @@ final class AppStore {
     cancelConnectionCheck()
     connectionUnavailable = false
     generation = epoch
+    stoppingTargets.removeAll()
+    for timeout in stoppingTimeouts.values { timeout.cancel() }
+    stoppingTimeouts.removeAll()
     activeSendID = nil
     checkingSendID = nil
     sending = false
@@ -2893,6 +2901,10 @@ final class AppStore {
   }
   func handle(_ error: Error, quiet: Bool = false) {
     if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+    // While the add/reauthenticate flow is up (phase signedOut on top of a
+    // live session), a late 401 from the old server must not tear down that
+    // session or hijack the form; the auth flow owns its own errors.
+    if phase != .ready, (error as? APIError)?.unauthorized == true { return }
     if let e = error as? APIError, e.unauthorized {
       clearSystemContent()
       #if canImport(UIKit)
