@@ -75,10 +75,17 @@ jobs:
           await new Promise(r=>setTimeout(r,10000));
           await dump("03-after-login");
           // click a Continue/Next/Get started style button if present (onboarding health -> model)
-          for (let step=4; step<=6; step++) {
+          for (let step=4; step<=10; step++) {
+            // fill any empty text input (bot name etc.)
+            for (const inp of await page.$$("input")) {
+              const meta = await inp.evaluate(e => ({type:e.type, ph:e.placeholder, v:e.value}));
+              if ((meta.type==="text"||!meta.type) && !meta.v) { await inp.type("Assistant").catch(()=>{}); console.log("filled", JSON.stringify(meta)); }
+            }
             const c = await page.evaluate(() => {
-              const b = [...document.querySelectorAll("button")].find(e => /^(continue|next|get started|start|继续|下一步|开始)/i.test((e.innerText||"").trim()) && !e.disabled);
-              if (b) { b.click(); return b.innerText.trim(); } return null;
+              const btns=[...document.querySelectorAll("button")].filter(e=>!e.disabled);
+              const pref=[/^skip/i,/^continue/i,/^next/i,/^create/i,/^start exploring/i,/^get started/i,/^start/i,/^done/i,/^finish/i,/继续/,/下一步/,/创建/,/跳过/];
+              for (const re of pref) { const b=btns.find(e=>re.test((e.innerText||"").trim())); if(b){b.click();return b.innerText.trim();} }
+              return null;
             });
             console.log(`step${step} clicked`, c);
             if (!c) break;
