@@ -1,0 +1,101 @@
+name: Investigate AIO first screen
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: read
+jobs:
+  shot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Pull published AIO image and run fresh
+        run: |
+          set -euo pipefail
+          docker pull ghcr.io/izerok/outcomego-all-in-one:upstream-v0.2.1
+          docker image inspect ghcr.io/izerok/outcomego-all-in-one:upstream-v0.2.1 --format 'id={{.Id}} size={{.Size}} version-env={{range .Config.Env}}{{println .}}{{end}}' | grep -E 'id=|OUTCOMEGO_VERSION' || true
+          docker volume create aio-data
+          docker run -d --name aio --cap-add ALL \
+            --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+            --security-opt label=disable --security-opt systempaths=unconfined \
+            --device /dev/net/tun:/dev/net/tun --cgroupns private \
+            -e OUTCOMEGO_OWNER_USERNAME=smoke \
+            -e OUTCOMEGO_OWNER_PASSWORD=smoke-password-123 \
+            -p 127.0.0.1:8787:8787 -v aio-data:/data \
+            ghcr.io/izerok/outcomego-all-in-one:upstream-v0.2.1
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8787/api/v0/health | grep -q '"status":"ready"'; then echo "ready $i"; break; fi
+            sleep 10
+          done
+          curl -fsS http://127.0.0.1:8787/api/v0/health; echo
+      - name: Screenshot login and first screen
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/shots && cd /tmp/shots
+          npm init -y >/dev/null 2>&1
+          npm i puppeteer-core@23 --no-fund --no-audit >/dev/null 2>&1
+          cat > shot.mjs <<'JS'
+          import puppeteer from "puppeteer-core";
+          import { execSync } from "node:child_process";
+          const chrome = execSync("command -v google-chrome || command -v google-chrome-stable || command -v chromium-browser || command -v chromium").toString().trim();
+          const browser = await puppeteer.launch({ executablePath: chrome, headless: "new", args: ["--no-sandbox","--disable-gpu","--window-size=1440,950"] });
+          const page = await browser.newPage();
+          await page.setViewport({ width: 1440, height: 950 });
+          const logs = [];
+          page.on("console", m => logs.push(`console.${m.type()}: ${m.text()}`));
+          page.on("pageerror", e => logs.push(`pageerror: ${e.message}`));
+          page.on("requestfailed", r => logs.push(`reqfail: ${r.url()} ${r.failure()?.errorText}`));
+          const dump = async (name) => {
+            await page.screenshot({ path: `/tmp/shots/${name}.png` });
+            const text = await page.evaluate(() => document.body.innerText.slice(0, 3000));
+            const btns = await page.evaluate(() => [...document.querySelectorAll("button,a")].map(e => (e.innerText||e.getAttribute("aria-label")||"").trim()).filter(Boolean).slice(0, 60));
+            console.log(`\n=== ${name} url=${page.url()} ===\nTEXT:\n${text}\nBUTTONS: ${JSON.stringify(btns)}`);
+          };
+          await page.goto("http://127.0.0.1:8787/", { waitUntil: "networkidle2", timeout: 60000 }).catch(e=>logs.push("goto "+e.message));
+          await new Promise(r=>setTimeout(r,3000));
+          await dump("01-login");
+          const inputs = await page.$$("input");
+          console.log("inputs", inputs.length);
+          for (const inp of inputs) {
+            const meta = await inp.evaluate(e => ({type:e.type, name:e.name, ph:e.placeholder, ac:e.autocomplete}));
+            console.log("input", JSON.stringify(meta));
+            if (meta.type === "password") await inp.type("smoke-password-123");
+            else if (meta.type === "text" || meta.type === "email" || !meta.type) {
+              const v = await inp.evaluate(e=>e.value);
+              if (!v) await inp.type("smoke");
+            }
+          }
+          await dump("02-filled");
+          const clicked = await page.evaluate(() => {
+            const b = [...document.querySelectorAll("button")].find(e => /sign in|log in|登录/i.test(e.innerText||"") && !e.disabled);
+            if (b) { b.click(); return b.innerText; } return null;
+          });
+          console.log("clicked", clicked);
+          await new Promise(r=>setTimeout(r,10000));
+          await dump("03-after-login");
+          // click a Continue/Next/Get started style button if present (onboarding health -> model)
+          for (let step=4; step<=6; step++) {
+            const c = await page.evaluate(() => {
+              const b = [...document.querySelectorAll("button")].find(e => /^(continue|next|get started|start|继续|下一步|开始)/i.test((e.innerText||"").trim()) && !e.disabled);
+              if (b) { b.click(); return b.innerText.trim(); } return null;
+            });
+            console.log(`step${step} clicked`, c);
+            if (!c) break;
+            await new Promise(r=>setTimeout(r,6000));
+            await dump(`0${step}-next`);
+          }
+          console.log("\n=== LOGS ===\n" + logs.join("\n"));
+          await browser.close();
+          JS
+          node shot.mjs 2>&1 | tee /tmp/shots/log.txt
+          ls -la /tmp/shots/*.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aio-first-screen
+          path: |
+            /tmp/shots/*.png
+            /tmp/shots/log.txt
+      - name: Container logs tail
+        if: always()
+        run: docker logs --tail 80 aio || true
