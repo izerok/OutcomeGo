@@ -78,3 +78,22 @@ test("photo retries cancel with their original credential lease and stop after a
     expect(calls).toBe(1);
   }
 });
+
+test("photo fetches still cancel cleanly when AbortSignal.any is unavailable (Safari 16.4-17.3)", async () => {
+  const { createPresentationImageFetch } = await import("../src/renderer/lib/presentation-image");
+  const originalAny = AbortSignal.any;
+  Object.defineProperty(AbortSignal, "any", { configurable: true, writable: true, value: undefined });
+  try {
+    const fetchOk = createPresentationImageFetch(async () => new Response(null, { status: 200 }), 1);
+    expect((await fetchOk("https://selected.test/image", { signal: new AbortController().signal })).status).toBe(200);
+
+    const controller = new AbortController();
+    const busy = async () => new Response(null, { status: 503, headers: { "retry-after": "1" } });
+    const pending = createPresentationImageFetch(busy, 1000)("https://selected.test/image", { signal: controller.signal });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+  } finally {
+    Object.defineProperty(AbortSignal, "any", { configurable: true, writable: true, value: originalAny });
+  }
+});
