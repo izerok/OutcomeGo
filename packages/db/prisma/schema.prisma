@@ -2106,10 +2106,14 @@ model AutomationWebhookSettings {
   @@map("outcomego_automation_webhook_settings")
 }
 
-// Single deployment owner's registered physical computers. Offline devices stay listed.
+// Single deployment owner's registered physical devices. Offline devices stay listed until removed.
 model HostMachine {
   machineId String @id
   label String
+  // "desktop" for computers running the desktop bridge, "mobile" for phones sharing browser network.
+  deviceKind String @default("desktop")
+  // Salted/namespaced hash of OS-level hardware ID, used to deduplicate re-enrollments of the same device.
+  hardwareFingerprint String?
   bridgeUrl String? @unique
   transport String @default("direct")
   credentialHash String?
@@ -2130,6 +2134,7 @@ model HostMachine {
   grants HostMachineGrant[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  @@index([hardwareFingerprint], map: "outcomego_host_machine_hardware_fingerprint_idx")
   @@map("outcomego_host_machine")
 }
 

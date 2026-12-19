@@ -45,6 +45,9 @@ export async function settingsRoutes(context: RouteContext): Promise<Response | 
     if(request.method === "GET")return json(await app.machines.list(true));
     if(request.method === "POST")return json(await app.machines.save(await request.json()));
   }
+  if (path === "/api/server-settings/machines/cleanup" && request.method === "POST") {
+    return json(await app.machines.cleanup(await request.json().catch(() => ({}))));
+  }
   const machine=path.match(/^\/api\/server-settings\/machines\/([^/]+)$/);
   if (machine?.[1] && request.method === "PATCH") {
     const input = await request.json() as { enabled?: unknown };

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useWindowVisible } from "../../../hooks/use-window-active";
-import { Monitor, MoreHorizontal } from "lucide-react";
+import { Monitor, MoreHorizontal, Smartphone } from "lucide-react";
 import { clientErrorMessage } from "@outcomego/product-core/redaction";
 import { api } from "../../../client/outcomego-api";
 import {
@@ -34,16 +34,21 @@ function DeviceRow({
   onChange: (action: () => Promise<unknown>) => void;
 }) {
   const { locale, t } = useI18n();
+  const isMobile = machine.deviceKind === "mobile";
   const online = machine.enabled && machine.connected;
   const status: { key: string; values?: Record<string, string> } = !machine.enabled
     ? { key: "Disabled" }
     : online
       ? { key: "Online now" }
-      : lastOpenedLocale(machine.lastSeenAt, locale);
-  const messages = machine.transport === "relay" ? MESSAGES_LABELS[machine.messages] : undefined;
+      : isMobile && !machine.lastSeenAt
+        ? { key: "Offline" }
+        : lastOpenedLocale(machine.lastSeenAt, locale);
+  const messages = !isMobile && machine.transport === "relay" ? MESSAGES_LABELS[machine.messages] : undefined;
+  const DeviceIcon = isMobile ? Smartphone : Monitor;
+  const kindLabel = machine.transport === "relay" ? t(isMobile ? "Mobile" : "Computer") : machine.bridgeUrl;
   return (
     <div className="flex min-h-[52px] items-center gap-3 border-t border-black/[0.065] py-2 first:border-t-0 dark:border-white/[0.07]">
-      <Monitor
+      <DeviceIcon
         aria-hidden
         className="size-4 shrink-0 text-foreground-secondary"
         strokeWidth={1.7}
@@ -61,7 +66,7 @@ function DeviceRow({
             className={`size-1.5 shrink-0 rounded-full ${online ? "bg-emerald-500" : "bg-foreground-tertiary"}`}
           />
           <span className="truncate">
-            {machine.transport === "relay" ? t("Computer") : machine.bridgeUrl} ·{" "}
+            {kindLabel} ·{" "}
             {t(status.key, status.values)}
             {messages ? ` · ${t(messages)}` : ""}
           </span>
@@ -147,9 +152,67 @@ export function MachineSettings() {
       setBusy(false);
     }
   };
+  const offlineRemovable = machines.filter(
+    (machine) => !machine.connected && machine.machineId !== local?.machineId
+  );
+  const duplicateRemovableCount = (() => {
+    const groups = new Map<string, Machine[]>();
+    for (const machine of machines) {
+      const key = `${machine.deviceKind ?? "desktop"}:${machine.label.trim().toLowerCase()}`;
+      const list = groups.get(key) ?? [];
+      list.push(machine);
+      groups.set(key, list);
+    }
+    let count = 0;
+    for (const group of groups.values()) {
+      if (group.length <= 1) continue;
+      count += group.filter(
+        (machine) => !machine.connected && machine.machineId !== local?.machineId
+      ).length;
+    }
+    return count;
+  })();
   return (
     <>
-      <SectionLabel>{t("Manage devices")}</SectionLabel>
+      <div className="flex items-center justify-between gap-2">
+        <SectionLabel>{t("Manage devices")}</SectionLabel>
+        {offlineRemovable.length > 0 ? (
+          <div className="flex items-center gap-2">
+            {duplicateRemovableCount > 0 ? (
+              <button
+                className="text-[12px] text-foreground-secondary transition-colors hover:text-foreground disabled:opacity-50"
+                disabled={busy}
+                onClick={() =>
+                  void change(() =>
+                    api.cleanupMachines({
+                      mode: "duplicates",
+                      excludeMachineId: local?.machineId,
+                    })
+                  )
+                }
+                type="button"
+              >
+                {t("Remove duplicates")}
+              </button>
+            ) : null}
+            <button
+              className="text-[12px] text-foreground-secondary transition-colors hover:text-foreground disabled:opacity-50"
+              disabled={busy}
+              onClick={() =>
+                void change(() =>
+                  api.cleanupMachines({
+                    mode: "offline",
+                    excludeMachineId: local?.machineId,
+                  })
+                )
+              }
+              type="button"
+            >
+              {t("Remove offline ({count})", { count: String(offlineRemovable.length) })}
+            </button>
+          </div>
+        ) : null}
+      </div>
       <SettingsGroup>
         {local && !local.connected && (
           <p role="status" className="pt-3 text-xs text-foreground-secondary">

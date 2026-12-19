@@ -7,7 +7,7 @@ import kotlin.test.assertFailsWith
 class MobileEnrollmentTest {
     @Test
     fun enrollmentUsesSessionThenMachineCredential() = kotlinx.coroutines.test.runTest {
-        val requests = mutableListOf<Pair<String, Map<String, String>>>()
+        val requests = mutableListOf<Triple<String, Map<String, String>, String?>>()
         val client = MobileEnrollmentClient(
             object : ProviderHttpClient {
                 override suspend fun request(
@@ -17,7 +17,7 @@ class MobileEnrollmentTest {
                     headers: Map<String, String>,
                     body: String?,
                 ): ProviderHttpResponse {
-                    requests += path to headers
+                    requests += Triple(path, headers, body)
                     return when (path) {
                         "/api/v0/machines/enroll" ->
                             ProviderHttpResponse(200, """{"machineId":"11111111-1111-1111-1111-111111111111","credential":"credential"}""")
@@ -34,12 +34,15 @@ class MobileEnrollmentTest {
             "session",
             "11111111-1111-1111-1111-111111111111",
             "Phone",
+            hardwareFingerprint = "aaaaaaaaaaaaaaaa",
         )
         assertEquals("credential", enrollment.credential)
         assertEquals("connection", enrollment.connectionId)
         assertEquals("22222222-2222-2222-2222-222222222222", enrollment.deploymentId)
         assertEquals("Bearer session", requests[0].second["Authorization"])
         assertEquals("Bearer credential", requests[1].second["Authorization"])
+        assertEquals(true, requests[0].third?.contains(""""deviceKind":"mobile""""))
+        assertEquals(true, requests[0].third?.contains(""""hardwareFingerprint":"aaaaaaaaaaaaaaaa""""))
     }
 
     @Test

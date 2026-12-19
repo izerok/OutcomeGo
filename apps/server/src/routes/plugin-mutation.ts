@@ -146,7 +146,7 @@ const routes = [
     "/api/plugins/install",
     InstallPluginInput,
     ({ app }, id, input) => {
-      if (!app.plugins.enterprisePluginPolicy?.isEnterpriseManaged()) {
+      if (!app.plugins?.enterprisePluginPolicy?.isEnterpriseManaged()) {
         assertEnterprisePluginAllowed(input.pluginKey);
       }
       return app.installPlugin(input.pluginKey, input.values);
@@ -158,7 +158,7 @@ const routes = [
     "/api/plugins/custom-mcp",
     AddCustomMcpInput,
     ({ app }, id, input) => {
-      if (!app.plugins.enterprisePluginPolicy?.isEnterpriseManaged()) {
+      if (!app.plugins?.enterprisePluginPolicy?.isEnterpriseManaged()) {
         assertEnterpriseCustomMcpAllowed();
       }
       return app.addCustomMcp(input);

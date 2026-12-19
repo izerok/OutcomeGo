@@ -12,6 +12,30 @@ export interface MachineRouteScopeContext {
   capability?: string | null;
 }
 
+export type MachineDeviceKind = "desktop" | "mobile";
+export type MachineCleanupMode = "offline" | "duplicates";
+
+const parseDeviceKind = (value: unknown): MachineDeviceKind | undefined => {
+  if (value === undefined || value === null) return undefined;
+  if (value === "desktop" || value === "mobile") return value;
+  throw new ApiError(400, "machine_identity_invalid", "Invalid device kind");
+};
+
+const parseHardwareFingerprint = (value: unknown): string | undefined => {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string") {
+    throw new ApiError(400, "machine_identity_invalid", "Invalid hardware fingerprint");
+  }
+  const normalized = value.trim().toLowerCase();
+  if (!/^[a-z0-9:_-]{16,128}$/i.test(normalized)) {
+    throw new ApiError(400, "machine_identity_invalid", "Invalid hardware fingerprint");
+  }
+  return normalized;
+};
+
+const normalizeDeviceKind = (value: string | null | undefined): MachineDeviceKind =>
+  value === "mobile" ? "mobile" : "desktop";
+
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 /** Allowed recipients match the exact handle a send names; emails ignore case. */
 export const messagesRecipientKey = (recipient: string) => recipient.includes("@") ? recipient.trim().toLowerCase() : recipient.trim();
@@ -109,8 +133,8 @@ export class MachineService {
         if (connected) Object.assign(row, await this.db.hostMachine.update({ where: { machineId: row.machineId }, data: { label: machine.label, lastSeenAt: new Date() } }));
       } catch { /* Offline machines remain in the roster. */ }
       else if (row.transport === "direct" && !probe) connected = !!(row.lastSeenAt && Date.now() - row.lastSeenAt.getTime() < 60_000);
-      // Never return enrollment credentials or session identifiers to clients/tools.
-      return { machineId: row.machineId, label: row.label, bridgeUrl: row.bridgeUrl, transport: row.transport, enabled: row.enabled, lastSeenAt: row.lastSeenAt, connected: row.enabled && connected, ...messagesView(row), ...screenView(row, enterprise) };
+      // Never return enrollment credentials, hardware fingerprints or session identifiers to clients/tools.
+      return { machineId: row.machineId, label: row.label, deviceKind: normalizeDeviceKind(row.deviceKind), bridgeUrl: row.bridgeUrl, transport: row.transport, enabled: row.enabled, lastSeenAt: row.lastSeenAt, connected: row.enabled && connected, ...messagesView(row), ...screenView(row, enterprise) };
     }));
   }
 
@@ -133,7 +157,7 @@ export class MachineService {
 
   private async pickMachine(pick: MachinePick, botId: string, channelId?: string, requested?: string) {
     if (requested !== undefined && (typeof requested !== "string" || requested.length > 128)) throw new ApiError(400, "machine_context_invalid", "Invalid machineId");
-    const machines = (await this.list()).filter(machine => machine.transport === "relay");
+    const machines = (await this.list()).filter(machine => machine.transport === "relay" && machine.deviceKind !== "mobile");
     const usable = machines.filter(machine => machine.connected && pick.state(machine) !== "off" && pick.state(machine) !== "unavailable");
     const roster = () => machines.length
       ? ` Computers: ${machines.map(machine => `${machine.label} (${machine.machineId}): ${machine.connected ? pick.rosterState(machine) : machine.enabled ? "offline" : "disabled"}`).join("; ")}.`
@@ -287,20 +311,110 @@ export class MachineService {
   }
 
   async enroll(raw: unknown, authSessionId: string | null) {
-    const input = raw as { machineId?: unknown; label?: unknown };
+    const input = raw as { machineId?: unknown; label?: unknown; deviceKind?: unknown; hardwareFingerprint?: unknown };
     if (!input || typeof input.machineId !== "string" || !/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(input.machineId) || typeof input.label !== "string" || !input.label.trim() || input.label.length > 200) throw new ApiError(400, "machine_identity_invalid", "Invalid desktop identity");
+    const deviceKind = parseDeviceKind(input.deviceKind);
+    const hardwareFingerprint = parseHardwareFingerprint(input.hardwareFingerprint);
     if (!await this.sessionValid(authSessionId)) throw new ApiError(401, "unauthorized", "Sign in again to connect this computer");
+    const machineId = input.machineId;
+    const label = input.label.trim();
     const credential = randomBytes(32).toString("base64url");
+    const replacedIds: string[] = [];
     await this.db.$transaction(async tx => {
-      const existing = await tx.hostMachine.findUnique({ where: { machineId: input.machineId as string } });
+      const existing = await tx.hostMachine.findUnique({ where: { machineId } });
       if (existing && (!existing.enabled || existing.transport !== "relay")) throw new ApiError(403, "machine_disabled", "This computer is disabled. Enable it in Connected computers before reconnecting.");
-      const data = { label: (input.label as string).trim(), transport: "relay", credentialHash: hash(credential), authSessionId, lastSeenAt: null };
-      await tx.hostMachine.upsert({ where: { machineId: input.machineId as string }, create: { machineId: input.machineId as string, ...data }, update: data });
+
+      const duplicates = hardwareFingerprint
+        ? await tx.hostMachine.findMany({
+            where: {
+              hardwareFingerprint,
+              transport: "relay",
+              machineId: { not: machineId },
+            },
+            orderBy: [{ updatedAt: "desc" }],
+            include: { messagesAllowedRecipients: true },
+          })
+        : [];
+      if (!existing && duplicates.length > 0 && duplicates.every(row => !row.enabled)) {
+        throw new ApiError(403, "machine_disabled", "This computer is disabled. Enable it in Connected computers before reconnecting.");
+      }
+
+      const inheritedSendWithoutAsking = !existing && duplicates.some(row => row.enabled && row.messagesSendWithoutAsking);
+      const inheritedLastSeenAt = existing?.lastSeenAt ?? duplicates.find(row => row.lastSeenAt)?.lastSeenAt ?? null;
+      const createData = {
+        machineId,
+        label,
+        deviceKind: deviceKind ?? (duplicates[0]?.deviceKind ? normalizeDeviceKind(duplicates[0].deviceKind) : "desktop"),
+        hardwareFingerprint: hardwareFingerprint ?? null,
+        transport: "relay",
+        credentialHash: hash(credential),
+        authSessionId,
+        lastSeenAt: inheritedLastSeenAt,
+        messagesSendWithoutAsking: inheritedSendWithoutAsking,
+      };
+      const updateData = {
+        label,
+        ...(deviceKind ? { deviceKind } : {}),
+        ...(hardwareFingerprint ? { hardwareFingerprint } : {}),
+        transport: "relay",
+        credentialHash: hash(credential),
+        authSessionId,
+      };
+      await tx.hostMachine.upsert({ where: { machineId }, create: createData, update: updateData });
+
+      if (duplicates.length > 0) {
+        const duplicateIds = duplicates.map(row => row.machineId);
+        replacedIds.push(...duplicateIds);
+        for (const duplicate of duplicates) {
+          for (const recipient of duplicate.messagesAllowedRecipients) {
+            await tx.messagesAllowedRecipient.upsert({
+              where: { machineId_recipient: { machineId, recipient: recipient.recipient } },
+              create: { machineId, recipient: recipient.recipient, recipientName: recipient.recipientName },
+              update: {},
+            });
+          }
+        }
+        await tx.hostMachineGrant.updateMany({
+          where: { machineId: { in: duplicateIds } },
+          data: { machineId },
+        });
+        const networkRows = await tx.browserNetworkSettings.findMany({
+          where: {
+            OR: [
+              { machineId: { in: duplicateIds } },
+              { sourceOrder: { hasSome: duplicateIds } },
+            ],
+          },
+        });
+        const duplicateIdSet = new Set(duplicateIds);
+        for (const row of networkRows) {
+          const nextMachineId = row.machineId && duplicateIdSet.has(row.machineId) ? machineId : row.machineId;
+          const nextSourceOrder: string[] = [];
+          for (const source of row.sourceOrder) {
+            const mapped = duplicateIdSet.has(source) ? machineId : source;
+            if (!nextSourceOrder.includes(mapped)) nextSourceOrder.push(mapped);
+          }
+          await tx.browserNetworkSettings.update({
+            where: { id: row.id },
+            data: { machineId: nextMachineId, sourceOrder: nextSourceOrder },
+          });
+        }
+        await tx.hostMachine.deleteMany({ where: { machineId: { in: duplicateIds } } });
+      }
     });
-    this.relay.disconnect(input.machineId);
-    this.onNetworkRevoke(input.machineId);
-    this.onScreenRevoke(input.machineId);
-    return { machineId: input.machineId, credential };
+    for (const id of [machineId, ...replacedIds]) {
+      this.relay.disconnect(id);
+      this.onNetworkRevoke(id);
+      this.onScreenRevoke(id);
+    }
+    return { machineId, credential };
+  }
+
+  async noteConnected(machineId: string) {
+    await this.db.hostMachine.updateMany({
+      where: { machineId, enabled: true, transport: "relay" },
+      data: { lastSeenAt: new Date() },
+    });
   }
 
   async authenticate(request: Request) {
@@ -378,8 +492,93 @@ export class MachineService {
   async remove(machineId: string) {
     await this.db.hostMachine.deleteMany({ where: { machineId } });
     this.relay.disconnect(machineId);
+    this.onNetworkRevoke(machineId);
     this.onScreenRevoke(machineId);
     return { removed: true };
+  }
+
+  /** Removes stale offline or duplicate offline device rows without touching any online device. */
+  async cleanup(raw?: unknown) {
+    const input = (raw && typeof raw === "object" ? raw : {}) as { mode?: unknown; excludeMachineId?: unknown };
+    const mode: MachineCleanupMode = input.mode === undefined || input.mode === "offline"
+      ? "offline"
+      : input.mode === "duplicates"
+        ? "duplicates"
+        : (() => { throw new ApiError(400, "machine_cleanup_invalid", "Invalid cleanup mode"); })();
+    const excludeMachineId = typeof input.excludeMachineId === "string" ? input.excludeMachineId : undefined;
+
+    const rows = await this.db.hostMachine.findMany({ orderBy: { createdAt: "asc" } });
+    const statusById = new Map((await this.list(false)).map(item => [item.machineId, item]));
+    const isProtected = (machineId: string) =>
+      machineId === excludeMachineId || Boolean(statusById.get(machineId)?.connected);
+
+    let toRemove: string[] = [];
+    if (mode === "offline") {
+      toRemove = rows.filter(row => !isProtected(row.machineId)).map(row => row.machineId);
+    } else {
+      const rank = (row: (typeof rows)[number]) => {
+        const connected = Boolean(statusById.get(row.machineId)?.connected);
+        const current = row.machineId === excludeMachineId;
+        const hasFp = row.hardwareFingerprint ? 1 : 0;
+        const seen = row.lastSeenAt?.getTime() ?? 0;
+        const created = row.createdAt.getTime();
+        return [current ? 1 : 0, connected ? 1 : 0, row.enabled ? 1 : 0, hasFp, seen, created] as const;
+      };
+      const compareDesc = (a: (typeof rows)[number], b: (typeof rows)[number]) => {
+        const ra = rank(a);
+        const rb = rank(b);
+        for (let i = 0; i < ra.length; i += 1) {
+          if (ra[i]! !== rb[i]!) return rb[i]! - ra[i]!;
+        }
+        return 0;
+      };
+
+      const removeSet = new Set<string>();
+      // 1. Deduplicate any rows sharing the exact same hardwareFingerprint.
+      const byFingerprint = new Map<string, typeof rows>();
+      for (const row of rows) {
+        if (!row.hardwareFingerprint) continue;
+        const list = byFingerprint.get(row.hardwareFingerprint) ?? [];
+        list.push(row);
+        byFingerprint.set(row.hardwareFingerprint, list);
+      }
+      for (const group of byFingerprint.values()) {
+        if (group.length <= 1) continue;
+        for (const candidate of [...group].sort(compareDesc).slice(1)) {
+          if (!isProtected(candidate.machineId)) removeSet.add(candidate.machineId);
+        }
+      }
+
+      // 2. Deduplicate legacy rows (without hardwareFingerprint) against same-kind, same-label records.
+      const byLabel = new Map<string, typeof rows>();
+      for (const row of rows) {
+        if (removeSet.has(row.machineId)) continue;
+        const key = `${normalizeDeviceKind(row.deviceKind)}:${row.label.trim().toLowerCase()}`;
+        const list = byLabel.get(key) ?? [];
+        list.push(row);
+        byLabel.set(key, list);
+      }
+      for (const group of byLabel.values()) {
+        if (group.length <= 1) continue;
+        const sorted = [...group].sort(compareDesc);
+        for (const candidate of sorted.slice(1)) {
+          // Never drop a row that has its own distinct hardwareFingerprint.
+          if (candidate.hardwareFingerprint) continue;
+          if (!isProtected(candidate.machineId)) removeSet.add(candidate.machineId);
+        }
+      }
+      toRemove = [...removeSet];
+    }
+
+    if (toRemove.length > 0) {
+      await this.db.hostMachine.deleteMany({ where: { machineId: { in: toRemove } } });
+      for (const id of toRemove) {
+        this.relay.disconnect(id);
+        this.onNetworkRevoke(id);
+        this.onScreenRevoke(id);
+      }
+    }
+    return { removedCount: toRemove.length, removedMachineIds: toRemove };
   }
   async display(computerId?: string | null) {
     if (computerId) {

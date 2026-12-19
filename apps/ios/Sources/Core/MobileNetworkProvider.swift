@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Network
 import Security
 import Combine
@@ -164,7 +165,15 @@ public final class MobileNetworkProvider: NSObject, ObservableObject {
 
   private func enroll(api: API, token: String, label: String) async throws -> MobileNetworkEnrollment {
     let id = try store.machineID()
-    let body = try JSONSerialization.data(withJSONObject: ["machineId": id, "label": label], options: [])
+    let fingerprint = store.hardwareFingerprint(for: id)
+    let body = try JSONSerialization.data(
+      withJSONObject: [
+        "machineId": id,
+        "label": label,
+        "deviceKind": "mobile",
+        "hardwareFingerprint": fingerprint,
+      ],
+      options: [])
     let enrolled = try await api.raw(
       "/api/v0/machines/enroll",
       method: "POST",
@@ -610,6 +619,11 @@ private final class MobileNetworkProviderStore {
     let value = UUID().uuidString.lowercased()
     try write(value, account: "machine-id")
     return value
+  }
+
+  func hardwareFingerprint(for machineID: String) -> String {
+    let input = Data("outcomego:host-machine:fingerprint:v1:ios:\(machineID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())".utf8)
+    return SHA256.hash(data: input).map { String(format: "%02x", $0) }.joined()
   }
 
   func saveCredential(_ value: String, server: String, machineID: String) throws {
