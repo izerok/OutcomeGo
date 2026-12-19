@@ -127,7 +127,8 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // v0.1.8 adds CalDAV and Google AI Ultra localization strings: 1,617,509 bytes measured.
 // v0.1.9 adds Web hosted mode, browser Notification controls, and plugin clickable links: 1,625,271 bytes measured.
 // v0.2.0 adds enterprise workspace, personal model usage, unified voice settings, space switcher, custom MCP JSON import, and 8 notification channel plugins: 1,787,314 bytes measured.
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_810_000);
+// v0.2.1 activity, group coordination and voice controls measure 1,881,052 bytes.
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_895_000);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -178,7 +179,7 @@ atMost("startup CSS bytes", startupCssBytes, 246_000);
 // v0.1.8 adds CalDAV sync & ICS subscription UI plus Google AI Ultra onboarding/model settings: 19,186,274 bytes measured.
 // v0.1.9 adds Web hosted mode, browser Notification settings, upcoming schedule merge, and plugin clickable links: 19,203,439 bytes measured.
 // v0.2.0 adds enterprise workspace, personal model usage, Gemini Live & local voice, multi-cloud computers, custom MCP JSON import, and 8 notification channel plugins: 19,587,060 bytes measured.
-atMost("renderer bytes", result.renderer.bytes, 19_680_000);
+atMost("renderer bytes", result.renderer.bytes, 19_760_000);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -199,7 +200,7 @@ atMost("renderer bytes", result.renderer.bytes, 19_680_000);
 // The v0.1.6 plugin and Windows deployment additions measure 5,070,160 gzip bytes.
 // v0.1.9 measures 5,083,692 gzip bytes.
 // v0.2.0 measures 5,189,986 gzip bytes.
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 5_220_000);
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 5_250_000);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -207,16 +208,18 @@ atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256
 // and less than 1% aggregate headroom for this measured feature baseline.
 // Spec 012 adds 53,388 bytes over the same-toolchain baseline (2,645,316 → 2,698,704).
 // Account only for the bundled CLI, IPC and lazy deploy/tray delta; the prior overage remains visible.
+// v0.2.1 measures 3,079,752 JS bytes including the on-demand screen validator.
 const nativeHelperBudgets = new Map([
   ["dock-drag.exe", { platform: "win32", maximum: 1_850_000 }],
   ["file-open.exe", { platform: "win32", maximum: 2_050_000 }],
+  ["screen-input", { platform: "darwin", maximum: 520_000 }],
   ["screenbot-keys", { platform: "darwin", maximum: 450_000 }],
 ]);
 const nativeHelpers = result.electron.files.filter((file) => nativeHelperBudgets.has(file.path));
 atMost(
   "Electron runtime bytes excluding native helpers",
   result.electron.bytes - nativeHelpers.reduce((total, file) => total + file.bytes, 0),
-  2_514_000
+  3_100_000
 );
 const electronFileBudget = (path: string, maximum: number) => {
   const file = result.electron.files.find((candidate) => candidate.path === path);
@@ -230,12 +233,15 @@ for (const [path, { platform, maximum }] of nativeHelperBudgets) {
   }
 }
 // v0.1.3 adds macOS local-network permission check and IPC handlers: 182,431 bytes measured.
-electronFileBudget("main.js", 184_000);
+electronFileBudget("main.js", 220_000);
+const screenChunks = result.electron.files.filter(file => /^chunks\/host-screen(?:-[^.]+)?\.js$/.test(file.path));
+if (screenChunks.length !== 1) failures.push("Expected exactly one lazy screen validator chunk");
+else atMost("Electron screen validator chunk bytes", screenChunks[0]!.bytes, 520_000);
 const updaterChunks = result.electron.files.filter(file => /^chunks\/main(?:-[^.]+)?\.js$/.test(file.path));
 if (updaterChunks.length !== 1) failures.push("Expected exactly one Electron updater chunk");
 else atMost("Electron updater chunk bytes", updaterChunks[0]!.bytes, 600_000);
 // Spec 012 adds 395 bytes for the deploy, local service and preferences bridges (10,405 → 10,800).
-electronFileBudget("preload.cjs", 11_800);
+electronFileBudget("preload.cjs", 12_500);
 // AwaitShell adds the bounded RE2 engine and durable job/environment receipts.
 // Measured unminified utility: 280,140 bytes; retain the total Electron ceiling.
 electronFileBudget("host-utility.js", 285_000);
@@ -251,23 +257,24 @@ if (result.renderer.violations.wasm.length > 0) {
 
 const lazyBudgets: Record<string, number> = {
   // v0.1.9 adds Web hosted mode, browser Notification integration, and upcoming schedule merge: 803,229 bytes measured.
-  workspace: 810_000,
+  workspace: 860_000,
   workspaceApi: 100,
   botAvatar: 100,
   botMemory: 32_000,
   identityHistory: 15_000,
   richMessage: 94_000,
   threadTray: 10_000,
-  outcomeWorkspace: 186_000,
+  outcomeWorkspace: 196_000,
   outcomeDetail: 152_000,
   outcomeAsset: 31_000,
   outcomeRouteView: 175_000,
   outcomeChatCard: 185_000,
   chatGoals: 185_000,
-  outcomeExecutionCard: 65_000,
+  // Adding safari16.4 to build.target emits ~1.35 KB of Safari CSS lowering/prefixes in outcome-ui.css: 72,565 bytes measured.
+  outcomeExecutionCard: 76_000,
   outcomeExecutionToolRow: 8_000,
   pluginAgentBadge: 50_000,
-  groupTasksBottomSheet: 12_000,
+  groupTasksBottomSheet: 12_300,
   workThreadNavigation: 10_000,
   attachmentStage: 38_000,
   // v0.1.8 adds CalDAV sync account management in Settings -> Goals: 79,306 bytes measured.
@@ -278,7 +285,7 @@ const lazyBudgets: Record<string, number> = {
   // The card pointing at Outcome and Go (5,587 bytes measured). Loads only until a client has seen it.
   outcomeGoGuide: 7_000,
   goIntake: 9_000,
-  outcomeCalendar: 130_000,
+  outcomeCalendar: 137_000,
   outcomeCalendarFilters: 12_000,
   // v0.1.8 adds the on-demand ICS calendar subscriptions dialog: 19,371 bytes measured.
   outcomeCalendarSubscriptions: 24_000,

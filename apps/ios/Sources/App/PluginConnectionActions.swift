@@ -56,7 +56,7 @@ struct PluginConnectionActions: View {
         Text("Waiting for an updated code or phone approval. You can also get a new code.")
           .font(.footnote).foregroundStyle(NativePalette.muted)
       }
-      Text("Scan with the phone that has your account, or open OpenTeam on another screen.")
+      Text("Scan with the phone that has your account, or open OutcomeGo on another screen.")
         .font(.footnote).foregroundStyle(NativePalette.muted)
       Button("Get new code") { Task { await command("/restart") } }
         .disabled(operation.busy)

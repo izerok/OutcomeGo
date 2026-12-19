@@ -12,6 +12,7 @@ import {
   type ServerInferenceSettings,
 } from "@outcomego/contracts";
 import { CHAT_PROVIDER_DEFINITIONS } from "./chat-provider-definitions";
+import { withProviderCacheCompat } from "./runtime/provider-cache-compat";
 import { openRouterReasoning, reasoningCapabilities, reasoningLevelMap } from "./reasoning-capabilities";
 import { updateModelsConfig } from "./models-config";
 import {
@@ -600,7 +601,7 @@ export class ChatProviderRegistry {
             if (id === "openrouter") applyOpenRouterMetadata(model, m);
             else if (advertised || typeof m.thinking === "boolean")
               Object.assign(model, reasoningCapabilities(model));
-            return [m.id, model] as const;
+            return [m.id, withProviderCacheCompat(model, { icon: config?.icon })] as const;
           })
       ).values(),
     ].filter((m): m is ChatModel => Boolean(m));
@@ -641,6 +642,15 @@ export class ChatProviderRegistry {
     ) {
       throw new Error(
         `${model.name} does not support reasoning level ${settings.reasoning}. Choose one of: ${levels.length ? levels.join(", ") : "provider default"}.`
+      );
+    }
+    if (
+      settings.contextWindowLimit !== undefined &&
+      model.contextWindow > 0 &&
+      settings.contextWindowLimit > model.contextWindow
+    ) {
+      throw new Error(
+        `Context window limit (${settings.contextWindowLimit.toLocaleString("en-US")}) cannot exceed ${model.name}'s maximum context window (${model.contextWindow.toLocaleString("en-US")}).`
       );
     }
     // Persist dynamic capability mappings so inference keeps the same request contract

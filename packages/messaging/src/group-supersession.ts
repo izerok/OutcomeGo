@@ -149,11 +149,14 @@ export type StopGroupRoundResult =
  * The user stops the room's running turns: every root chain that contains a
  * running round is fenced as a whole, so concurrent replies all stop and no
  * member relays after the stop. A root whose rounds are all still queued (a
- * later message or routine waiting its turn) is left alone — except queued
- * coordinated delegation/summary rounds (specs/020): those are system roots
- * of work already handed out, so leaving them would let a member start (or
- * the coordinator summarise and delegate again) right after the stop. They
- * are fenced with the running chains, and every delegation a fenced round
+ * later message or routine waiting its turn) is left alone, and a routine's
+ * own chain is never a stop target: scheduled work keeps running even when
+ * it is the only thing generating in the room, and stopping the user's
+ * reply alongside it must not kill it — except queued coordinated
+ * delegation/summary rounds (specs/021): those are system roots of work
+ * already handed out, so leaving them would let a member start (or the
+ * coordinator summarise and delegate again) right after the stop. They are
+ * fenced with the running chains, and every delegation a fenced round
  * belongs to is terminated in the same transaction (subtasks and parent
  * cancelled, no summary wake), because a skipped delivery never reaches the
  * unreported settlement that would otherwise close the fence. When
@@ -180,7 +183,7 @@ export async function stopGroupRoundChain(
     },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }],
   });
-  const runningRoots = [
+  const runningRootCandidates = [
     ...new Set(
       activeRounds.filter((round) => round.status === "running").map((round) => round.rootMessageId)
     ),
@@ -188,6 +191,20 @@ export async function stopGroupRoundChain(
   const queuedDelegationRounds = activeRounds.filter(
     (round) => round.status === "queued" && delegationTrigger(round.triggerMessage.metadata)
   );
+  if (!runningRootCandidates.length && !queuedDelegationRounds.length)
+    return { outcome: "none" };
+  // A routine's seed message carries its execution; that chain is scheduled
+  // work, not the reply the user is watching, so it is excluded exactly as
+  // supersession excludes it.
+  const routineRoots = new Set(
+    (
+      await tx.channelMessage.findMany({
+        where: { id: { in: runningRootCandidates }, routineExecution: { isNot: null } },
+        select: { id: true },
+      })
+    ).map((message) => message.id)
+  );
+  const runningRoots = runningRootCandidates.filter((root) => !routineRoots.has(root));
   const targetRoots = [
     ...new Set([...runningRoots, ...queuedDelegationRounds.map((round) => round.rootMessageId)]),
   ];

@@ -1,5 +1,7 @@
 import {
   ApiError,
+  VOICE_DEFAULT_REALTIME_MODE,
+  type VoiceRealtimeMode,
   DEFAULT_VOICE_INTERACTION,
   GEMINI_VOICE_DEFAULTS,
   GEMINI_VOICE_NAMES,
@@ -19,6 +21,7 @@ import {
   type VoiceSettingsView,
   type VoiceStageRouteInput,
 } from "@outcomego/contracts";
+import { getServerSpaceConfig } from "../space-mode";
 import type { PrismaClient } from "@outcomego/db";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import {
@@ -76,6 +79,7 @@ export interface StoredVoiceRouting {
 }
 
 export interface VoiceRuntimeSettings {
+  realtimeMode: VoiceRealtimeMode;
   enabled: boolean;
   defaultProvider: VoiceProviderId;
   volcengineApiKey: string;
@@ -112,11 +116,13 @@ export interface VoiceSettingsServiceOptions {
   secret?: () => string | undefined;
   workspaceMode?: () => "personal" | "enterprise";
   enterpriseVoiceAuthorized?: () => boolean;
+  cascadedAvailable?: () => boolean;
   managedV1BaseUrl?: () => string;
   managedToken?: () => string;
 }
 
 const defaults = (): VoiceRuntimeSettings => ({
+  realtimeMode: VOICE_DEFAULT_REALTIME_MODE,
   enabled: false,
   defaultProvider: "volcengine",
   volcengineApiKey: "",
@@ -372,6 +378,7 @@ function hydrateRouting(raw: unknown): StoredVoiceRouting | null {
 }
 
 interface ParsedSettings {
+  realtimeMode?: VoiceRealtimeMode;
   enabled: boolean;
   defaultProvider: VoiceProviderId;
   volcengineApiKey?: string | null;
@@ -399,7 +406,12 @@ function parseInput(input: unknown): ParsedSettings {
   if (value.defaultProvider !== "deepgram" && value.defaultProvider !== "volcengine")
     throw invalid("Choose a supported voice provider.");
 
+  const mode = value.realtimeMode;
+  if (mode !== undefined && mode !== "auto" && mode !== "classic" && mode !== "live" && mode !== "cascaded") {
+    throw invalid("Unsupported realtime voice mode.");
+  }
   const parsed: ParsedSettings = {
+    realtimeMode: mode,
     enabled: value.enabled,
     defaultProvider: value.defaultProvider,
     volcengineBaseUrl: httpUrl(
@@ -496,6 +508,7 @@ export class VoiceSettingsService {
   private readonly secret: () => string | undefined;
   private readonly workspaceMode: () => "personal" | "enterprise";
   private readonly enterpriseVoiceAuthorized: () => boolean;
+  private readonly cascadedAvailable: () => boolean;
   private readonly managedV1BaseUrl: () => string;
   private readonly managedToken: () => string;
 
@@ -514,6 +527,7 @@ export class VoiceSettingsService {
           : "personal");
     this.enterpriseVoiceAuthorized =
       opts.enterpriseVoiceAuthorized ?? (() => process.env.OUTCOMEGO_ENTERPRISE_VOICE_AUTHORIZED !== "false");
+    this.cascadedAvailable = opts.cascadedAvailable ?? (() => false);
     this.managedV1BaseUrl =
       opts.managedV1BaseUrl ??
       (() => `${(process.env.OUTCOMEGO_VOICE_LOCAL_URL || "http://voice-local:8795").replace(/\/+$/, "")}/v1`);
@@ -521,7 +535,7 @@ export class VoiceSettingsService {
   }
 
   isEnterpriseWorkspace(): boolean {
-    return this.workspaceMode() === "enterprise";
+    return getServerSpaceConfig().spaceKind === "enterprise" || this.workspaceMode() === "enterprise";
   }
 
   isEnterpriseVoiceAuthorized(): boolean {
@@ -567,7 +581,12 @@ export class VoiceSettingsService {
     if (!row) return defaults();
     const rowRecord = row as Record<string, unknown>;
     const encryptedGeminiKey = (rowRecord.routing as { encryptedGeminiApiKey?: unknown } | null)?.encryptedGeminiApiKey;
+    const mode = (rowRecord.interaction as { realtimeMode?: unknown } | null)?.realtimeMode;
     return {
+      realtimeMode:
+        mode === "live" || mode === "cascaded" || mode === "classic"
+          ? mode
+          : VOICE_DEFAULT_REALTIME_MODE,
       enabled: row.enabled,
       defaultProvider: row.provider === "deepgram" ? "deepgram" : "volcengine",
       volcengineApiKey: row.encryptedVolcengineApiKey
@@ -959,8 +978,21 @@ export class VoiceSettingsService {
       });
     }
     const resolved = this.resolveEffectiveRoute(settings);
+    const geminiLiveReady = !resolved.localOnly && Boolean(settings.geminiApiKey);
+    const cascadedReady =
+      this.cascadedAvailable() &&
+      resolved.effectiveRoute.stt.available &&
+      resolved.effectiveRoute.tts.available;
+    const screenControl =
+      settings.realtimeMode !== "classic" &&
+      (settings.realtimeMode === "cascaded"
+        ? cascadedReady
+        : settings.realtimeMode === "live"
+          ? geminiLiveReady
+          : geminiLiveReady || cascadedReady);
     return {
       enabled: settings.enabled,
+      realtimeMode: settings.realtimeMode,
       defaultProvider: settings.defaultProvider,
       providers: {
         volcengine: this.providerView(settings, "volcengine"),
@@ -972,7 +1004,10 @@ export class VoiceSettingsService {
       voice: settings.voice,
       language: settings.language,
       narrationModel: settings.narrationModel,
-      capabilities: this.capabilities(),
+      capabilities: {
+        ...this.capabilities(),
+        screenControl,
+      },
       interaction: { ...settings.interaction },
       routing: this.routingView(settings),
       effectiveRoute: resolved.effectiveRoute,
@@ -1054,12 +1089,14 @@ export class VoiceSettingsService {
       };
     }
 
-    if (!nextRouting && parsed.geminiApiKey) throw invalid("Gemini requires voice routing.");
+    if (!nextRouting && parsed.geminiApiKey && parsed.routing !== null)
+      nextRouting = hydrateRouting({ stt: { kind: "gemini" }, tts: { kind: "gemini" } });
     const next: VoiceRuntimeSettings = {
       geminiApiKey: nextRouting
         ? (parsed.geminiApiKey === undefined ? previous.geminiApiKey : parsed.geminiApiKey ?? "")
         : "",
       enabled: parsed.enabled,
+      realtimeMode: parsed.realtimeMode ?? previous.realtimeMode,
       defaultProvider: parsed.defaultProvider,
       volcengineApiKey:
         parsed.volcengineApiKey === undefined ? previous.volcengineApiKey : parsed.volcengineApiKey ?? "",
@@ -1089,11 +1126,15 @@ export class VoiceSettingsService {
 
     // Validate effective route on save when enabled (never requiring unrelated cloud keys!).
     const effective = this.resolveEffectiveRoute(next);
-    if (next.enabled || next.routing?.transcribeNotes) {
+    const live =
+      !effective.localOnly &&
+      Boolean(next.geminiApiKey) &&
+      (next.realtimeMode === "auto" || next.realtimeMode === "live");
+    if ((next.enabled && !live) || next.routing?.transcribeNotes) {
       if (!effective.effectiveRoute.stt.available) {
         throw invalid(`Voice STT (${effective.stt.kind}) is not configured (${effective.effectiveRoute.stt.reason ?? "missing credentials"}).`);
       }
-      if (next.enabled && !effective.effectiveRoute.tts.available) {
+      if (next.enabled && !live && !effective.effectiveRoute.tts.available) {
         throw invalid(`Voice TTS (${effective.tts.kind}) is not configured (${effective.effectiveRoute.tts.reason ?? "missing credentials"}).`);
       }
     }
@@ -1120,7 +1161,7 @@ export class VoiceSettingsService {
       voice: next.voice,
       language: next.language,
       narrationModel: next.narrationModel,
-      interaction: next.interaction,
+      interaction: { ...next.interaction, realtimeMode: next.realtimeMode },
       // Only the persisted JSON carries this shared secret. hydrateRouting whitelists public route fields.
       routing: next.routing && next.geminiApiKey
         ? { ...next.routing, encryptedGeminiApiKey: this.encrypt(next.geminiApiKey) }

@@ -19,7 +19,9 @@ import com.outcomego.android.data.LiveMessagingApi
 import com.outcomego.android.data.ReplyPreview
 import com.outcomego.android.data.ReplyPreviewSnapshot
 import com.outcomego.android.data.SavedSpacePartition
+import com.outcomego.android.data.SessionExpiredException
 import com.outcomego.android.data.SessionRestoreResult
+import com.outcomego.android.data.SpaceSwitchValidation
 import com.outcomego.mobile.core.ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR
 import com.outcomego.mobile.core.EnterpriseCompatibilityResult
 import com.outcomego.mobile.core.EnterpriseInviteTarget
@@ -31,6 +33,7 @@ import com.outcomego.android.data.MobileGateway
 import com.outcomego.android.data.PanelApproval
 import com.outcomego.android.data.PanelApprovalGuidance
 import com.outcomego.android.data.PanelBotData
+import com.outcomego.android.data.PanelTask
 import com.outcomego.android.data.PanelTaskDetail
 import com.outcomego.android.data.panelApprovalGuidance
 import com.outcomego.android.data.parsePanelApprovalDecision
@@ -93,6 +96,8 @@ import com.outcomego.features.stopTargetFor
 import com.outcomego.features.withStopping
 import com.outcomego.features.withoutStopping
 import com.outcomego.features.VoiceCheckOutcome
+import com.outcomego.features.GroupStopChoice
+import com.outcomego.features.stopTimeoutWarningApplies
 import com.outcomego.features.VoiceSettings
 import com.outcomego.features.WebProvider
 import com.outcomego.features.WebProvidersState
@@ -235,6 +240,7 @@ data class AppState(
     val validatedEnterpriseName: String? = null,
     val signInPrefillServer: String? = null,
     val signInPrefillEnterprise: Boolean = false,
+    val signInPrefillUsername: String? = null,
     val signInInviteToken: String? = null,
     val enterprisePausedOffline: EnterprisePausedNotice? = null,
     val enterpriseBlockedUpgrade: EnterpriseUpgradeBlock? = null,
@@ -294,6 +300,10 @@ sealed interface PanelNotice {
     data class Guidance(override val id: Long, val guidance: PanelApprovalGuidance) : PanelNotice
     data class ServerError(override val id: Long, val message: String) : PanelNotice
     data class DecideFailed(override val id: Long, val approve: Boolean) : PanelNotice
+    data class RemoveFailed(override val id: Long) : PanelNotice
+
+    /** Still in the queue after deciding (draft mid-send or reopened). */
+    data class StillPending(override val id: Long, val sending: Boolean) : PanelNotice
 }
 
 /**
@@ -337,19 +347,40 @@ class AppViewModel @JvmOverloads constructor(
     private var searchGeneration = 0L
 
     /**
-     * Epoch of the live session. Bumped whenever a connect/switch/sign-out
-     * starts; loaders capture it and drop results that land after the
-     * session they were fetched for is gone.
+     * Bumped on every session identity change (space switch, sign-in/out, expiry).
+     * In-flight loads, activity-panel loaders, and in-flight stops capture it and
+     * drop their results when it has moved on, so a late response from the previous
+     * space cannot paint another server's panel or land a stop trace on the new
+     * session's chats.
      */
+    @Volatile
     private var sessionGeneration = 0L
 
     /** The in-flight connect/switch, if any; auth actions do not overlap. */
     private var authJob: Job? = null
+
+    private fun retireSessionGeneration() {
+        sessionGeneration += 1
+        searchGeneration += 1
+        directoryRefreshJob?.cancel()
+        conversationRefreshJob?.cancel()
+        activityJob?.cancel()
+        panelJob?.cancel()
+        panelJob = null
+        panelPollJob?.cancel()
+        panelPollJob = null
+        // In-flight stops lose their right to land on the next session too:
+        // their unlock timers are cancelled with the generation bump above.
+        stoppingTimeoutJobs.values.forEach { it.cancel() }
+        stoppingTimeoutJobs.clear()
+    }
     private var syncJob: Job? = null
     private var directoryRefreshJob: Job? = null
     private var activityJob: Job? = null
     private var panelJob: Job? = null
+    private var panelJobGeneration = -1L
     private var panelPollJob: Job? = null
+    private var panelPollGeneration = -1L
     private var panelQueued = false
     private var panelNoticeSeq = 0L
 
@@ -513,14 +544,17 @@ class AppViewModel @JvmOverloads constructor(
                         outbox = outboxStore.read(accountScope(restored)),
                     )
                 }
+                resetActivityPanelForNewSession()
                 loadDirectory()
                 loadFeatureData()
                 refreshServerUpdate()
+                scheduleActivityPanelRefresh()
                 startLiveSync()
                 flushOutbox()
             }
-            is SessionRestoreResult.EnterpriseRevoked -> {
+            is SessionRestoreResult.SessionExpired -> {
                 activeGateway = gateway
+                retireSessionGeneration()
                 syncJob?.cancel()
                 outboxJob?.cancel()
                 mutableState.update {
@@ -531,8 +565,51 @@ class AppViewModel @JvmOverloads constructor(
                         loading = false,
                         enterprisePausedOffline = null,
                         enterpriseBlockedUpgrade = null,
+                        activeRuns = emptyList(),
+                        stoppingByChannel = emptyMap(),
+                        stoppedNotices = emptyMap(),
+                        stopWarning = null,
+                        signInPrefillServer = restoreResult.server,
+                        signInPrefillEnterprise = restoreResult.isEnterprise,
+                        signInPrefillUsername = restoreResult.userId.takeIf(String::isNotBlank),
+                        validatedServer = null,
+                        validatedConnectToEnterprise = restoreResult.isEnterprise,
+                        validatedEnterpriseName = restoreResult.enterpriseName,
+                        error = restoreResult.message,
+                    )
+                }
+            }
+            is SessionRestoreResult.SwitchRejected -> {
+                // Pre-validation failed before any switch state changed: keep the
+                // current session (if any) and only surface why the switch was refused.
+                mutableState.update {
+                    it.copy(
+                        restoringSession = false,
+                        switchingSpace = false,
+                        error = restoreResult.message,
+                    )
+                }
+            }
+            is SessionRestoreResult.EnterpriseRevoked -> {
+                activeGateway = gateway
+                retireSessionGeneration()
+                syncJob?.cancel()
+                outboxJob?.cancel()
+                mutableState.update {
+                    it.copy(
+                        session = null,
+                        restoringSession = false,
+                        switchingSpace = false,
+                        loading = false,
+                        enterprisePausedOffline = null,
+                        enterpriseBlockedUpgrade = null,
+                        activeRuns = emptyList(),
+                        stoppingByChannel = emptyMap(),
+                        stoppedNotices = emptyMap(),
+                        stopWarning = null,
                         signInPrefillServer = restoreResult.server,
                         signInPrefillEnterprise = true,
+                        signInPrefillUsername = restoreResult.userId.takeIf(String::isNotBlank),
                         validatedServer = null,
                         validatedConnectToEnterprise = true,
                         validatedEnterpriseName = restoreResult.enterpriseName,
@@ -593,11 +670,66 @@ class AppViewModel @JvmOverloads constructor(
         }
     }
 
-    /** Switches directly to another saved space partition without deleting other partitions. */
+    /**
+     * Switches directly to another saved space partition without deleting other partitions.
+     * The target's saved sign-in is verified first; on rejection the current session is
+     * left fully intact and only the reason is surfaced. An expired entry routes to
+     * prefilled re-login instead of a doomed switch.
+     */
     fun switchToSavedSpace(partitionHash: String) {
         val current = mutableState.value
         if (current.switchingSpace) return
         if (current.session?.partitionHash == partitionHash) return
+        val target = current.savedSpaces.firstOrNull { it.partitionHash == partitionHash }
+        if (target?.needsSignIn == true) {
+            if (current.session == null) {
+                switchSpaceToSignIn(
+                    prefillServer = target.server,
+                    prefillEnterprise = target.isEnterprise,
+                    prefillUsername = target.userId.takeIf(String::isNotBlank),
+                )
+            } else {
+                // Keep the active session intact when signed in; surface why the
+                // target cannot be switched to directly.
+                mutableState.update {
+                    it.copy(
+                        error = "Your saved sign-in for that space expired. Sign in again to continue.",
+                    )
+                }
+            }
+            return
+        }
+        mutableState.update { it.copy(switchingSpace = true, error = null) }
+        viewModelScope.launch {
+            when (val validation = runCatching { gateway.validatePartition(partitionHash) }
+                .getOrElse { error ->
+                    SpaceSwitchValidation.Rejected(error.message ?: "Unable to switch space.")
+                }) {
+                is SpaceSwitchValidation.Rejected -> {
+                    val target = mutableState.value.savedSpaces
+                        .firstOrNull { it.partitionHash == partitionHash }
+                    if (validation.needsSignIn && mutableState.value.session == null && target != null) {
+                        // No live session to preserve: land on prefilled re-login.
+                        switchSpaceToSignIn(
+                            prefillServer = target.server,
+                            prefillEnterprise = target.isEnterprise,
+                            prefillUsername = target.userId.takeIf(String::isNotBlank),
+                        )
+                    } else {
+                        mutableState.update {
+                            it.copy(switchingSpace = false, error = validation.message)
+                        }
+                        refreshSavedSpaces()
+                    }
+                }
+                SpaceSwitchValidation.Allowed -> commitSpaceSwitch(partitionHash)
+            }
+        }
+    }
+
+    private fun commitSpaceSwitch(partitionHash: String) {
+        val current = mutableState.value
+        retireSessionGeneration()
         val preservedSettings = current.features.settings
         val preservedVoiceInputMode = current.features.voiceInputModePreference
         val preservedSavedSpaces = current.savedSpaces
@@ -660,7 +792,12 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     /** Explicitly leaves the current space to sign into another space without deleting other saved partitions. */
-    fun switchSpaceToSignIn(prefillServer: String? = null, prefillEnterprise: Boolean = false) {
+    fun switchSpaceToSignIn(
+        prefillServer: String? = null,
+        prefillEnterprise: Boolean = false,
+        prefillUsername: String? = null,
+    ) {
+        retireSessionGeneration()
         val preservedSettings = mutableState.value.features.settings
         val preservedVoiceInputMode = mutableState.value.features.voiceInputModePreference
         AndroidLiveVoiceForeground.stop(getApplication())
@@ -681,6 +818,7 @@ class AppViewModel @JvmOverloads constructor(
             restoringSession = false,
             signInPrefillServer = prefillServer,
             signInPrefillEnterprise = prefillEnterprise,
+            signInPrefillUsername = prefillUsername,
             features = FeatureState(
                 settings = preservedSettings,
                 voiceInputModePreference = preservedVoiceInputMode,
@@ -1027,6 +1165,14 @@ class AppViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * One connect path for first sign-in, add-server/re-authentication,
+     * enterprise sign-in and preview: the auth transition refuses overlap
+     * (sign-out can cancel it), stops the previous session's loaders, and a
+     * verified sign-in activates through the full per-server reset so no
+     * slice of the previous server shows through. A failure leaves the
+     * previous session live and resumes it.
+     */
     private fun connect(
         target: MobileGateway,
         server: String,
@@ -1035,68 +1181,13 @@ class AppViewModel @JvmOverloads constructor(
         connectToEnterprise: Boolean,
         inviteToken: String?,
     ) {
-        mutableState.update { it.copy(loading = true, error = null) }
-        viewModelScope.launch {
+        val generation = beginAuthTransition() ?: return
+        authJob = viewModelScope.launch {
             target.signIn(server, username, credential, connectToEnterprise, inviteToken).fold(
                 onSuccess = { session ->
-                    migrateLegacyPersonalData(session)
-                    indexedAccount?.takeIf { it != accountScope(session) }?.let { previousAccount ->
-                        runLocalIndexUpdate("SQLite search") { systemSearch.clear(previousAccount) }
-                    }
-                    indexedAccount = accountScope(session)
-                    activeGateway = target
-                    routineOwnerId = null
-                    confirmedSidebarVersion = SidebarVersion()
-                    activeFeatureGateway = featureGateway
-                        ?: (target as? MobileFeatureApi)?.let(::LiveFeatureGateway)
-                        ?: UnsupportedFeatureGateway
-                    mutableState.update {
-                        it.copy(
-                            session = session,
-                            restoringSession = false,
-                            loading = false,
-                            enterprisePausedOffline = null,
-                            enterpriseBlockedUpgrade = null,
-                            enterpriseInvitePrompt = null,
-                            signInPrefillServer = null,
-                            signInPrefillEnterprise = false,
-                            signInInviteToken = null,
-                            memoryRefresh = emptyMap(),
-                            unseenMemoryBots = emptySet(),
-                            features = it.features.copy(
-                                routines = FeatureLoadState.Loading,
-                                routinesByBotId = emptyMap(),
-                                libraryByChannelId = emptyMap(),
-                                enterpriseTokenUsage = FeatureLoadState.Loading,
-                            ),
-                        )
-                    }
-                    loadDirectory()
-                    loadFeatureData()
-                    refreshServerUpdate()
-                    refreshSavedSpaces()
-                    mutableState.update { it.copy(outbox = outboxStore.read(accountScope(session))) }
-                    startLiveSync()
-                    flushOutbox()
+                    if (generation == sessionGeneration) activateSession(target, session)
                 },
-                onFailure = { error ->
-                    if (error is EnterpriseUpgradeBlockedException) {
-                        mutableState.update {
-                            it.copy(
-                                loading = false,
-                                enterpriseBlockedUpgrade = EnterpriseUpgradeBlock(
-                                    server = error.server,
-                                    enterpriseName = error.enterpriseName,
-                                    compatibility = error.compatibility,
-                                    message = error.message,
-                                ),
-                                error = null,
-                            )
-                        }
-                    } else {
-                        mutableState.update { it.copy(loading = false, error = error.message) }
-                    }
-                },
+                onFailure = { error -> failAuthTransition(generation, error) },
             )
         }
     }
@@ -1104,18 +1195,6 @@ class AppViewModel @JvmOverloads constructor(
     fun cancelAddServer() {
         mutableState.update {
             it.copy(prefillServer = null, prefillUsername = null, validatedServer = null, error = null)
-        }
-    }
-
-    private fun connect(target: MobileGateway, server: String, username: String, credential: String) {
-        val generation = beginAuthTransition() ?: return
-        authJob = viewModelScope.launch {
-            target.signIn(server, username, credential).fold(
-                onSuccess = { session ->
-                    if (generation == sessionGeneration) activateSession(target, session)
-                },
-                onFailure = { error -> failAuthTransition(generation, error) },
-            )
         }
     }
 
@@ -1136,7 +1215,23 @@ class AppViewModel @JvmOverloads constructor(
     /** A failed connect/switch leaves the previous session live; resume it. */
     private fun failAuthTransition(generation: Long, error: Throwable) {
         if (generation != sessionGeneration) return
-        mutableState.update { it.copy(loading = false, authBusy = false, error = error.message) }
+        if (error is EnterpriseUpgradeBlockedException) {
+            mutableState.update {
+                it.copy(
+                    loading = false,
+                    authBusy = false,
+                    enterpriseBlockedUpgrade = EnterpriseUpgradeBlock(
+                        server = error.server,
+                        enterpriseName = error.enterpriseName,
+                        compatibility = error.compatibility,
+                        message = error.message,
+                    ),
+                    error = null,
+                )
+            }
+        } else {
+            mutableState.update { it.copy(loading = false, authBusy = false, error = error.message) }
+        }
         // A 401 on switch cleared the saved token; show the entry as expired.
         refreshSavedServers()
         if (mutableState.value.session != null) {
@@ -1193,10 +1288,18 @@ class AppViewModel @JvmOverloads constructor(
             it.copy(
                 session = session,
                 restoringSession = false,
+                switchingSpace = false,
                 loading = false,
                 authBusy = false,
                 prefillServer = null,
                 prefillUsername = null,
+                signInPrefillServer = null,
+                signInPrefillEnterprise = false,
+                signInPrefillUsername = null,
+                signInInviteToken = null,
+                enterprisePausedOffline = null,
+                enterpriseBlockedUpgrade = null,
+                enterpriseInvitePrompt = null,
                 validatedServer = null,
                 authChecking = false,
                 conversations = emptyList(),
@@ -1226,10 +1329,13 @@ class AppViewModel @JvmOverloads constructor(
                 liveVoiceConversationId = null,
                 liveVoiceDefaultSpeakerId = null,
                 outbox = outboxStore.read(accountScope(session)),
-                features = FeatureState(settings = it.features.settings),
+                features = FeatureState(
+                    settings = it.features.settings,
+                    voiceInputModePreference = it.features.voiceInputModePreference,
+                ),
                 memoryRefresh = emptyMap(),
                 unseenMemoryBots = emptySet(),
-                activityPanel = ActivityPanelUiState(),
+                activityPanel = ActivityPanelUiState(streamHealthy = it.activityPanel.streamHealthy),
             )
         }
         migrateLegacyPersonalData(session)
@@ -1238,6 +1344,7 @@ class AppViewModel @JvmOverloads constructor(
         loadDirectory()
         loadFeatureData()
         refreshServerUpdate()
+        scheduleActivityPanelRefresh()
         startLiveSync()
         flushOutbox()
     }
@@ -1308,16 +1415,57 @@ class AppViewModel @JvmOverloads constructor(
         }
     }
 
-    /** The bot the activity panel describes: the open single-bot conversation, if any. */
+    /** The bot the activity panel describes: the focused bot (details/chat) or open single-bot chat. */
     private fun activePanelBotId(): String? {
         val state = mutableState.value
+        val focused = state.activityPanel.botId?.takeIf(String::isNotBlank)
+        if (focused != null) return focused
         val conversationId = state.activeConversationId ?: return null
         return state.conversations.firstOrNull { it.id == conversationId && it.isBot }?.botId
             ?.takeIf(String::isNotBlank)
     }
 
-    /** Re-reads the open bot's activity panel now (panel open, retry, reconnect). */
-    fun refreshActivityPanel() = scheduleActivityPanelRefresh()
+    /** Re-reads the activity panel now, optionally switching to a specific bot (e.g. from directory details). */
+    fun refreshActivityPanel(botId: String? = null) {
+        val target = botId?.takeIf(String::isNotBlank)
+        if (target != null && mutableState.value.activityPanel.botId != target) {
+            panelJob?.cancel()
+            panelJob = null
+            panelQueued = false
+            mutableState.update { state ->
+                state.copy(
+                    activityPanel = ActivityPanelUiState(
+                        botId = target,
+                        streamHealthy = state.activityPanel.streamHealthy,
+                    ),
+                )
+            }
+        }
+        scheduleActivityPanelRefresh()
+    }
+
+    /**
+     * The signed-in session is being replaced or cleared: bump the epoch,
+     * cancel panel work started against the old session (a queued refresh
+     * behind a stale job would otherwise be swallowed when that job exits
+     * on the generation change), and drop the old server's panel data so
+     * it cannot show through under the new session.
+     */
+    private fun resetActivityPanelForNewSession() {
+        sessionGeneration += 1
+        panelJob?.cancel()
+        panelJob = null
+        panelPollJob?.cancel()
+        panelPollJob = null
+        panelQueued = false
+        mutableState.update { state ->
+            state.copy(
+                activityPanel = ActivityPanelUiState(
+                    streamHealthy = state.activityPanel.streamHealthy,
+                ),
+            )
+        }
+    }
 
     /**
      * Event bursts collapse into one request in flight plus at most one queued
@@ -1326,11 +1474,13 @@ class AppViewModel @JvmOverloads constructor(
      * [setPanelStreamHealthy] is only the disconnected fallback.
      */
     private fun scheduleActivityPanelRefresh() {
-        if (panelJob?.isActive == true) {
+        if (panelJob?.isActive == true && panelJobGeneration == sessionGeneration) {
             panelQueued = true
             return
         }
+        panelJob?.cancel()
         val generation = sessionGeneration
+        panelJobGeneration = generation
         panelJob = viewModelScope.launch {
             do {
                 panelQueued = false
@@ -1392,10 +1542,13 @@ class AppViewModel @JvmOverloads constructor(
     suspend fun loadActivityTaskDetail(taskId: String): Result<PanelTaskDetail> {
         val api = activeGateway as? MobileFeatureApi
             ?: return Result.failure(IllegalStateException("Activity needs a connected server."))
+        val generation = sessionGeneration
         return runCatching {
-            parsePanelTaskDetail(
+            val detail = parsePanelTaskDetail(
                 api.request(HttpMethod.GET, "/api/activity/panel/tasks/${panelPathSegment(taskId)}"),
             )
+            check(generation == sessionGeneration) { "Session changed while loading." }
+            detail
         }
     }
 
@@ -1427,14 +1580,22 @@ class AppViewModel @JvmOverloads constructor(
                     state.copy(
                         activityPanel = panel.copy(
                             // Drop it at once; the reload confirms, and a failed
-                            // reload must not resurrect a decided approval.
-                            data = panel.data?.copy(
+                            // reload must not resurrect a decided approval. An
+                            // object still pending afterwards (draft mid-send
+                            // or reopened after a failed send) stays queued.
+                            data = if (result.pending) panel.data else panel.data?.copy(
                                 approvals = panel.data.approvals.filterNot { it.id == approval.id },
                             ),
-                            notice = if (approve) {
-                                PanelNotice.Approved(++panelNoticeSeq, result.kind.ifEmpty { approval.kind })
-                            } else {
-                                PanelNotice.Rejected(++panelNoticeSeq)
+                            notice = when {
+                                result.pending -> PanelNotice.StillPending(
+                                    ++panelNoticeSeq,
+                                    sending = result.status == "sending",
+                                )
+                                approve -> PanelNotice.Approved(
+                                    ++panelNoticeSeq,
+                                    result.kind.ifEmpty { approval.kind },
+                                )
+                                else -> PanelNotice.Rejected(++panelNoticeSeq)
                             },
                         ),
                     )
@@ -1479,9 +1640,61 @@ class AppViewModel @JvmOverloads constructor(
             }
             return false
         } finally {
-            mutableState.update { state ->
-                if (state.activityPanel.busyApprovalId != approval.id) state
-                else state.copy(activityPanel = state.activityPanel.copy(busyApprovalId = null))
+            if (generation == sessionGeneration) {
+                mutableState.update { state ->
+                    if (state.activityPanel.busyApprovalId != approval.id) state
+                    else state.copy(activityPanel = state.activityPanel.copy(busyApprovalId = null))
+                }
+            }
+        }
+    }
+
+    /**
+     * Removes a finished task from the panel. It leaves the list at once; when
+     * the server refuses (still running, not yours) the row comes back with a
+     * notice, and the next refresh settles whatever the server holds.
+     */
+    fun dismissActivityTask(task: PanelTask) {
+        val api = activeGateway as? MobileFeatureApi ?: return
+        val generation = sessionGeneration
+        val before = mutableState.value.activityPanel.data
+        mutableState.update { state ->
+            val panel = state.activityPanel
+            state.copy(
+                activityPanel = panel.copy(
+                    data = panel.data?.copy(
+                        today = panel.data.today.filterNot { it.id == task.id },
+                        earlier = panel.data.earlier.filterNot { it.id == task.id },
+                    ),
+                ),
+            )
+        }
+        viewModelScope.launch {
+            try {
+                api.request(
+                    HttpMethod.POST,
+                    "/api/activity/panel/tasks/${panelPathSegment(task.id)}/dismiss",
+                    JsonObject(emptyMap()),
+                )
+                if (generation == sessionGeneration) scheduleActivityPanelRefresh()
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (generation != sessionGeneration) return@launch
+                val message = (error as? OutcomeGoRequestException)?.error?.message.orEmpty()
+                mutableState.update { state ->
+                    state.copy(
+                        activityPanel = state.activityPanel.copy(
+                            data = before ?: state.activityPanel.data,
+                            notice = if (message.isNotBlank()) {
+                                PanelNotice.ServerError(++panelNoticeSeq, message)
+                            } else {
+                                PanelNotice.RemoveFailed(++panelNoticeSeq)
+                            },
+                        ),
+                    )
+                }
+                scheduleActivityPanelRefresh()
             }
         }
     }
@@ -1494,12 +1707,13 @@ class AppViewModel @JvmOverloads constructor(
     }
 
     /**
-     * Stops the generating reply in the open direct chat, or the whole
-     * round in a group. Queued runs behind a direct chat's reply are left
-     * alone. Failure restores the button and says so; it never claims a
-     * stop the server did not confirm.
+     * Stops the generating reply in the open direct chat. In a group the
+     * user chose: Current stops only the member generating now (the queue
+     * behind it relays on), All ends the whole round. Queued runs are
+     * left alone either way. Failure restores the button and says so; it
+     * never claims a stop the server did not confirm.
      */
-    fun stopGeneration() {
+    fun stopGeneration(choice: GroupStopChoice = GroupStopChoice.All) {
         val current = mutableState.value
         val channelId = current.activeConversationId ?: return
         if (channelId in current.stoppingByChannel) return
@@ -1511,6 +1725,7 @@ class AppViewModel @JvmOverloads constructor(
             isGroup = conversation.isGroup,
             isBotDm = conversation.isBot,
             runs = current.activeRuns,
+            choice = choice,
         ) ?: return
         val targeted = target.targetedRunIds
         val generation = sessionGeneration
@@ -1533,10 +1748,18 @@ class AppViewModel @JvmOverloads constructor(
                 mutableState.update {
                     it.copy(
                         stoppingByChannel = withoutStopping(it.stoppingByChannel, channelId),
-                        stopWarning = it.stopWarning ?: stopText(
-                            "Stopping is taking longer than expected. You can try again.",
-                            "停止耗时超出预期，可以重试。",
-                        ),
+                        // Unlock either way, but warn only in the channel
+                        // the stop belongs to, never in one switched to since.
+                        stopWarning = it.stopWarning ?: if (
+                            stopTimeoutWarningApplies(it.activeConversationId, channelId)
+                        ) {
+                            stopText(
+                                "Stopping is taking longer than expected. You can try again.",
+                                "停止耗时超出预期，可以重试。",
+                            )
+                        } else {
+                            null
+                        },
                     )
                 }
             }
@@ -1607,7 +1830,9 @@ class AppViewModel @JvmOverloads constructor(
      */
     private fun setPanelStreamHealthy(healthy: Boolean) {
         val wasHealthy = mutableState.value.activityPanel.streamHealthy
-        if (wasHealthy == healthy && (healthy || panelPollJob?.isActive == true)) return
+        val pollCurrent = panelPollJob?.isActive == true &&
+            panelPollGeneration == sessionGeneration
+        if (wasHealthy == healthy && (healthy || pollCurrent)) return
         mutableState.update {
             it.copy(activityPanel = it.activityPanel.copy(streamHealthy = healthy))
         }
@@ -1615,8 +1840,10 @@ class AppViewModel @JvmOverloads constructor(
             panelPollJob?.cancel()
             panelPollJob = null
             scheduleActivityPanelRefresh()
-        } else if (panelPollJob?.isActive != true) {
+        } else if (!pollCurrent) {
+            panelPollJob?.cancel()
             val generation = sessionGeneration
+            panelPollGeneration = generation
             panelPollJob = viewModelScope.launch {
                 while (isActive && generation == sessionGeneration &&
                     !mutableState.value.activityPanel.streamHealthy
@@ -1682,6 +1909,8 @@ class AppViewModel @JvmOverloads constructor(
         run {
             runCatching { gatewayAtStart.conversations() }
                 .onSuccess { rows ->
+                    // A space switch superseded this load; its rows (and search index
+                    // writes under the new account scope) must not land.
                     if (generation != sessionGeneration) return@onSuccess
                     mutableState.update { it.copy(conversations = rows) }
                     // A deep link can open a chat before the directory (and its
@@ -2100,6 +2329,19 @@ class AppViewModel @JvmOverloads constructor(
                 val pending = mutableState.value.outbox.firstOrNull { it.failure == null } ?: return@launch
                 val delivery = try {
                     live.deliveryStatus(pending.channelId, pending.id)
+                } catch (expired: SessionExpiredException) {
+                    if (generation == sessionGeneration) {
+                        applyRestoreResult(
+                            SessionRestoreResult.SessionExpired(
+                                server = expired.server,
+                                userId = expired.userId,
+                                spaceKind = expired.spaceKind,
+                                enterpriseName = expired.enterpriseName,
+                                message = expired.message,
+                            ),
+                        )
+                    }
+                    break
                 } catch (blocked: EnterpriseUpgradeBlockedException) {
                     mutableState.update { state ->
                         state.copy(
@@ -2200,6 +2442,19 @@ class AppViewModel @JvmOverloads constructor(
                     if (failureDelay > 500L) refreshMemoryAfterReconnect()
                     flushOutbox()
                     failureDelay = 500L
+                } catch (expired: SessionExpiredException) {
+                    if (generation == sessionGeneration) {
+                        applyRestoreResult(
+                            SessionRestoreResult.SessionExpired(
+                                server = expired.server,
+                                userId = expired.userId,
+                                spaceKind = expired.spaceKind,
+                                enterpriseName = expired.enterpriseName,
+                                message = expired.message,
+                            ),
+                        )
+                    }
+                    break
                 } catch (blocked: EnterpriseUpgradeBlockedException) {
                     mutableState.update { state ->
                         state.copy(
@@ -2321,7 +2576,7 @@ class AppViewModel @JvmOverloads constructor(
         run {
             runCatching { gatewayAtStart.historyPage(conversationId) }
                 .onSuccess { page ->
-                    // The user may have switched chats or servers while this request was in flight.
+                    // The user may have switched chats or spaces while this was in flight.
                     if (generation != sessionGeneration) return@onSuccess
                     if (mutableState.value.activeConversationId != conversationId) return@onSuccess
                     mutableState.update {
@@ -2873,8 +3128,7 @@ class AppViewModel @JvmOverloads constructor(
         val pendingAuth = authJob
         authJob?.cancel()
         authJob = null
-        sessionGeneration += 1
-        searchGeneration += 1
+        retireSessionGeneration()
         stopSessionJobs()
         AndroidLiveVoiceForeground.stop(getApplication())
         AndroidNetworkProvider.stop(getApplication())
@@ -2895,6 +3149,9 @@ class AppViewModel @JvmOverloads constructor(
         inFlightChatDownloads.clear()
         runLocalIndexUpdate("launcher shortcuts") { launcherShortcuts.clear() }
         val gatewayToSignOut = activeGateway
+        resetActivityPanelForNewSession()
+        syncJob?.cancel()
+        outboxJob?.cancel()
         val preservedSettings = mutableState.value.features.settings
         val preservedVoiceInputMode = mutableState.value.features.voiceInputModePreference
         viewModelScope.launch {

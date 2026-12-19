@@ -45,6 +45,8 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -91,6 +93,7 @@ import com.outcomego.android.ui.designsystem.SpatialSpacing
 import com.outcomego.android.ui.designsystem.SpatialTheme
 import com.outcomego.features.Attachment
 import com.outcomego.features.ComposerTrailingAction
+import com.outcomego.features.GroupStopChoice
 import com.outcomego.features.composerTrailingAction
 import com.outcomego.features.FeatureOperationState
 import com.outcomego.features.FileGlyph
@@ -122,7 +125,7 @@ internal fun ChatBottomBar(
     stopAvailable: Boolean = false,
     stopping: Boolean = false,
     stopIsGroup: Boolean = false,
-    onStop: () -> Unit = {},
+    onStop: (GroupStopChoice) -> Unit = {},
     stopWarning: String? = null,
     composerFocusedState: MutableState<Boolean>,
     composerFocusRequester: FocusRequester,
@@ -306,7 +309,7 @@ internal fun ChatComposer(
     stopAvailable: Boolean = false,
     stopping: Boolean = false,
     stopIsGroup: Boolean = false,
-    onStop: () -> Unit = {},
+    onStop: (GroupStopChoice) -> Unit = {},
     isFocused: Boolean,
     onFocusChange: (Boolean) -> Unit,
     focusRequester: FocusRequester,
@@ -325,6 +328,7 @@ internal fun ChatComposer(
     val expanded = isFocused || draft.isNotBlank()
     val expandedState = rememberUpdatedState(expanded)
     var attachMenuOpen by remember { mutableStateOf(false) }
+    var stopMenuOpen by remember { mutableStateOf(false) }
     val measurePolicy = remember {
         MeasurePolicy { measurables, constraints ->
             val buttonConstraints = constraints.copy(minWidth = 0, minHeight = 0)
@@ -506,8 +510,18 @@ internal fun ChatComposer(
                             action == ComposerTrailingAction.Stopping
                         ) {
                             val isStopping = action == ComposerTrailingAction.Stopping
+                            Box {
                             IconButton(
-                                onClick = { haptic.play(HapticEffect.Medium); onStop() },
+                                onClick = {
+                                    haptic.play(HapticEffect.Medium)
+                                    // A group chooses what Stop means; a
+                                    // direct chat stops at once.
+                                    if (stopIsGroup) {
+                                        stopMenuOpen = true
+                                    } else {
+                                        onStop(GroupStopChoice.All)
+                                    }
+                                },
                                 enabled = !isStopping,
                                 modifier = Modifier
                                     .size(40.dp)
@@ -544,7 +558,7 @@ internal fun ChatComposer(
                                             Icons.Default.Stop,
                                             contentDescription = stringResource(
                                                 if (stopIsGroup) {
-                                                    R.string.chat_stop_all_replies
+                                                    R.string.chat_stop
                                                 } else {
                                                     R.string.chat_stop_generating
                                                 },
@@ -554,6 +568,29 @@ internal fun ChatComposer(
                                         )
                                     }
                                 }
+                            }
+                            DropdownMenu(
+                                expanded = stopMenuOpen && !isStopping,
+                                onDismissRequest = { stopMenuOpen = false },
+                                modifier = Modifier.testTag("stop-options"),
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.chat_stop_current_bot)) },
+                                    onClick = {
+                                        stopMenuOpen = false
+                                        onStop(GroupStopChoice.Current)
+                                    },
+                                    modifier = Modifier.testTag("stop-current-bot"),
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.chat_stop_all)) },
+                                    onClick = {
+                                        stopMenuOpen = false
+                                        onStop(GroupStopChoice.All)
+                                    },
+                                    modifier = Modifier.testTag("stop-all"),
+                                )
+                            }
                             }
                         } else {
                             IconButton(

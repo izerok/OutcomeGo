@@ -2,6 +2,7 @@ import { ArrowUp, X } from "lucide-react";
 import { createDictateGesture, MIC_STILL_STARTING, releasesDictate } from "../hooks/dictate-gesture";
 import { isMac, isShortcut, shortcutBinding, useShortcutBindings } from "../hooks/use-shortcut-bindings";
 import { FN_KEY, shortcutText } from "../lib/keyboard-shortcuts";
+import { scheduleIdle } from "../lib/idle-callback";
 import {
   lazy,
   Suspense,
@@ -272,8 +273,7 @@ export function ScreenBotApp() {
   const voiceLayerMode = voiceMode ?? lastVoiceMode.current;
   useEffect(() => {
     if (!roster.dictation) return;
-    const idle = window.requestIdleCallback(() => void loadVoiceLayer());
-    return () => window.cancelIdleCallback(idle);
+    return scheduleIdle(() => void loadVoiceLayer());
   }, [roster.dictation]);
   const cancelDictation = useCallback(() => {
     sendAfterDictation.current = false;

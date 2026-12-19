@@ -64,7 +64,53 @@ jobs:
             echo "image_prefix=$prefix"
           } >> "$GITHUB_OUTPUT"
 
+  # No checkout or release secrets in the only job allowed to cancel Actions runs.
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      actions: write
+    steps:
+      - name: Stop this attempt after the first failed job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          errors=0
+          while true; do
+            if ! jobs=$(gh api --paginate "$run/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" |
+                jq -s '[.[].jobs[] | select(.name != "monitor")]'); then
+              errors=$((errors + 1))
+              if (( errors >= 3 )); then
+                echo "::warning::Cannot read job status. Native matrix cancellation and release gates remain active."
+                exit 0
+              fi
+              sleep 15
+              continue
+            fi
+            errors=0
+            failure=$(jq -r '[.[] | select(.conclusion == "failure" or .conclusion == "timed_out")]
+              | min_by(.completed_at) // empty | "\(.name) (\(.conclusion)): \(.html_url)"' <<< "$jobs")
+            if [[ -n "$failure" ]]; then
+              echo "::error::$failure"
+              echo "First failed job: $failure" >> "$GITHUB_STEP_SUMMARY"
+              if jq -e 'any(.status != "completed")' <<< "$jobs" >/dev/null; then
+                gh api --method POST "$run/cancel"
+              fi
+              exit 1
+            fi
+            # Publish is the final job, including when it is skipped on a branch dry run.
+            if jq -e 'any(.name == "publish" and (.status == "in_progress" or .status == "completed"))' <<< "$jobs" >/dev/null; then
+              exit 0
+            fi
+            sleep 15
+          done
+
   ci:
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/ci.yml
     with:
       run_docker: false
@@ -79,7 +125,7 @@ jobs:
       contents: read
       packages: write
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         image: [server, worker, migrate, computer]
         arch: [amd64, arm64]
@@ -92,11 +138,6 @@ jobs:
           - { image: computer, file: docker/computer.Dockerfile, target: "" }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Free disk space
-        if: matrix.image == 'computer'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         if: needs.meta.outputs.publish == 'true'
@@ -141,6 +182,11 @@ jobs:
             echo "base_ref=$base_ref"
             echo "base_tag=$base_tag"
           } >> "$GITHUB_OUTPUT"
+      - name: Free disk space
+        if: matrix.image == 'computer' && steps.inputs.outputs.digest == ''
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - name: Build the Computer base on a recipe cache miss
         id: base
         if: matrix.image == 'computer' && steps.inputs.outputs.digest == '' && steps.inputs.outputs.base_ref == 'computer-base' && needs.meta.outputs.publish == 'true'
@@ -210,15 +256,23 @@ jobs:
           retention-days: 1
 
   merge-images:
-    needs: [meta, ci, images]
-    if: needs.meta.outputs.publish == 'true'
+    # These versioned tags are externally visible. Require every enabled build first.
+    needs: [meta, ci, images, cli-build, desktop, android, macos, windows-engine, macos-engine]
+    if: >-
+      ${{ !cancelled()
+      && needs.meta.result == 'success' && needs.meta.outputs.publish == 'true'
+      && needs.ci.result == 'success' && needs.images.result == 'success'
+      && needs.cli-build.result == 'success' && needs.desktop.result == 'success'
+      && (vars.RELEASE_ANDROID != 'true' || needs.android.result == 'success')
+      && (vars.RELEASE_MACOS != 'true' || (needs.macos.result == 'success' && needs.macos-engine.result == 'success'))
+      && (vars.RELEASE_WINDOWS_ENGINE != 'true' || needs.windows-engine.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
       packages: write
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         image: [server, worker, migrate, computer]
     env:
@@ -260,6 +314,7 @@ jobs:
     # Users pull these images anonymously. GHCR packages start private, so the first release
     # fails here until each package is set to public; then re-run the failed jobs.
     needs: [meta, merge-images]
+    if: ${{ !cancelled() && needs.merge-images.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -273,15 +328,13 @@ jobs:
           PREFIX: ${{ needs.meta.outputs.image_prefix }}
         run: |
           set -euo pipefail
-          failed=0
           for image in server worker migrate computer; do
             digest=$(cat "digests/outcomego-$image.digest")
             if ! docker pull "$PREFIX-$image@$digest"; then
               echo "::error::Anonymous pull of $PREFIX-$image failed. Make the package public: ${GITHUB_SERVER_URL}/users/${GITHUB_REPOSITORY_OWNER}/packages/container/outcomego-$image/settings"
-              failed=1
+              exit 1
             fi
           done
-          exit $failed
 
   # ── CLI, Compose file and signatures ─────────────────────────────────────────
   cli-build:
@@ -332,6 +385,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-engine
+          compression-level: 0
           path: dist/windows-engine/*
           if-no-files-found: error
           retention-days: 7
@@ -342,7 +396,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - { architecture: arm64, runner: macos-15, primary: true }
@@ -477,6 +531,16 @@ jobs:
             [ -f "$asset" ] || continue
             bun apps/cli/scripts/sign-release.ts "$asset"
           done
+      - name: Record signed engine inputs without uploading the binaries twice
+        if: vars.RELEASE_WINDOWS_ENGINE == 'true' || vars.RELEASE_MACOS == 'true'
+        working-directory: dist/core
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          engines=(outcomego-engine-*.tar.gz outcomego-engine-*.qcow2)
+          (( ${#engines[@]} > 0 ))
+          sha256sum "${engines[@]}" > engine-inputs.sha256
+          mv "${engines[@]}" ../
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: core
@@ -489,7 +553,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         os: [ubuntu-latest, windows-latest]
     defaults:
@@ -548,6 +612,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-${{ runner.os }}
+          compression-level: 0
           path: |
             apps/desktop/release/OutcomeGo-*
             apps/desktop/release/latest*.yml
@@ -560,7 +625,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - { architecture: arm64, runner: macos-26 }
@@ -621,6 +686,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-macOS-${{ matrix.architecture }}
+          compression-level: 0
           path: |
             apps/desktop/release/OutcomeGo-*
             apps/desktop/release/latest*.yml
@@ -713,6 +779,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android
+          compression-level: 0
           path: |
             dist/*.apk
             dist/android-update.json
@@ -720,8 +787,10 @@ jobs:
 
   # ── iOS (App Store Connect upload) ────────────────────────────────────────
   ios:
-    needs: [meta]
-    if: ${{ vars.RELEASE_IOS == 'true' && needs.meta.outputs.publish == 'true' }}
+    needs: [meta, sign, verify-images]
+    if: >-
+      ${{ !cancelled() && vars.RELEASE_IOS == 'true' && needs.meta.outputs.publish == 'true'
+      && needs.sign.result == 'success' && needs.verify-images.result == 'success' }}
     runs-on: ${{ vars.IOS_RUNNER || 'xcode-27' }}
     timeout-minutes: 90
     steps:
@@ -767,7 +836,10 @@ jobs:
       && needs.ci.result == 'success'
       && needs.verify-images.result == 'success'
       && needs.sign.result == 'success'
-      && needs.desktop.result == 'success' }}
+      && needs.desktop.result == 'success'
+      && (vars.RELEASE_ANDROID != 'true' || needs.android.result == 'success')
+      && (vars.RELEASE_MACOS != 'true' || needs.macos.result == 'success')
+      && (vars.RELEASE_IOS != 'true' || needs.ios.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -775,17 +847,19 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: core
-          path: artifacts/core
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: desktop-*
+          pattern: '{core,desktop-*,android,windows-engine,macos-engine-*}'
           path: artifacts
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: needs.android.result == 'success'
-        with:
-          name: android
-          path: artifacts/android
+      - name: Verify original binaries against the signing job
+        if: vars.RELEASE_WINDOWS_ENGINE == 'true' || vars.RELEASE_MACOS == 'true'
+        working-directory: artifacts/core
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mv ../windows-engine/outcomego-engine-*.tar.gz ../macos-engine-*/outcomego-engine-*.{tar.gz,qcow2} .
+          engines=(outcomego-engine-*.tar.gz outcomego-engine-*.qcow2)
+          (( ${#engines[@]} > 0 ))
+          sha256sum "${engines[@]}" | diff -u engine-inputs.sha256 -
+          mv engine-inputs.sha256 ../
       - name: Assemble the release files and checksums
         env:
           RELEASE_WINDOWS_ENGINE: ${{ vars.RELEASE_WINDOWS_ENGINE }}

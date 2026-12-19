@@ -94,6 +94,7 @@ import com.outcomego.android.ui.designsystem.SpatialSecondaryButton
 import com.outcomego.android.ui.designsystem.SpatialSpacing
 import com.outcomego.android.ui.designsystem.SpatialTheme
 import com.outcomego.android.ui.screens.auth.SignInScreen
+import com.outcomego.android.ui.screens.chat.ActivityPanelTab
 import com.outcomego.android.ui.screens.chat.ChatScreen
 import com.outcomego.android.ui.screens.details.BotDetailsScreen
 import com.outcomego.android.data.BotMemoryApi
@@ -149,7 +150,7 @@ import kotlinx.coroutines.isActive
 private const val LOGIN = "login"
 private const val DIRECTORY = "directory"
 private const val CHAT = "chat/{conversationId}"
-private const val BOT_DETAILS = "bot/{conversationId}/details"
+private const val BOT_DETAILS = "bot/{conversationId}/details?tab={tab}"
 private const val BOT_MEMORY = "bot/{conversationId}/memory"
 private const val BOT_LIBRARY = "bot/{conversationId}/library"
 private const val PROFILE = "conversation/{conversationId}/profile"
@@ -511,6 +512,7 @@ fun OutcomeGoApp(
                         validatedEnterpriseName = state.validatedEnterpriseName,
                         prefillServer = state.signInPrefillServer,
                         prefillEnterprise = state.signInPrefillEnterprise,
+                        prefillUsername = state.signInPrefillUsername,
                         error = state.error,
                         savedSpaces = loginSavedSpaces,
                         switchingSpace = state.switchingSpace,
@@ -592,8 +594,18 @@ fun OutcomeGoApp(
                         onToggleSection = appViewModel::toggleSection,
                     )
                 }
-                spatialComposable(BOT_DETAILS, arguments = listOf(navArgument("conversationId") { type = NavType.StringType })) { entry ->
+                spatialComposable(
+                    BOT_DETAILS,
+                    arguments = listOf(
+                        navArgument("conversationId") { type = NavType.StringType },
+                        navArgument("tab") {
+                            type = NavType.StringType
+                            defaultValue = "settings"
+                        },
+                    ),
+                ) { entry ->
                     val id = entry.arguments?.getString("conversationId").orEmpty()
+                    val initialTab = ActivityPanelTab.fromRouteArg(entry.arguments?.getString("tab"))
                     val conversation = state.conversations.firstOrNull { it.id == id }
                         ?: state.hiddenConversations.firstOrNull { it.id == id }
                     val botId = conversation?.botId
@@ -610,15 +622,31 @@ fun OutcomeGoApp(
                         appViewModel.loadChannelLibrary(id, refresh = false)
                         if (!botId.isNullOrBlank()) {
                             appViewModel.loadRoutinesForBot(botId)
+                            appViewModel.refreshActivityPanel(botId)
                         }
                     }
                     val routinesState = botId?.let { state.features.routinesByBotId[it] ?: FeatureLoadState.Loading }
                     val libraryState = state.features.libraryByChannelId[id]
                     BotDetailsScreen(
                         conversation = conversation,
+                        accountName = state.session?.accountName.orEmpty(),
                         routinesState = routinesState,
                         libraryState = libraryState,
                         isEnterpriseSpace = isEnterpriseSpace,
+                        activityPanel = state.activityPanel,
+                        initialTab = initialTab,
+                        onRefreshActivityPanel = { appViewModel.refreshActivityPanel(botId) },
+                        onLoadActivityTask = appViewModel::loadActivityTaskDetail,
+                        onDecideActivityApproval = appViewModel::decideActivityApproval,
+                        onDismissActivityTask = appViewModel::dismissActivityTask,
+                        onClearActivityPanelNotice = appViewModel::clearActivityPanelNotice,
+                        onOpenGoal = { outcomeId ->
+                            if (!outcomesTurnedOff) {
+                                outcomeOpening = com.outcomego.mobile.core.OutcomeLinkTarget(outcomeId = outcomeId)
+                                outcomeOpeningGeneration += 1
+                                navController.navigate(OUTCOMES) { launchSingleTop = true }
+                            }
+                        },
                         onBack = { navController.popBackStack() },
                         onOpenChat = {
                             appViewModel.openConversation(id)
@@ -778,7 +806,10 @@ fun OutcomeGoApp(
                         if (state.activeConversationId != id) {
                             appViewModel.openConversation(id)
                         } else {
-                            conversation?.botId?.let(appViewModel::loadRoutinesForBot)
+                            conversation?.botId?.let { botId ->
+                                appViewModel.loadRoutinesForBot(botId)
+                                appViewModel.refreshActivityPanel(botId)
+                            }
                         }
                     }
                     ChatScreen(
@@ -811,8 +842,11 @@ fun OutcomeGoApp(
                             if (conversation?.isGroup == true) {
                                 navController.navigate("conversation/$id/profile")
                             } else {
-                                navController.navigate("bot/$id/details")
+                                navController.navigate("bot/$id/details?tab=settings")
                             }
+                        },
+                        onOpenActivityHub = { tab ->
+                            navController.navigate("bot/$id/details?tab=${tab.name.lowercase()}")
                         },
                         onDraftChange = appViewModel::updateDraft,
                         onSend = appViewModel::sendDraft,
@@ -865,10 +899,7 @@ fun OutcomeGoApp(
                         activity = state.activity,
                         bot = conversation,
                         activityPanel = state.activityPanel,
-                        onRefreshActivityPanel = appViewModel::refreshActivityPanel,
-                        onLoadActivityTask = appViewModel::loadActivityTaskDetail,
-                        onDecideActivityApproval = appViewModel::decideActivityApproval,
-                        onClearActivityPanelNotice = appViewModel::clearActivityPanelNotice,
+                        onRefreshActivityPanel = { appViewModel.refreshActivityPanel(conversation?.botId) },
                         stopAvailable = conversation != null &&
                             state.activeConversationId == id &&
                             stopTargetFor(

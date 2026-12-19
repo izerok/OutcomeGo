@@ -132,7 +132,7 @@ describe.if(Boolean(databaseUrl))("Spec 018 · Personal workspace model usage de
       botId: botBeta.id,
       ownershipEpoch: 1,
       runId: null,
-      capability: "utility",
+      capability: "background",
       runtimeEngine: "pi",
       providerId: "anthropic",
       modelId: "claude-sonnet-4",
@@ -180,7 +180,7 @@ describe.if(Boolean(databaseUrl))("Spec 018 · Personal workspace model usage de
       botId: null,
       ownershipEpoch: 0,
       runId: null,
-      capability: "utility",
+      capability: "background",
       runtimeEngine: "pi",
       providerId: "magpie01",
       modelId: "deepseek-v4.1-flash",
@@ -446,5 +446,183 @@ describe.if(Boolean(databaseUrl))("Spec 018 · Personal workspace model usage de
     expect(errJson.error.code).toBe(ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR);
 
     await prisma.modelUsageRecord.deleteMany({ where: { spaceMode: "personal" } });
+  });
+
+  test("automatically merges historical subagent (computerUse and executor) usage into the owning parent bot", async () => {
+    await prisma.modelUsageRecord.deleteMany({ where: { spaceMode: "personal" } });
+
+    const parentBot = await prisma.bot.create({
+      data: {
+        name: "哆哆",
+        description: "Parent assistant",
+        defaultDirectory: "/workspace/duoduo",
+      },
+    });
+    const computerUseChildBot = await prisma.bot.create({
+      data: {
+        name: "清华招标采购网搜IT设备项目",
+        title: "Subagent (computerUse)",
+        description: "Background subagent owned by 哆哆",
+        hiddenFromSidebar: true,
+        defaultDirectory: "/workspace/duoduo",
+      },
+    });
+    const executorChildBot = await prisma.bot.create({
+      data: {
+        name: "整理采购数据",
+        title: "Subagent (executor)",
+        description: "Background subagent owned by 哆哆",
+        hiddenFromSidebar: true,
+        defaultDirectory: "/workspace/duoduo",
+      },
+    });
+    const parentRunId = crypto.randomUUID();
+    const parentChannelId = crypto.randomUUID();
+    await prisma.subagent.createMany({
+      data: [
+        {
+          parentBotId: parentBot.id,
+          childBotId: computerUseChildBot.id,
+          parentRunId,
+          parentChannelId,
+          launchCallId: `call-cu-${crypto.randomUUID()}`,
+          description: computerUseChildBot.name,
+          prompt: "Search procurement portal",
+          subagentType: "computerUse",
+          status: "completed",
+          outputPath: `/tmp/${computerUseChildBot.id}.jsonl`,
+        },
+        {
+          parentBotId: parentBot.id,
+          childBotId: executorChildBot.id,
+          parentRunId,
+          parentChannelId,
+          launchCallId: `call-exec-${crypto.randomUUID()}`,
+          description: executorChildBot.name,
+          prompt: "Summarize results",
+          subagentType: "executor",
+          status: "completed",
+          outputPath: `/tmp/${executorChildBot.id}.jsonl`,
+        },
+      ],
+    });
+
+    const governance = new WorkspaceModelGovernanceService(prisma, {
+      env: () => ({ OUTCOMEGO_SERVER_KIND: "personal_server" }),
+    });
+    const now = new Date("2026-12-16T08:00:00.000Z");
+
+    // Parent bot direct chat usage: 1000 input + 200 output = 1200
+    await governance.usageMeter.recordUsage({
+      invocationId: `inv-parent-direct-${crypto.randomUUID()}`,
+      spaceMode: "personal",
+      spaceId: "personal",
+      ownerUserId: "local-owner",
+      botId: parentBot.id,
+      ownershipEpoch: 1,
+      runId: null,
+      capability: "chat",
+      runtimeEngine: "pi",
+      providerId: "openai",
+      modelId: "gpt-5",
+      taskType: "chat",
+      usageStatus: "known",
+      inputTokens: 1000,
+      cachedInputTokens: 100,
+      outputTokens: 200,
+      reasoningTokens: 0,
+      costBearer: null,
+      sideEffectPending: false,
+      occurredAt: "2026-12-16T07:00:00.000Z",
+    });
+
+    // Historical computerUse subagent row still pointing at childBotId (with old taskType="chat"): 2000 + 500 + 300 = 2800
+    await prisma.modelUsageRecord.create({
+      data: {
+        invocationId: `inv-child-cu-legacy-${crypto.randomUUID()}`,
+        spaceMode: "personal",
+        spaceId: "personal",
+        ownerUserId: "local-owner",
+        botId: computerUseChildBot.id,
+        ownershipEpoch: 1,
+        runId: null,
+        capability: "chat",
+        runtimeEngine: "pi",
+        providerId: "openai",
+        modelId: "gpt-5",
+        taskType: "chat",
+        usageStatus: "known",
+        inputTokens: 2000,
+        cachedInputTokens: 500,
+        outputTokens: 300,
+        reasoningTokens: 0,
+        occurredAt: new Date("2026-12-16T07:05:00.000Z"),
+      },
+    });
+
+    // Historical executor subagent row still pointing at childBotId: 800 + 200 = 1000
+    await prisma.modelUsageRecord.create({
+      data: {
+        invocationId: `inv-child-exec-legacy-${crypto.randomUUID()}`,
+        spaceMode: "personal",
+        spaceId: "personal",
+        ownerUserId: "local-owner",
+        botId: executorChildBot.id,
+        ownershipEpoch: 1,
+        runId: null,
+        capability: "chat",
+        runtimeEngine: "pi",
+        providerId: "openai",
+        modelId: "gpt-5",
+        taskType: "chat",
+        usageStatus: "known",
+        inputTokens: 800,
+        cachedInputTokens: 0,
+        outputTokens: 200,
+        reasoningTokens: 0,
+        occurredAt: new Date("2026-12-16T07:10:00.000Z"),
+      },
+    });
+
+    const details = await governance.getPersonalTokenUsageDetails({
+      period: "30d",
+      tzOffsetMinutes: -480,
+      now,
+    });
+
+    // All three records merge into a single parent bot entry; neither subagent appears separately.
+    expect(details.byBot).toHaveLength(1);
+    expect(details.byBot[0]).toMatchObject({
+      key: parentBot.id,
+      botId: parentBot.id,
+      botName: "哆哆",
+      deleted: false,
+      system: false,
+      totalTokens: 5100,
+      inputTokens: 4400,
+      cachedInputTokens: 600,
+      outputTokens: 700,
+      reasoningTokens: 0,
+      invocationCount: 3,
+      sharePercent: 100,
+    });
+
+    // Historical computerUse subagent row is reclassified as cloud_computer in byTaskType.
+    expect(details.byTaskType.find((item) => item.taskType === "cloud_computer")?.totalTokens).toBe(2800);
+    expect(details.byTaskType.find((item) => item.taskType === "chat")?.totalTokens).toBe(2300);
+
+    // 4-dimension conservation
+    const sumTokens = (items: Array<{ totalTokens: number | null }>) =>
+      items.reduce((acc, item) => acc + (item.totalTokens ?? 0), 0);
+    expect(details.summary.totalTokens).toBe(5100);
+    expect(sumTokens(details.byPeriod)).toBe(5100);
+    expect(sumTokens(details.byModel)).toBe(5100);
+    expect(sumTokens(details.byBot)).toBe(5100);
+    expect(sumTokens(details.byTaskType)).toBe(5100);
+
+    await prisma.modelUsageRecord.deleteMany({ where: { spaceMode: "personal" } });
+    await prisma.bot.deleteMany({
+      where: { id: { in: [parentBot.id, computerUseChildBot.id, executorChildBot.id] } },
+    });
   });
 });

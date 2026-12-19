@@ -22,6 +22,9 @@ export interface ActiveTurn {
   taskConfiguration?: TaskConfiguration;
   /** A connected Mac had Messages turned on when the turn started, so the Messages tools are offered. */
   messagesAvailable?: boolean;
+  /** A connected Mac had screen control turned on when the turn started (personal space only). */
+  disableHostScreen?: boolean;
+  screenAvailable?: boolean;
   pluginRuntimePackages?: readonly import("@outcomego/plugin-sdk").PluginRuntimePackage[];
   pluginAbortController?: AbortController;
   closePluginSession?: () => Promise<void>;
@@ -40,6 +43,10 @@ export interface ActiveTurn {
   subagentType: SubagentType | null;
   modelRef: PiModelRef;
   reasoning: PiReasoningLevel;
+  /** Explicit context window cap in tokens configured in Model settings. */
+  contextWindowLimit?: number;
+  /** Explicit auto-compaction trigger ratio (e.g. 0.8 for 80%) configured in Model settings. */
+  compactionRatio?: number;
   cwd: string;
   instructions: string;
   userInfoMessage: BotMessage | null;
@@ -62,9 +69,9 @@ export interface ActiveTurn {
   outcomesEnabled: boolean;
   /** A member's turn in a group chat: the group task board tools are offered (specs/010). */
   groupTasksEnabled: boolean;
-  /** A member's turn in a coordinated group: the coordination tools are offered (specs/020). */
+  /** A member's turn in a coordinated group: the coordination tools are offered (specs/021). */
   groupCoordinationEnabled: boolean;
-  /** This bot coordinates the group: coordinator-only tools are offered only then (specs/020). */
+  /** This bot coordinates the group: coordinator-only tools are offered only then (specs/021). */
   isGroupCoordinator: boolean;
   /** A group room woke this bot: it owes the room the same opening acknowledgement as a private turn. */
   groupTurn?: boolean;

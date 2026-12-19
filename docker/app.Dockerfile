@@ -72,7 +72,8 @@ COPY packages/product-core ./packages/product-core
 COPY packages/shell-jobs ./packages/shell-jobs
 RUN bun packages/plugins/scripts/generate.ts \
   && bun --filter @outcomego/desktop build:web \
-  && rm -f apps/desktop/dist/manifest.json apps/desktop/dist/screenbot.html apps/desktop/dist/botdock.html
+  && rm -f apps/desktop/dist/manifest.json apps/desktop/dist/screenbot.html apps/desktop/dist/botdock.html \
+    apps/desktop/dist/screen-control-overlay.html apps/desktop/dist/screen-control-confirm.html
 
 # The schema sync only needs packages/db and its dependencies (Prisma CLI, its schema
 # engine, and pg), so it gets its own slim stage instead of inheriting the full build stage.

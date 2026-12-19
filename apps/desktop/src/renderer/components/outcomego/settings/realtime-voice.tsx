@@ -169,6 +169,7 @@ export function getVoiceSettingsUiCapabilities(
 
 export interface VoiceSettingsDraft {
   enabled: boolean;
+  realtimeMode: "auto" | "live" | "cascaded" | "classic";
   defaultProvider: VoiceProviderId;
   volcengineApiKey: string;
   volcengineBaseUrl: string;
@@ -266,6 +267,7 @@ export function draftFromVoiceSettingsView(view: VoiceSettingsView): VoiceSettin
 
   return {
     enabled: view.enabled,
+    realtimeMode: view.realtimeMode ?? "auto",
     defaultProvider: view.defaultProvider,
     volcengineApiKey: "",
     volcengineBaseUrl: view.providers.volcengine.baseUrl ?? DEFAULT_VOLCENGINE_BASE_URL,
@@ -323,6 +325,7 @@ export function buildVoiceSettingsPayload(
     draft.sttKind === defaultProvider && draft.ttsKind === defaultProvider;
   const basePayload: VoiceSettingsInput = {
     enabled: draft.enabled,
+    ...((!legacyMode || saved.providers.gemini) && { realtimeMode: draft.realtimeMode }),
     defaultProvider,
     volcengineBaseUrl: draft.volcengineBaseUrl.trim() || DEFAULT_VOLCENGINE_BASE_URL,
     volcengineSttUrl: draft.volcengineSttUrl.trim(),
@@ -665,7 +668,7 @@ export default function RealtimeVoiceSettings() {
       Boolean(draft.deepgramApiKey.trim()) ||
       removeVolcengineKey ||
       removeDeepgramKey
-    : draft.enabled !== initialDraft.enabled ||
+    : draft.realtimeMode !== initialDraft.realtimeMode || draft.enabled !== initialDraft.enabled ||
       draft.volcengineBaseUrl !== initialDraft.volcengineBaseUrl ||
       draft.volcengineSttUrl !== initialDraft.volcengineSttUrl ||
       draft.volcengineTtsUrl !== initialDraft.volcengineTtsUrl ||
@@ -1662,6 +1665,27 @@ export default function RealtimeVoiceSettings() {
               />
             }
           />
+          {saved.capabilities ? (
+            <SettingsRow title={t("Realtime mode")} control={
+              <Select
+                value={draft.localOnly && draft.realtimeMode === "live" ? "auto" : draft.realtimeMode}
+                onValueChange={value => set("realtimeMode", value as VoiceSettingsDraft["realtimeMode"])}
+              >
+                <SelectTrigger aria-label={t("Realtime mode")} className={settingsSelect}><SelectValue /></SelectTrigger>
+                <SettingsSelectContent>
+                  <SelectItem value="auto">{t("Automatic")}</SelectItem>
+                  {saved.providers.gemini && !draft.localOnly ? (
+                    <SelectItem value="live">Gemini Live</SelectItem>
+                  ) : null}
+                  <SelectItem value="cascaded">{t("Default LLM + Voice")}</SelectItem>
+                  <SelectItem value="classic">{t("Classic")}</SelectItem>
+                </SettingsSelectContent>
+              </Select>
+            } />
+          ) : null}
+          {saved.providers.gemini && !draft.localOnly &&
+            (draft.realtimeMode === "auto" || draft.realtimeMode === "live") &&
+            draft.sttKind !== "gemini" && draft.ttsKind !== "gemini" ? keyField("gemini") : null}
           <SettingsRow
             title={t("Voice provider")}
             control={

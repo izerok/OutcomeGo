@@ -83,5 +83,14 @@ if [ "${1:-}" = /usr/lib/outcomego/bin/bun ] && [ "${2:-}" = /app/apps/computer/
   (/usr/lib/outcomego/bin/bun /app/apps/computer/dist/installs-cli.js replay >/dev/null 2>&1 &)
 fi
 
-# Preserve the full inheritable capability set when shells/GUI drop to box.
-exec setpriv --inh-caps +all "$@"
+# Preserve the full available inheritable capability set when shells/GUI drop to box.
+# On LXC or hardened hosts whose bounding set drops some kernel caps (e.g. sys_module, mac_admin),
+# `setpriv --inh-caps +all` fails with EPERM; fall back to raising only the caps in the bounding set.
+if setpriv --inh-caps +all true 2>/dev/null; then
+  exec setpriv --inh-caps +all "$@"
+fi
+avail_caps=$(setpriv --dump 2>/dev/null | sed -n 's/^Capability bounding set: *//p' | tr ',' '\n' | sed '/^$/d; s/^/+/' | paste -sd, -)
+if [ -n "$avail_caps" ] && setpriv --inh-caps "$avail_caps" true 2>/dev/null; then
+  exec setpriv --inh-caps "$avail_caps" "$@"
+fi
+exec "$@"

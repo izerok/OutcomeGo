@@ -702,7 +702,7 @@ describe("API contracts", () => {
     ).toThrow();
     expect(() =>
       Schema.decodeUnknownSync(TodoWriteInput)({
-        todos: Array.from({ length: 257 }, (_, index) => ({
+        todos: Array.from({ length: 65 }, (_, index) => ({
           id: `todo-${index}`,
           content: "bounded",
           status: "pending" as const,

@@ -13,7 +13,7 @@
     },
     "apps/cli": {
       "name": "@outcomego/cli",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "bin": {
         "outcomego": "dist/outcomego.js",
       },
@@ -36,7 +36,7 @@
     },
     "apps/computer": {
       "name": "@outcomego/computer",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@earendil-works/pi-ai": "1.9.0",
         "@earendil-works/pi-coding-agent": "1.9.0",
@@ -70,7 +70,7 @@
     },
     "apps/desktop": {
       "name": "@outcomego/desktop",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "devDependencies": {
         "@dnd-kit/dom": "^0.5.0",
         "@dnd-kit/react": "^0.5.0",
@@ -91,6 +91,7 @@
         "@types/node": "22.19.19",
         "@types/react": "19.2.8",
         "@types/react-dom": "19.2.3",
+        "@types/ws": "^8.18.1",
         "@vitejs/plugin-react": "6.1.0",
         "bplist-parser": "0.3.2",
         "class-variance-authority": "0.7.1",
@@ -122,12 +123,13 @@
         "vite": "8.2.2",
         "voice-glow": "0.3.0",
         "wait-on": "9.1.0",
+        "ws": "8.21.3",
         "xlsx": "file:../../vendor/sheetjs/xlsx-0.20.3.tgz",
       },
     },
     "apps/ios": {
       "name": "@outcomego/ios",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "devDependencies": {
         "@novnc/novnc": "1.7.0",
         "@outcomego/contracts": "workspace:*",
@@ -140,7 +142,7 @@
     },
     "apps/landing": {
       "name": "@outcomego/landing",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@base-ui/react": "^1.7.0",
         "@outcomego/contracts": "workspace:*",
@@ -180,7 +182,7 @@
     },
     "apps/server": {
       "name": "@outcomego/server",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@modelcontextprotocol/sdk": "1.30.0",
         "@outcomego/contracts": "workspace:*",
@@ -201,7 +203,7 @@
     },
     "apps/worker": {
       "name": "@outcomego/worker",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@outcomego/contracts": "workspace:*",
         "@outcomego/db": "workspace:*",
@@ -213,14 +215,14 @@
     },
     "packages/client-core": {
       "name": "@outcomego/client-core",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@outcomego/contracts": "workspace:*",
       },
     },
     "packages/contracts": {
       "name": "@outcomego/contracts",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@outcomego/plugin-sdk": "workspace:*",
         "effect": "3.22.1",
@@ -233,7 +235,7 @@
     },
     "packages/db": {
       "name": "@outcomego/db",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@prisma/adapter-pg": "7.10.0",
         "@prisma/client": "7.10.0",
@@ -248,14 +250,14 @@
     },
     "packages/design-tokens": {
       "name": "@outcomego/design-tokens",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@outcomego/contracts": "workspace:*",
       },
     },
     "packages/messaging": {
       "name": "@outcomego/messaging",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@outcomego/contracts": "workspace:*",
         "@outcomego/db": "workspace:*",
@@ -270,7 +272,7 @@
     },
     "packages/plugin-sdk": {
       "name": "@outcomego/plugin-sdk",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "ajv": "8.20.0",
         "ajv-formats": "3.0.1",
@@ -287,7 +289,7 @@
     },
     "packages/plugins": {
       "name": "@outcomego/plugins",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@huggingface/tokenizers": "0.2.0",
         "@js-temporal/polyfill": "0.5.1",
@@ -313,14 +315,14 @@
     },
     "packages/product-core": {
       "name": "@outcomego/product-core",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@outcomego/contracts": "workspace:*",
       },
     },
     "packages/shell-jobs": {
       "name": "@outcomego/shell-jobs",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@outcomego/contracts": "workspace:*",
         "re2js": "2.8.6",

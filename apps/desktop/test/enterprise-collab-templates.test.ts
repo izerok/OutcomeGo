@@ -185,6 +185,29 @@ const stubTemplateClient = {
     pendingDelegations: [],
   }),
   listPolicyDirectives: async () => ({ policyVersion: "1", directives: [], affectedEntities: [] }),
+  getPermissions: async () => ({
+    canSubmitTemplate: true,
+    isEnterpriseAdmin: false,
+    inSubmitterAllowlist: true,
+    memberStatus: "ACTIVE",
+    memberType: "EMPLOYEE",
+    reason: "Allowlisted",
+  }),
+  listAssets: async () => ({ items: [] }),
+  listMySubmissions: async () => ({ items: [] }),
+  uploadKnowledgeFile: async () => {
+    throw new Error("not used");
+  },
+  listEnterpriseSkills: async () => ({
+    items: [],
+    suspendedInstallations: [],
+    mandatoryPolicyVersion: 1,
+  }),
+  installEnterpriseSkill: async () => {
+    throw new Error("not used");
+  },
+  uninstallEnterpriseSkill: async () => ({ uninstalled: true, removedCount: 1 }),
+  syncEnterpriseSkillPolicy: async () => ({ appliedCount: 0, pausedCount: 0, latestDirectiveId: null }),
   getVersionStatus: async () => ({
     templateId: "tpl-1",
     latestVersion: "1.0.0",

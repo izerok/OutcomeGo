@@ -40,4 +40,38 @@ describe("host bridge listener", () => {
       expect(isAddressInUseError(error)).toBe(true);
     }
   });
+
+  test("rejects wildcard 0.0.0.0 bind when 127.0.0.1 already holds the port", async () => {
+    const loopback = createServer();
+    const wildcard = createServer();
+    servers.push(loopback, wildcard);
+    await listenForHostBridge(loopback, 0, "127.0.0.1");
+    const address = loopback.address();
+    if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
+
+    try {
+      await listenForHostBridge(wildcard, address.port, "0.0.0.0");
+      throw new Error("Expected wildcard listener to reject occupied loopback port");
+    } catch (error) {
+      expect(isAddressInUseError(error)).toBe(true);
+    }
+    expect(wildcard.listening).toBe(false);
+  });
+
+  test("rejects 127.0.0.1 bind when wildcard 0.0.0.0 already holds the port", async () => {
+    const wildcard = createServer();
+    const loopback = createServer();
+    servers.push(wildcard, loopback);
+    await listenForHostBridge(wildcard, 0, "0.0.0.0");
+    const address = wildcard.address();
+    if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
+
+    try {
+      await listenForHostBridge(loopback, address.port, "127.0.0.1");
+      throw new Error("Expected loopback listener to reject occupied wildcard port");
+    } catch (error) {
+      expect(isAddressInUseError(error)).toBe(true);
+    }
+    expect(loopback.listening).toBe(false);
+  });
 });

@@ -35,7 +35,7 @@ export function visibleSettingsNavigation(
     ? SETTINGS_NAVIGATION.filter((item) => !ELECTRON_ONLY_SETTINGS_VIEWS.has(item.id))
     : SETTINGS_NAVIGATION;
   if (!enterprise) return base;
-  return base.map((item) =>
-    item.id === "model" ? { ...item, label: "Token usage" } : item
-  );
+  return base
+    .filter((item) => item.id !== "providers")
+    .map((item) => (item.id === "model" ? { ...item, label: "Token usage" } : item));
 }

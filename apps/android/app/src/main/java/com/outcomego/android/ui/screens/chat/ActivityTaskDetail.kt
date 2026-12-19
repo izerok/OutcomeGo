@@ -55,7 +55,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -196,7 +195,7 @@ internal fun ActivityTaskDetailSheet(
                     Text("·", color = colors.textSecondary, fontSize = 12.sp)
                     PanelStatusIcon(task.status, Modifier.size(14.dp))
                     Text(
-                        text = panelStatusLabel(task.status),
+                        text = panelTaskStatusLabel(task),
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
@@ -211,7 +210,7 @@ internal fun ActivityTaskDetailSheet(
                     )
                 }
                 val detailLine = task.detailLine?.let { panelTemplateText(it) }
-                if (detailLine != null && detailLine != panelStatusLabel(task.status)) {
+                if (detailLine != null && detailLine != panelTaskStatusLabel(task)) {
                     Text(
                         text = detailLine,
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
@@ -818,8 +817,18 @@ internal fun ActivityApprovalConfirmSheet(
                                     R.string.activity_kind_goal_approval
                                 PanelApprovalKindLabel.GoalDecision ->
                                     R.string.activity_kind_goal_decision
+                                PanelApprovalKindLabel.GoalReview ->
+                                    R.string.activity_kind_goal_review
                                 PanelApprovalKindLabel.NeedsYou ->
                                     R.string.activity_kind_needs_you
+                                PanelApprovalKindLabel.NeedsChoice ->
+                                    R.string.activity_kind_needs_choice
+                                PanelApprovalKindLabel.SecretNeeded ->
+                                    R.string.activity_kind_secret_needed
+                                PanelApprovalKindLabel.FormToFill ->
+                                    R.string.activity_kind_form_to_fill
+                                PanelApprovalKindLabel.ComputerHandoff ->
+                                    R.string.activity_kind_computer_handoff
                                 PanelApprovalKindLabel.Request ->
                                     R.string.activity_kind_request
                             },

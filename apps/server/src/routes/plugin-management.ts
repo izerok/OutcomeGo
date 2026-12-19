@@ -1,5 +1,7 @@
+import { Effect } from "effect";
 import { ApiError, PluginConfigurationInput, PluginDraftInput, PluginPackageInput, PluginSkillInput, PluginTestInput, PluginUpdateInput, PluginUrlInput } from "@outcomego/contracts";
 import { json } from "../http";
+import { serviceEffect } from "../services/service-utils";
 import {
   assertEnterprisePluginAllowed,
   assertEnterprisePluginSourceAllowed,
@@ -13,21 +15,50 @@ export async function assertEnterpriseConnectionAllowed(
   app: RouteContext["app"],
   connectionId: string
 ): Promise<void> {
-  if (!isEnterpriseModelManaged()) return;
+  if (!isEnterpriseModelManaged() && !app.plugins.enterprisePluginPolicy.isEnterpriseManaged()) return;
   const connection = await app.prisma?.pluginConnection?.findUnique({
     where: { id: connectionId },
     select: { installation: { select: { pluginKey: true } } },
   });
   if (connection?.installation?.pluginKey) {
-    assertEnterprisePluginAllowed(connection.installation.pluginKey);
+    if (app.plugins.enterprisePluginPolicy.isEnterpriseManaged()) {
+      await app.plugins.enterprisePluginPolicy.assertPluginAllowed(
+        connection.installation.pluginKey,
+        { mode: "manage" }
+      );
+    } else {
+      assertEnterprisePluginAllowed(connection.installation.pluginKey);
+    }
   }
+}
+
+export async function assertEnterprisePluginActionAllowed(
+  app: RouteContext["app"],
+  pluginKey: string
+): Promise<void> {
+  if (app.plugins.enterprisePluginPolicy.isEnterpriseManaged()) {
+    await app.plugins.enterprisePluginPolicy.assertPluginAllowed(pluginKey, { mode: "manage" });
+    return;
+  }
+  assertEnterprisePluginAllowed(pluginKey);
+}
+
+export async function assertEnterprisePluginSourceActionAllowed(
+  app: RouteContext["app"],
+  sourceUrl?: string | null
+): Promise<void> {
+  if (app.plugins.enterprisePluginPolicy.isEnterpriseManaged()) {
+    await app.plugins.enterprisePluginPolicy.assertCustomPluginSourceAllowed(sourceUrl);
+    return;
+  }
+  assertEnterprisePluginSourceAllowed(sourceUrl);
 }
 
 export async function pluginManagementRoutes(context: RouteContext): Promise<Response | undefined> {
   const { request, path, app } = context;
   const pair = /^\/api\/plugin-connections\/([\da-f-]{36})\/dsh-pair$/.exec(path);
   if (request.method === "POST" && pair) {
-    assertEnterprisePluginAllowed("dsh-web");
+    await assertEnterprisePluginActionAllowed(app, "dsh-web");
     if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")
       throw new ApiError(415, "json_required", "Send the LAN login as JSON.");
     const input = await request.json().catch(() => null);
@@ -45,7 +76,7 @@ export async function pluginManagementRoutes(context: RouteContext): Promise<Res
   }
   const pluginUpdateOrRollbackMatch = path.match(/^\/api\/plugins\/([^/]+)\/(update|rollback)$/);
   if (request.method === "POST" && pluginUpdateOrRollbackMatch?.[1]) {
-    assertEnterprisePluginAllowed(decodeURIComponent(pluginUpdateOrRollbackMatch[1]));
+    await assertEnterprisePluginActionAllowed(app, decodeURIComponent(pluginUpdateOrRollbackMatch[1]));
   }
   if (path === "/api/plugins/dingtalk-workspace/runtime") {
     if (request.method === "GET") return json(await app.dingtalk.call());
@@ -57,7 +88,7 @@ export async function pluginManagementRoutes(context: RouteContext): Promise<Res
     return json(await run(app.plugins.composer(botId)));
   }
   if (request.method === "POST" && path === "/api/plugin-drafts/archive") {
-    assertEnterprisePluginSourceAllowed(null);
+    await assertEnterprisePluginSourceActionAllowed(app, null);
     if (Number(request.headers.get("content-length")) > 20 * 1024 * 1024) throw new ApiError(413, "plugin_package_too_large", "Package exceeds 20 MB");
     const reader = request.body?.getReader();
     if (!reader) throw new ApiError(400, "plugin_package_empty", "Choose a package archive");
@@ -80,31 +111,37 @@ export async function pluginManagementRoutes(context: RouteContext): Promise<Res
 const routes = [
   effectRoute("GET", "/api/plugin-management", ({ app }) => app.plugins.management.overview()),
   bodyRoute("POST", /^\/api\/plugin-connections\/([^/]+)\/test$/, PluginTestInput, ({ app }, id, input) => app.plugins.testTool(id, input)),
-  bodyRoute("POST", "/api/plugin-drafts/import", PluginPackageInput, ({ app }, _, input) => {
-    assertEnterprisePluginSourceAllowed(input.sourceUrl);
-    return app.plugins.management.importFiles(input.files, input.sourceUrl);
-  }, 201),
-  bodyRoute("POST", "/api/plugin-drafts/url", PluginUrlInput, ({ app }, _, input) => {
-    assertEnterprisePluginSourceAllowed(input.url);
-    return app.plugins.management.importUrl(input.url);
-  }, 201),
-  bodyRoute("PUT", /^\/api\/plugin-drafts\/([^/]+)$/, PluginDraftInput, ({ app }, id, input) => {
-    assertEnterprisePluginSourceAllowed(null);
-    return app.plugins.management.saveDraft(id, input.definition);
-  }),
+  bodyRoute("POST", "/api/plugin-drafts/import", PluginPackageInput, ({ app }, _, input) =>
+    serviceEffect(async () => {
+      await assertEnterprisePluginSourceActionAllowed(app, input.sourceUrl);
+      return Effect.runPromise(app.plugins.management.importFiles(input.files, input.sourceUrl));
+    }), 201),
+  bodyRoute("POST", "/api/plugin-drafts/url", PluginUrlInput, ({ app }, _, input) =>
+    serviceEffect(async () => {
+      await assertEnterprisePluginSourceActionAllowed(app, input.url);
+      return Effect.runPromise(app.plugins.management.importUrl(input.url));
+    }), 201),
+  bodyRoute("PUT", /^\/api\/plugin-drafts\/([^/]+)$/, PluginDraftInput, ({ app }, id, input) =>
+    serviceEffect(async () => {
+      await assertEnterprisePluginSourceActionAllowed(app, null);
+      return Effect.runPromise(app.plugins.management.saveDraft(id, input.definition));
+    })),
   effectRoute("DELETE", /^\/api\/plugin-drafts\/([^/]+)$/, ({ app }, id) => app.plugins.management.deleteDraft(id)),
-  effectRoute("POST", /^\/api\/plugin-drafts\/([^/]+)\/install$/, ({ app }, id) => {
-    assertEnterprisePluginSourceAllowed(null);
-    return app.plugins.management.installDraft(id);
-  }),
-  bodyRoute("POST", "/api/plugin-sources", PluginUrlInput, ({ app }, _, input) => {
-    assertEnterprisePluginSourceAllowed(input.url);
-    return app.plugins.management.addSource(input.url, input.name);
-  }, 201),
-  bodyRoute("PUT", /^\/api\/plugin-sources\/([^/]+)$/, PluginUrlInput, ({ app }, id, input) => {
-    assertEnterprisePluginSourceAllowed(input.url);
-    return app.plugins.management.updateSource(id, input.url, input.name);
-  }),
+  effectRoute("POST", /^\/api\/plugin-drafts\/([^/]+)\/install$/, ({ app }, id) =>
+    serviceEffect(async () => {
+      await assertEnterprisePluginSourceActionAllowed(app, null);
+      return Effect.runPromise(app.plugins.management.installDraft(id));
+    })),
+  bodyRoute("POST", "/api/plugin-sources", PluginUrlInput, ({ app }, _, input) =>
+    serviceEffect(async () => {
+      await assertEnterprisePluginSourceActionAllowed(app, input.url);
+      return Effect.runPromise(app.plugins.management.addSource(input.url, input.name));
+    }), 201),
+  bodyRoute("PUT", /^\/api\/plugin-sources\/([^/]+)$/, PluginUrlInput, ({ app }, id, input) =>
+    serviceEffect(async () => {
+      await assertEnterprisePluginSourceActionAllowed(app, input.url);
+      return Effect.runPromise(app.plugins.management.updateSource(id, input.url, input.name));
+    })),
   effectRoute("POST", /^\/api\/plugin-sources\/([^/]+)\/refresh$/, ({ app }, id) => app.plugins.management.refreshSource(id)),
   effectRoute("DELETE", /^\/api\/plugin-sources\/([^/]+)$/, ({ app }, id) => app.plugins.management.deleteSource(id)),
   effectRoute("GET", /^\/api\/plugins\/([^/]+)\/package$/, ({ app }, id) => app.plugins.management.package(decodeURIComponent(id))),

@@ -75,3 +75,46 @@ test("touch keeps a browser-network provider presence alive", async () => {
     relay.close();
   }
 });
+
+const settles = async (promise: Promise<unknown>, ms = 60) => {
+  const marker = Symbol("pending");
+  return (await Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(marker), ms))])) !== marker;
+};
+
+test("a normal completion keeps the parked poll so the next request needs no extra round trip", async () => {
+  const relay = new MachineRelay(5000, 20000);
+  try {
+    const { connectionId } = relay.connect("one");
+    const first = relay.forward("one", "/v1/read", new Request("http://fixture/read", { method: "POST", body: "{}" }));
+    const id = (await relay.poll("one", connectionId, [], new AbortController().signal)).requests[0]!.id;
+    // The desktop re-polls at once, still listing the request it is working on.
+    const parked = relay.poll("one", connectionId, [id], new AbortController().signal);
+    expect(await settles(parked)).toBe(false);
+    const receipt = relay.respond("one", connectionId, id, new Request("http://fixture/response", { method: "POST", headers: { "x-outcomego-status": "200" }, body: "done" }));
+    expect(await (await first).text()).toBe("done");
+    await receipt;
+    // The request finished normally, so the poll that was waiting is still waiting.
+    expect(await settles(parked)).toBe(false);
+    const second = relay.forward("one", "/v1/read", new Request("http://fixture/read", { method: "POST", body: "{}" }));
+    const batch = await parked;
+    expect(batch.requests).toHaveLength(1);
+    expect(batch.cancelled).toEqual([id]);
+    relay.respond("one", connectionId, batch.requests[0]!.id, new Request("http://fixture/response", { method: "POST", headers: { "x-outcomego-status": "204" } }));
+    expect((await second).status).toBe(204);
+  } finally { relay.close(); }
+});
+
+test("a caller that gives up still wakes the parked poll so the desktop can cancel the local work", async () => {
+  const relay = new MachineRelay(5000, 20000);
+  try {
+    const { connectionId } = relay.connect("one");
+    const caller = new AbortController();
+    const result = relay.forward("one", "/v1/read", new Request("http://fixture/read", { method: "POST", body: "{}", signal: caller.signal })).catch(error => error as Error);
+    const id = (await relay.poll("one", connectionId, [], new AbortController().signal)).requests[0]!.id;
+    const parked = relay.poll("one", connectionId, [id], new AbortController().signal);
+    expect(await settles(parked)).toBe(false);
+    caller.abort();
+    expect((await result as Error).message).toContain("disconnected");
+    expect((await parked).cancelled).toEqual([id]);
+  } finally { relay.close(); }
+});

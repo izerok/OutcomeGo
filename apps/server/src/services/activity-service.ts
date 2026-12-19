@@ -1,6 +1,7 @@
 import { ApiError } from "@outcomego/contracts";
 import { GROUP_TASK_ACTIVE_STATUSES } from "@outcomego/contracts/group-tasks";
 import { truncatePreviewText } from "@outcomego/contracts/message-preview";
+import { GOAL_OUTCOME_KINDS } from "@outcomego/contracts/outcome-state";
 import { parseOutcomeWorkItemProgress } from "@outcomego/contracts/outcomes";
 import { resolveTaskPolicy } from "@outcomego/contracts/task-policy";
 import {
@@ -31,7 +32,7 @@ import {
   readFeatureSettings,
   stopRequestProgress,
 } from "@outcomego/messaging";
-import { ActivityPanelService, type PanelApprovalPorts } from "./activity-panel";
+import { ActivityPanelService, type BotOwnershipActor, type PanelApprovalPorts } from "./activity-panel";
 import { readRequestTitles } from "./request-titles";
 import { groupTaskOverview, groupTaskOverviewFields } from "./group-task-overview";
 import type { ActivityDigestService, ActivityDigestSource } from "./activity-digest-service";
@@ -136,7 +137,7 @@ export class ActivityService {
     const [{ visible, upcoming, truncated }, mirror] = await Promise.all([
       this.activityItems(query, cutoff, now, checkOverdueMinutes),
       this.pluginWork.read({ ...query, ownerId: query.ownerId ?? "local", policy, now, refresh: true,
-        requestKeys: () => this.needsMeRequestKeys(now, checkOverdueMinutes),
+        requestKeys: () => this.needsMeRequestKeys(now, checkOverdueMinutes, query.ownerId ?? "local"),
       }),
     ]);
     const work = activityPluginWork(mirror.work, this.requestStates(visible), query.includeAll ? null : cutoff);
@@ -193,7 +194,7 @@ export class ActivityService {
     const [{ visible }, mirror] = await Promise.all([
       this.activityItems(query, cutoff, now, checkOverdueMinutes),
       this.pluginWork.read({ ...query, ownerId: query.ownerId ?? "local", policy, now,
-        requestKeys: () => this.needsMeRequestKeys(now, checkOverdueMinutes),
+        requestKeys: () => this.needsMeRequestKeys(now, checkOverdueMinutes, query.ownerId ?? "local"),
       }),
     ]);
     const { folded } = activityPluginWork(mirror.work, this.requestStates(visible), query.includeAll ? null : cutoff);
@@ -322,28 +323,31 @@ export class ActivityService {
    * same rows the activity list marks `needsOwner`, so the two cannot disagree. Derived on every read and stored nowhere:
    * once the request moves on, it is simply no longer here.
    */
-  async needsMe(now = new Date(), ownerId = "local"): Promise<NeedsMeResponse> {
+  async needsMe(now = new Date(), ownerId = "local", actor?: BotOwnershipActor): Promise<NeedsMeResponse> {
     const policy = await this.policy();
-    const requests = this.needsMeRequests(now, Number(policy["activity.checkOverdueMinutes"]));
-    const [items, mirror] = await Promise.all([
+    const requests = this.needsMeRequests(now, Number(policy["activity.checkOverdueMinutes"]), ownerId);
+    const [items, mirror, approvals] = await Promise.all([
       requests,
       this.pluginWork.read({ ownerId, policy, now, refresh: true,
         requestKeys: async () => new Set((await requests).map((item) => item.key)),
       }),
+      this.panel.pendingChatApprovals(ownerId, now, actor).catch(() => []),
     ]);
     const queue = pluginWorkQueue(mirror.work).slice(0, ACTIVITY_LIST_LIMIT);
     const historyById = new Map(mirror.work.map((row) => [row.activity.id, row.historyContext]));
     const pluginWork = await this.attachPluginDigests(queue, historyById);
-    return { items, ...(mirror.sync.length ? {
-      pluginWork, pluginWorkSync: mirror.sync,
-    } : {}) };
+    return {
+      items,
+      ...(approvals.length ? { approvals } : {}),
+      ...(mirror.sync.length ? { pluginWork, pluginWorkSync: mirror.sync } : {}),
+    };
   }
 
-  private async needsMeRequestKeys(now: Date, checkOverdueMinutes: number): Promise<ReadonlySet<string>> {
-    return new Set((await this.needsMeRequests(now, checkOverdueMinutes)).map((item) => item.key));
+  private async needsMeRequestKeys(now: Date, checkOverdueMinutes: number, ownerId = "local"): Promise<ReadonlySet<string>> {
+    return new Set((await this.needsMeRequests(now, checkOverdueMinutes, ownerId)).map((item) => item.key));
   }
 
-  private async needsMeRequests(now: Date, checkOverdueMinutes: number): Promise<NeedsMeItem[]> {
+  private async needsMeRequests(now: Date, checkOverdueMinutes: number, ownerId = "local"): Promise<NeedsMeItem[]> {
     // Only a blocked or a waiting request can need the owner; the rest are left in the database.
     const rows = await this.prisma.run.findMany({
       where: activeRequestRunWhere(
@@ -354,14 +358,48 @@ export class ActivityService {
       take: ACTIVITY_LIST_LIMIT + 1,
       select: requestRows,
     });
-    const titles = await readRequestTitles(this.prisma, rows);
+    const linkedOutcomeIds = [...new Set(rows.flatMap((row) => (row.outcomeId ? [row.outcomeId] : [])))];
+    const [titles, ownerWaitingOutcomes] = await Promise.all([
+      readRequestTitles(this.prisma, rows),
+      linkedOutcomeIds.length > 0
+        ? this.prisma.outcome
+            .findMany({
+              where: {
+                id: { in: linkedOutcomeIds },
+                ownerId,
+                kind: { in: [...GOAL_OUTCOME_KINDS] },
+                status: {
+                  in: ["pending_approval", "decision_pending", "human_action_pending", "review_pending"],
+                },
+              },
+              select: { id: true },
+            })
+            .catch(() => [] as Array<{ id: string }>)
+        : Promise.resolve([] as Array<{ id: string }>),
+    ]);
+    const pendingOutcomeIds = new Set(ownerWaitingOutcomes.map((outcome) => outcome.id));
     const items = rows.flatMap((row): NeedsMeItem[] => {
       const progress = row.requestProgress as unknown as StoredProgress;
       const state = this.displayState(row, progress, now, checkOverdueMinutes);
       const zone = needsMeZone(state);
       if (!zone) return [];
+      // A blocked request linked to a goal already waiting on the owner is
+      // counted on the Outcome badge and listed in the Outcome inbox; omit it
+      // here so the Outcome logo and the agent pending clock never double-count.
+      if (zone === "blocked" && row.outcomeId && pendingOutcomeIds.has(row.outcomeId)) return [];
       const item = this.item(row, titles.get(row.userMessageId) ?? "", now, checkOverdueMinutes);
-      return [{ key: item.id, source: "request", botId: row.botId, title: item.title, state: state as NeedsMeState, zone, reason: item.reason, since: item.lastActivityAt, link: item.link }];
+      return [{
+        key: item.id,
+        source: "request",
+        botId: row.botId,
+        title: item.title,
+        state: state as NeedsMeState,
+        zone,
+        reason: item.reason,
+        since: item.lastActivityAt,
+        link: item.link,
+        ...(row.outcomeId ? { outcomeId: row.outcomeId } : {}),
+      }];
     });
     return items.sort(compareNeedsMe).slice(0, ACTIVITY_LIST_LIMIT);
   }

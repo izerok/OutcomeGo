@@ -6,6 +6,10 @@
  * Nothing in this module infers a status from titles, colours or position.
  */
 
+import type { OutcomeStatus } from "@outcomego/contracts/outcome-state";
+import type { BotActivitySummary } from "../client/activity-panel-api";
+import { outcomeStatusLabels } from "../components/outcomego/outcomes/outcome-status-labels";
+
 export type ActivityStatus =
   | "waiting_approval"
   | "failed"
@@ -60,6 +64,20 @@ export const statusPriority = (status: ActivityStatus): number => {
       return 4;
   }
 };
+
+/**
+ * A task is "waiting_approval" for two different reasons: an approval object is
+ * anchored to it (the owner can approve it), or the bot is blocked on the
+ * owner's input (sign in, paste a code) with nothing to approve. Only the
+ * first is an approval; the second is a request for the owner to act.
+ */
+export const taskStatusLabelKey = (task: {
+  status: ActivityStatus;
+  approvalId?: string | undefined;
+}): string =>
+  task.status === "waiting_approval" && !task.approvalId
+    ? "Waiting for you"
+    : statusLabelKey(task.status);
 
 /** English source strings; the i18n catalog carries the translations. */
 export const statusLabelKey = (status: ActivityStatus): string => {
@@ -164,13 +182,25 @@ const EXTERNAL_APPROVAL_KINDS: ReadonlySet<string> = new Set([
   "external_send",
   "external_message",
   "external_draft",
+  "imessage_send",
   "message_send",
   "send_message",
   "draft_send",
 ]);
 
+const CHAT_CARD_ACTION_KINDS: ReadonlySet<string> = new Set([
+  "user_question",
+  "secret_request",
+  "user_form",
+  "computer_handoff",
+]);
+
 export const isExternalApprovalKind = (kind: string | undefined): boolean =>
   kind !== undefined && EXTERNAL_APPROVAL_KINDS.has(kind);
+
+/** True for interactive chat cards that must be answered on the card in chat. */
+export const isChatCardActionKind = (kind: string | undefined): boolean =>
+  kind !== undefined && CHAT_CARD_ACTION_KINDS.has(kind);
 
 /** English source key for the approve button of one approval kind. */
 export const approveActionLabelKey = (kind: string | undefined): string => {
@@ -218,8 +248,18 @@ export const approvalKindLabelKey = (kind: string | undefined): string => {
       return "Goal approval";
     case "outcome_decision":
       return "Goal decision";
+    case "outcome_review":
+      return "Goal review";
     case "human_action":
       return "Needs you";
+    case "user_question":
+      return "Needs your choice";
+    case "secret_request":
+      return "Secret needed";
+    case "user_form":
+      return "Form to fill";
+    case "computer_handoff":
+      return "Computer handoff";
     default:
       return "Approval request";
   }
@@ -246,8 +286,14 @@ export const approvalErrorGuidanceKey = (error: unknown): string | null => {
       return "This can't be rejected here. Edit or cancel it on the goal page.";
     case "needs_choice":
       return "This goal needs a choice between options. Decide it on the goal page.";
+    case "needs_review":
+      return "This goal is waiting for your review. Inspect and accept it on the goal page.";
     case "needs_human_action":
       return "This goal is waiting on an action only you can do. Complete it on the goal page.";
+    case "needs_chat_choice":
+      return "Choose an option on the card in chat.";
+    case "needs_chat_action":
+      return "Handle this request on the card in chat.";
     case "expired":
       return "This approval has expired. Ask the bot to request it again.";
     case "already_decided":
@@ -316,36 +362,11 @@ export const opKindLabelKey = (kind: string): string => {
   }
 };
 
-/** English source key for a goal status, or null when it is not a known one. */
-export const goalStatusLabelKey = (status: string | undefined): string | null => {
-  switch (status) {
-    case "planning":
-      return "Planning";
-    case "pending_approval":
-      return "Waiting for your approval";
-    case "approved":
-      return "Approved";
-    case "running":
-      return "Running";
-    case "review_pending":
-      return "Submitted · awaiting review";
-    case "decision_pending":
-      return "Waiting for your decision";
-    case "human_action_pending":
-      return "Waiting for your action";
-    case "paused":
-      return "Paused";
-    case "failed":
-      return "Failed";
-    case "completed":
-    case "done":
-      return "Done";
-    case "cancelled":
-      return "Stopped";
-    default:
-      return null;
-  }
-};
+/** English source key for a goal status, from the same table every goal list uses; null when unknown. */
+export const goalStatusLabelKey = (status: string | undefined): string | null =>
+  status && Object.hasOwn(outcomeStatusLabels, status)
+    ? outcomeStatusLabels[status as OutcomeStatus]
+    : null;
 
 /** English source key for a scheduled task's last result enum, or null. */
 export const lastResultLabelKey = (result: string | undefined): string | null => {
@@ -424,9 +445,6 @@ export const resolveWaitingTasks = (input: {
  * queue only when there is an object to decide there, never an empty page
  * for waiting tasks that have no approval object.
  */
-export const approvalLandingTab = (actionableApprovals: number): "approvals" | "activity" =>
-  actionableApprovals > 0 ? "approvals" : "activity";
-
 /* ------------------------------------------------------------------ */
 /* Server template copy: exact known strings translate, free text     */
 /* (task titles, error text) passes through untouched.                */
@@ -561,8 +579,14 @@ const APPROVAL_TITLE_PREFIXES: Record<string, string> = {
   "Approve network policy change": "Approve network policy change",
   "Approve goal": "Approve goal",
   "Goal needs a decision": "Goal needs a decision",
+  "Goal needs your review": "Goal needs your review",
   "Goal needs your action": "Goal needs your action",
   "Review message draft": "Review message draft",
+  "Review text message": "Review text message",
+  "Choose an option": "Choose an option",
+  "Provide secret": "Provide secret",
+  "Fill out form": "Fill out form",
+  "Take over computer": "Take over computer",
 };
 
 /**
@@ -653,3 +677,10 @@ export const opListSubtitle = (op: {
     durationSeconds: redundant ? duration : null,
   };
 };
+
+/** What needs the owner right now for one bot: approval objects plus tasks waiting on them or failed today. */
+export function pendingCountFor(
+  summary: Pick<BotActivitySummary, "pendingApprovals" | "waitingTasks"> | undefined
+): number {
+  return (summary?.pendingApprovals ?? 0) + (summary?.waitingTasks ?? 0);
+}

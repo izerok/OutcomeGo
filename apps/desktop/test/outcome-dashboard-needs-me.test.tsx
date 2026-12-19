@@ -69,7 +69,7 @@ interface Options {
 async function mount(options: Options = {}) {
   const { OutcomeDashboard } = await import("../src/renderer/components/outcomego/outcomes/dashboard/outcome-dashboard");
   const { I18nProvider } = await import("../src/renderer/lib/i18n");
-  const opened = { channel: [] as string[] };
+  const opened = { channel: [] as string[], messages: [] as Array<{ channelId: string; messageId?: string }> };
   const outcomes = {
     list: async () => ({ items: [], nextCursor: null }),
     ...(options.needsMe === null ? {} : { needsMe: options.needsMe ?? (async () => ({ items: options.requests ?? [] })) }),
@@ -87,7 +87,10 @@ async function mount(options: Options = {}) {
           outcomes, inbox, bots: [{ id: "bot-a", name: "Alpha" }, { id: "bot-b", name: "Beta" }],
           onSelectOutcome: () => undefined, onSelectStep: () => undefined, onShowSteps: () => undefined,
           onShowGoals: () => undefined, onCreateGoal: () => undefined, onCreateIdea: () => undefined,
-          onOpenChannel: (id: string) => opened.channel.push(id),
+          onOpenChannel: (id: string, messageId?: string) => {
+            opened.channel.push(id);
+            opened.messages.push({ channelId: id, messageId });
+          },
         }),
       })
     )
@@ -283,5 +286,32 @@ describe("requests in the owner's queue", () => {
     await act(async () => void (await Promise.resolve()));
     expect(stopped).toEqual(["11111111-1111-4111-8111-111111111111"]);
     expect(rows()).toEqual([]);
+  });
+
+  test("chat choice cards surface in Needs your action and jump straight to the message", async () => {
+    const { opened } = await mount({
+      needsMe: async () => ({
+        items: [],
+        approvals: [
+          {
+            id: "msg-choice-1",
+            botId: "bot-a",
+            kind: "user_question",
+            title: "Choose an option · Delete this checklist now?",
+            detail: "Delete / Keep",
+            createdAt: "2026-11-25T09:00:00.000Z",
+            expiresAt: null,
+            channelId: "ch-bot-a",
+            messageId: "msg-choice-1",
+          },
+        ],
+      }),
+    });
+    const row = queue().querySelector<HTMLElement>('[data-needs-me-approval="msg-choice-1"]');
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain("Delete this checklist now?");
+    expect(row!.textContent).toContain("Handle in chat");
+    await click(row!.querySelector("button")!);
+    expect(opened.messages).toEqual([{ channelId: "ch-bot-a", messageId: "msg-choice-1" }]);
   });
 });

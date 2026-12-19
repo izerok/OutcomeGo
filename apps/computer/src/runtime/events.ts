@@ -53,7 +53,7 @@ export function attachSession(active: ActiveTurn): void {
     sessionPath: active.sessionPath,
     model: enterprise
       ? active.subagentType === "computerUse"
-        ? "computer_use"
+        ? "automation"
         : "chat"
       : active.modelRef.modelId,
   });

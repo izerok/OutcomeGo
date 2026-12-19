@@ -52,7 +52,10 @@ export const VoiceCompatibleTtsFormat = Schema.Literal("pcm", "wav");
 export type VoiceCompatibleTtsFormat = typeof VoiceCompatibleTtsFormat.Type;
 export const VoiceModelRetention = Schema.Literal("release", "balanced", "resident");
 export type VoiceModelRetention = typeof VoiceModelRetention.Type;
-export const VoiceFeature = Schema.Literal("splitSpeech", "pauseOutput", "pushToTalk", "managedModels");
+export const VoiceRealtimeMode = Schema.Literal("auto", "live", "cascaded", "classic");
+export type VoiceRealtimeMode = typeof VoiceRealtimeMode.Type;
+export const VOICE_DEFAULT_REALTIME_MODE = "auto" as const satisfies VoiceRealtimeMode;
+export const VoiceFeature = Schema.Literal("splitSpeech", "pauseOutput", "pushToTalk", "managedModels", "screenControl");
 export type VoiceFeature = typeof VoiceFeature.Type;
 export const VoiceSessionStatus = Schema.Literal("created", "active", "closing", "ended", "failed");
 export type VoiceSessionStatus = typeof VoiceSessionStatus.Type;
@@ -107,6 +110,7 @@ export type VoiceSessionCreateInput = typeof VoiceSessionCreateInput.Type;
 
 export const VoiceSettingsInput = Schema.Struct({
   enabled: Schema.Boolean,
+  realtimeMode: Schema.optional(VoiceRealtimeMode),
   defaultProvider: VoiceProviderId,
   volcengineApiKey: Schema.optional(Schema.NullOr(Schema.String.pipe(Schema.maxLength(20_000)))),
   volcengineBaseUrl: Schema.optional(Schema.String.pipe(Schema.maxLength(500))),
@@ -182,6 +186,7 @@ export interface VoiceProviderSettingsView {
   apiKeySuffix?: string | null;
 }
 export interface VoiceCapabilitiesView {
+  screenControl?: boolean;
   voiceTranscription?: boolean;
   splitSpeech: boolean;
   pauseOutput: boolean;
@@ -223,6 +228,7 @@ export interface VoiceEffectiveRouteView {
 }
 export interface VoiceSettingsView {
   enabled: boolean;
+  realtimeMode?: VoiceRealtimeMode;
   defaultProvider: VoiceProviderId;
   providers: Record<VoiceProviderId, VoiceProviderSettingsView> & { gemini?: VoiceProviderSettingsView };
   sttModel: string;
@@ -280,7 +286,35 @@ export interface VoiceLocalModelsView {
   models: VoiceLocalModelView[];
 }
 
+export const VoiceScreenControlSetSchema = Schema.Struct({
+  type: Schema.Literal("screen_control.set"),
+  enabled: Schema.Boolean,
+  machineId: Schema.optional(Schema.String),
+  instantCommands: Schema.optional(Schema.Boolean),
+});
+export type VoiceScreenControlSet = typeof VoiceScreenControlSetSchema.Type;
+
+export const VoiceScreenControlStateSchema = Schema.Struct({
+  type: Schema.Literal("screen_control.state"),
+  enabled: Schema.Boolean,
+  state: Schema.Literal("off", "active", "stopped", "degraded"),
+  machineId: Schema.optional(Schema.String),
+  reasonCode: Schema.optional(Schema.String),
+});
+export type VoiceScreenControlState = typeof VoiceScreenControlStateSchema.Type;
+
+export const VoiceBackgroundTaskSchema = Schema.Struct({
+  type: Schema.Literal("voice.background_task"),
+  taskId: Schema.String,
+  status: Schema.Literal("running", "completed", "failed"),
+  summary: Schema.optional(Schema.String),
+});
+export type VoiceBackgroundTask = typeof VoiceBackgroundTaskSchema.Type;
+
+type VoiceMessageEnvelope = { version: 1; sessionId: string; sequence: number };
+
 export type VoiceControlMessage =
+  | (VoiceMessageEnvelope & VoiceScreenControlSet)
   | { type: "hello"; version: 1; sessionId: string; sequence: number; echoCancellation: boolean; features?: string[]; inputMode?: VoiceInputMode }
   | { type: "client_ready"; version: 1; sessionId: string; sequence: number }
   | { type: "stop"; version: 1; sessionId: string; sequence: number }
@@ -292,6 +326,8 @@ export type VoiceControlMessage =
   | { type: "ptt.cancel"; version: 1; sessionId: string; sequence: number; pressId: string }
   | { type: "ping"; version: 1; sessionId: string; sequence: number };
 export type VoiceServerMessage =
+  | (VoiceMessageEnvelope & VoiceScreenControlState)
+  | (VoiceMessageEnvelope & VoiceBackgroundTask)
   | { type: "ready"; version: 1; sessionId: string; sequence: number; input: VoiceAudioConfig; output: VoiceAudioConfig; echoCancellation: boolean; features?: string[]; inputMode?: VoiceInputMode; vadMode?: VoiceVadMode; vadFallbackReason?: string }
   | { type: "session.state"; version: 1; sessionId: string; sequence: number; state: VoiceSessionStatus }
   | { type: "input.mode_ack"; version: 1; sessionId: string; sequence: number; mode: VoiceInputMode; accepted: boolean; reason?: string }

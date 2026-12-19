@@ -4,6 +4,7 @@ import {
   validateValues,
   type PluginNotificationDeliveryInput,
 } from "@outcomego/plugin-sdk";
+import { createBarkWebhook, parseBarkServerUrl } from "../bark-notify/connector/server";
 import { createDiscordWebhook, parseDiscordWebhookUrl } from "../discord-notify/connector/server";
 import { createGotifyWebhook, parseGotifyServerUrl } from "../gotify-notify/connector/server";
 import { createNtfyWebhook, parseNtfyServerUrl } from "../ntfy-notify/connector/server";
@@ -122,6 +123,117 @@ describe("ntfy notification delivery", () => {
     const result = await createNtfyWebhook({ topic: "fixture-topic", fetch })(delivery);
     expect(result).toMatchObject({ status: "failed", code: "40301", retryable: false });
     expect(JSON.stringify(result)).not.toContain("fixture-topic");
+  });
+});
+
+describe("Bark notification delivery", () => {
+  const KEY = "fixture-device-key-1234";
+
+  test("posts to the official server by default with group and category level", async () => {
+    const { captured, fetch } = stubFetch(() =>
+      Response.json({ code: 200, message: "success" })
+    );
+    const deliver = createBarkWebhook({ deviceKey: KEY, fetch });
+    expect(await deliver(delivery)).toEqual({ status: "sent" });
+    expect(captured).toEqual([
+      {
+        url: "https://api.day.app/push",
+        headers: { "Content-Type": "application/json" },
+        payload: {
+          device_key: KEY,
+          title: delivery.notification.title,
+          body: delivery.notification.body,
+          group: "OutcomeGo",
+          level: "active",
+        },
+      },
+    ]);
+    const action = createBarkWebhook({ deviceKey: KEY, group: "机器人", sound: "bell", fetch });
+    expect(await action(actionDelivery)).toEqual({ status: "sent" });
+    expect(captured[1]!.payload).toMatchObject({
+      group: "机器人",
+      sound: "bell",
+      level: "timeSensitive",
+    });
+  });
+
+  test("honors an explicit level and self-hosted server paths", async () => {
+    expect(parseBarkServerUrl("")?.href).toBe("https://api.day.app/push");
+    expect(parseBarkServerUrl("https://bark.example.test/")?.href).toBe(
+      "https://bark.example.test/push"
+    );
+    expect(parseBarkServerUrl("https://example.test/bark")?.href).toBe(
+      "https://example.test/bark/push"
+    );
+    expect(parseBarkServerUrl("https://example.test/bark/push")?.href).toBe(
+      "https://example.test/bark/push"
+    );
+    expect(parseBarkServerUrl("http://192.168.1.10:8080")?.href).toBe(
+      "http://192.168.1.10:8080/push"
+    );
+    const { captured, fetch } = stubFetch(() =>
+      Response.json({ code: 200, message: "success" })
+    );
+    const deliver = createBarkWebhook({
+      deviceKey: KEY,
+      serverUrl: "https://example.test/bark",
+      level: "passive",
+      fetch,
+    });
+    expect(await deliver(delivery)).toEqual({ status: "sent" });
+    expect(captured[0]!.url).toBe("https://example.test/bark/push");
+    expect(captured[0]!.payload).toMatchObject({ level: "passive" });
+  });
+
+  test("rejects unsafe server addresses and malformed device keys before fetching", async () => {
+    const blocked = noFetch();
+    for (const serverUrl of [
+      "http://bark.example.test",
+      "https://user@api.day.app",
+      "https://api.day.app?x=1",
+      "https://api.day.app/#frag",
+      "ftp://api.day.app",
+      "not a url",
+    ]) {
+      const result = await createBarkWebhook({ deviceKey: KEY, serverUrl, fetch: blocked.fetch })(
+        delivery
+      );
+      expect(result).toMatchObject({
+        status: "failed",
+        code: "invalid_webhook_url",
+        retryable: false,
+      });
+      expect(JSON.stringify(result)).not.toContain(KEY);
+    }
+    for (const deviceKey of ["", "short", "has space in key", "key/with/slash"]) {
+      const result = await createBarkWebhook({ deviceKey, fetch: blocked.fetch })(delivery);
+      expect(result).toMatchObject({
+        status: "failed",
+        code: "missing_signing_secret",
+        retryable: false,
+      });
+    }
+    expect(blocked.callCount()).toBe(0);
+  });
+
+  test("classifies Bark rejections without leaking the device key", async () => {
+    const invalid = stubFetch(() =>
+      Response.json({ code: 400, message: "device key is invalid " + KEY }, { status: 400 })
+    );
+    const result = await createBarkWebhook({ deviceKey: KEY, fetch: invalid.fetch })(delivery);
+    expect(result).toMatchObject({ status: "failed", code: "400", retryable: false });
+    expect(result.status === "failed" && result.message).toContain("device key");
+    expect(JSON.stringify(result)).not.toContain(KEY);
+
+    const limited = stubFetch(() =>
+      Response.json({ code: 429, message: "too many" }, { status: 429 })
+    );
+    const limitedResult = await createBarkWebhook({
+      deviceKey: KEY,
+      now: () => TIMESTAMP,
+      fetch: limited.fetch,
+    })(delivery);
+    expect(limitedResult).toMatchObject({ code: "http_429", retryable: true });
   });
 });
 
@@ -570,6 +682,18 @@ describe("SMTP notification delivery", () => {
 
 describe("packaged notification channel plugins", () => {
   const channels = [
+    {
+      key: "bark-notify",
+      platform: "bark",
+      name: "Bark 通知",
+      fields: [
+        ["BARK_DEVICE_KEY", true, true],
+        ["BARK_SERVER_URL", false, false],
+        ["BARK_GROUP", false, false],
+        ["BARK_SOUND", false, false],
+        ["BARK_LEVEL", false, false],
+      ],
+    },
     {
       key: "ntfy-notify",
       platform: "ntfy",

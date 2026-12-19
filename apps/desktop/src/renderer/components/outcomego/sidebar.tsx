@@ -135,7 +135,7 @@ import {
 import { Input } from "../ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
-import { ActivityPendingEntry } from "./activity-panel";
+import { GlobalBotPendingButton } from "./activity-panel";
 import { BotName, BotRenameContext } from "./bot-name";
 import { DesktopUpdateCard } from "./desktop-update-card";
 import { SidebarCollapseMotion, SidebarMotion } from "./sidebar-motion";
@@ -300,6 +300,8 @@ export function AccountMenu({
   const [menuOpen, setMenuOpen] = useState(false);
   const openingUpdateDialog = useRef(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const [switchingSpace, setSwitchingSpace] = useState(false);
   const [update, setUpdate] = useState<OutcomeGoUpdateStatus | null>(null);
   const [startingDownload, setStartingDownload] = useState(false);
   const startingDownloadRef = useRef(false);
@@ -484,6 +486,11 @@ export function AccountMenu({
               {updateError}
             </p>
           ) : null}
+          {switchError ? (
+            <p className="px-2 py-1 text-[12px] text-destructive" role="alert">
+              {switchError}
+            </p>
+          ) : null}
           <DropdownMenuItem
             className={menuItem}
             onSelect={() =>
@@ -503,7 +510,7 @@ export function AccountMenu({
             <>
               <DropdownMenuSeparator className="mx-1 my-1.5" />
               <div className="px-2.5 py-1 text-[11px] font-medium text-foreground-secondary">
-                {t("Saved spaces")}
+                {t("Click to switch space")}
               </div>
               {savedSpaces.map((space) => {
                 const isCurrent = space.partitionHash === activeSpace.partitionHash;
@@ -511,8 +518,22 @@ export function AccountMenu({
                   <DropdownMenuItem
                     key={space.partitionHash}
                     className={`${menuItem} group`}
-                    onSelect={() => {
-                      if (!isCurrent) switchToSpace(space);
+                    disabled={switchingSpace}
+                    onSelect={(event) => {
+                      if (isCurrent || switchingSpace) return;
+                      // Keep the menu open while verifying so a refusal can be shown.
+                      event.preventDefault();
+                      setSwitchError(null);
+                      setSwitchingSpace(true);
+                      void switchToSpace(space)
+                        .catch((cause: unknown) =>
+                          setSwitchError(
+                            cause instanceof Error
+                              ? cause.message
+                              : t("Could not verify that space. Please try again.")
+                          )
+                        )
+                        .finally(() => setSwitchingSpace(false));
                     }}
                   >
                     {space.spaceKind === "enterprise" ? (
@@ -2456,22 +2477,20 @@ function CompactSidebarContent({
   return (
     <>
       <div className="electron-drag h-11 shrink-0" />
-      <ActivityPendingEntry compact />
-      {(onOpenOutcomes || onOpenCalendar) && (
-        <div className="flex flex-col items-center gap-1">
-          {onOpenOutcomes && (
-            <OutcomeNavigation
-              compact
-              active={Boolean(outcomesActive)}
-              onOpen={onOpenOutcomes}
-              badges={outcomeBadges}
-            />
-          )}
-          {onOpenCalendar && (
-            <CalendarNavigationButton compact onOpen={onOpenCalendar} todayCount={calendarTodayCount} />
-          )}
-        </div>
-      )}
+      <div className="flex flex-col items-center gap-1">
+        {onOpenOutcomes && (
+          <OutcomeNavigation
+            compact
+            active={Boolean(outcomesActive)}
+            onOpen={onOpenOutcomes}
+            badges={outcomeBadges}
+          />
+        )}
+        <GlobalBotPendingButton botById={botById} compact />
+        {onOpenCalendar && (
+          <CalendarNavigationButton compact onOpen={onOpenCalendar} todayCount={calendarTodayCount} />
+        )}
+      </div>
       <div className="relative flex min-h-0 flex-1">
         <nav
           className="relative sidebar-roster bot-scrollbar flex min-h-0 flex-1 flex-col items-center overflow-y-auto pl-3 pr-1 pt-1"
@@ -3237,6 +3256,22 @@ export const Sidebar = memo(function Sidebar({
           ) : (
             <>
               <div className="electron-drag flex h-[47px] shrink-0 items-center justify-end gap-0.5 px-[13px] pt-0.5">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      aria-label={t("Search")}
+                      className="electron-no-drag size-7 rounded-[7px] text-foreground-tertiary hover:bg-subtle hover:text-foreground dark:text-foreground-secondary"
+                      onClick={onSearch}
+                      onFocus={onPreloadSearch}
+                      onPointerEnter={onPreloadSearch}
+                      size="icon-sm"
+                      variant="ghost"
+                    >
+                      <Search className="size-4" strokeWidth={1.7} />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">{t("Search")}</TooltipContent>
+                </Tooltip>
                 {onOpenCalendar && (
                   <CalendarNavigationButton onOpen={onOpenCalendar} todayCount={calendarTodayCount} />
                 )}
@@ -3255,17 +3290,21 @@ export const Sidebar = memo(function Sidebar({
                   <TooltipContent side="bottom">{t("New chat")}</TooltipContent>
                 </Tooltip>
               </div>
-              {onOpenOutcomes && (
-                <div className="px-3">
+              <div className="mb-2 flex items-center gap-1 px-3">
+                {onOpenOutcomes ? (
                   <OutcomeNavigation
                     active={outcomesActive}
+                    className="mb-0 min-w-0 flex-1"
                     onOpen={onOpenOutcomes}
                     onNewIdea={onNewIdea}
                     ideaActive={newIdeaActive}
                     badges={outcomeBadges}
                   />
-                </div>
-              )}
+                ) : (
+                  <div className="flex-1" />
+                )}
+                <GlobalBotPendingButton botById={botById} />
+              </div>
               {isEnterprise && (
                 <div
                   className="grid grid-cols-2 gap-1.5 px-3 pb-2"
@@ -3291,20 +3330,6 @@ export const Sidebar = memo(function Sidebar({
                   </button>
                 </div>
               )}
-              <div className="relative px-[12px] pb-[9px]">
-                <Search className="pointer-events-none absolute left-5 top-[10px] z-10 size-[14px] text-foreground-secondary" />
-                <button
-                  aria-label={t("Search")}
-                  className="relative top-px flex h-[32px] w-full items-center rounded-[8px] bg-field pl-[26.5px] pr-2 text-left text-[13.5px] text-foreground-secondary shadow-[inset_0_0_0_0.5px_var(--input)] outline-none focus-visible:shadow-[inset_0_0_0_0.5px_var(--ring)]"
-                  onClick={onSearch}
-                  onFocus={onPreloadSearch}
-                  onPointerEnter={onPreloadSearch}
-                  type="button"
-                >
-                  {t("Search")}
-                </button>
-              </div>
-              <ActivityPendingEntry />
               <DragDropProvider
                 sensors={sidebarSensors}
                 onDragStart={(event) => {
@@ -3806,7 +3831,7 @@ export const Sidebar = memo(function Sidebar({
             }}
             open
           >
-            <DialogContent className="max-h-[86vh] max-w-3xl overflow-y-auto">
+            <DialogContent className="max-h-[86vh] max-w-4xl overflow-y-auto">
               <DialogTitle className="sr-only">
                 {enterprisePanel === "collab"
                   ? t("Enterprise collaboration")
@@ -3836,6 +3861,8 @@ export const Sidebar = memo(function Sidebar({
                     client={outcomeGoClient.enterpriseTemplates}
                     currentUserId={auth.user?.id ?? ""}
                     enterpriseName={enterpriseName}
+                    listLocalSkills={async () => (await outcomeGoClient.pluginManagement()).skills}
+                    ownedBots={ownedBotsList}
                     spaceKind="enterprise"
                   />
                 )}

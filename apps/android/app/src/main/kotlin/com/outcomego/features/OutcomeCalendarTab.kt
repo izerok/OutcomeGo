@@ -1311,7 +1311,7 @@ private fun calendarKindLabel(kind: String): String = when (kind) {
     "group_task" -> localizedText("Group tasks", "群任务")
     "todo" -> localizedText("To-dos", "待办")
     "follow_up" -> localizedText("Follow-ups", "跟进时间")
-    "routine_run" -> localizedText("Routines", "例行任务")
+    "routine_run" -> localizedText("Routines", "定时任务")
     "scheduled_once" -> localizedText("Upcoming work", "即将执行")
     "note" -> localizedText("Notes", "笔记")
     "external_event" -> localizedText("External calendar", "外部日历")

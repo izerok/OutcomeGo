@@ -211,6 +211,13 @@ describe("task ordering and grouping", () => {
 
 describe("derivePanelTaskStatus", () => {
   const policy = { checkOverdueMinutes: 10 };
+  test("an owner wait nobody answered for over a week lapses; a live approval never does", () => {
+    const old = new Date(now.getTime() - 8 * 86_400_000);
+    const input = { runStatus: "completed", requestState: "blocked", blockSource: "user" } as const;
+    expect(derivePanelTaskStatus({ ...input, updatedAt: old }, now, policy)).toBe("stopped");
+    expect(derivePanelTaskStatus({ ...input, updatedAt: new Date(now.getTime() - 86_400_000) }, now, policy)).toBe("waiting_approval");
+    expect(derivePanelTaskStatus({ ...input, updatedAt: old, hasPendingApproval: true }, now, policy)).toBe("waiting_approval");
+  });
   test("request progress drives the status with the activity-list derivation", () => {
     expect(
       derivePanelTaskStatus(
@@ -375,13 +382,34 @@ function fakePrisma() {
         },
       ],
     },
-    featureSettings: { findUnique: async () => null },
+    featureSettings: { findUnique: async () => null, updateMany: async () => ({ count: 0 }), create: async () => ({}) },
     userTimeZoneSettings: {
       findUnique: async () => ({ detected: "Asia/Shanghai", override: null }),
     },
     bot: {
-      findMany: async () => [{ id: botId, name: "管家", updatedAt: now }],
+      findMany: async () => [
+        {
+          id: botId,
+          name: "管家",
+          updatedAt: now,
+          spaceType: "personal",
+          enterpriseId: null,
+          ownerUserId: null,
+          ownershipEpoch: 1,
+          enterpriseLifecycleStatus: "active",
+        },
+      ],
       findFirst: async () => ({ id: botId, name: "管家", updatedAt: now }),
+      findUnique: async () => ({
+        id: botId,
+        spaceType: "personal",
+        enterpriseId: null,
+        ownerUserId: null,
+        ownershipEpoch: 1,
+        enterpriseLifecycleStatus: "active",
+        frozenReason: null,
+        status: "active",
+      }),
     },
     run: {
       findMany: async () => [run],
@@ -454,7 +482,134 @@ function fakePrisma() {
   } as never;
 }
 
+describe("ActivityPanelService dismissTask", () => {
+  const build = (row: Record<string, unknown> | null) => {
+    const updates: Array<Record<string, any>> = [];
+    const base = fakePrisma() as any;
+    const prisma = {
+      ...base,
+      run: {
+        ...base.run,
+        findUnique: async () => row,
+        updateMany: async (args: Record<string, any>) => {
+          updates.push(args);
+          return { count: 1 };
+        },
+      },
+      $transaction: async (fn: (tx: unknown) => unknown) => fn(prisma),
+    };
+    return { panel: new ActivityPanelService(prisma as never), updates };
+  };
+  const failed = { id: runId, botId, status: "failed", requestStoppedAt: null, requestProgress: null };
+
+  test("marks a finished plain run request-stopped so it leaves the list", async () => {
+    const { panel, updates } = build(failed);
+    expect(await panel.dismissTask(runId, undefined, now)).toEqual({ id: runId, dismissed: true });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.where).toEqual({ id: runId, requestStoppedAt: null });
+    expect(updates[0]!.data.requestStoppedAt).toEqual(now);
+  });
+
+  test("is idempotent, and refuses live or unknown tasks", async () => {
+    const done = build({ ...failed, requestStoppedAt: now });
+    expect(await done.panel.dismissTask(runId, undefined, now)).toEqual({ id: runId, dismissed: true });
+    expect(done.updates).toHaveLength(0);
+    await expect(build({ ...failed, status: "running" }).panel.dismissTask(runId)).rejects.toMatchObject({
+      code: "task_still_running",
+    });
+    await expect(build(null).panel.dismissTask(runId)).rejects.toMatchObject({ code: "task_not_found" });
+  });
+});
+
+describe("ActivityPanelService history start", () => {
+  /** An in-memory settings table: no row until something creates one. */
+  const settingsTable = () => {
+    let row: { id: string; activityPanelSince: Date | null; taskPolicy?: unknown } | null = null;
+    const calls = { create: 0, updateMany: 0 };
+    return {
+      calls,
+      table: {
+        findUnique: async () => row,
+        updateMany: async ({ data }: { data: { activityPanelSince: Date } }) => {
+          calls.updateMany += 1;
+          if (row && row.activityPanelSince === null) row.activityPanelSince = data.activityPanelSince;
+          return { count: row ? 1 : 0 };
+        },
+        create: async ({ data }: { data: { id: string; activityPanelSince: Date } }) => {
+          calls.create += 1;
+          row = { id: data.id, activityPanelSince: data.activityPanelSince };
+          return row;
+        },
+      },
+    };
+  };
+  const capture = (settings: ReturnType<typeof settingsTable>) => {
+    const wheres: Array<Record<string, any>> = [];
+    const prisma = fakePrisma() as any;
+    prisma.featureSettings = settings.table;
+    const original = prisma.run.findMany;
+    prisma.run.findMany = async (args: { where?: Record<string, any> }) => {
+      if (args.where?.botId) wheres.push(args.where);
+      return original(args);
+    };
+    return { prisma, wheres };
+  };
+
+  test("task queries start at the stamped first-run time, except live work", async () => {
+    const settings = settingsTable();
+    const { prisma, wheres } = capture(settings);
+    await new ActivityPanelService(prisma).botPanel(botId, "local", now);
+    const unresolved = wheres.find((where) => Array.isArray(where.OR))!;
+    const finished = wheres.find((where) => where.status?.in?.includes("completed"))!;
+    expect(finished.createdAt.gte).toEqual(now);
+    const branches = unresolved.OR as Array<Record<string, any>>;
+    // Live runs carry no date floor; old blocked/waiting ones do.
+    expect(branches[0]).toEqual({ status: { in: ["queued", "running"] } });
+    expect(branches.filter((branch) => branch.createdAt?.gte)).toHaveLength(2);
+  });
+
+  test("the stamp is written once and never moves on later reads", async () => {
+    const settings = settingsTable();
+    const first = capture(settings);
+    await new ActivityPanelService(first.prisma).botPanel(botId, "local", now);
+    expect(settings.calls.create).toBe(1);
+    // A later process (after a restart) reads the stored stamp, not its own clock.
+    const later = capture(settings);
+    await new ActivityPanelService(later.prisma).botPanel(botId, "local", new Date(now.getTime() + 86_400_000));
+    expect(settings.calls.create).toBe(1);
+    const finished = later.wheres.find((where) => where.status?.in?.includes("completed"))!;
+    expect(finished.createdAt.gte).toEqual(now);
+  });
+
+  test("an existing settings row without a stamp gets stamped in place", async () => {
+    const settings = settingsTable();
+    await settings.table.create({ data: { id: "global", activityPanelSince: null as never } });
+    settings.calls.create = 0;
+    const { prisma } = capture(settings);
+    await new ActivityPanelService(prisma).botPanel(botId, "local", now);
+    expect(settings.calls.create).toBe(0);
+    expect((await settings.table.findUnique())?.activityPanelSince).toEqual(now);
+  });
+});
+
 describe("ActivityPanelService", () => {
+  test("goal list queries the same kinds and open statuses as the chat goal list", async () => {
+    const wheres: Array<Record<string, any>> = [];
+    const prisma = fakePrisma() as any;
+    const original = prisma.outcome.findMany;
+    prisma.outcome.findMany = async (args: { where?: Record<string, any> }) => {
+      if (args.where && "kind" in args.where) wheres.push(args.where);
+      return original(args);
+    };
+    await new ActivityPanelService(prisma).botPanel(botId, "local", now);
+    const goalWhere = wheres.find((where) => where.kind?.in?.includes("scheduled_once"));
+    expect(goalWhere?.kind.in).toEqual(["standard", "tracked", "scheduled_once"]);
+    expect(goalWhere?.status.in).toContain("scheduled");
+    expect(goalWhere?.status.in).toContain("preparing");
+    expect(goalWhere?.status.in).not.toContain("accepted");
+    expect(goalWhere?.status.in).not.toContain("cancelled");
+  });
+
   test("overview, bot panel and task detail reconcile and stay masked", async () => {
     const panel = new ActivityPanelService(fakePrisma());
     const overview = await panel.overview("local", now);
@@ -625,7 +780,21 @@ function decideFixture() {
     channel: { archivedAt: null },
   };
   const calls: Array<[string, ...unknown[]]> = [];
+  const botRow: Record<string, unknown> = {
+    id: botId,
+    spaceType: "personal",
+    enterpriseId: null,
+    ownerUserId: null,
+    ownershipEpoch: 1,
+    enterpriseLifecycleStatus: "active",
+    frozenReason: null,
+    status: "active",
+  };
   const prisma = {
+    bot: {
+      findUnique: async ({ where }: { where: { id: string } }) =>
+        where.id === botId ? botRow : null,
+    },
     bitwardenReadApproval: table(credential),
     computerNetworkPolicyApproval: table(network),
     outcome: table(outcome),
@@ -676,6 +845,7 @@ function decideFixture() {
     network,
     outcome,
     draftCard,
+    botRow,
     calls,
   };
 }
@@ -918,7 +1088,14 @@ describe("panel approval decisions", () => {
     const response = await route(post(`/api/activity/panel/approvals/${credId}/approve`));
     expect(response?.status).toBe(200);
     expect(response?.headers.get("cache-control")).toBe("no-store");
-    expect(decided).toEqual([[credId, "approve", undefined]]);
+    expect(decided).toHaveLength(1);
+    expect(decided[0]).toEqual([
+      credId,
+      "approve",
+      undefined,
+      expect.any(Date),
+      { userId: null, requestedEpoch: null, enterpriseId: null, role: null },
+    ]);
     // GET on a decision path is not a decision.
     const get = {
       request: new Request(`http://localhost/api/activity/panel/approvals/${credId}/approve`),
@@ -1284,5 +1461,527 @@ describe("op naming", () => {
     expect(merged[0]!.endedAt).toBe("2026-12-15T01:01:00.000Z");
     expect(merged[0]!.status).toBe("running");
     expect(merged[2]!.repeatCount).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Ownership: an enterprise bot's panel and approvals belong to its sole
+// owner. Non-owners are rejected by the shared bot ownership guard before
+// anything is read or decided; the overview omits the bot entirely.
+// ---------------------------------------------------------------------------
+
+describe("panel ownership", () => {
+  const owner = { userId: "user_owner", enterpriseId: "ent_1" };
+  const stranger = { userId: "user_stranger", enterpriseId: "ent_1" };
+  const makeEnterprise = (botRow: Record<string, unknown>) => {
+    botRow.spaceType = "enterprise";
+    botRow.enterpriseId = "ent_1";
+    botRow.ownerUserId = "user_owner";
+  };
+
+  test("non-owner cannot decide an enterprise bot approval; owner can", async () => {
+    const { panel, credential, botRow, calls } = decideFixture();
+    makeEnterprise(botRow);
+    await expect(
+      panel.decideApproval(credId, "approve", "local", now, stranger)
+    ).rejects.toMatchObject({ status: 403, code: "bot_ownership_forbidden" });
+    expect(credential.status).toBe("pending");
+    expect(calls).toEqual([]);
+    const decided = await panel.decideApproval(credId, "approve", "local", now, owner);
+    expect(decided).toMatchObject({ status: "approved", pending: false });
+  });
+
+  test("missing actor fails closed for enterprise approvals", async () => {
+    const { panel, credential, botRow } = decideFixture();
+    makeEnterprise(botRow);
+    await expect(panel.decideApproval(credId, "reject", "local", now)).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(credential.status).toBe("pending");
+  });
+
+  test("stale ownership epoch is rejected before deciding", async () => {
+    const { panel, botRow } = decideFixture();
+    makeEnterprise(botRow);
+    botRow.ownershipEpoch = 2;
+    await expect(
+      panel.decideApproval(credId, "approve", "local", now, { ...owner, requestedEpoch: 1 })
+    ).rejects.toMatchObject({ status: 403, code: "ownership_epoch_stale" });
+  });
+
+  test("overview omits enterprise bots the actor does not own", async () => {
+    const prisma = fakePrisma() as {
+      bot: { findMany: unknown };
+    };
+    prisma.bot.findMany = async () => [
+      {
+        id: botId,
+        name: "企业管家",
+        updatedAt: now,
+        spaceType: "enterprise",
+        enterpriseId: "ent_1",
+        ownerUserId: "user_owner",
+        ownershipEpoch: 1,
+        enterpriseLifecycleStatus: "active",
+      },
+    ];
+    const panel = new ActivityPanelService(prisma as never);
+    expect((await panel.overview("local", now, stranger)).bots).toEqual([]);
+    expect((await panel.overview("local", now, owner)).bots).toHaveLength(1);
+    expect((await panel.overview("local", now)).bots).toEqual([]);
+  });
+
+  test("bot panel and task detail reject non-owners", async () => {
+    const prisma = fakePrisma() as {
+      bot: { findUnique: unknown };
+    };
+    prisma.bot.findUnique = async () => ({
+      id: botId,
+      spaceType: "enterprise",
+      enterpriseId: "ent_1",
+      ownerUserId: "user_owner",
+      ownershipEpoch: 1,
+      enterpriseLifecycleStatus: "active",
+      frozenReason: null,
+      status: "active",
+    });
+    const panel = new ActivityPanelService(prisma as never);
+    await expect(panel.botPanel(botId, "local", now, stranger)).rejects.toMatchObject({
+      status: 403,
+      code: "bot_ownership_forbidden",
+    });
+    await expect(panel.taskDetail(runId, "local", now, stranger)).rejects.toMatchObject({
+      status: 403,
+      code: "bot_ownership_forbidden",
+    });
+    expect(await panel.botPanel(botId, "local", now, owner)).not.toBeNull();
+  });
+});
+
+describe("ActivityPanelService interactive cards, imessage-send and outcome review", () => {
+  const channelId = "77777777-7777-4777-8777-777777777777";
+  const widgetId = "88888888-8888-4888-8888-888888888881";
+  const boundWidgetId = "88888888-8888-4888-8888-888888888882";
+  const secretId = "88888888-8888-4888-8888-888888888883";
+  const formId = "88888888-8888-4888-8888-888888888884";
+  const escalatedFormId = "88888888-8888-4888-8888-888888888885";
+  const handoffId = "88888888-8888-4888-8888-888888888886";
+  const imessageId = "88888888-8888-4888-8888-888888888887";
+  const oldWidgetId = "88888888-8888-4888-8888-888888888888";
+  const reviewOutcomeId = "88888888-8888-4888-8888-888888888889";
+
+  test("projects open interactive chat cards, imessage-send, and review_pending outcomes while skipping settled/expired/bound cards", async () => {
+    const base = fakePrisma() as any;
+    const completedRun = {
+      id: runId,
+      botId,
+      channelId,
+      userMessageId: messageId,
+      outcomeId: null,
+      origin: "user",
+      status: "completed",
+      error: null,
+      requestProgress: null,
+      requestReconciliations: 0,
+      requestNextCheckAt: null,
+      startedAt: new Date("2026-12-15T07:30:00.000Z"),
+      completedAt: new Date("2026-12-15T07:31:00.000Z"),
+      createdAt: new Date("2026-12-15T07:30:00.000Z"),
+      updatedAt: new Date("2026-12-15T07:31:00.000Z"),
+      routineExecution: null,
+      outcomeWorkItem: null,
+    };
+    const prisma = {
+      ...base,
+      run: {
+        findMany: async () => [completedRun],
+        findUnique: async () => completedRun,
+      },
+      bitwardenReadApproval: {
+        findMany: async (args?: { where?: { widgetMessageId?: unknown } }) =>
+          args?.where?.widgetMessageId
+            ? [{ widgetMessageId: boundWidgetId }]
+            : [],
+      },
+      computerNetworkPolicyApproval: {
+        findMany: async () => [],
+      },
+      outcome: {
+        findMany: async () => [
+          {
+            id: reviewOutcomeId,
+            botId,
+            title: "季度报告",
+            description: "检查最终报告",
+            status: "review_pending",
+            updatedAt: new Date("2026-12-15T07:20:00.000Z"),
+            currentRevision: { goal: "输出季度报告", boundaries: null, changeSummary: null },
+          },
+        ],
+      },
+      channelMessage: {
+        findMany: async () => [
+          {
+            id: widgetId,
+            channelId,
+            senderBotId: botId,
+            sourceRunId: runId,
+            metadata: {
+              type: "widget",
+              widget: {
+                prompt: "测试事务：这份清单要现在删掉，还是先留着？token=widgetsecret",
+                options: [
+                  { label: "现在删", value: "delete" },
+                  { label: "先留着", value: "keep" },
+                  { label: "再看一遍清单", value: "review" },
+                ],
+              },
+            },
+            createdAt: new Date("2026-12-15T07:30:30.000Z"),
+          },
+          // Bound to an expired/denied Bitwarden approval: must NOT leak as user_question
+          {
+            id: boundWidgetId,
+            channelId,
+            senderBotId: botId,
+            sourceRunId: runId,
+            metadata: {
+              type: "widget",
+              widget: { prompt: "Allow Bitwarden?", options: [{ label: "Yes", value: "yes" }] },
+            },
+            createdAt: new Date("2026-12-15T07:29:00.000Z"),
+          },
+          // Already answered widget: ignored
+          {
+            id: "88888888-8888-4888-8888-888888888890",
+            channelId,
+            senderBotId: botId,
+            sourceRunId: runId,
+            metadata: {
+              type: "widget",
+              respondedValue: "keep",
+              widget: { prompt: "Answered", options: [{ label: "Keep", value: "keep" }] },
+            },
+            createdAt: new Date("2026-12-15T07:28:00.000Z"),
+          },
+          // Stale widget older than 7 days: lapsed
+          {
+            id: oldWidgetId,
+            channelId,
+            senderBotId: botId,
+            sourceRunId: runId,
+            metadata: {
+              type: "widget",
+              widget: { prompt: "Old question", options: [{ label: "A", value: "a" }] },
+            },
+            createdAt: new Date("2026-12-01T07:00:00.000Z"),
+          },
+          {
+            id: secretId,
+            channelId,
+            senderBotId: botId,
+            sourceRunId: null,
+            metadata: {
+              type: "secret-request",
+              secretRequest: { label: "GitHub Token", description: "用于拉取私有仓库" },
+            },
+            createdAt: new Date("2026-12-15T07:32:00.000Z"),
+          },
+          {
+            id: formId,
+            channelId,
+            senderBotId: botId,
+            sourceRunId: null,
+            metadata: {
+              type: "user-form",
+              form: { id: "f1", title: "登录验证表单", summary: "输入短信验证码" },
+            },
+            createdAt: new Date("2026-12-15T07:33:00.000Z"),
+          },
+          {
+            id: escalatedFormId,
+            channelId,
+            senderBotId: botId,
+            sourceRunId: null,
+            metadata: {
+              type: "user-form",
+              cardState: "escalated",
+              computerHandoffState: "requested",
+              form: { id: "f2", title: "网银安全控件" },
+            },
+            createdAt: new Date("2026-12-15T07:34:00.000Z"),
+          },
+          {
+            id: handoffId,
+            channelId,
+            senderBotId: botId,
+            sourceRunId: null,
+            metadata: {
+              type: "computer-handoff",
+              computerHandoffState: "requested",
+              computerHandoff: { reason: "请完成图形验证码" },
+            },
+            createdAt: new Date("2026-12-15T07:35:00.000Z"),
+          },
+          {
+            id: imessageId,
+            channelId,
+            senderBotId: botId,
+            sourceRunId: null,
+            metadata: {
+              type: "imessage-send",
+              imessage: {
+                recipientLabel: "张三",
+                machineLabel: "MacBook Pro",
+                text: "会议改到明天，key=imessagesecret",
+              },
+            },
+            createdAt: new Date("2026-12-15T07:36:00.000Z"),
+          },
+        ],
+      },
+    };
+    const panel = new ActivityPanelService(prisma as never);
+    const view = await panel.botPanel(botId, "local", now);
+    expect(view).not.toBeNull();
+    const byId = new Map(view!.approvals.map((item) => [item.id, item]));
+    expect(byId.has(boundWidgetId)).toBe(false);
+    expect(byId.has(oldWidgetId)).toBe(false);
+
+    const question = byId.get(widgetId);
+    expect(question).toMatchObject({
+      kind: "user_question",
+      channelId,
+      messageId: widgetId,
+      taskId: runId,
+      detail: "现在删 / 先留着 / 再看一遍清单",
+    });
+    expect(question!.title).toContain("Choose an option · 测试事务：这份清单要现在删掉，还是先留着？");
+    expect(question!.title).not.toContain("widgetsecret");
+
+    expect(byId.get(secretId)).toMatchObject({
+      kind: "secret_request",
+      title: "Provide secret · GitHub Token",
+      detail: "用于拉取私有仓库",
+      channelId,
+      messageId: secretId,
+    });
+    expect(byId.get(formId)).toMatchObject({
+      kind: "user_form",
+      title: "Fill out form · 登录验证表单",
+      detail: "输入短信验证码",
+    });
+    expect(byId.get(escalatedFormId)).toMatchObject({
+      kind: "computer_handoff",
+      title: "Take over computer · 网银安全控件",
+    });
+    expect(byId.get(handoffId)).toMatchObject({
+      kind: "computer_handoff",
+      title: "Take over computer · 请完成图形验证码",
+    });
+    const sms = byId.get(imessageId);
+    expect(sms).toMatchObject({
+      kind: "imessage_send",
+      title: "Review text message · 张三",
+      detail: "MacBook Pro",
+      recipient: "张三",
+    });
+    expect(sms!.bodyPreview).not.toContain("imessagesecret");
+    expect(byId.get(reviewOutcomeId)).toMatchObject({
+      kind: "outcome_review",
+      title: "Goal needs your review · 季度报告",
+    });
+
+    // The completed run anchored to the open widget now reports as waiting_approval
+    const runTask = view!.today.find((row) => row.id === runId);
+    expect(runTask?.status).toBe("waiting_approval");
+    expect(runTask?.approvalId).toBe(widgetId);
+    expect(view!.summary.headlineStatus).toBe("waiting_approval");
+    expect(view!.summary.pendingApprovals).toBe(7);
+    expect(view!.summary.waitingTasks).toBe(0);
+  });
+
+  test("deciding interactive cards, imessage-send, and review_pending outcomes enforces honest semantics", async () => {
+    const base = fakePrisma() as any;
+    const widgets: Record<string, Record<string, unknown>> = {
+      [widgetId]: {
+        type: "widget",
+        widget: { prompt: "选一个", options: [{ label: "A", value: "a" }] },
+      },
+      [secretId]: {
+        type: "secret-request",
+        secretRequest: { label: "API Key" },
+      },
+      [formId]: {
+        type: "user-form",
+        form: { id: "f1", title: "表单" },
+      },
+      [handoffId]: {
+        type: "computer-handoff",
+        computerHandoffState: "requested",
+        computerHandoff: { reason: "验证码" },
+      },
+      [imessageId]: {
+        type: "imessage-send",
+        imessage: { recipientLabel: "张三", text: "hi", runId },
+      },
+    };
+    const wakes: Array<{ approvalId: string; kind: string }> = [];
+    const imessageCalls: Array<{ id: string; action: string }> = [];
+    const prisma = {
+      ...base,
+      bitwardenReadApproval: { findUnique: async () => null },
+      computerNetworkPolicyApproval: { findUnique: async () => null },
+      outcome: {
+        findUnique: async ({ where }: { where: { id: string } }) =>
+          where.id === reviewOutcomeId
+            ? { id: reviewOutcomeId, ownerId: "local", botId, kind: "standard", status: "review_pending", currentRevision: { revision: 1, status: "approved" } }
+            : null,
+      },
+      channelMessage: {
+        findUnique: async ({ where }: { where: { id: string } }) =>
+          widgets[where.id]
+            ? {
+                id: where.id,
+                channelId,
+                sender: "agent",
+                senderBotId: botId,
+                sourceRunId: runId,
+                metadata: widgets[where.id],
+                channel: { archivedAt: null },
+              }
+            : null,
+      },
+    };
+    const panel = new ActivityPanelService(prisma as never, {
+      respondToWidget: async () => ({ accepted: true }),
+      dismissWidget: async (id) => {
+        widgets[id] = { ...widgets[id], widgetDismissed: true };
+        return { accepted: true };
+      },
+      approveOutcome: async () => ({}),
+      mutateIMessageSend: async (id, input) => {
+        imessageCalls.push({ id, action: input.action });
+        widgets[id] = {
+          ...widgets[id],
+          cardState: input.action === "send" ? "sent" : "dismissed",
+        };
+      },
+      wakeAfterRejection: async (input) => {
+        wakes.push({ approvalId: input.approvalId, kind: input.kind });
+      },
+    });
+
+    // user_question: cannot blind-approve, can dismiss (reject) + wake idempotently
+    await expect(panel.decideApproval(widgetId, "approve", "local", now)).rejects.toMatchObject({
+      status: 409,
+      code: "approval_needs_chat_choice",
+    });
+    expect(await panel.decideApproval(widgetId, "reject", "local", now)).toEqual({
+      id: widgetId,
+      kind: "user_question",
+      action: "reject",
+      status: "dismissed",
+      pending: false,
+      idempotent: false,
+    });
+    expect(await panel.decideApproval(widgetId, "reject", "local", now)).toMatchObject({
+      status: "dismissed",
+      idempotent: true,
+    });
+    expect(wakes.some((w) => w.approvalId === widgetId && w.kind === "user_question")).toBe(true);
+
+    // secret_request, user_form, computer_handoff refuse generic panel decisions
+    for (const id of [secretId, formId, handoffId]) {
+      await expect(panel.decideApproval(id, "approve", "local", now)).rejects.toMatchObject({
+        status: 409,
+        code: "approval_needs_chat_action",
+      });
+    }
+
+    // outcome_review refuses generic panel decision
+    await expect(panel.decideApproval(reviewOutcomeId, "approve", "local", now)).rejects.toMatchObject({
+      status: 409,
+      code: "approval_needs_review",
+    });
+
+    // imessage_send approves through mutateIMessageSend
+    expect(await panel.decideApproval(imessageId, "approve", "local", now)).toEqual({
+      id: imessageId,
+      kind: "imessage_send",
+      action: "approve",
+      status: "sent",
+      pending: false,
+      idempotent: false,
+    });
+    expect(imessageCalls).toEqual([{ id: imessageId, action: "send" }]);
+  });
+
+  test("pendingChatApprovals surfaces non-outcome chat cards for /api/needs-me and drops cancelled runs", async () => {
+    const cancelledRunId = "22222222-2222-4222-8222-222222222299";
+    const cancelledWidgetId = "88888888-8888-4888-8888-888888888891";
+    const base = fakePrisma() as any;
+    const prisma = {
+      ...base,
+      run: {
+        findMany: async () => [{ id: cancelledRunId }],
+      },
+      bitwardenReadApproval: { findMany: async () => [] },
+      computerNetworkPolicyApproval: { findMany: async () => [] },
+      outcome: {
+        findMany: async () => [
+          {
+            id: reviewOutcomeId,
+            botId,
+            title: "季度报告",
+            description: "desc",
+            status: "review_pending",
+            updatedAt: now,
+            currentRevision: null,
+          },
+        ],
+      },
+      channelMessage: {
+        findMany: async () => [
+          {
+            id: widgetId,
+            channelId,
+            senderBotId: botId,
+            sourceRunId: runId,
+            metadata: {
+              type: "widget",
+              widget: {
+                prompt: "这份清单要现在删掉吗？",
+                options: [{ label: "现在删", value: "del" }],
+              },
+            },
+            createdAt: new Date("2026-12-15T07:30:00.000Z"),
+          },
+          {
+            id: cancelledWidgetId,
+            channelId,
+            senderBotId: botId,
+            sourceRunId: cancelledRunId,
+            metadata: {
+              type: "widget",
+              widget: {
+                prompt: "Cancelled question",
+                options: [{ label: "A", value: "a" }],
+              },
+            },
+            createdAt: new Date("2026-12-15T07:31:00.000Z"),
+          },
+        ],
+      },
+    };
+    const panel = new ActivityPanelService(prisma as never);
+    const items = await panel.pendingChatApprovals("local", now);
+    expect(items.map((item) => item.id)).toEqual([widgetId]);
+    expect(items[0]).toMatchObject({
+      kind: "user_question",
+      channelId,
+      messageId: widgetId,
+      taskId: runId,
+    });
   });
 });

@@ -72,10 +72,10 @@ describe("Enterprise ModelExecutionGateway & local config lockdown", () => {
       url: string;
       auth: string | null;
       invocationId: string | null;
-      invocationHandle: string | null;
-      capability: string | null;
+      executionLease: string | null;
+      capabilitySlot: string | null;
       enterpriseId: string | null;
-      enterpriseUserId: string | null;
+      memberId: string | null;
     }> = [];
     const gateway = new ModelExecutionGateway({
       fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
@@ -83,15 +83,17 @@ describe("Enterprise ModelExecutionGateway & local config lockdown", () => {
         hubRequests.push({
           url: String(url),
           auth: headers.get("authorization"),
-          invocationId: headers.get("x-invocation-id"),
-          invocationHandle: headers.get("x-invocation-handle"),
-          capability: headers.get("x-outcomego-capability"),
-          enterpriseId: headers.get("x-enterprise-id"),
-          enterpriseUserId: headers.get("x-enterprise-user-id"),
+          invocationId: headers.get("x-outcomego-invocation-id"),
+          executionLease: headers.get("x-hub-execution-lease"),
+          capabilitySlot: headers.get("x-outcomego-capability-slot"),
+          enterpriseId: headers.get("x-outcomego-enterprise-id"),
+          memberId: headers.get("x-outcomego-member-id"),
         });
         return Response.json({
-          text: "hub-managed-reply",
-          usage: { inputTokens: 120, outputTokens: 45 },
+          id: "chatcmpl-1",
+          model: "enterprise:compression",
+          choices: [{ index: 0, message: { role: "assistant", content: "hub-managed-reply" } }],
+          usage: { prompt_tokens: 120, completion_tokens: 45, total_tokens: 165 },
         });
       }) as typeof fetch,
       env: {},
@@ -99,7 +101,7 @@ describe("Enterprise ModelExecutionGateway & local config lockdown", () => {
 
     const result = await gateway.executeText({
       invocationId: "inv-compaction-001",
-      capability: "compaction",
+      capability: "compression",
       providerId: "openai",
       modelId: "gpt-5",
       instructions: "Summarize",
@@ -123,13 +125,13 @@ describe("Enterprise ModelExecutionGateway & local config lockdown", () => {
     });
     expect(hubRequests).toEqual([
       {
-        url: "https://hub.enterprise.local/api/v1/models/gateway/inference",
+        url: "https://hub.enterprise.local/api/v1/models/gateway/v1/chat/completions",
         auth: "Bearer hub-short-token-xyz",
         invocationId: "inv-compaction-001",
-        invocationHandle: "hub-short-token-xyz",
-        capability: "compaction",
+        executionLease: "hub-short-token-xyz",
+        capabilitySlot: "compression",
         enterpriseId: "ent-123",
-        enterpriseUserId: "user-1",
+        memberId: "user-1",
       },
     ]);
   });
@@ -148,37 +150,41 @@ describe("Enterprise ModelExecutionGateway & local config lockdown", () => {
           headers: new Headers(init?.headers),
           body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
         });
-        if (String(url).endsWith("/images")) {
+        if (String(url).endsWith("/v1/images/generations")) {
           return Response.json({
-            bytesBase64: Buffer.from("fake-png").toString("base64"),
-            mimeType: "image/png",
+            data: [{ b64_json: Buffer.from("fake-png").toString("base64") }],
+            output_format: "png",
           });
         }
-        return Response.json({ text: "dynamic-ok", usage: { inputTokens: 10, outputTokens: 5 } });
+        return Response.json({
+          id: "chatcmpl-dyn",
+          choices: [{ index: 0, message: { role: "assistant", content: "dynamic-ok" } }],
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
+        });
       }) as typeof fetch,
     });
 
     const dynamicPolicy = {
       ...enterprisePolicy,
       hubGatewayUrl: "https://dynamic.hub.local/api/v1/models/gateway",
-      hubRouteHandle: "dynamic-handle-999",
-      invocationToken: "dynamic-inv-token-999",
+      hubRouteHandle: "lease_dynamic_999",
+      invocationToken: "lease_dynamic_999",
       invocationId: "inv-dynamic-999",
     };
 
     const piModel = gateway.buildEnterprisePiModel(dynamicPolicy, "chat");
-    expect(piModel.model.baseUrl).toBe("https://dynamic.hub.local/api/v1/models/gateway/openai");
+    expect(piModel.model.baseUrl).toBe("https://dynamic.hub.local/api/v1/models/gateway/v1");
     expect(piModel.model.headers).toMatchObject({
-      authorization: "Bearer dynamic-inv-token-999",
-      "x-invocation-id": "inv-dynamic-999",
-      "x-invocation-handle": "dynamic-handle-999",
-      "x-outcomego-capability": "chat",
-      "x-enterprise-id": "ent-123",
-      "x-enterprise-user-id": "user-1",
+      authorization: "Bearer lease_dynamic_999",
+      "X-OutcomeGo-Invocation-Id": "inv-dynamic-999",
+      "X-Hub-Execution-Lease": "lease_dynamic_999",
+      "X-OutcomeGo-Capability-Slot": "chat",
+      "X-OutcomeGo-Enterprise-Id": "ent-123",
+      "X-OutcomeGo-Member-Id": "user-1",
     });
 
     await gateway.executeText({
-      capability: "utility",
+      capability: "background",
       kind: "verification",
       instructions: "Narrate",
       prompt: "Working",
@@ -197,20 +203,21 @@ describe("Enterprise ModelExecutionGateway & local config lockdown", () => {
     });
 
     expect(calls.map((c) => c.url)).toEqual([
-      "https://dynamic.hub.local/api/v1/models/gateway/inference",
-      "https://dynamic.hub.local/api/v1/models/gateway/images",
+      "https://dynamic.hub.local/api/v1/models/gateway/v1/chat/completions",
+      "https://dynamic.hub.local/api/v1/models/gateway/v1/images/generations",
     ]);
-    expect(calls[0]!.headers.get("authorization")).toBe("Bearer dynamic-inv-token-999");
-    expect(calls[0]!.headers.get("x-invocation-id")).toBe("inv-dynamic-999");
-    expect(calls[0]!.headers.get("x-invocation-handle")).toBe("dynamic-handle-999");
-    expect(calls[0]!.headers.get("x-outcomego-capability")).toBe("utility");
-    expect(calls[0]!.body.handle).toBe("dynamic-handle-999");
-    expect(calls[0]!.body.kind).toBe("verification");
+    expect(calls[0]!.headers.get("authorization")).toBe("Bearer lease_dynamic_999");
+    expect(calls[0]!.headers.get("x-outcomego-invocation-id")).toBe("inv-dynamic-999");
+    expect(calls[0]!.headers.get("x-hub-execution-lease")).toBe("lease_dynamic_999");
+    expect(calls[0]!.headers.get("x-outcomego-capability-slot")).toBe("background");
+    expect(calls[0]!.body.model).toBe("background");
+    expect(calls[0]!.body.stream).toBe(false);
 
-    expect(calls[1]!.headers.get("authorization")).toBe("Bearer dynamic-inv-token-999");
-    expect(calls[1]!.headers.get("x-invocation-id")).toBe("inv-img-1");
-    expect(calls[1]!.headers.get("x-invocation-handle")).toBe("dynamic-handle-999");
-    expect(calls[1]!.headers.get("x-outcomego-capability")).toBe("image_generate");
+    expect(calls[1]!.headers.get("authorization")).toBe("Bearer lease_dynamic_999");
+    expect(calls[1]!.headers.get("x-outcomego-invocation-id")).toBe("inv-img-1");
+    expect(calls[1]!.headers.get("x-hub-execution-lease")).toBe("lease_dynamic_999");
+    expect(calls[1]!.headers.get("x-outcomego-capability-slot")).toBe("image_gen");
+    expect(calls[1]!.body.response_format).toBe("b64_json");
   });
 
   test("fails closed with hub_unreachable when Hub 003 is unreachable or route handle is missing", async () => {
@@ -237,7 +244,7 @@ describe("Enterprise ModelExecutionGateway & local config lockdown", () => {
     const missingHandleGateway = new ModelExecutionGateway({ env: { OUTCOMEGO_SPACE_MODE: "enterprise" } });
     await expect(
       missingHandleGateway.executeText({
-        capability: "utility",
+        capability: "background",
         instructions: "System",
         prompt: "Hi",
         personalExecute: async () => ({ text: "never" }),
@@ -518,5 +525,57 @@ describe("Single-sided retry budget & RuntimeRegistry", () => {
       reasoningTokens: null,
     });
     expect(JSON.stringify(emitted)).not.toContain("SECRET_PROMPT");
+  });
+
+  test("inferenceMetricsExtension uses authoritative Hub invocationId from resolveInvocationId per step", async () => {
+    let activeInvId = "run-1:step-0:lease";
+    const emitted: Array<{ invocationId?: string; inputTokens?: number | null; outputTokens?: number | null }> = [];
+    const handlers = new Map<string, Function>();
+    await inferenceMetricsExtension("run-step-sync", {
+      resolveInvocationId: () => activeInvId,
+      onUsageReported: (event) => emitted.push(event),
+    }).factory({ on: (name: string, fn: Function) => handlers.set(name, fn) } as never);
+
+    // Step 0 uses initial enterprise route invocationId
+    handlers.get("before_provider_request")!(
+      { payload: { model: "chat", messages: [] } },
+      { sessionManager: { getSessionId: () => "sess-1" } }
+    );
+    handlers.get("message_end")!({
+      message: { role: "assistant", stopReason: "toolUse", content: [], usage: { input: 671, cacheRead: 92400, output: 1100 } },
+    });
+
+    // Step 1 updates activeInvId inside fetch AFTER before_provider_request and BEFORE message_end
+    handlers.get("before_provider_request")!(
+      { payload: { model: "chat", messages: [] } },
+      { sessionManager: { getSessionId: () => "sess-1" } }
+    );
+    activeInvId = "run-1:step-2:fresh999";
+    handlers.get("message_end")!({
+      message: { role: "assistant", stopReason: "stop", content: [], usage: { input: 300, output: 265 } },
+    });
+
+    expect(emitted).toHaveLength(2);
+    expect(emitted[0]?.invocationId).toBe("run-1:step-0:lease");
+    expect(emitted[1]?.invocationId).toBe("run-1:step-2:fresh999");
+
+    // buildEnterprisePiModel also exposes generated invocationId on returned route
+    const gw = new ModelExecutionGateway();
+    const built = gw.buildEnterprisePiModel(
+      {
+        spaceMode: "enterprise",
+        spaceId: "ent-1",
+        enterpriseId: "ent-1",
+        modelSourceMode: "hub_managed",
+        hubGatewayUrl: "https://hub.local/api/v1/models/gateway",
+        hubRouteHandle: "route-chat-1",
+        invocationToken: "lease_abc",
+      },
+      "chat"
+    );
+    expect(built.route.invocationId).toBeTruthy();
+    expect((built.model.headers as Record<string, string>)["X-OutcomeGo-Invocation-Id"]).toBe(
+      built.route.invocationId ?? ""
+    );
   });
 });

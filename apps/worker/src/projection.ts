@@ -2,6 +2,8 @@ import {
   agentNotificationPresentation,
   classifyUsageTaskType,
   DEFAULT_RUNTIME_ENGINE,
+  HUB_INTERNAL_HEADERS,
+  isModelCapabilitySlot,
   isUsageStatus,
   type ComputerEvent,
   type InferenceFallbackRecord,
@@ -90,6 +92,23 @@ export async function persistUsageReportedEvent(
         runtimeEngine: true,
         runtimeAdapterId: true,
         environmentMode: true,
+        subagentIdentity: {
+          select: {
+            subagentType: true,
+            parentBotId: true,
+            parentBot: {
+              select: {
+                spaceType: true,
+                enterpriseId: true,
+                ownerUserId: true,
+                ownershipEpoch: true,
+                runtimeEngine: true,
+                runtimeAdapterId: true,
+                environmentMode: true,
+              },
+            },
+          },
+        },
       },
     }),
     tx.run.findUnique({
@@ -112,6 +131,11 @@ export async function persistUsageReportedEvent(
     }),
   ]);
 
+  const subagentIdentity = bot?.subagentIdentity ?? null;
+  const ownerBot = subagentIdentity?.parentBot ?? bot;
+  const effectiveBotId = subagentIdentity?.parentBotId ?? botId;
+  const isComputerUseSubagent = subagentIdentity?.subagentType === "computerUse";
+
   const isKnown = event.usageStatus === "known";
   const inputTokens = isKnown ? optionalNonNegativeCount(event.inputTokens) : null;
   const cachedInputTokens = isKnown ? optionalNonNegativeCount(event.cachedInputTokens) : null;
@@ -130,15 +154,17 @@ export async function persistUsageReportedEvent(
         : "unknown";
 
   const enterprise = isEnterpriseWorkerSpace({
-    spaceType: bot?.spaceType,
-    enterpriseId: bot?.enterpriseId,
+    spaceType: ownerBot?.spaceType,
+    enterpriseId: ownerBot?.enterpriseId,
   });
-  const capability =
+  const capability: ModelCapabilitySlot =
     run?.origin === "routine" || run?.origin === "event"
-      ? "routine"
+      ? "automation"
       : run?.origin === "outcome_thread"
         ? "planning"
-        : "chat";
+        : isComputerUseSubagent
+          ? "automation"
+          : "chat";
   const providerId = enterprise
     ? null
     : event.providerId?.trim() || run?.inferenceProvider?.trim() || null;
@@ -153,7 +179,7 @@ export async function persistUsageReportedEvent(
         desktopRequired: run?.desktopRequired === true,
         usedCloudComputerTool: event.usedCloudComputerTool === true,
         hasDedicatedComputerTarget: Boolean(
-          run?.targetComputerId && bot?.environmentMode !== "headless_only"
+          run?.targetComputerId && ownerBot?.environmentMode !== "headless_only"
         ),
       });
 
@@ -183,11 +209,13 @@ export async function persistUsageReportedEvent(
 
   const spaceMode = enterprise ? "enterprise" : "personal";
   const spaceId = enterprise
-    ? bot?.enterpriseId?.trim() || process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() || "enterprise"
+    ? ownerBot?.enterpriseId?.trim() || process.env.OUTCOMEGO_ENTERPRISE_ID?.trim() || "enterprise"
     : "personal";
   const ownerUserId =
-    bot?.ownerUserId?.trim() || process.env.OUTCOMEGO_OWNER_USER_ID?.trim() || "local-owner";
-  const ownershipEpoch = run?.ownershipEpoch ?? bot?.ownershipEpoch ?? 1;
+    ownerBot?.ownerUserId?.trim() || process.env.OUTCOMEGO_OWNER_USER_ID?.trim() || "local-owner";
+  const ownershipEpoch = subagentIdentity
+    ? (ownerBot?.ownershipEpoch ?? run?.ownershipEpoch ?? 1)
+    : (run?.ownershipEpoch ?? ownerBot?.ownershipEpoch ?? 1);
   const occurredAt = Number.isNaN(Date.parse(event.occurredAt))
     ? new Date()
     : new Date(event.occurredAt);
@@ -198,12 +226,12 @@ export async function persistUsageReportedEvent(
       spaceMode,
       spaceId,
       ownerUserId,
-      botId,
+      botId: effectiveBotId,
       ownershipEpoch,
       runId,
       capability,
-      runtimeEngine: event.runtimeEngine ?? run?.runtimeEngine ?? bot?.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE,
-      adapterId: event.adapterId ?? run?.runtimeAdapterId ?? bot?.runtimeAdapterId ?? null,
+      runtimeEngine: event.runtimeEngine ?? run?.runtimeEngine ?? ownerBot?.runtimeEngine ?? DEFAULT_RUNTIME_ENGINE,
+      adapterId: event.adapterId ?? run?.runtimeAdapterId ?? ownerBot?.runtimeAdapterId ?? null,
       providerId,
       modelId,
       taskType,
@@ -258,39 +286,83 @@ export async function flushPendingReportsToHub(
   const token = (env.OUTCOMEGO_HUB_INSTANCE_TOKEN ?? "").trim();
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  const events: UsageReportEvent[] = pending.map((row) => ({
-    invocationId: row.invocationId,
-    spaceMode: "enterprise",
-    spaceId: row.spaceId,
-    ownerUserId: row.ownerUserId,
-    botId: row.botId,
-    ownershipEpoch: row.ownershipEpoch,
-    runId: row.runId,
-    capability: row.capability as ModelCapabilitySlot,
-    runtimeEngine: row.runtimeEngine === "acp" ? "acp" : "pi",
-    adapterId: row.adapterId,
-    usageStatus: isUsageStatus(row.usageStatus) ? row.usageStatus : "unknown",
-    inputTokens: row.usageStatus === "known" ? row.inputTokens : null,
-    cachedInputTokens: row.usageStatus === "known" ? row.cachedInputTokens : null,
-    outputTokens: row.usageStatus === "known" ? row.outputTokens : null,
-    reasoningTokens: row.usageStatus === "known" ? row.reasoningTokens : null,
-    mediaUnits: (row.mediaUnits as UsageMediaUnits | null) ?? null,
-    costBearer: (row.costBearer as UsageReportEvent["costBearer"]) ?? null,
-    sideEffectPending: row.sideEffectPending,
-    occurredAt: row.occurredAt.toISOString(),
-  }));
+  const normalizeSlotForHub = (raw: string): ModelCapabilitySlot => {
+    if (isModelCapabilitySlot(raw)) return raw;
+    switch (raw) {
+      case "utility":
+        return "background";
+      case "compaction":
+        return "compression";
+      case "computer_use":
+      case "routine":
+        return "automation";
+      case "image_generate":
+        return "image_gen";
+      case "stt":
+        return "realtime_stt";
+      case "tts":
+        return "realtime_tts";
+      default:
+        return "chat";
+    }
+  };
+
+  const events = pending.map((row) => {
+    const capabilitySlot = normalizeSlotForHub(row.capability);
+    const usageStatus = isUsageStatus(row.usageStatus) ? row.usageStatus : "unknown";
+    const inputTokens = usageStatus === "known" ? row.inputTokens : null;
+    const outputTokens = usageStatus === "known" ? row.outputTokens : null;
+    const rawBearer =
+      row.costBearer && typeof row.costBearer === "object" && !Array.isArray(row.costBearer)
+        ? (row.costBearer as unknown as UsageReportEvent["costBearer"])
+        : null;
+    const rowEnterpriseId = rawBearer?.enterpriseId || enterpriseId;
+    const periodKey = row.occurredAt.toISOString().slice(0, 7);
+    return {
+      invocationId: row.invocationId,
+      enterpriseId: rowEnterpriseId,
+      spaceId: row.spaceId || rowEnterpriseId,
+      memberId: row.ownerUserId,
+      ownerUserId: row.ownerUserId,
+      botId: row.botId,
+      ownershipEpoch: row.botId ? Math.max(1, Math.trunc(row.ownershipEpoch || 1)) : null,
+      taskId: row.runId,
+      delegationId: rawBearer?.delegationId ?? null,
+      capabilitySlot,
+      runtimeType: row.runtimeEngine === "acp" ? "acp" : "pi",
+      acpRuntimeId: row.adapterId,
+      costBearer: {
+        enterpriseId: rowEnterpriseId,
+        departmentId: rawBearer?.departmentId ?? null,
+        projectId: rawBearer?.projectId ?? null,
+        memberId: row.ownerUserId,
+        delegationId: rawBearer?.delegationId ?? null,
+        verified: true,
+      },
+      usageStatus,
+      estimated: false,
+      inputTokens,
+      outputTokens,
+      totalTokens:
+        typeof inputTokens === "number" && typeof outputTokens === "number"
+          ? inputTokens + outputTokens
+          : null,
+      costMicros: null,
+      periodKey,
+      sideEffectPending: row.sideEffectPending,
+    };
+  });
 
   const response = await fetchImpl(`${hubUrl}/api/v1/models/usage-reports`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
-      ...(enterpriseId ? { "x-enterprise-id": enterpriseId } : {}),
-      ...(instanceId ? { "x-instance-id": instanceId } : {}),
+      ...(token ? { [HUB_INTERNAL_HEADERS.internalToken]: token } : {}),
+      ...(enterpriseId ? { [HUB_INTERNAL_HEADERS.enterpriseId]: enterpriseId } : {}),
+      ...(instanceId ? { [HUB_INTERNAL_HEADERS.instanceId]: instanceId } : {}),
     },
     body: JSON.stringify({
       enterpriseId,
-      instanceId,
       events,
     }),
     signal: AbortSignal.timeout(options.timeoutMs ?? 10_000),

@@ -98,6 +98,23 @@ export class ProjectFileKnowledgeStore implements ProjectKnowledgeStore {
     for (const file of fileRows) {
       if (this.safeTrackedPath(file.path)) sources.push(this.fileSource(file));
     }
+    if (sourceTypes.includes("file")) {
+      const enterpriseMounts = await this.prisma.enterpriseKnowledgeMount.findMany({
+        where: { botId: this.botId, policyStatus: "active" },
+        orderBy: [{ createdAt: "desc" }],
+        take: query.limit,
+      });
+      const needle = query.text.trim().toLowerCase();
+      for (const mount of enterpriseMounts) {
+        const src = this.enterpriseMountSource(mount);
+        if (!needle || mount.normalizedFilename.toLowerCase().includes(needle) || mount.originalFilename.toLowerCase().includes(needle)) {
+          sources.push(src);
+        } else {
+          const text = await src.read(signal).catch(() => "");
+          if (text.toLowerCase().includes(needle)) sources.push(src);
+        }
+      }
+    }
     for (const row of rows) {
       const source = await this.load(row.id, signal);
       if (source) sources.push(source);
@@ -106,6 +123,15 @@ export class ProjectFileKnowledgeStore implements ProjectKnowledgeStore {
   }
 
   async load(id: string, _signal: AbortSignal): Promise<KnowledgeSource | null> {
+    if (id.startsWith("enterprise-knowledge:")) {
+      const mountId = id.slice("enterprise-knowledge:".length);
+      const mount = await this.prisma.enterpriseKnowledgeMount.findUnique({ where: { id: mountId } });
+      if (!mount || mount.botId !== this.botId) return null;
+      if (mount.policyStatus !== "active") {
+        throw new KnowledgeError("knowledge_source_forbidden", "This enterprise knowledge document has been suspended by enterprise policy");
+      }
+      return this.enterpriseMountSource(mount);
+    }
     if (id.startsWith("agent-file:")) {
       const file = await this.prisma.agentFileState.findUnique({ where: { path: id.slice("agent-file:".length) } });
       if (!file) return null;
@@ -129,6 +155,42 @@ export class ProjectFileKnowledgeStore implements ProjectKnowledgeStore {
     const botRoot = resolve(this.agentData.botDirectory(this.botId));
     return isAbsolute(path) && within(botRoot, resolve(path)) &&
       !protectedAgentDataPath(relative(root, resolve(path)).split(sep).join("/"));
+  }
+
+  private enterpriseMountSource(mount: {
+    id: string;
+    normalizedFilename: string;
+    localRelPath: string;
+    sha256: string;
+    updatedAt: Date;
+  }): KnowledgeSource {
+    const id = `enterprise-knowledge:${mount.id}`;
+    return {
+      id,
+      title: mount.normalizedFilename,
+      sourceType: "file",
+      sourceRef: id,
+      version: `1:${mount.sha256}`,
+      digest: mount.sha256,
+      updatedAt: mount.updatedAt.toISOString(),
+      projectScope: this.scope.projectScope,
+      read: async (signal) => {
+        try {
+          const botRoot = await realpath(this.agentData.botDirectory(this.botId));
+          const candidate = resolve(botRoot, mount.localRelPath);
+          if (!within(botRoot, candidate)) {
+            throw new KnowledgeError("knowledge_source_forbidden", "Enterprise knowledge path escapes Bot directory");
+          }
+          if ((await lstat(candidate)).isSymbolicLink()) {
+            throw new KnowledgeError("knowledge_source_forbidden", "Enterprise knowledge symlinks are forbidden");
+          }
+          return await readTextFile(candidate, signal);
+        } catch (error) {
+          if (error instanceof KnowledgeError) throw error;
+          throw new KnowledgeError("unreadable_source", "Enterprise knowledge document is unavailable or suspended");
+        }
+      },
+    };
   }
 
   private fileSource(file: FileRow): KnowledgeSource {

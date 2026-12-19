@@ -39,6 +39,7 @@ import {
 } from "./values";
 import { readPluginWebhookBaseUrl, resolvePluginWebhookBaseUrl } from "./work-webhook-url";
 import { pluginSecretOwner } from "../process-secrets";
+import type { EnterprisePluginPolicyService } from "../enterprise-plugin-policy-service";
 
 export class PluginQueries {
   constructor(
@@ -46,37 +47,59 @@ export class PluginQueries {
     private readonly catalog: () => Promise<PluginDefinition[]>,
     private readonly definition: (pluginKey: string) => Promise<PluginDefinition | undefined>,
     private readonly publicUrl: string,
-    private readonly skillLibrary?: Pick<AgentDataStore, "listSkills">
+    private readonly skillLibrary?: Pick<AgentDataStore, "listSkills">,
+    private readonly enterprisePluginPolicy?: EnterprisePluginPolicyService
   ) {}
   settings = () =>
     serviceEffect(async (): Promise<PluginSettingsView> => {
-      const [catalog, installs, botCount, activity, pluginSecrets] = await Promise.all([
-        this.catalog(),
-        this.prisma.pluginInstallation.findMany({
-          include: { connections: true },
-          orderBy: { installedAt: "desc" },
-        }),
-        this.prisma.bot.count({ where: { status: { not: "archived" } } }),
-        this.prisma.pluginActivity.findMany({
-          include: { installation: { select: { pluginKey: true } } },
-          orderBy: { createdAt: "desc" },
-          take: 100,
-        }),
-        this.prisma.processSecret.findMany({
-          where: { ownerKey: { startsWith: "plugin:" } },
-          select: { ownerKey: true, name: true },
-        }),
-      ]);
+      const [catalog, installs, botCount, activity, pluginSecrets, enterprisePolicy] =
+        await Promise.all([
+          this.catalog(),
+          this.prisma.pluginInstallation.findMany({
+            include: { connections: true },
+            orderBy: { installedAt: "desc" },
+          }),
+          this.prisma.bot.count({ where: { status: { not: "archived" } } }),
+          this.prisma.pluginActivity.findMany({
+            include: { installation: { select: { pluginKey: true } } },
+            orderBy: { createdAt: "desc" },
+            take: 100,
+          }),
+          this.prisma.processSecret.findMany({
+            where: { ownerKey: { startsWith: "plugin:" } },
+            select: { ownerKey: true, name: true },
+          }),
+          this.enterprisePluginPolicy?.getEffectivePolicy() ?? Promise.resolve(undefined),
+        ]);
+      const visibleCatalog = enterprisePolicy?.managed
+        ? enterprisePolicy.policyStatus === "synced"
+          ? catalog.filter((plugin) =>
+              enterprisePolicy.allowedPluginKeys.has(plugin.key.toLowerCase())
+            )
+          : []
+        : catalog;
       const installedKeys = new Set(installs.map((install) => install.pluginKey));
-      const installed = installs.map((install) => ({ install, definition: definitionFromManifest(install.manifest) }));
+      const installed = installs.map((install) => ({
+        install,
+        definition: definitionFromManifest(install.manifest),
+      }));
       const hasWorkWebhook = installed.some(({ install, definition }) =>
-        install.connections.some((connection) => definition?.connections.some(
-          (connector) => connector.key === connection.connectorKey && connector.workTracking?.webhook
-        ))
+        install.connections.some((connection) =>
+          definition?.connections.some(
+            (connector) =>
+              connector.key === connection.connectorKey && connector.workTracking?.webhook
+          )
+        )
       );
-      const webhookBaseUrl = hasWorkWebhook ? (await readPluginWebhookBaseUrl(this.prisma)).baseUrl : null;
+      const webhookBaseUrl = hasWorkWebhook
+        ? (await readPluginWebhookBaseUrl(this.prisma)).baseUrl
+        : null;
+      const enterpriseSummary =
+        enterprisePolicy && this.enterprisePluginPolicy
+          ? this.enterprisePluginPolicy.buildSummaryView(enterprisePolicy)
+          : undefined;
       return {
-        catalog: catalog.map((plugin) => catalogView(plugin, installedKeys.has(plugin.key))),
+        catalog: visibleCatalog.map((plugin) => catalogView(plugin, installedKeys.has(plugin.key))),
         installs: installed.map(
           ({ install, definition }): PluginInstallView => ({
             packageDigest: createHash("sha256")
@@ -96,8 +119,22 @@ export class PluginQueries {
               .filter((secret) => secret.ownerKey === pluginSecretOwner(install.pluginKey))
               .map((secret) => secret.name),
             connections: install.connections.map((connection) =>
-              connectionView(this.publicUrl, install.pluginKey, connection, definition, webhookBaseUrl)
+              connectionView(
+                this.publicUrl,
+                install.pluginKey,
+                connection,
+                definition,
+                webhookBaseUrl
+              )
             ),
+            ...(enterprisePolicy && this.enterprisePluginPolicy
+              ? {
+                  enterpriseGovernance: this.enterprisePluginPolicy.buildInstallGovernanceView(
+                    install.pluginKey,
+                    enterprisePolicy
+                  ),
+                }
+              : {}),
           })
         ),
         botCount,
@@ -112,6 +149,7 @@ export class PluginQueries {
             createdAt: entry.createdAt.toISOString(),
           })
         ),
+        ...(enterpriseSummary ? { enterprisePluginGovernance: enterpriseSummary } : {}),
       };
     });
 
@@ -193,30 +231,53 @@ export class PluginQueries {
 
   searchCatalog = async (queryValue: string): Promise<unknown> => {
     const query = queryValue.trim().toLowerCase();
-    const installed = new Set(
-      (await this.prisma.pluginInstallation.findMany({ select: { pluginKey: true } })).map(
-        (item) => item.pluginKey
-      )
-    );
+    const [rawCatalog, installedRows, enterprisePolicy] = await Promise.all([
+      this.catalog(),
+      this.prisma.pluginInstallation.findMany({ select: { pluginKey: true } }),
+      this.enterprisePluginPolicy?.getEffectivePolicy() ?? Promise.resolve(undefined),
+    ]);
+    const installed = new Set(installedRows.map((item) => item.pluginKey));
+    const filteredCatalog = enterprisePolicy?.managed
+      ? enterprisePolicy.policyStatus === "synced"
+        ? rawCatalog.filter((plugin) =>
+            enterprisePolicy.allowedPluginKeys.has(plugin.key.toLowerCase())
+          )
+        : []
+      : rawCatalog;
+    const allConnections = ((await this.connectionStatuses()) as {
+      connections: Array<{ pluginKey?: string }>;
+    }).connections;
+    const visibleConnections = enterprisePolicy?.managed
+      ? enterprisePolicy.policyStatus === "synced"
+        ? allConnections.filter(
+            (c) => c.pluginKey && enterprisePolicy.allowedPluginKeys.has(c.pluginKey.toLowerCase())
+          )
+        : []
+      : allConnections;
     return {
-      plugins: (rankPluginsLexically((await this.catalog()).map(plugin => ({ ...plugin, displayName: plugin.name })), query) as PluginDefinition[])
-        .map((plugin) => ({
-          key: plugin.key,
-          plugin_id: plugin.key,
-          name: plugin.name,
-          description: plugin.description,
-          category: plugin.category,
-          installed: installed.has(plugin.key),
-          components: plugin.components,
-          connectorCount: plugin.connections.length,
-          skills: plugin.skills.map(({ name, description }) => ({ name, description })),
-        })),
+      plugins: (
+        rankPluginsLexically(
+          filteredCatalog.map((plugin) => ({ ...plugin, displayName: plugin.name })),
+          query
+        ) as PluginDefinition[]
+      ).map((plugin) => ({
+        key: plugin.key,
+        plugin_id: plugin.key,
+        name: plugin.name,
+        description: plugin.description,
+        category: plugin.category,
+        installed: installed.has(plugin.key),
+        components: plugin.components,
+        connectorCount: plugin.connections.length,
+        skills: plugin.skills.map(({ name, description }) => ({ name, description })),
+      })),
       // Installed plugins with a signed-out account say so in the results.
-      connections: ((await this.connectionStatuses()) as { connections: unknown[] }).connections,
+      connections: visibleConnections,
     };
   };
 
   catalogDetail = async (pluginKey: string): Promise<unknown> => {
+    const enterprisePolicy = await this.enterprisePluginPolicy?.getEffectivePolicy();
     const plugin = await this.definition(pluginKey);
     const installation = await this.prisma.pluginInstallation.findUnique({
       where: { pluginKey },
@@ -224,6 +285,23 @@ export class PluginQueries {
         connections: true,
       },
     });
+    if (enterprisePolicy?.managed) {
+      const normalized = pluginKey.trim().toLowerCase();
+      const allowed =
+        enterprisePolicy.policyStatus === "synced" &&
+        enterprisePolicy.allowedPluginKeys.has(normalized);
+      if (!allowed && !installation) {
+        throw new ApiError(
+          enterprisePolicy.policyStatus === "unavailable" ? 503 : 403,
+          enterprisePolicy.policyStatus === "unavailable"
+            ? "enterprise_plugin_policy_unavailable"
+            : "enterprise_plugin_not_authorized",
+          enterprisePolicy.policyStatus === "unavailable"
+            ? "暂时无法连接企业 Hub 获取应用插件权限策略，请稍后重试。"
+            : `当前部门未被企业管理员授权查看或安装插件「${pluginKey}」，请联系管理员在 Hub 应用插件中心配置。`
+        );
+      }
+    }
     if (!plugin && !installation) throw new ApiError(404, "plugin_not_found", "Plugin not found");
     const namespaces = await loadConnectionNamespaces(this.prisma);
     return {
@@ -311,22 +389,42 @@ export class PluginQueries {
   };
 
   dynamicNamespaces = async (botId: string): Promise<PluginDynamicNamespace[]> => {
-    const connections = await this.prisma.pluginConnection.findMany({
-      where: {
-        status: { in: ["ready", "needs_auth", "error"] },
-        installation: { status: "installed" },
-      },
-      include: { installation: true },
-      orderBy: { createdAt: "asc" },
-    });
-    return pluginDynamicNamespaces(connections, await loadConnectionNamespaces(this.prisma));
+    const [connections, enterprisePolicy] = await Promise.all([
+      this.prisma.pluginConnection.findMany({
+        where: {
+          status: { in: ["ready", "needs_auth", "error"] },
+          installation: { status: "installed" },
+        },
+        include: { installation: true },
+        orderBy: { createdAt: "asc" },
+      }),
+      this.enterprisePluginPolicy?.getEffectivePolicy() ?? Promise.resolve(undefined),
+    ]);
+    const allowedConnections = enterprisePolicy?.managed
+      ? enterprisePolicy.policyStatus === "synced"
+        ? connections.filter((c) =>
+            enterprisePolicy.allowedPluginKeys.has(c.installation.pluginKey.toLowerCase())
+          )
+        : []
+      : connections;
+    return pluginDynamicNamespaces(allowedConnections, await loadConnectionNamespaces(this.prisma));
   };
 
   skillInstructions = async (botId: string): Promise<string> => {
-    const installations = await this.prisma.pluginInstallation.findMany({
-      where: { status: "installed" },
-    });
-    const sections = installations.flatMap((installation) => {
+    const [installations, enterprisePolicy] = await Promise.all([
+      this.prisma.pluginInstallation.findMany({
+        where: { status: "installed" },
+      }),
+      this.enterprisePluginPolicy?.getEffectivePolicy() ?? Promise.resolve(undefined),
+    ]);
+    const allowedInstallations = enterprisePolicy?.managed
+      ? enterprisePolicy.policyStatus === "synced"
+        ? installations.filter((inst) =>
+            enterprisePolicy.allowedPluginKeys.has(inst.pluginKey.toLowerCase())
+          )
+        : []
+      : installations;
+    const sections = allowedInstallations.flatMap((installation) => {
       const plugin = definitionFromManifest(installation.manifest);
       return (plugin?.skills ?? []).map(
         (skill) =>
@@ -347,16 +445,25 @@ export class PluginQueries {
 
   composer = (botId: string) =>
     serviceEffect(async () => {
-      const [namespaces, installations, privateSkills, librarySkills] = await Promise.all([
-        this.dynamicNamespaces(botId),
-        this.prisma.pluginInstallation.findMany({
-          where: { status: "installed" },
-        }),
-        this.prisma.pluginPrivateSkill.findMany({
-          where: { enabledBotIds: { array_contains: [botId] } },
-        }),
-        this.skillLibrary?.listSkills() ?? Promise.resolve([]),
-      ]);
+      const [namespaces, installations, privateSkills, librarySkills, enterprisePolicy] =
+        await Promise.all([
+          this.dynamicNamespaces(botId),
+          this.prisma.pluginInstallation.findMany({
+            where: { status: "installed" },
+          }),
+          this.prisma.pluginPrivateSkill.findMany({
+            where: { enabledBotIds: { array_contains: [botId] } },
+          }),
+          this.skillLibrary?.listSkills() ?? Promise.resolve([]),
+          this.enterprisePluginPolicy?.getEffectivePolicy() ?? Promise.resolve(undefined),
+        ]);
+      const allowedInstallations = enterprisePolicy?.managed
+        ? enterprisePolicy.policyStatus === "synced"
+          ? installations.filter((inst) =>
+              enterprisePolicy.allowedPluginKeys.has(inst.pluginKey.toLowerCase())
+            )
+          : []
+        : installations;
       return {
         items: [
           ...namespaces.map((namespace) => ({
@@ -367,7 +474,7 @@ export class PluginQueries {
             kind: "connection" as const,
             status: namespace.namespaceStatus,
           })),
-          ...installations.flatMap((installation) =>
+          ...allowedInstallations.flatMap((installation) =>
             (definitionFromManifest(installation.manifest)?.skills ?? []).map((skill) => ({
               id: `${installation.id}:${skill.name}`,
               label: skill.name,

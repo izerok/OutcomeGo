@@ -39,6 +39,7 @@ struct AccountConnectionView: View {
                 .foregroundStyle(NativePalette.muted)
             }
           }
+          .disabled(store.switchingSpace)
         }
         Button(store.isEnterpriseSpace ? "切换到个人服务器" : "连接到企业空间") {
           store.switchToAnotherSpace(connectToEnterprise: !store.isEnterpriseSpace)

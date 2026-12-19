@@ -76,11 +76,15 @@ export async function settingsRoutes(context: RouteContext): Promise<Response | 
   if(webhook?.[1] && webhook[2] && request.method === "POST")return json(await app.automationWebhooks.connect(webhook[1]));
   if (path === "/api/server-settings/web-providers") {
     if (request.method === "GET") return json(await app.webProviders.view());
-    if (request.method === "PATCH")
+    if (request.method === "PATCH") {
+      assertModelConfigWritable("web_providers_settings");
       return json(await app.webProviders.save(await request.json().catch(() => null)));
+    }
   }
-  if (path === "/api/server-settings/web-providers/check" && request.method === "POST")
+  if (path === "/api/server-settings/web-providers/check" && request.method === "POST") {
+    assertModelConfigWritable("web_providers_check");
     return json(await app.webProviders.check(await request.json().catch(() => null)));
+  }
 
   if (path === "/api/server-settings/image-generation") {
     if (request.method === "GET") {

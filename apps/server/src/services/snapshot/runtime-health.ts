@@ -1,5 +1,6 @@
 import { formatPiModelRef, type ServerInferenceSettings, type Snapshot } from "@outcomego/contracts";
 import type { PrismaClient } from "@outcomego/db";
+import { getServerSpaceConfig } from "../../space-mode";
 import type { ComputerRegistry } from "../execution-environment";
 
 export const COMPUTER_ID = "00000000-0000-0000-0000-000000000001";
@@ -112,10 +113,12 @@ export class RuntimeHealth {
       }
       const anyHealthy = results.some((r) => r.healthy);
       const anyInferenceReady = results.some((r) => r.healthy && r.inferenceReady);
-      const anyInferenceAuth = results.some((r) => r.healthy && r.inferenceAuthenticated);
+      const inference = anyInferenceReady
+        ? await this.probeEnterpriseHubInference(signal)
+        : "unavailable";
       return {
         computer: anyHealthy ? "ready" : "unavailable",
-        inference: anyInferenceReady ? (anyInferenceAuth ? "ready" : "missing") : "unavailable",
+        inference,
       };
     }
 
@@ -151,6 +154,33 @@ export class RuntimeHealth {
       },
     });
     return { computer, inference };
+  }
+
+  private async probeEnterpriseHubInference(
+    signal: AbortSignal
+  ): Promise<Snapshot["runtime"]["inference"]> {
+    const space = getServerSpaceConfig();
+    if (!space.hubUrl || !space.enterpriseId) return "unavailable";
+    const token = space.hubInstanceToken || process.env.OUTCOMEGO_HUB_INTERNAL_TOKEN || "";
+    try {
+      const response = await fetch(`${space.hubUrl}/api/v1/models/workspace-policy`, {
+        signal,
+        headers: {
+          ...(token ? { "X-Hub-Internal-Token": token } : {}),
+          "X-OutcomeGo-Enterprise-Id": space.enterpriseId,
+          ...(space.enterpriseOwnerUserId
+            ? { "X-OutcomeGo-Member-Id": space.enterpriseOwnerUserId }
+            : {}),
+        },
+      });
+      if (!response.ok) return "unavailable";
+      const body = (await response.json().catch(() => null)) as {
+        capabilities?: Record<string, boolean>;
+      } | null;
+      return body?.capabilities?.chat === true ? "ready" : "missing";
+    } catch {
+      return "unavailable";
+    }
   }
 
   async runtimeStatusCached(): Promise<Snapshot["runtime"]> {

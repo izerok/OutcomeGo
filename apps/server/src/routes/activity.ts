@@ -2,6 +2,7 @@ import { ApiError } from "@outcomego/contracts";
 import { TASK_POLICY_FIELDS } from "@outcomego/contracts/task-policy";
 import { json } from "../http";
 import type { ActivityQuery, ActivityService } from "../services/activity-service";
+import { ownershipActorFromRouteContext } from "../services/bot-ownership-guard";
 import type { OutcomeService } from "../services/outcome-service";
 import type { RouteContext } from "./context";
 
@@ -48,6 +49,7 @@ export const createActivityRoutes = (
   const panelOverview = path === "/api/activity/panel";
   const panelBot = path.match(/^\/api\/activity\/panel\/bots\/([^/]+)$/);
   const panelTask = path.match(/^\/api\/activity\/panel\/tasks\/([^/]+)$/);
+  const panelTaskDismiss = path.match(/^\/api\/activity\/panel\/tasks\/([^/]+)\/dismiss$/);
   const panelApproval = path.match(/^\/api\/activity\/panel\/approvals\/([^/]+)\/(approve|reject|undo)$/);
   const foldedWork = path === "/api/plugin-work" && request.method === "GET";
   const acknowledgeWork = request.method === "POST" && path.match(/^\/api\/plugin-work\/([^/]+)\/acknowledge$/);
@@ -57,7 +59,7 @@ export const createActivityRoutes = (
     if (!UUID.test(requestRunId)) throw badRequest("Expected a UUID");
     return json(await activity.stopRequest(requestRunId), 200, { "cache-control": "no-store" });
   }
-  if (!foldedWork && !acknowledgeWork && !(panelApproval && request.method === "POST") && ((!list && !detail && !needsMe && !panelOverview && !panelBot && !panelTask) || request.method !== "GET")) return undefined;
+  if (!foldedWork && !acknowledgeWork && !((panelApproval || panelTaskDismiss) && request.method === "POST") && ((!list && !detail && !needsMe && !panelOverview && !panelBot && !panelTask) || request.method !== "GET")) return undefined;
   if (authMode === "required" && !authenticatedSessionId) throw new ApiError(401, "unauthorized", "Sign in to OutcomeGo to continue");
   const ownerId = await todos?.ownerForSession(authMode, authenticatedSessionId);
   if (acknowledgeWork) {
@@ -82,7 +84,8 @@ export const createActivityRoutes = (
     return json(await activity.foldedPluginWork(target, query), 200, { "cache-control": "no-store" });
   }
   if (needsMe) {
-    const response = await activity.needsMe(undefined, ownerId ?? undefined);
+    const actor = ownershipActorFromRouteContext(context);
+    const response = await activity.needsMe(undefined, ownerId ?? undefined, actor);
     if (ownerId && todos) {
       const [attention, upcoming, digest] = await Promise.allSettled([
         todos.attention(ownerId),
@@ -98,26 +101,39 @@ export const createActivityRoutes = (
     }
     return json(response, 200, { "cache-control": "no-store" });
   }
+  // Panel reads and approval decisions carry the caller's ownership actor;
+  // the panel service checks it against the bot behind each record with
+  // the same guard the bot routes use. Personal bots are unaffected.
   if (panelApproval) {
     const approvalId = panelApproval[1]!;
     if (!UUID.test(approvalId)) throw badRequest("Expected a UUID");
     const action = panelApproval[2] as "approve" | "reject" | "undo";
-    return json(await activity.panel.decideApproval(approvalId, action, ownerId ?? undefined), 200, { "cache-control": "no-store" });
+    const actor = ownershipActorFromRouteContext(context);
+    return json(await activity.panel.decideApproval(approvalId, action, ownerId ?? undefined, new Date(), actor), 200, { "cache-control": "no-store" });
+  }
+  if (panelTaskDismiss) {
+    const taskId = panelTaskDismiss[1]!;
+    if (!UUID.test(taskId)) throw badRequest("Expected a UUID");
+    const actor = ownershipActorFromRouteContext(context);
+    return json(await activity.panel.dismissTask(taskId, actor), 200, { "cache-control": "no-store" });
   }
   if (panelOverview) {
-    return json(await activity.panel.overview(ownerId ?? undefined), 200, { "cache-control": "no-store" });
+    const actor = ownershipActorFromRouteContext(context);
+    return json(await activity.panel.overview(ownerId ?? undefined, new Date(), actor), 200, { "cache-control": "no-store" });
   }
   if (panelBot) {
     const botId = panelBot[1]!;
     if (!UUID.test(botId)) throw badRequest("Expected a UUID");
-    const view = await activity.panel.botPanel(botId, ownerId ?? undefined);
+    const actor = ownershipActorFromRouteContext(context);
+    const view = await activity.panel.botPanel(botId, ownerId ?? undefined, new Date(), actor);
     if (!view) throw new ApiError(404, "bot_not_found", "No active bot has this ID");
     return json(view, 200, { "cache-control": "no-store" });
   }
   if (panelTask) {
     const taskId = panelTask[1]!;
     if (!UUID.test(taskId)) throw badRequest("Expected a UUID");
-    const view = await activity.panel.taskDetail(taskId, ownerId ?? undefined);
+    const actor = ownershipActorFromRouteContext(context);
+    const view = await activity.panel.taskDetail(taskId, ownerId ?? undefined, new Date(), actor);
     if (!view) throw new ApiError(404, "task_not_found", "No task has this ID");
     return json(view, 200, { "cache-control": "no-store" });
   }

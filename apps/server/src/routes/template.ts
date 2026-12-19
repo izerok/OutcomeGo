@@ -117,10 +117,13 @@ export async function enterpriseTemplateRoutes(
   deps?: EnterpriseTemplateServices
 ): Promise<Response | undefined> {
   const normalizedPath = normalizeTemplatePath(context.path);
-  if (
-    normalizedPath !== "/api/enterprise/templates" &&
-    !normalizedPath.startsWith("/api/enterprise/templates/")
-  ) {
+  const isTemplatePath =
+    normalizedPath === "/api/enterprise/templates" ||
+    normalizedPath.startsWith("/api/enterprise/templates/");
+  const isSkillPath =
+    normalizedPath === "/api/enterprise/skills" ||
+    normalizedPath.startsWith("/api/enterprise/skills/");
+  if (!isTemplatePath && !isSkillPath) {
     return undefined;
   }
 
@@ -137,6 +140,103 @@ export async function enterpriseTemplateRoutes(
   const actor = resolveTemplateActor(context);
   const services = resolveServices(context, deps);
   const { request, url } = context;
+
+  // 0. Spec 017.7.1: Submitter permissions, admitted assets catalog, my submissions, knowledge file upload/download
+  if (request.method === "GET" && normalizedPath === "/api/enterprise/templates/permissions") {
+    const result = await services.templates.getPermissions(actor);
+    return json(result, 200, { "cache-control": "no-store" });
+  }
+
+  if (request.method === "GET" && normalizedPath === "/api/enterprise/templates/assets") {
+    const rawKind = url.searchParams.get("kind");
+    const kind =
+      rawKind === "knowledge" || rawKind === "skill" || rawKind === "mcp" || rawKind === "plugin"
+        ? rawKind
+        : null;
+    const result = await services.templates.listEnterpriseAssets({ kind }, actor);
+    return json(result, 200, { "cache-control": "no-store" });
+  }
+
+  if (request.method === "GET" && normalizedPath === "/api/enterprise/templates/submissions/mine") {
+    const result = await services.templates.listMySubmissions(actor);
+    return json(result, 200, { "cache-control": "no-store" });
+  }
+
+  if (request.method === "POST" && normalizedPath === "/api/enterprise/templates/knowledge-files") {
+    const contentType = request.headers.get("content-type") ?? "";
+    if (!contentType.toLowerCase().includes("multipart/form-data")) {
+      throw new ApiError(400, "invalid_request", "Expected multipart/form-data with 'file' field");
+    }
+    const formData = await request.formData();
+    const uploaded = formData.get("file");
+    if (!(uploaded instanceof File)) {
+      throw new ApiError(400, "invalid_request", "Missing 'file' field in multipart upload");
+    }
+    const rawAssetId = formData.get("assetId");
+    const assetId =
+      typeof rawAssetId === "string" && rawAssetId.trim().length > 0 ? rawAssetId.trim() : undefined;
+    const result = await services.templates.uploadKnowledgeFile(
+      {
+        filename: uploaded.name || "knowledge.md",
+        mimeType: uploaded.type || "application/octet-stream",
+        buffer: Buffer.from(await uploaded.arrayBuffer()),
+        assetId,
+      },
+      actor
+    );
+    return json(result, 201, { "cache-control": "no-store" });
+  }
+
+  const downloadKnowledgeMatch = normalizedPath.match(
+    /^\/api\/enterprise\/templates\/knowledge-files\/([^/]+)\/download$/
+  );
+  if (request.method === "GET" && downloadKnowledgeMatch?.[1]) {
+    const dl = await services.templates.downloadKnowledgeFile(
+      decodeURIComponent(downloadKnowledgeMatch[1]),
+      actor
+    );
+    const headers: Record<string, string> = {
+      "content-type": dl.contentType,
+      "cache-control": "no-store",
+    };
+    if (dl.contentDisposition) headers["content-disposition"] = dl.contentDisposition;
+    if (dl.sha256) headers["x-content-sha256"] = dl.sha256;
+    return new Response(new Uint8Array(dl.buffer), { status: 200, headers });
+  }
+
+  // Enterprise Skill Catalog, One-Click Install / Uninstall & Real-Time Policy Sync (Spec 017.7.1)
+  if (request.method === "GET" && normalizedPath === "/api/enterprise/skills/catalog") {
+    const result = await services.skills.listCatalog(actor);
+    return json(result, 200, { "cache-control": "no-store" });
+  }
+
+  if (request.method === "POST" && normalizedPath === "/api/enterprise/skills/sync-policy") {
+    const result = await services.policyGuard.pullAndApplyDirectives({
+      actorUserId: actor.userId,
+      actorRole: actor.role ?? null,
+      bearerToken: actor.bearerToken ?? null,
+    });
+    return json(result, 200, { "cache-control": "no-store" });
+  }
+
+  const skillInstallMatch = normalizedPath.match(/^\/api\/enterprise\/skills\/([^/]+)\/install$/);
+  if (skillInstallMatch?.[1]) {
+    const assetId = decodeURIComponent(skillInstallMatch[1]);
+    if (request.method === "POST") {
+      const body: Record<string, unknown> = await parseJsonObject(request).catch(() => ({}));
+      const scopeType = body.scopeType === "bot" ? "bot" : "workspace";
+      const botId = typeof body.botId === "string" ? body.botId : null;
+      const result = await services.skills.installSkill(actor, assetId, { scopeType, botId });
+      return json(result, 201, { "cache-control": "no-store" });
+    }
+    if (request.method === "DELETE") {
+      const rawScope = url.searchParams.get("scopeType");
+      const scopeType = rawScope === "bot" ? "bot" : rawScope === "workspace" ? "workspace" : undefined;
+      const botId = url.searchParams.get("botId") || undefined;
+      const result = await services.skills.uninstallSkill(actor, assetId, { scopeType, botId });
+      return json(result, 200, { "cache-control": "no-store" });
+    }
+  }
 
   // 1. Export preview & deterministic sanitization scan
   if (request.method === "POST" && normalizedPath === "/api/enterprise/templates/export-preview") {

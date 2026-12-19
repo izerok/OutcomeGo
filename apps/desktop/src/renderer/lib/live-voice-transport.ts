@@ -1,6 +1,7 @@
 import type {
   VoiceCapabilitiesView,
   VoiceFeature,
+  VoiceScreenControlSet,
   VoiceInputMode,
   VoiceServerMessage,
   VoiceSessionTicketView,
@@ -16,6 +17,9 @@ export const CLIENT_VOICE_FEATURES: readonly VoiceFeature[] = [
   "pushToTalk",
   "managedModels",
 ];
+
+export const canOfferVoiceScreen = (platform: string | undefined, enterprise: boolean, machineId: string | null) =>
+  platform === "darwin" && !enterprise && Boolean(machineId);
 
 export const VOICE_INPUT_MODE_STORAGE_KEY = "outcomego:voice-input-mode";
 export const VOICE_INPUT_MODE_CHANGE_EVENT = "outcomego:voice-input-mode-change";
@@ -57,6 +61,7 @@ export interface VoiceHelloOptions {
   capabilities?: VoiceCapabilitiesView;
   /** Explicit feature override; defaults to CLIENT_VOICE_FEATURES when capabilities is present. */
   features?: readonly VoiceFeature[];
+  screenControl?: boolean;
   inputMode?: VoiceInputMode;
 }
 
@@ -81,6 +86,7 @@ export function buildHelloPayload(
     : options?.capabilities
       ? [...CLIENT_VOICE_FEATURES]
       : undefined;
+  if (features && options?.screenControl && !features.includes("screenControl")) features.push("screenControl");
   if (!features || features.length === 0) {
     return { type: "hello", echoCancellation };
   }
@@ -95,7 +101,7 @@ export function buildHelloPayload(
 export function parseReadyNegotiation(
   message: Extract<VoiceServerMessage, { type: "ready" }>
 ): VoiceNegotiationState {
-  const known = new Set<string>(CLIENT_VOICE_FEATURES);
+  const known = new Set<string>([...CLIENT_VOICE_FEATURES, "screenControl"]);
   const features = (message.features ?? []).filter((item): item is VoiceFeature => known.has(item));
   const supportsPtt = features.includes("pushToTalk");
   const inputMode: VoiceInputMode =
@@ -237,6 +243,7 @@ export class LiveVoiceTransport {
 
   connect(): Promise<void> {
     this.stopped = false;
+    this.negotiation = null;
     const url = resolveVoiceSocketUrl(API_BASE, this.ticket.path);
     return new Promise((resolve, reject) => {
       const socket = this.events.createSocket
@@ -293,6 +300,11 @@ export class LiveVoiceTransport {
     this.control({ type: "playback.ack", generation, frameSequence });
   }
 
+  setScreenControl(enabled: boolean, machineId: string) {
+    if (!this.negotiation?.features.includes("screenControl") || this.stopped) return;
+    this.control({ type: "screen_control.set", enabled, machineId } satisfies VoiceScreenControlSet);
+  }
+
   setInputMode(mode: VoiceInputMode) {
     this.control({ type: "input.mode", mode });
   }
@@ -324,7 +336,7 @@ export class LiveVoiceTransport {
   }
 
   sendFrame(frame: Uint8Array) {
-    if (!this.stopped && this.socket?.readyState === WebSocket.OPEN) this.socket.send(frame);
+    if (this.negotiation && !this.stopped && this.socket?.readyState === WebSocket.OPEN) this.socket.send(frame);
   }
 
   private control(message: Record<string, unknown>) {

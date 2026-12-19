@@ -176,7 +176,11 @@ export const createJsonTransport = ({
       if (requestAuthToken && !explicitAuthorization) {
         headers.set("authorization", `Bearer ${requestAuthToken}`);
       }
-      if (init?.body != null && !headers.has("content-type")) {
+      if (
+        init?.body != null &&
+        !(typeof FormData !== "undefined" && init.body instanceof FormData) &&
+        !headers.has("content-type")
+      ) {
         headers.set("content-type", "application/json");
       }
       const url = `${origin}${path}`;

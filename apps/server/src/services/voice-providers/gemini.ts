@@ -1,7 +1,7 @@
 import type { SttEvent, SttResult, StreamingStt, StreamingTts } from "../voice-provider";
 import type { FetchLike } from "./compatible";
 
-const LIVE_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+export const LIVE_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const SPEECH_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
 
 // OutcomeGo owns turn boundaries and bot replies. Live only receives microphone audio.

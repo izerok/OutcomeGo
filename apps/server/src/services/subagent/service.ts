@@ -18,10 +18,11 @@ import { Prisma, type PrismaClient } from "@outcomego/db";
 import { type AgentDataStore, type AgentMessaging, PRIORITY, type ToolContext } from "@outcomego/messaging";
 import { Effect, Schema } from "effect";
 import { fromPrisma } from "pg-boss";
-import { turnNotActive, type RunService } from "../run-service";
+import type { RunService } from "../run-service";
 import { appendEvent, type ComputerFetch, hashRequest, serviceEffect, stopSubagentShells, toJson } from "../service-utils";
 import { taskInference, parseTaskConfiguration } from "@outcomego/contracts/task-configuration";
 import { normalizeSubagentTypeName, parentOnlyDispatchNotice, subagentTitle, withSiteDispatchNotes } from "@outcomego/contracts/subagent-dispatch";
+import { isEnterpriseModelManaged } from "../model-governance/workspace-model-guard";
 
 const ACTIVE_STATUSES = ["provisioning", "queued", "running"] as const;
 const OPEN_STATUSES = [...ACTIVE_STATUSES, "waiting"] as const;
@@ -335,8 +336,8 @@ export class SubagentService {
    */
   stopRun = (runId: string) =>
     serviceEffect(async (): Promise<RunCancelView> => {
-      const run = await this.prisma.run.findUnique({ where: { id: runId }, select: { botId: true, origin: true, outcomeWorkItemId: true, status: true, error: true, completedAt: true, requestStoppedAt: true,
-        inboxEvents: { take: 1, select: { payload: true, type: true } } } });
+      const run = await this.prisma.run.findUnique({ where: { id: runId }, select: { botId: true, origin: true, outcomeWorkItemId: true, status: true, error: true, completedAt: true, requestStoppedAt: true, deliveryId: true,
+        inboxEvents: { take: 1, select: { payload: true, type: true, status: true } } } });
       if (!run) throw new ApiError(404, "run_not_found", "Run not found");
       if (run.origin === "outcome" && !run.outcomeWorkItemId)
         throw new ApiError(409, "request_context_inactive", "The Outcome run has no active work-item context");
@@ -390,16 +391,43 @@ export class SubagentService {
       ]);
       if (workers.some(worker => worker.outcome === "failed"))
         throw new ApiError(503, "bot_stop_incomplete", "Some work could not be stopped. Try Stop again.");
+      // Stopping one group member ("stop current bot") must let the round
+      // relay to the next member: the queue behind it is untouched. A live
+      // turn's worker settles its delivery and advances the round itself,
+      // but a run fenced before dispatch (queued, or running yet never
+      // accepted by the computer) has no worker left to do that — its inbox
+      // is already completed by the fence — so settle the delivery here or
+      // the round stalls until a restart recovers it. Idempotent: a repeat
+      // stop after a crash between fence and settlement lands here too, and
+      // completing an already-terminal delivery only re-checks the round.
+      const settleStoppedGroupDelivery = async (status: string) => {
+        if (status !== "cancelled" || !run.deliveryId) return;
+        const current = await this.prisma.run.findUnique({
+          where: { id: runId },
+          select: { status: true, inboxEvents: { take: 1, select: { status: true } } },
+        });
+        if (current?.status !== "cancelled") return;
+        if (current.inboxEvents[0]?.status !== "completed") return;
+        await this.messaging.completeDelivery(
+          run.deliveryId,
+          "failed",
+          { code: "cancelled_by_user", message: "The user stopped this turn" },
+          runId
+        );
+      };
       if (!cancellation.ok) {
         const current = await this.prisma.run.findUnique({ where: { id: runId }, select: { status: true } });
-        if (current && ["completed", "failed", "cancelled", "interrupted"].includes(current.status))
+        if (current && ["completed", "failed", "cancelled", "interrupted"].includes(current.status)) {
+          await settleStoppedGroupDelivery(current.status);
           return {
             ok: true as const,
             status: current.status,
             backgroundWorkPending: await this.backgroundWorkPending(runId),
           };
+        }
         throw cancellation.error;
       }
+      await settleStoppedGroupDelivery(cancellation.result.status);
       return cancellation.result;
     });
 
@@ -527,7 +555,10 @@ export class SubagentService {
     const unique = [...new Set(runIds)];
     if (!unique.length) return { backgroundWorkPending: false, failed: false };
     const cancels = await Promise.allSettled(
-      unique.map((runId) => this.cancelTurnOnComputer(runId))
+      // Routed to each run's own computer: a member on a non-default
+      // computer or behind a relay must still hear the cancel, and an
+      // unreachable target fails the stop instead of faking success.
+      unique.map((runId) => this.runs.cancelTurnForRun(runId))
     );
     const stops = await Promise.allSettled(
       unique.map((runId) => Effect.runPromise(this.stopRun(runId)))
@@ -540,28 +571,6 @@ export class SubagentService {
         cancels.some((cancel) => cancel.status === "rejected") ||
         stops.some((stop) => stop.status === "rejected"),
     };
-  }
-
-  /**
-   * One turn cancel on the computer. The computer having no live turn for
-   * the run (never dispatched, or already settled there) counts as stopped;
-   * any other refusal or a transport failure throws, matching the direct
-   * message stop, which also fails instead of fencing a live turn.
-   */
-  private async cancelTurnOnComputer(runId: string): Promise<void> {
-    const response = await this.computerFetch(COMPUTER_API_PATHS.turnCancel(runId), {
-      method: "POST",
-      body: JSON.stringify({ reason: "stop" }),
-    });
-    if (response.ok) return;
-    const body = await response.text().catch(() => "");
-    if (turnNotActive(response.status, body)) return;
-    throw new ApiError(
-      503,
-      "round_stop_incomplete",
-      "The round stopped, but a turn could not be cancelled. Try Stop again.",
-      { retryable: true }
-    );
   }
 
   /**
@@ -853,8 +862,9 @@ export class SubagentService {
   }
 
   private async launch(context: ToolContext, input: TaskInput, restoredId?: string) {
+    const enterpriseManaged = isEnterpriseModelManaged();
     const [configuredInference, currentConfig, parentRun] = await Promise.all([
-      this.agentData.loadInferenceSettings(),
+      this.agentData.loadInferenceSettings(enterpriseManaged ? { allowUnconfigured: true } : undefined),
       this.agentData.loadTaskConfiguration(),
       this.prisma.run.findUnique({ where: { id: context.runId } }),
     ]);
@@ -862,15 +872,25 @@ export class SubagentService {
     const type = input.subagent_type ?? "executor";
     if (type === "computerUse" && config.graphicalAvailable === false)
       throw new ApiError(409, "graphical_worker_unavailable", "Browser and desktop workers are unavailable on this computer.");
-    const inherited = { ...configuredInference,
-      ...(parentRun?.inferenceProvider && parentRun.inferenceModel ? {
-        providerId: parentRun.inferenceProvider, modelId: parentRun.inferenceModel,
-        reasoning: parentRun.inferenceReasoning ? normalizePiReasoningLevel(parentRun.inferenceReasoning) : configuredInference.reasoning,
-      } : {}),
-    };
     let selectedInference;
-    try { selectedInference = taskInference(config, input, inherited); }
-    catch (error) { throw new ApiError(400, "invalid_executor_profile", (error as Error).message); }
+    if (enterpriseManaged) {
+      selectedInference = {
+        providerId: "hub-managed",
+        modelId: type === "computerUse" ? "automation" : "chat",
+        reasoning: parentRun?.inferenceReasoning
+          ? normalizePiReasoningLevel(parentRun.inferenceReasoning)
+          : configuredInference.reasoning,
+      };
+    } else {
+      const inherited = { ...configuredInference,
+        ...(parentRun?.inferenceProvider && parentRun.inferenceModel ? {
+          providerId: parentRun.inferenceProvider, modelId: parentRun.inferenceModel,
+          reasoning: parentRun.inferenceReasoning ? normalizePiReasoningLevel(parentRun.inferenceReasoning) : configuredInference.reasoning,
+        } : {}),
+      };
+      try { selectedInference = taskInference(config, input, inherited); }
+      catch (error) { throw new ApiError(400, "invalid_executor_profile", (error as Error).message); }
+    }
     const selectedModel = formatPiModelRef(selectedInference);
     const parent = await this.prisma.bot.findUnique({ where: { id: context.botId } });
     if (!parent || parent.status !== "active") {
@@ -908,6 +928,14 @@ export class SubagentService {
           status: "provisioning",
           onboardingStatus: "skipped_by_user",
           onboardingCompletedAt: new Date(),
+          ...(parent.spaceType === "enterprise"
+            ? {
+                spaceType: "enterprise" as const,
+                enterpriseId: parent.enterpriseId,
+                ownerUserId: parent.ownerUserId,
+                ownershipEpoch: parent.ownershipEpoch,
+              }
+            : {}),
           conversation: { create: { id: conversationId } },
         },
       });

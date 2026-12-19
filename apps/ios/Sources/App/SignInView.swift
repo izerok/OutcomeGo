@@ -176,7 +176,7 @@ struct SignInView: View {
         NativeHaptics.play(.selection, source: "auth.install")
         withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .snappy) { showingInstall.toggle() }
       }
-      Link("Privacy policy", destination: URL(string: "https://openteam.so/privacy")!)
+      Link("Privacy policy", destination: URL(string: "https://www.outcomego.cc/privacy")!)
         .font(.footnote).foregroundStyle(NativePalette.muted)
     }
   }
@@ -307,7 +307,7 @@ struct SignInView: View {
               .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(store.connecting)
+            .disabled(store.connecting || store.switchingSpace)
           }
         }
       }

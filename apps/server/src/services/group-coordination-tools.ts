@@ -21,7 +21,7 @@ export interface GroupCoordinationAccess {
 }
 
 /**
- * The tool-layer permission gate (specs/020), checked before dispatch so a refused call
+ * The tool-layer permission gate (specs/021), checked before dispatch so a refused call
  * gets a clear reason without touching the board. The service re-checks everything,
  * including that a reporter is an active member and owns the subtask it reports.
  */

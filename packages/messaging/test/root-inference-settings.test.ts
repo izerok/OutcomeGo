@@ -75,4 +75,32 @@ describe("root inference settings", () => {
     expect((await store.loadRootSettings()).valid).toBe(false);
     await expect(store.loadInferenceSettings()).rejects.toThrow("inference is required");
   });
+
+  test("persists explicit contextWindowLimit and compactionThresholdPercent", async () => {
+    const root = await mkdtemp(join(tmpdir(), "outcomego-root-settings-"));
+    temporaryDirectories.push(root);
+    const prismaStub = {
+      $transaction: async <T>(fn: (tx: { $executeRaw: () => Promise<number> }) => Promise<T>) =>
+        fn({ $executeRaw: async () => 0 }),
+    } as unknown as PrismaClient;
+    const store = new AgentDataStore(prismaStub, { root, workspaceRoot: root });
+
+    await store.ensureRuntimeDirectories();
+    const saved = await store.writeInferenceSettings({
+      providerId: "magpie-local",
+      modelId: "auto/deepseek-v4.1-flash-1214",
+      reasoning: "low",
+      contextWindowLimit: 256_000,
+      compactionThresholdPercent: 80,
+    });
+
+    expect(saved).toEqual({
+      providerId: "magpie-local",
+      modelId: "auto/deepseek-v4.1-flash-1214",
+      reasoning: "low",
+      contextWindowLimit: 256_000,
+      compactionThresholdPercent: 80,
+    });
+    expect(await store.loadInferenceSettings()).toEqual(saved);
+  });
 });

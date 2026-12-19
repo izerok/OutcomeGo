@@ -385,6 +385,19 @@ while :; do sleep 1 & wait $!; done
 
     const scopeRoot = resolveDirectoryScopeRoot("bots/finance", workspaceRoot);
     expect(scopeRoot).toBe(financeDir);
+    expect(
+      resolveDirectoryScopeRoot("default:00000000-0000-0000-0000-000000000001", workspaceRoot)
+    ).toBe(workspaceRoot);
+    expect(
+      resolveScopedWorkspacePath(
+        workspaceRoot,
+        workspaceRoot,
+        "default:00000000-0000-0000-0000-000000000001"
+      )
+    ).toBe(workspaceRoot);
+    expect(() =>
+      resolveScopedWorkspacePath("/etc/passwd", workspaceRoot, "default:00000000-0000-0000-0000-000000000001")
+    ).toThrow(PathContainmentError);
     expect(resolveScopedWorkspacePath("ledger.txt", workspaceRoot, "bots/finance")).toBe(ownFile);
     expect(() =>
       resolveScopedWorkspacePath("../other-bot/secret.txt", workspaceRoot, "bots/finance")

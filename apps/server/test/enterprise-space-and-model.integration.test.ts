@@ -365,39 +365,47 @@ describe("017.2 enterprise model lock across all 10 bypass surfaces, Hub meterin
 
         if (url.endsWith("/api/v1/models/workspace-policy")) {
           return Response.json({
-            spaceMode: "enterprise",
-            spaceId: "ent_acme_01",
-            enabledCapabilities: ["chat", "planning", "utility", "image_generate", "stt", "tts", "transcription"],
-            acpEnabled: false,
-            policyConfirmed: true,
+            enterpriseId: "ent_acme_01",
+            capabilities: {
+              chat: true,
+              planning: true,
+              background: true,
+              image_gen: true,
+              realtime_stt: true,
+              realtime_tts: true,
+              transcription: true,
+            },
+            acpAllowed: false,
             updatedAt: "2026-12-15T10:00:00.000Z",
           });
         }
         if (url.endsWith("/api/v1/models/authorize-invocation")) {
           const payload = (parsedBody ?? {}) as Record<string, unknown>;
           return Response.json({
-            authorized: true,
+            allowed: true,
+            decision: "allow",
+            reasonCode: "OK",
             invocationId: payload.invocationId ?? crypto.randomUUID(),
-            handle: `hdl_${String(payload.capability ?? "chat")}`,
+            executionLeaseId: `lease_${String(payload.capabilitySlot ?? "chat")}`,
             gatewayUrl: "https://hub.acme.example/api/v1/models/gateway",
-            invocationToken: `tok_${String(payload.capability ?? "chat")}`,
           });
         }
-        if (url.endsWith("/api/v1/models/gateway/inference")) {
+        if (url.endsWith("/api/v1/models/gateway/v1/chat/completions")) {
           return Response.json({
-            text: "hub-managed-plan-result",
-            usage: { status: "known", inputTokens: 120, outputTokens: 80 },
+            id: "chatcmpl-plan",
+            choices: [{ index: 0, message: { role: "assistant", content: "hub-managed-plan-result" } }],
+            usage: { prompt_tokens: 120, completion_tokens: 80 },
           });
         }
-        if (url.endsWith("/api/v1/models/gateway/audio/transcriptions")) {
+        if (url.endsWith("/api/v1/models/gateway/v1/audio/transcriptions")) {
           return Response.json({
             text: "enterprise transcribed note",
-            audioSeconds: 4.5,
+            duration: 4.5,
           });
         }
         if (url.endsWith("/api/v1/models/usage-reports")) {
           const payload = (parsedBody ?? {}) as { events?: unknown[] };
-          return Response.json({ accepted: payload.events?.length ?? 0, duplicated: 0 });
+          return Response.json({ acceptedCount: payload.events?.length ?? 0, results: [] });
         }
         return Response.json({ error: { code: "not_found", message: "Not found" } }, { status: 404 });
       }) as typeof fetch;
@@ -640,7 +648,7 @@ describe("017.2 enterprise model lock across all 10 bypass surfaces, Hub meterin
           hubRequests.some(
             (req) =>
               req.url.endsWith("/api/v1/models/authorize-invocation") &&
-              (req.body as Record<string, unknown>)?.capability === "planning"
+              (req.body as Record<string, unknown>)?.capabilitySlot === "planning"
           )
         ).toBe(true);
 
@@ -702,8 +710,8 @@ describe("017.2 enterprise model lock across all 10 bypass surfaces, Hub meterin
           },
           authorizeEnterpriseVoice: async ({ botId }) => {
             const [sttAuth, ttsAuth] = await Promise.all([
-              governance.authorizeEnterpriseCapability({ capability: "stt", botId }),
-              governance.authorizeEnterpriseCapability({ capability: "tts", botId }),
+              governance.authorizeEnterpriseCapability({ capability: "realtime_stt", botId }),
+              governance.authorizeEnterpriseCapability({ capability: "realtime_tts", botId }),
             ]);
             return {
               sttGatewayUrl: sttAuth.gatewayUrl,
@@ -753,14 +761,14 @@ describe("017.2 enterprise model lock across all 10 bypass surfaces, Hub meterin
           hubRequests.some(
             (req) =>
               req.url.endsWith("/api/v1/models/authorize-invocation") &&
-              (req.body as Record<string, unknown>)?.capability === "stt"
+              (req.body as Record<string, unknown>)?.capabilitySlot === "realtime_stt"
           )
         ).toBe(true);
         expect(
           hubRequests.some(
             (req) =>
               req.url.endsWith("/api/v1/models/authorize-invocation") &&
-              (req.body as Record<string, unknown>)?.capability === "tts"
+              (req.body as Record<string, unknown>)?.capabilitySlot === "realtime_tts"
           )
         ).toBe(true);
 
@@ -1613,26 +1621,30 @@ describe("REVIEW-STAGE1-MAIN server hardening regressions (P0-1, P1-1..P1-6, P2-
   test("P1-3, P1-4, P2-6: isCapabilityEnabledSync fails closed, VoiceService confirms policy async, passes real bot owner/epoch, and returns hub-managed provider", async () => {
     setEnterpriseEnv();
     const hubAuthorizeBodies: Array<Record<string, unknown>> = [];
-    let policyEnabledCapabilities: string[] = ["chat", "stt", "tts"];
+    let policyCapabilities: Record<string, boolean> = {
+      chat: true,
+      realtime_stt: true,
+      realtime_tts: true,
+    };
     const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const target = String(url);
       if (target.endsWith("/api/v1/models/workspace-policy")) {
         return Response.json({
-          spaceMode: "enterprise",
-          spaceId: "ent_acme_01",
-          enabledCapabilities: policyEnabledCapabilities,
-          policyConfirmed: true,
+          enterpriseId: "ent_acme_01",
+          capabilities: policyCapabilities,
+          acpAllowed: false,
         });
       }
       if (target.endsWith("/api/v1/models/authorize-invocation")) {
         const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
         hubAuthorizeBodies.push(body);
         return Response.json({
-          authorized: true,
+          allowed: true,
+          decision: "allow",
+          reasonCode: "OK",
           invocationId: body.invocationId ?? "inv-voice",
-          handle: `handle-${String(body.capability)}`,
+          executionLeaseId: `lease_${String(body.capabilitySlot)}`,
           gatewayUrl: "https://hub.acme.example/api/v1/models/gateway",
-          invocationToken: `tok-${String(body.capability)}`,
         });
       }
       return Response.json({}, { status: 404 });
@@ -1640,8 +1652,8 @@ describe("REVIEW-STAGE1-MAIN server hardening regressions (P0-1, P1-1..P1-6, P2-
 
     const governance = new WorkspaceModelGovernanceService({} as never, { fetchImpl: mockFetch });
     // P1-3: Before policy is confirmed, isCapabilityEnabledSync MUST return false (Fail-Closed).
-    expect(governance.isCapabilityEnabledSync("stt")).toBe(false);
-    expect(governance.isCapabilityEnabledSync("tts")).toBe(false);
+    expect(governance.isCapabilityEnabledSync("realtime_stt")).toBe(false);
+    expect(governance.isCapabilityEnabledSync("realtime_tts")).toBe(false);
 
     const fakeVoicePrisma = {
       voiceSettings: { findUnique: async () => null },
@@ -1680,20 +1692,21 @@ describe("REVIEW-STAGE1-MAIN server hardening regressions (P0-1, P1-1..P1-6, P2-
         secret: () => VOICE_SECRET,
         workspaceMode: () => "enterprise",
         enterpriseVoiceAuthorized: () =>
-          governance.isCapabilityEnabledSync("stt") && governance.isCapabilityEnabledSync("tts"),
+          governance.isCapabilityEnabledSync("realtime_stt") &&
+          governance.isCapabilityEnabledSync("realtime_tts"),
       },
       confirmEnterpriseVoicePolicy: async () => {
         const policy = await governance.getWorkspaceModelPolicy({ bypassCache: true });
         return (
           policy.policyConfirmed &&
-          policy.enabledCapabilities.includes("stt") &&
-          policy.enabledCapabilities.includes("tts")
+          policy.enabledCapabilities.includes("realtime_stt") &&
+          policy.enabledCapabilities.includes("realtime_tts")
         );
       },
       authorizeEnterpriseVoice: async ({ botId, ownerUserId, ownershipEpoch }) => {
         const [sttAuth, ttsAuth] = await Promise.all([
-          governance.authorizeEnterpriseCapability({ capability: "stt", botId, ownerUserId, ownershipEpoch }),
-          governance.authorizeEnterpriseCapability({ capability: "tts", botId, ownerUserId, ownershipEpoch }),
+          governance.authorizeEnterpriseCapability({ capability: "realtime_stt", botId, ownerUserId, ownershipEpoch }),
+          governance.authorizeEnterpriseCapability({ capability: "realtime_tts", botId, ownerUserId, ownershipEpoch }),
         ]);
         return {
           sttGatewayUrl: sttAuth.gatewayUrl,
@@ -1736,8 +1749,8 @@ describe("REVIEW-STAGE1-MAIN server hardening regressions (P0-1, P1-1..P1-6, P2-
     );
     expect(created.provider as string).toBe("hub-managed");
     expect(created.provider as string).not.toBe("volcengine");
-    expect(governance.isCapabilityEnabledSync("stt")).toBe(true);
-    expect(governance.isCapabilityEnabledSync("tts")).toBe(true);
+    expect(governance.isCapabilityEnabledSync("realtime_stt")).toBe(true);
+    expect(governance.isCapabilityEnabledSync("realtime_tts")).toBe(true);
     expect(hubAuthorizeBodies).toHaveLength(2);
     for (const authBody of hubAuthorizeBodies) {
       expect(authBody.ownerUserId).toBe("user_bob_real");
@@ -1745,8 +1758,8 @@ describe("REVIEW-STAGE1-MAIN server hardening regressions (P0-1, P1-1..P1-6, P2-
       expect(authBody.botId).toBe("bot-ent-1");
     }
 
-    // When Hub disables tts, async check rejects Fail-Closed.
-    policyEnabledCapabilities = ["chat", "stt"];
+    // When Hub disables realtime_tts, async check rejects Fail-Closed.
+    policyCapabilities = { chat: true, realtime_stt: true, realtime_tts: false };
     await expect(
       voiceService.create(
         {
@@ -1829,7 +1842,7 @@ describe("REVIEW-STAGE1-MAIN server hardening regressions (P0-1, P1-1..P1-6, P2-
       const target = String(url);
       if (target.includes("/api/v1/me/token-usage")) {
         const headers = new Headers(init?.headers);
-        requestedOwnerIds.push(headers.get("x-enterprise-user-id") ?? "");
+        requestedOwnerIds.push(headers.get("x-outcomego-member-id") ?? "");
         return Response.json({
           spaceMode: "enterprise",
           spaceId: "ent_acme_01",
@@ -1845,17 +1858,19 @@ describe("REVIEW-STAGE1-MAIN server hardening regressions (P0-1, P1-1..P1-6, P2-
       }
       if (target.endsWith("/api/v1/models/authorize-invocation")) {
         return Response.json({
-          authorized: true,
+          allowed: true,
+          decision: "allow",
+          reasonCode: "OK",
           invocationId: "inv-outcome-flush",
-          handle: "handle-outcome",
+          executionLeaseId: "lease_outcome_1",
           gatewayUrl: "https://hub.acme.example/api/v1/models/gateway",
-          invocationToken: "tok-outcome",
         });
       }
-      if (target.endsWith("/api/v1/models/gateway/inference")) {
+      if (target.endsWith("/api/v1/models/gateway/v1/chat/completions")) {
         return Response.json({
-          text: "Enterprise summary",
-          usage: { status: "known", inputTokens: 40, outputTokens: 20 },
+          id: "chatcmpl-outcome",
+          choices: [{ index: 0, message: { role: "assistant", content: "Enterprise summary" } }],
+          usage: { prompt_tokens: 40, completion_tokens: 20 },
         });
       }
       return Response.json({}, { status: 404 });

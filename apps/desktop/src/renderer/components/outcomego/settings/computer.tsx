@@ -8,6 +8,7 @@ import {
   settingsSecondaryButton,
 } from "./ui";
 import { MessagesSettings } from "./messages";
+import { ScreenControlSettings } from "./screen-control";
 import { useI18n } from "../../../lib/i18n";
 
 export default function ComputerSettings() {
@@ -88,6 +89,7 @@ export default function ComputerSettings() {
         />
       </SettingsGroup>
       {computer ? <MessagesSettings computer={computer} onComputerChange={setComputer} /> : null}
+      {computer ? <ScreenControlSettings computer={computer} onComputerChange={setComputer} /> : null}
       {permissionError ? (
         <div className="mt-3 px-2 text-[12px] text-red-600 dark:text-red-400">
           {permissionError}

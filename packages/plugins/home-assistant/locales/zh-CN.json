@@ -1,14 +1,14 @@
 {
   "Home Assistant": "Home Assistant",
   "Smart Home": "智能家居",
-  "Connect directly to Home Assistant's native REST and WebSocket APIs with zero HA-side installation. Search thousands of entities fast, control devices safely with 3-tier access profiles, manage automations, helpers, areas, and dashboards, inspect live camera snapshots, and wake OutcomeGo Routines on real-time device state changes.": "直连 Home Assistant 原生 REST 与 WebSocket API，HA 侧零安装。支持大规模实体秒级索引检索、三档权限安全控设备、自动化/辅助元素/区域/仪表盘管理、摄像头实时快照，以及设备状态变化实时唤醒 OutcomeGo 定时/事件例程。",
+  "Connect directly to Home Assistant's native REST and WebSocket APIs with zero HA-side installation. Search thousands of entities fast, control devices safely with 3-tier access profiles, manage automations, helpers, areas, and dashboards, inspect live camera snapshots, and wake OutcomeGo Routines on real-time device state changes.": "直连 Home Assistant 原生 REST 与 WebSocket API，HA 侧零安装。支持大规模实体秒级索引检索、三档权限安全控设备、自动化/辅助元素/区域/仪表盘管理、摄像头实时快照，以及在设备状态变化时实时触发 OutcomeGo 定时任务。",
   "In Home Assistant, open your Profile (bottom-left) -> Security -> Long-Lived Access Tokens and create a token for OutcomeGo.": "在 Home Assistant 左下角点击个人头像 →「安全」→「长期访问令牌」，为 OutcomeGo 创建一个新令牌。",
   "Enter your Home Assistant URL (LAN, Tailscale, or HTTPS) and access token below, choose an access profile (read_only, device_control, or admin), and save.": "在下方填写 Home Assistant 访问地址（支持局域网、Tailscale 或 HTTPS）与访问令牌，按需选择权限档位（read_only / device_control / admin）并保存。",
-  "Optionally configure HA_WATCH_RULES to stream real-time device state changes into OutcomeGo Routines.": "可选配置 HA_WATCH_RULES，将设备状态变化通过 WebSocket 实时推送到 OutcomeGo 例程中主动唤醒 Bot。",
+  "Optionally configure HA_WATCH_RULES to stream real-time device state changes into OutcomeGo Routines.": "可选配置 HA_WATCH_RULES，通过 WebSocket 实时推送设备状态变化，触发 OutcomeGo 定时任务来唤醒 Bot。",
   "Inspect home status and control devices safely": "查询全屋状态并安全控制设备",
   "Check which lights and climate devices are currently on in my living room, turn off unused lights, and confirm their final states.": "帮我查看客厅目前开着哪些灯和空调，关掉不需要的灯，并等待确认最终关闭状态。",
   "Wake a Bot when a sensor or door changes state": "门磁或传感器触发时主动唤醒 Bot",
-  "Add a Home Assistant watch rule for binary_sensor.front_door turning on, then create an OutcomeGo Routine listening to that entity so you alert me and grab a front door camera snapshot whenever it opens.": "为 binary_sensor.front_door 变为 on 添加 Home Assistant 监听规则，并创建一个 OutcomeGo 例程监听该实体，每次开门时通知我并抓取门口摄像头快照。",
+  "Add a Home Assistant watch rule for binary_sensor.front_door turning on, then create an OutcomeGo Routine listening to that entity so you alert me and grab a front door camera snapshot whenever it opens.": "为 binary_sensor.front_door 变为 on 添加 Home Assistant 监听规则，并创建一个 OutcomeGo 定时任务监听该实体，每次开门时通知我并抓取门口摄像头快照。",
   "Diagnose automations and system errors": "排查自动化执行轨迹与系统错误日志",
   "Check recent Home Assistant error logs and automation execution traces for [automation name], explain why it failed, and propose a safe fix.": "检查 Home Assistant 最近的错误日志以及自动化「[自动化名称]」的执行轨迹，说明失败原因并给出安全的修复建议。",
   "Connect Home Assistant": "连接 Home Assistant",
@@ -25,8 +25,8 @@
   "Allowed high-risk domains (optional)": "高危域白名单（可选）",
   "Comma-separated domains explicitly opted in for Bot control. By default lock, alarm_control_panel, and siren are blocked.": "逗号分隔的允许 Bot 控制的高危域列表；默认拦截 lock、alarm_control_panel 和 siren。",
   "Real-time event watch rules (optional)": "实时事件监听规则（可选）",
-  "Optional comma-separated watch rules (entity=state, domain.*=state, or JSON array) that emit OutcomeGo Routine wake-up events over WebSocket.": "可选逗号分隔的监听规则（如 entity=state、domain.*=state 或 JSON 数组），用于通过 WebSocket 触发 OutcomeGo 例程唤醒。",
+  "Optional comma-separated watch rules (entity=state, domain.*=state, or JSON array) that emit OutcomeGo Routine wake-up events over WebSocket.": "可选逗号分隔的监听规则（如 entity=state、domain.*=state 或 JSON 数组），用于通过 WebSocket 触发 OutcomeGo 定时任务。",
   "Home Assistant best practices for automations, scripts, scenes, dashboards, helpers, templates, and safe refactoring.": "Home Assistant 自动化、脚本、场景、仪表盘、辅助元素、模板与安全重构最佳实践。",
   "Safely discover entities, control Home Assistant devices with async state confirmation, respect access profiles and high-risk domain guards, and handle camera snapshots.": "安全检索实体、带异步状态回读确认地控制 Home Assistant 设备、遵守权限分级与高危域保护，以及抓取摄像头快照。",
-  "Configure Home Assistant WebSocket watch rules and wire OutcomeGo plugin Routines to wake Bots on real-time device state changes and automation triggers.": "配置 Home Assistant WebSocket 监听规则，并结合 OutcomeGo 插件例程在设备状态变化或自动化触发时主动唤醒 Bot。"
+  "Configure Home Assistant WebSocket watch rules and wire OutcomeGo plugin Routines to wake Bots on real-time device state changes and automation triggers.": "配置 Home Assistant WebSocket 监听规则，并结合 OutcomeGo 插件定时任务在设备状态变化或自动化触发时主动唤醒 Bot。"
 }

@@ -162,6 +162,7 @@ describe.skipIf(!url)("ProjectFile provider actual mounted files, messages and a
   afterAll(async () => {
     const channels = await prisma.channelMember.findMany({ where: { botId: { in: bots } }, select: { channelId: true } });
     await prisma.channel.deleteMany({ where: { id: { in: channels.map((entry) => entry.channelId) } } });
+    await prisma.outcome.deleteMany({ where: { botId: { in: bots } } });
     await prisma.bot.deleteMany({ where: { id: { in: bots } } });
     await prisma.$disconnect();
     if (root) await rm(root, { recursive: true, force: true });

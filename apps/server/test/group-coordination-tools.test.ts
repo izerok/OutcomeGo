@@ -88,7 +88,7 @@ function fakeService() {
   return { calls, tools: new GroupCoordinationTools(service as never) };
 }
 
-describe("GroupCoordinationTools adapter (specs/020)", () => {
+describe("GroupCoordinationTools adapter (specs/021)", () => {
   test("DelegateGroupWork maps bot_id to botId and derives the idempotency key from root + call", async () => {
     const { calls, tools } = fakeService();
     const result = (await tools.execute(

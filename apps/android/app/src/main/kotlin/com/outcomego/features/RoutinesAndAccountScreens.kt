@@ -129,13 +129,13 @@ fun RoutinesScreen(
     onBack: () -> Unit,
 ) {
     val haptic = LocalAppHaptics.current
-    FeaturePage(localizedText("Routines", "例行任务"), onBack = onBack) {
+    FeaturePage(localizedText("Routines", "定时任务"), onBack = onBack) {
         LoadStateContent(
             state = state,
             onRetry = onRetry,
             emptyAction = {
                 SpatialPrimaryButton(
-                    label = localizedText("Add routine", "添加例行任务"),
+                    label = localizedText("Add routine", "添加定时任务"),
                     onClick = onAdd,
                 )
             },
@@ -147,7 +147,7 @@ fun RoutinesScreen(
             ) {
                 item {
                     SpatialPrimaryButton(
-                        label = localizedText("Add routine", "添加例行任务"),
+                        label = localizedText("Add routine", "添加定时任务"),
                         onClick = onAdd,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -239,7 +239,7 @@ fun RoutineEditorScreen(
     val haptic = LocalAppHaptics.current
     var confirmDelete by remember { mutableStateOf(false) }
     FeaturePage(
-        if (routine.id.isBlank()) localizedText("New routine", "新建例行任务") else localizedText("Edit routine", "编辑例行任务"),
+        if (routine.id.isBlank()) localizedText("New routine", "新建定时任务") else localizedText("Edit routine", "编辑定时任务"),
         onBack = onBack,
     ) {
         LazyColumn(
@@ -251,7 +251,7 @@ fun RoutineEditorScreen(
                 SpatialGlassTextField(
                     value = routine.name,
                     onValueChange = { onChange(routine.copy(name = it)) },
-                    label = localizedText("Routine name", "例行任务名称"),
+                    label = localizedText("Routine name", "定时任务名称"),
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
@@ -434,8 +434,8 @@ fun RoutineEditorScreen(
             AlertDialog(
                 onDismissRequest = { confirmDelete = false },
                 containerColor = SpatialTheme.colors.glassOverlay,
-                title = { Text(localizedText("Delete routine?", "删除例行任务？")) },
-                text = { Text(localizedText("This removes the routine and its schedule from the server.", "这会从服务器删除例行任务及其计划。")) },
+                title = { Text(localizedText("Delete routine?", "删除定时任务？")) },
+                text = { Text(localizedText("This removes the routine and its schedule from the server.", "这会从服务器删除定时任务及其计划。")) },
                 confirmButton = {
                     TextButton(onClick = { confirmDelete = false; onDelete?.invoke() }) {
                         Text(localizedText("Delete", "删除"), color = SpatialTheme.colors.danger)

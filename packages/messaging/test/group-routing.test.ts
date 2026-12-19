@@ -175,7 +175,7 @@ test("a turn is addressed when spoken, or when a user @-names the bot", () => {
   expect(isAddressedTurn({ rootIsVoice: false, triggerIsUser: false, triggerContent: "@小菲 看看" }, bot)).toBe(false);
 });
 
-describe("coordinated group routing (specs/020)", () => {
+describe("coordinated group routing (specs/021)", () => {
   test("member limits differ by mode", () => {
     expect(GROUP_MAX_MEMBERS).toBe(6);
     expect(COORDINATED_GROUP_MAX_MEMBERS).toBe(24);
@@ -225,7 +225,7 @@ describe("coordinated group routing (specs/020)", () => {
   });
 });
 
-describe("coordinated voice routing and message budget (specs/020)", () => {
+describe("coordinated voice routing and message budget (specs/021)", () => {
   const participants = [
     { id: "chief", name: "Chief" },
     { id: "fei", name: "小菲" },

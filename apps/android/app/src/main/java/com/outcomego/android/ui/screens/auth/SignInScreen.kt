@@ -153,6 +153,7 @@ internal fun SignInScreen(
     validatedEnterpriseName: String? = null,
     prefillServer: String? = null,
     prefillEnterprise: Boolean = false,
+    prefillUsername: String? = null,
     error: String?,
     savedSpaces: List<AccountSpaceOption> = emptyList(),
     switchingSpace: Boolean = false,
@@ -182,7 +183,9 @@ internal fun SignInScreen(
         mutableStateOf(initialServer?.takeIf(String::isNotBlank) ?: prefillServer.orEmpty())
     }
     var connectToEnterprise by remember { mutableStateOf(prefillEnterprise) }
-    var username by remember(initialUsername) { mutableStateOf(initialUsername.orEmpty()) }
+    var username by remember(initialUsername, prefillUsername) {
+        mutableStateOf(initialUsername?.takeIf(String::isNotBlank) ?: prefillUsername.orEmpty())
+    }
     var credential by remember { mutableStateOf("") }
     var showingPassword by remember { mutableStateOf(false) }
     var showingInstall by remember { mutableStateOf(false) }
@@ -202,10 +205,11 @@ internal fun SignInScreen(
     val validationKey = validatedServer?.let { "$it|$validatedConnectToEnterprise" }
     val isCleartext = resolvedServer.startsWith("http://", ignoreCase = true)
 
-    LaunchedEffect(prefillServer, prefillEnterprise, validatedServer, validatedConnectToEnterprise) {
+    LaunchedEffect(prefillServer, prefillEnterprise, prefillUsername, validatedServer, validatedConnectToEnterprise) {
         if (prefillServer != null) {
             server = prefillServer
             connectToEnterprise = prefillEnterprise
+            if (!prefillUsername.isNullOrBlank()) username = prefillUsername
             step = if (validatedServer != null && validatedConnectToEnterprise == prefillEnterprise) {
                 SignInStep.CREDENTIALS
             } else {

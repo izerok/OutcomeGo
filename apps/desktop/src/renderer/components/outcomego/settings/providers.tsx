@@ -24,6 +24,7 @@ import { useEffect, useId, useState } from "react";
 import { AnimatedCollapse } from "../../ui/animated-collapse";
 import { LoadingOrb } from "../../ui/loading-orb";
 import { api } from "../../../client/outcomego-api";
+import { isEnterpriseSpace } from "../../../client/auth";
 import { cn } from "../../../lib/cn";
 import { useI18n } from "../../../lib/i18n";
 import { webProviderIcon as iconFor } from "../../../lib/web-provider-icons";
@@ -153,6 +154,7 @@ function toolWarning(
 
 export default function ProvidersSettings() {
   const { t } = useI18n();
+  const enterprise = isEnterpriseSpace();
   const contentId = useId();
   const [view, setView] = useState<WebProvidersView | null>(null);
   const [page, setPage] = useState<WebTool | null>(null);
@@ -162,7 +164,7 @@ export default function ProvidersSettings() {
   const [typed, setTyped] = useState<Record<string, string>>({});
   const [removals, setRemovals] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [busy, setBusy] = useState<string | null>("load");
+  const [busy, setBusy] = useState<string | null>(enterprise ? null : "load");
   const [error, setError] = useState<string | null>(null);
   const [applied, setApplied] = useState(false);
 
@@ -174,6 +176,7 @@ export default function ProvidersSettings() {
   };
 
   useEffect(() => {
+    if (enterprise) return;
     let active = true;
     api
       .webProviders()
@@ -186,7 +189,18 @@ export default function ProvidersSettings() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [enterprise]);
+
+  if (enterprise) {
+    return (
+      <div className="space-y-4">
+        <SettingsHeading>{t("Providers")}</SettingsHeading>
+        <SettingsIntro>
+          {t("Web search and web fetch are centrally configured and routed by your enterprise Hub administrator.")}
+        </SettingsIntro>
+      </div>
+    );
+  }
 
   const openPage = (tool: WebTool | null) => {
     setPage(tool);

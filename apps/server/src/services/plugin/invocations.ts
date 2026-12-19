@@ -6,6 +6,7 @@ import { loadConnectionNamespaces } from "./namespaces";
 import type { PluginTransport } from "./transport";
 import { isUnknownPluginOutcome } from "./invocation-outcomes";
 import { assertReadonlyConnectorTool, type OutcomeResearchScope } from "./research";
+import type { EnterprisePluginPolicyService } from "../enterprise-plugin-policy-service";
 import {
   definitionFromManifest,
   toolSnapshot,
@@ -14,7 +15,8 @@ import {
 export class PluginInvocations {
   constructor(
     private readonly prisma: PrismaClient,
-    private readonly executeInvocation: PluginTransport["executeInvocation"]
+    private readonly executeInvocation: PluginTransport["executeInvocation"],
+    private readonly enterprisePluginPolicy?: EnterprisePluginPolicyService
   ) {}
   invoke = async (
     request: {
@@ -44,6 +46,9 @@ export class PluginInvocations {
     ) {
       throw new ApiError(404, "plugin_connection_unavailable", "Plugin connection is unavailable");
     }
+    await this.enterprisePluginPolicy?.assertPluginAllowed(connection.installation.pluginKey, {
+      mode: "runtime",
+    });
     if (
       request.namespace &&
       request.namespace !== (await loadConnectionNamespaces(this.prisma)).get(connection.id)

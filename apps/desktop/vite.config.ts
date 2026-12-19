@@ -79,8 +79,10 @@ export default defineConfig({
   optimizeDeps: { include: ["mammoth", "xlsx"] },
   worker: { format: "es" },
   build: {
-    target: "chrome140",
-    modulePreload: { polyfill: false },
+    // The same bundle is hosted as the Web UI, so it must parse on Safari too,
+    // not only in Electron's Chromium.
+    target: ["chrome120", "safari16.4"],
+    modulePreload: { polyfill: true },
     manifest: "manifest.json",
     outDir: "dist",
     // Let lifecycle/resource modules follow automatic chunking. Fixed groups can
@@ -88,9 +90,14 @@ export default defineConfig({
     // Shared plugin primitives must not pull their parent screens into a detail
     // chunk. These modules declare components/functions without startup effects.
     rolldownOptions: {
-      // The floating screenbot composer and the Bot capsule are their own small pages
-      // (src/renderer/screenbot, src/renderer/botdock).
-      input: { index: "index.html", screenbot: "screenbot.html", botdock: "botdock.html" },
+      // The floating screenbot composer, Bot capsule, and screen control banner are their own small pages.
+      input: {
+        index: "index.html",
+        screenbot: "screenbot.html",
+        botdock: "botdock.html",
+        screenControlOverlay: "screen-control-overlay.html",
+        screenControlConfirm: "screen-control-confirm.html",
+      },
       output: { codeSplitting: { groups: [{
       name: "plugin-common",
       test: /(?:plugins\/(?:plugin-ui|plugin-mark|plugin-authorization)|product-core\/src\/plugin-authorization|renderer\/lib\/plugin-settings-scale)\.(?:ts|tsx)$/,

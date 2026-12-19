@@ -158,7 +158,7 @@ export interface GroupGoalStageView {
   reworkReason: string | null;
 }
 
-/** The one goal of a coordinated group (specs/020). Rides on GroupTaskBoard.goal. */
+/** The one goal of a coordinated group (specs/021). Rides on GroupTaskBoard.goal. */
 export interface GroupGoalView {
   id: string;
   channelId: string;
@@ -199,7 +199,8 @@ export const RuntimeRequestSource = Schema.Literal(
   "handoff-resume",
   "broadcast",
   "connector",
-  "voice-call"
+  "voice-call",
+  "voice-digest-silent"
 );
 export type RuntimeRequestSource = typeof RuntimeRequestSource.Type;
 
@@ -417,7 +418,7 @@ export const SetChannelMembersInput = Schema.Struct({
 });
 export type SetChannelMembersInput = typeof SetChannelMembersInput.Type;
 
-/** specs/020: mode/coordinator/policy plus the user-editable goal title, criteria and status. */
+/** specs/021: mode/coordinator/policy plus the user-editable goal title, criteria and status. */
 export const UpdateGroupCoordinationInput = Schema.Struct({
   groupMode: Schema.optional(GroupMode),
   coordinatorBotId: Schema.optional(
@@ -1047,6 +1048,23 @@ export interface PluginConnectionView extends PluginWorkWebhookView {
   tools: PluginCatalogToolView[];
 }
 
+export interface EnterprisePluginGovernanceSummaryView {
+  managed: boolean;
+  enforcementMode: "hub_allowlist_default_deny";
+  policyStatus: "synced" | "unavailable";
+  policyVersion: number | null;
+  allowCustomMcp: boolean;
+  allowCustomPluginSources: boolean;
+  message?: string;
+}
+
+export interface PluginInstallEnterpriseGovernanceView {
+  state: "allowed" | "revoked" | "policy_unavailable";
+  reason?: string;
+  usageGuidelines?: string;
+  canUninstall: boolean;
+}
+
 export interface PluginInstallView {
   catalog?: PluginCatalogItemView;
   packageDigest?: string;
@@ -1062,6 +1080,7 @@ export interface PluginInstallView {
   /** Environment variable names whose setup secrets are stored; never their values. */
   configuredEnvironment: string[];
   connections: PluginConnectionView[];
+  enterpriseGovernance?: PluginInstallEnterpriseGovernanceView;
 }
 
 export interface PluginActivityView {
@@ -1079,6 +1098,7 @@ export interface PluginSettingsView {
   installs: PluginInstallView[];
   botCount: number;
   activity: PluginActivityView[];
+  enterprisePluginGovernance?: EnterprisePluginGovernanceSummaryView;
 }
 
 export interface PluginConnectionStatusView extends PluginWorkWebhookView {
@@ -1665,6 +1685,7 @@ export const ComputerTurnRequest = Schema.Struct({
   todoUpdate: Schema.optional(Schema.NullOr(Schema.String)),
   resetSelfSummaryCount: Schema.optional(Schema.Boolean),
   requestSource: Schema.optional(RuntimeRequestSource),
+  disableHostScreen: Schema.optional(Schema.Boolean),
   /** Set by the worker only for an Outcome sub-thread; routine and ordinary turns omit it. */
   outcomeThread: Schema.optional(Schema.Struct({ workItemId: Schema.String })),
   /** Set by the worker only for a turn of a goal's own thread (specs/004.8, 004.9). */
@@ -1690,7 +1711,7 @@ export const ComputerTurnRequest = Schema.Struct({
   outcomesEnabled: Schema.optional(Schema.Boolean),
   /** A member's turn in a group chat: the turn gets the group task board tools (specs/010-群任务看板). */
   groupTasksEnabled: Schema.optional(Schema.Boolean),
-  /** A member's turn in a coordinated group: the turn gets the coordination tools (specs/020). */
+  /** A member's turn in a coordinated group: the turn gets the coordination tools (specs/021). */
   groupCoordinationEnabled: Schema.optional(Schema.Boolean),
   /** This bot is the coordinated group's coordinator; coordinator-only tools are offered only then. */
   isGroupCoordinator: Schema.optional(Schema.Boolean),
@@ -1698,6 +1719,12 @@ export const ComputerTurnRequest = Schema.Struct({
   groupTurn: Schema.optional(Schema.Boolean),
   model: Schema.String,
   reasoning: Schema.Literal(...PI_REASONING_LEVELS),
+  /** Explicit context window cap in tokens configured in Model settings. */
+  contextWindowLimit: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.positive())),
+  /** Auto-compaction trigger percentage of the effective context window (50–95). */
+  compactionThresholdPercent: Schema.optional(
+    Schema.Number.pipe(Schema.int(), Schema.between(50, 95))
+  ),
   fileAttachments: Schema.optional(Schema.Array(Schema.String)),
   attachmentOwnerBotId: Schema.optional(Schema.String),
   imageGeneration: Schema.optional(TurnImageGeneration),
@@ -1932,7 +1959,7 @@ export interface ChannelView {
   hiddenFromSidebar?: boolean;
   /** Set on `external_dm` chats: the messaging platform the peer is on, e.g. `wechat`. */
   externalPlatform?: string;
-  /** specs/020: absent on older payloads, which are relay groups. */
+  /** specs/021: absent on older payloads, which are relay groups. */
   groupMode?: GroupMode;
   coordinatorBotId?: string | null;
   wakePolicy?: GroupWakePolicy;
@@ -2110,6 +2137,13 @@ export interface RunView {
   runtimeTurnId: string | null;
   origin: RunOrigin;
   isFork?: boolean;
+  /**
+   * This run belongs to a routine's chain. A group routine's member runs
+   * carry origin "group" like any member turn, so clients cannot tell
+   * scheduled work from the reply being watched by origin alone; the
+   * server marks the chain's runs here. Absent on older servers.
+   */
+  routine?: boolean;
   channelId: string | null;
   deliveryId: string | null;
   error: unknown;

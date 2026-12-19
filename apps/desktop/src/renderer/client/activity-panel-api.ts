@@ -81,6 +81,8 @@ export interface ActivityApproval {
   createdAt: string;
   expiresAt?: string;
   taskId?: string;
+  channelId?: string;
+  messageId?: string;
   recipient?: string;
   subject?: string;
   body?: string;
@@ -114,6 +116,8 @@ export interface BotActivityPanel {
   goals: ActivityGoal[];
   /** Waiting tasks with no approval object; absent on old payloads. */
   waitingTasks?: number;
+  /** Failed tasks last updated before this no longer need a look. */
+  failedSince?: string;
   generatedAt?: string;
   truncated: boolean;
 }
@@ -307,6 +311,8 @@ export const activityPanelApi = {
               createdAt: text(entry.createdAt) ?? "",
               expiresAt: text(entry.expiresAt),
               taskId: text(entry.taskId),
+              channelId: text(entry.channelId),
+              messageId: text(entry.messageId),
               recipient: text(entry.recipient),
               subject: text(entry.subject),
               body: text(entry.body) ?? text(entry.bodyPreview),
@@ -333,6 +339,7 @@ export const activityPanelApi = {
           : null;
       }),
       waitingTasks: countOrUndefined(payload.waitingTasks) ?? summary?.waitingTasks,
+      failedSince: text(payload.failedSince),
       generatedAt: text(payload.generatedAt),
       truncated: payload.truncated === true,
     };
@@ -386,6 +393,13 @@ export const activityPanelApi = {
    * one. A refusal the panel cannot safely resolve arrives as a 409 with a
    * stable code the caller turns into guidance.
    */
+  /** Remove a finished task from the panel; the server refuses one that is still running (409). */
+  dismissTask: async (taskId: string): Promise<void> => {
+    await request(`/api/activity/panel/tasks/${encodeURIComponent(taskId)}/dismiss`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  },
   decideApproval: async (
     approvalId: string,
     decision: "approve" | "reject"

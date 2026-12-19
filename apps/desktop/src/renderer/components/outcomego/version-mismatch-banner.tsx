@@ -12,7 +12,9 @@ import { requestDesktopUpdateRestart } from "../../lib/desktop-update";
 export const VERSION_MISMATCH_TOAST_ID = "outcomego-version-mismatch";
 
 export function VersionMismatchBanner(props: { showReview?: boolean }) {
-  if (isHostedWebMode()) return null;
+  // Enterprise spaces enforce tripartite compatibility authoritatively via Hub + AuthGate;
+  // never poll the employee instance's personal updater or trigger refreshAuthSession() loops.
+  if (isHostedWebMode() || isEnterpriseSpace()) return null;
   return <DesktopVersionMismatchBanner {...props} />;
 }
 

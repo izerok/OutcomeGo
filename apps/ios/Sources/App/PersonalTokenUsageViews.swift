@@ -35,7 +35,7 @@ private func periodTitle(_ period: PersonalUsagePeriod) -> String {
 private func taskTypeTitle(_ type: UsageTaskType) -> String {
   switch type {
   case .chat: return isChineseUI ? "对话" : "Chat"
-  case .routine: return isChineseUI ? "例程" : "Routine"
+  case .routine: return isChineseUI ? "定时任务" : "Routine"
   case .cloudComputer: return isChineseUI ? "云电脑" : "Cloud computer"
   case .other: return isChineseUI ? "其他 / 后台" : "Other / Background"
   }

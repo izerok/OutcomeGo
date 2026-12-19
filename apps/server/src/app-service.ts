@@ -1,3 +1,7 @@
+import {
+  COMPUTER_API_PATHS,
+  type ComputerStreamInferenceEvent,
+} from "@outcomego/contracts/service-protocol";
 import { PluginNotificationDispatcher } from "./services/plugin-notifications/dispatcher";
 import { PluginNotificationSubscriptionService } from "./services/plugin-notifications/subscriptions";
 import type { PluginNotificationSubscriptionUpdate } from "@outcomego/contracts";
@@ -30,6 +34,7 @@ import { createOutcomeCredentialApprovalTool } from "./services/outcome-credenti
 import { OutcomeChatTools } from "./services/outcome-chat-tools";
 import { GroupTaskTools } from "./services/group-task-tools";
 import { GroupCoordinationTools } from "./services/group-coordination-tools";
+import { EnterpriseTemplateTools } from "./services/enterprise-template-tools";
 import { OutcomeChatCards } from "./services/outcome-chat-cards";
 import { OutcomeInboxService } from "./services/outcome-inbox-service";
 import { createHumanWorkServices } from "./services/human-work-factory";
@@ -112,7 +117,7 @@ import { WebProviderSettingsService } from "./services/web-provider-settings";
 import { ImageGenerationSettingsService } from "./services/image-generation-settings";
 import { SettingsService } from "./services/settings-service";
 import { SnapshotService } from "./services/snapshot-service";
-import { recover } from "./services/startup-recovery";
+import { reconcileEnterpriseBotOwnership, recover } from "./services/startup-recovery";
 import { SubagentService } from "./services/subagent/service";
 import { TodoService } from "./services/todo-service";
 import { DurableStateService } from "./update-state";
@@ -231,6 +236,8 @@ export class AppService {
   readonly eventWakeup: EventWakeup;
   private queueReady = false;
   private deliveryRecoveryTimer: ReturnType<typeof setInterval> | null = null;
+  private ownershipReconcileTimer: ReturnType<typeof setInterval> | null = null;
+  private ownershipReconcileInFlight = false;
   private eventPruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly pluginEvents: PluginEventPoller;
   readonly pluginWorkSyncer: PluginWorkSyncer;
@@ -388,8 +395,11 @@ export class AppService {
     this.enterpriseTemplates = createEnterpriseTemplateServices({
       prisma: this.prisma,
       bots: this.bots,
+      agentData: this.agentData,
       delegations: enterpriseDelegations,
     });
+    void this.enterpriseTemplates.skills.reconcileOnStartup().catch(() => {});
+    this.enterpriseTemplates.policyGuard.startPeriodicSync();
     this.snapshots = new SnapshotService(
       this.prisma,
       this.workspaceRoot,
@@ -449,6 +459,12 @@ export class AppService {
       this.agentData,
       this.agentData
     );
+    this.enterpriseTemplates.policyGuard.setAppPluginPolicyChangedHook(async () => {
+      await this.plugins.enterprisePluginPolicy.handlePolicyDirective();
+    });
+    if (this.plugins.enterprisePluginPolicy.isEnterpriseManaged()) {
+      void this.plugins.syncEnterpriseCatalog().catch(() => undefined);
+    }
     this.externalCalendar = new ExternalCalendarService(
       this.prisma,
       (connection, toolName, args) => this.plugins.callHostTool(connection, toolName, args),
@@ -509,6 +525,12 @@ export class AppService {
           Effect.runPromise(this.outcomes.approve(outcomeId, revisionNumber, input, actor)),
         mutateExternalDraft: (messageId, input) =>
           Effect.runPromise(this.richMessages.externalDrafts.mutate(messageId, input)),
+        ...(this.richMessages.messagesSends
+          ? {
+              mutateIMessageSend: (messageId: string, input: { action: "send" | "cancel" }) =>
+                Effect.runPromise(this.richMessages.messagesSends!.mutate(messageId, input)),
+            }
+          : {}),
         // Dismissing a card / discarding a draft does not wake the bot, so a
         // panel rejection enqueues the wake itself. Keyed by approval id:
         // repeating a landed rejection finds the wake already there.
@@ -541,7 +563,11 @@ export class AppService {
                   ? `[SAND_HIDDEN_PROMPT]BITWARDEN_APPROVAL:${approvalId} The user denied the credential read. Do not read that item; continue without it or ask what to do instead.`
                   : kind === "network_policy"
                     ? `[SAND_HIDDEN_PROMPT]COMPUTER_NETWORK_POLICY_APPROVAL:${approvalId} The user denied the proposed computer firewall policy. Do not apply the policy.`
-                    : "[SAND_HIDDEN_PROMPT]The user rejected your external message draft without sending. Do not send that message yourself; only draft or send again if the user explicitly asks.",
+                    : kind === "imessage_send"
+                      ? "[SAND_HIDDEN_PROMPT]The user rejected your text message without sending. Do not send it yourself; only send again if the user explicitly asks."
+                      : kind === "user_question"
+                        ? "[SAND_HIDDEN_PROMPT]The user dismissed your question card without choosing an option. Continue without repeating the same question unless you still need their decision."
+                        : "[SAND_HIDDEN_PROMPT]The user rejected your external message draft without sending. Do not send that message yourself; only draft or send again if the user explicitly asks.",
               clientId,
               priority: PRIORITY.user,
               wrapUserContent: false,
@@ -582,40 +608,65 @@ export class AppService {
       }),
     );
     this.voice = new VoiceService(this.prisma, this.channels, this.runs, {
+      streamInfer: {
+        stream: (request, signal) => this.computerStreamInfer(request, signal),
+      },
       settingsOptions: {
         workspaceMode: () => (this.modelGovernance.isEnterprise() ? "enterprise" : "personal"),
+        cascadedAvailable: () => !this.modelGovernance.isEnterprise(),
         enterpriseVoiceAuthorized: () =>
-          this.modelGovernance.isCapabilityEnabledSync("stt") &&
-          this.modelGovernance.isCapabilityEnabledSync("tts"),
+          this.modelGovernance.isCapabilityEnabledSync("realtime_stt") &&
+          this.modelGovernance.isCapabilityEnabledSync("realtime_tts"),
       },
       confirmEnterpriseVoicePolicy: async () => {
         const policy = await this.modelGovernance.getWorkspaceModelPolicy();
         return (
           policy.policyConfirmed &&
-          policy.enabledCapabilities.includes("stt") &&
-          policy.enabledCapabilities.includes("tts")
+          policy.enabledCapabilities.includes("realtime_stt") &&
+          policy.enabledCapabilities.includes("realtime_tts")
         );
       },
       authorizeEnterpriseVoice: async ({ botId, ownerUserId, ownershipEpoch }) => {
-        const [sttAuth, ttsAuth] = await Promise.all([
+        const authorizeStage = (capability: "realtime_stt" | "realtime_tts", signal?: AbortSignal) =>
           this.modelGovernance.authorizeEnterpriseCapability({
-            capability: "stt",
+            capability,
             botId,
             ownerUserId,
             ownershipEpoch,
-          }),
-          this.modelGovernance.authorizeEnterpriseCapability({
-            capability: "tts",
-            botId,
-            ownerUserId,
-            ownershipEpoch,
-          }),
+            signal,
+          });
+        const [initialSttAuth, initialTtsAuth] = await Promise.all([
+          authorizeStage("realtime_stt"),
+          authorizeStage("realtime_tts"),
         ]);
+        let pendingSttAuth: typeof initialSttAuth | null = initialSttAuth;
+        let pendingTtsAuth: typeof initialTtsAuth | null = initialTtsAuth;
+        const toHeaders = (
+          auth: typeof initialSttAuth,
+          capability: "realtime_stt" | "realtime_tts"
+        ): Record<string, string> => ({
+          Authorization: `Bearer ${auth.invocationToken}`,
+          "X-Hub-Execution-Lease": auth.handle,
+          "X-OutcomeGo-Capability-Slot": capability,
+          "X-OutcomeGo-Invocation-Id": auth.invocationId,
+          ...(auth.enterpriseId ? { "X-OutcomeGo-Enterprise-Id": auth.enterpriseId } : {}),
+          ...(auth.ownerUserId ? { "X-OutcomeGo-Member-Id": auth.ownerUserId } : {}),
+        });
         return {
-          sttGatewayUrl: sttAuth.gatewayUrl,
-          sttToken: sttAuth.invocationToken,
-          ttsGatewayUrl: ttsAuth.gatewayUrl,
-          ttsToken: ttsAuth.invocationToken,
+          sttGatewayUrl: initialSttAuth.gatewayUrl,
+          sttToken: initialSttAuth.invocationToken,
+          ttsGatewayUrl: initialTtsAuth.gatewayUrl,
+          ttsToken: initialTtsAuth.invocationToken,
+          resolveSttHeaders: async (signal) => {
+            const auth = pendingSttAuth ?? (await authorizeStage("realtime_stt", signal));
+            pendingSttAuth = null;
+            return toHeaders(auth, "realtime_stt");
+          },
+          resolveTtsHeaders: async (signal) => {
+            const auth = pendingTtsAuth ?? (await authorizeStage("realtime_tts", signal));
+            pendingTtsAuth = null;
+            return toHeaders(auth, "realtime_tts");
+          },
         };
       },
     });
@@ -738,7 +789,13 @@ export class AppService {
       ),
       new GroupTaskTools(this.groupTasks),
       this.replyPreviews,
-      new GroupCoordinationTools(this.messaging.groupCoordination)
+      new GroupCoordinationTools(this.messaging.groupCoordination),
+      new EnterpriseTemplateTools({
+        prisma: this.prisma,
+        templates: this.enterpriseTemplates.templates,
+        skills: this.enterpriseTemplates.skills,
+        agentData: this.agentData,
+      })
     );
     this.boss.on("error", (error) => console.error("pg-boss", error));
 
@@ -800,6 +857,14 @@ export class AppService {
           .catch((error) => console.error("delivery recovery", error));
       }, 30_000);
       this.deliveryRecoveryTimer.unref?.();
+      if (this.modelGovernance.isEnterprise()) {
+        // Auto-heal enterprise bots that were paused fail-closed with `authority_unverified`
+        // when Hub was momentarily unreachable or restarting during container boot.
+        this.ownershipReconcileTimer = setInterval(() => {
+          void this.reconcileUnverifiedEnterpriseBots();
+        }, 15_000);
+        this.ownershipReconcileTimer.unref?.();
+      }
       this.pluginEvents.start();
       this.pluginWorkSyncer.start();
       this.externalPoller.start();
@@ -860,6 +925,10 @@ export class AppService {
       if (this.deliveryRecoveryTimer) {
         clearInterval(this.deliveryRecoveryTimer);
         this.deliveryRecoveryTimer = null;
+      }
+      if (this.ownershipReconcileTimer) {
+        clearInterval(this.ownershipReconcileTimer);
+        this.ownershipReconcileTimer = null;
       }
       if (this.eventPruneTimer) {
         clearInterval(this.eventPruneTimer);
@@ -1375,6 +1444,27 @@ export class AppService {
     );
   }
 
+  private async reconcileUnverifiedEnterpriseBots(): Promise<void> {
+    if (this.ownershipReconcileInFlight) return;
+    this.ownershipReconcileInFlight = true;
+    try {
+      const pendingCount = await this.prisma.bot.count({
+        where: {
+          spaceType: "enterprise",
+          subagentIdentity: { is: null },
+          enterpriseLifecycleStatus: "frozen",
+          frozenReason: "authority_unverified",
+        },
+      });
+      if (pendingCount === 0) return;
+      await reconcileEnterpriseBotOwnership(this.prisma, this.botRevocation);
+    } catch (error) {
+      console.error("ownership reconcile retry", error);
+    } finally {
+      this.ownershipReconcileInFlight = false;
+    }
+  }
+
   async browserNetworkQuality(computerId?: string | null) {
     const response = computerId
       ? await this.computerClientPool.fetchForComputer(computerId, "/v1/browser-network/quality", {
@@ -1475,5 +1565,51 @@ export class AppService {
       );
     }
     return (await response.json()) as T;
+  }
+
+  private async *computerStreamInfer(
+    request: object,
+    signal: AbortSignal
+  ): AsyncGenerator<ComputerStreamInferenceEvent, void, void> {
+    const response = await this.computerFetch(COMPUTER_API_PATHS.inferenceStream, {
+      method: "POST",
+      body: JSON.stringify(request),
+      signal,
+    });
+    if (!response.ok || !response.body) {
+      const text = await response.text().catch(() => "");
+      yield {
+        type: "error",
+        code: "inference_failed",
+        message: text || `Stream inference request failed (${response.status})`,
+      };
+      return;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl = buffer.indexOf("\n");
+        while (nl >= 0) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (line) {
+            yield JSON.parse(line) as ComputerStreamInferenceEvent;
+          }
+          nl = buffer.indexOf("\n");
+        }
+      }
+      buffer += decoder.decode();
+      const tail = buffer.trim();
+      if (tail) {
+        yield JSON.parse(tail) as ComputerStreamInferenceEvent;
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 }

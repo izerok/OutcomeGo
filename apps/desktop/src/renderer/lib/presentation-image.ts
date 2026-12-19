@@ -8,22 +8,56 @@ export function presentationImageResource(source?: string): string | null {
   } catch { return null; }
 }
 
+function createLeaseTimeoutSignal(callerSignal: AbortSignal, timeoutMs: number): {
+  signal: AbortSignal;
+  dispose: () => void;
+} {
+  if (typeof AbortSignal.any === "function" && typeof AbortSignal.timeout === "function") {
+    return {
+      signal: AbortSignal.any([callerSignal, AbortSignal.timeout(timeoutMs)]),
+      dispose: () => {},
+    };
+  }
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(callerSignal.reason);
+  if (callerSignal.aborted) {
+    onCallerAbort();
+    return { signal: controller.signal, dispose: () => {} };
+  }
+  callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(
+    () => controller.abort(new DOMException("The operation timed out.", "TimeoutError")),
+    timeoutMs
+  );
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      clearTimeout(timer);
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    },
+  };
+}
+
 /** Retry only the image service's temporary admission response, in the original lease. */
 export function createPresentationImageFetch(fetchImage = fetch, retryDelayMs = 1000) {
   return async (target: string, init: RequestInit & { signal: AbortSignal }): Promise<Response> => {
-    const signal = AbortSignal.any([init.signal, AbortSignal.timeout(25_000)]);
-    for (let attempt = 0; ; attempt++) {
-      signal.throwIfAborted();
-      const response = await fetchImage(target, { ...init, signal, redirect: "error" });
-      if (response.status !== 503 || response.headers.get("retry-after") !== "1" || attempt === 11) return response;
-      await response.body?.cancel();
-      await new Promise<void>((resolve, reject) => {
-        const done = () => { signal.removeEventListener("abort", abort); resolve(); };
-        const timer = setTimeout(done, retryDelayMs);
-        const abort = () => { clearTimeout(timer); signal.removeEventListener("abort", abort); reject(signal.reason); };
-        signal.addEventListener("abort", abort, { once: true });
-        if (signal.aborted) abort();
-      });
+    const { signal, dispose } = createLeaseTimeoutSignal(init.signal, 25_000);
+    try {
+      for (let attempt = 0; ; attempt++) {
+        signal.throwIfAborted();
+        const response = await fetchImage(target, { ...init, signal, redirect: "error" });
+        if (response.status !== 503 || response.headers.get("retry-after") !== "1" || attempt === 11) return response;
+        await response.body?.cancel();
+        await new Promise<void>((resolve, reject) => {
+          const done = () => { signal.removeEventListener("abort", abort); resolve(); };
+          const timer = setTimeout(done, retryDelayMs);
+          const abort = () => { clearTimeout(timer); signal.removeEventListener("abort", abort); reject(signal.reason); };
+          signal.addEventListener("abort", abort, { once: true });
+          if (signal.aborted) abort();
+        });
+      }
+    } finally {
+      dispose();
     }
   };
 }

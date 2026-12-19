@@ -108,9 +108,9 @@ describe("EnterpriseHubModelResolutionStrategy vs PersonalModelResolutionStrateg
     expect(availabilityChecks).toBe(0);
     expect(runPlan.mode).toBe("enterprise");
     if (runPlan.mode !== "enterprise") throw new Error("expected enterprise plan");
-    expect(runPlan.capability).toBe("computer_use");
+    expect(runPlan.capability).toBe("automation");
     expect(runPlan.settings.providerId).toBe(HUB_MANAGED_PROVIDER_SENTINEL);
-    expect(runPlan.settings.modelId).toBe("computer_use");
+    expect(runPlan.settings.modelId).toBe("automation");
     expect(runPlan.fallback).toBeNull();
     expect(runPlan.retryBudget).toEqual({
       retryOwner: "hub",
@@ -128,7 +128,7 @@ describe("EnterpriseHubModelResolutionStrategy vs PersonalModelResolutionStrateg
       botId: "bot-9",
       ownershipEpoch: 3,
       runId: "run-7",
-      capability: "computer_use",
+      capability: "automation",
       modelSourceMode: "hub_managed",
       retryBudget: runPlan.retryBudget,
     });
@@ -149,7 +149,7 @@ describe("EnterpriseHubModelResolutionStrategy vs PersonalModelResolutionStrateg
       { spaceId: "ent-acme", enterpriseId: "ent-acme", ownerUserId: "emp-42", botId: "bot-9" }
     );
     expect(availabilityChecks).toBe(0);
-    expect(narration.modelRef).toBe("hub-managed/utility");
+    expect(narration.modelRef).toBe("hub-managed/background");
     expect(narration.modelRef).not.toContain("gpt-4.1-mini");
     expect(narration.modelRef).not.toContain("claude-haiku-4");
   });
@@ -421,11 +421,12 @@ describe("Enterprise sanitized projection & idempotent usage.reported persistenc
       const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       authCalls.push({ url: String(url), headers: new Headers(init?.headers), body: parsedBody });
       return Response.json({
-        authorized: true,
+        allowed: true,
+        decision: "allow",
+        reasonCode: "OK",
         invocationId: "hub-inv-9001",
-        handle: "hub-handle-short-lived",
+        executionLeaseId: "lease_short_lived_9001",
         gatewayUrl: "https://gateway.acme.example/api/v1/models/gateway",
-        invocationToken: "hub-tok-short-lived",
         retryBudget: {
           retryOwner: "hub",
           attemptNo: 1,
@@ -469,29 +470,31 @@ describe("Enterprise sanitized projection & idempotent usage.reported persistenc
     if (plan.mode !== "enterprise") throw new Error("expected enterprise plan");
     expect(authCalls).toHaveLength(1);
     expect(authCalls[0]?.url).toBe("https://hub.acme.example/api/v1/models/authorize-invocation");
-    expect(authCalls[0]?.headers.get("authorization")).toBe("Bearer inst-secret-tok");
-    expect(authCalls[0]?.headers.get("x-enterprise-id")).toBe("ent-acme");
-    expect(authCalls[0]?.headers.get("x-enterprise-user-id")).toBe("emp-42");
+    expect(authCalls[0]?.headers.get("x-hub-internal-token")).toBe("inst-secret-tok");
+    expect(authCalls[0]?.headers.get("x-outcomego-enterprise-id")).toBe("ent-acme");
+    expect(authCalls[0]?.headers.get("x-outcomego-member-id")).toBe("emp-42");
+    expect(authCalls[0]?.body.capabilitySlot).toBe("chat");
     expect(plan.enterprisePolicy).toMatchObject({
       hubGatewayUrl: "https://gateway.acme.example/api/v1/models/gateway",
-      hubRouteHandle: "hub-handle-short-lived",
-      invocationHandle: "hub-handle-short-lived",
-      invocationToken: "hub-tok-short-lived",
+      hubRouteHandle: "lease_short_lived_9001",
+      invocationHandle: "lease_short_lived_9001",
+      invocationToken: "lease_short_lived_9001",
       invocationId: "hub-inv-9001",
       ownershipEpoch: 5,
       ownerUserId: "emp-42",
     });
 
-    // Fail-Closed when Hub returns 402 budget_exhausted
+    // Fail-Closed when Hub returns canonical HTTP 200 allowed=false paused_budget
     const budgetStrategy = selectModelResolutionStrategy(
       { spaceType: "enterprise", enterpriseId: "ent-acme" },
       { OUTCOMEGO_HUB_URL: "https://hub.acme.example", OUTCOMEGO_HUB_INSTANCE_TOKEN: "inst-secret-tok" },
       {
         fetchImpl: (async () =>
-          Response.json(
-            { error: { code: "budget_exhausted", message: "Enterprise budget limit reached" } },
-            { status: 402 }
-          )) as unknown as typeof fetch,
+          Response.json({
+            allowed: false,
+            decision: "paused_budget",
+            reasonCode: "BUDGET_EXCEEDED_ENTERPRISE",
+          })) as unknown as typeof fetch,
       }
     );
     await expect(
@@ -526,14 +529,15 @@ describe("Enterprise sanitized projection & idempotent usage.reported persistenc
       },
       fetchImpl: (async () =>
         Response.json({
-          policyConfirmed: true,
-          enabledCapabilities: ["chat", "image_generate"],
+          enterpriseId: "ent-acme",
+          capabilities: { chat: true, image_gen: true, image_edit: false },
+          acpAllowed: false,
           maxCallsPerTurn: 3,
         })) as unknown as typeof fetch,
     });
     expect(confirmed).toEqual({
       policyConfirmed: true,
-      enabledCapabilities: ["chat", "image_generate"],
+      enabledCapabilities: ["chat", "image_gen"],
       maxCallsPerTurn: 3,
     });
 
@@ -649,5 +653,161 @@ describe("Enterprise sanitized projection & idempotent usage.reported persistenc
       occurredAt: "2026-12-15T12:00:00.000Z",
     });
     expect(flushTriggers).toBe(1);
+  });
+
+  test("persistUsageReportedEvent attributes subagent usage (including computerUse) to its parent bot", async () => {
+    const createdRows: Array<Record<string, unknown>> = [];
+
+    // Personal space computerUse subagent -> parentBotId + capability=computer_use + taskType=cloud_computer
+    const personalChildTx = {
+      bot: {
+        findUnique: async () => ({
+          spaceType: "personal",
+          enterpriseId: null,
+          ownerUserId: null,
+          ownershipEpoch: 1,
+          runtimeEngine: "pi",
+          runtimeAdapterId: null,
+          environmentMode: "default_shared",
+          subagentIdentity: {
+            subagentType: "computerUse",
+            parentBotId: "parent-bot-1",
+            parentBot: {
+              spaceType: "personal",
+              enterpriseId: null,
+              ownerUserId: "local-owner",
+              ownershipEpoch: 1,
+              runtimeEngine: "pi",
+              runtimeAdapterId: null,
+              environmentMode: "default_shared",
+            },
+          },
+        }),
+      },
+      run: {
+        findUnique: async () => ({
+          origin: "agent",
+          ownershipEpoch: 1,
+          runtimeEngine: "pi",
+          runtimeAdapterId: null,
+          externalSideEffectState: "none",
+          inferenceProvider: "openai",
+          inferenceModel: "gpt-5",
+          desktopRequired: false,
+          targetComputerId: null,
+        }),
+      },
+      modelUsageRecord: {
+        findUnique: async () => null,
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          createdRows.push(data);
+          return data;
+        },
+      },
+    };
+
+    const personalResult = await persistUsageReportedEvent(personalChildTx as never, {
+      runId: "child-run-1",
+      botId: "child-bot-computer-use",
+      event: {
+        type: "usage.reported",
+        invocationId: "inv-subagent-personal-1",
+        runtimeEngine: "pi",
+        providerId: "openai",
+        modelId: "gpt-5",
+        usageStatus: "known",
+        inputTokens: 1500,
+        cachedInputTokens: 300,
+        outputTokens: 200,
+        reasoningTokens: 0,
+        occurredAt: "2026-12-16T02:00:00.000Z",
+      },
+    });
+    expect(personalResult).toEqual({ created: true, updated: false });
+    expect(createdRows[0]).toMatchObject({
+      invocationId: "inv-subagent-personal-1",
+      spaceMode: "personal",
+      spaceId: "personal",
+      botId: "parent-bot-1",
+      runId: "child-run-1",
+      capability: "automation",
+      taskType: "cloud_computer",
+      inputTokens: 1500,
+      cachedInputTokens: 300,
+      outputTokens: 200,
+    });
+
+    // Enterprise space subagent -> inherits parentBotId, enterprise space, ownerUserId, and ownershipEpoch
+    const enterpriseChildTx = {
+      bot: {
+        findUnique: async () => ({
+          spaceType: "personal",
+          enterpriseId: null,
+          ownerUserId: null,
+          ownershipEpoch: 1,
+          runtimeEngine: "pi",
+          runtimeAdapterId: null,
+          environmentMode: "default_shared",
+          subagentIdentity: {
+            subagentType: "executor",
+            parentBotId: "ent-parent-bot-1",
+            parentBot: {
+              spaceType: "enterprise",
+              enterpriseId: "ent-acme",
+              ownerUserId: "emp-77",
+              ownershipEpoch: 5,
+              runtimeEngine: "pi",
+              runtimeAdapterId: null,
+              environmentMode: "default_shared",
+            },
+          },
+        }),
+      },
+      run: {
+        findUnique: async () => ({
+          origin: "agent",
+          ownershipEpoch: 1,
+          runtimeEngine: "pi",
+          runtimeAdapterId: null,
+          externalSideEffectState: "none",
+          inferenceProvider: null,
+          inferenceModel: null,
+          desktopRequired: false,
+          targetComputerId: null,
+        }),
+      },
+      modelUsageRecord: {
+        findUnique: async () => null,
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          createdRows.push(data);
+          return data;
+        },
+      },
+    };
+
+    const entResult = await persistUsageReportedEvent(enterpriseChildTx as never, {
+      runId: "child-run-2",
+      botId: "child-bot-executor",
+      event: {
+        type: "usage.reported",
+        invocationId: "inv-subagent-ent-1",
+        runtimeEngine: "pi",
+        usageStatus: "known",
+        inputTokens: 500,
+        outputTokens: 100,
+        occurredAt: "2026-12-16T02:05:00.000Z",
+      },
+    });
+    expect(entResult).toEqual({ created: true, updated: false });
+    expect(createdRows[1]).toMatchObject({
+      invocationId: "inv-subagent-ent-1",
+      spaceMode: "enterprise",
+      spaceId: "ent-acme",
+      ownerUserId: "emp-77",
+      botId: "ent-parent-bot-1",
+      ownershipEpoch: 5,
+      capability: "chat",
+      taskType: null,
+    });
   });
 });

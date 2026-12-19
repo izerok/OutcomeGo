@@ -9,6 +9,9 @@ import { MacMessages } from "../../src/main/host/messages";
 import { validateMessageSend } from "@outcomego/contracts/messages-send";
 import { nativeCommand } from "../../src/main/host/native-command";
 import { HostCapabilities } from "../../src/main/host/capabilities";
+import { ScreenController } from "../../src/main/host/screen/controller";
+import { FakeScreenBackend } from "../../src/main/host/screen/fake-backend";
+import { createHostScreenLogger, type HostScreenLogEntry } from "../../src/main/host/screen/log";
 
 test("Chrome import decrypts only requested profile/host pairs, verifies v24 domain hash, and preserves cookie metadata", async () => {
   const root = await mkdtemp(join(tmpdir(), "outcomego-chrome-test-"));
@@ -172,4 +175,104 @@ test("a missing macOS grant names itself and opens the permissions dialog instea
   permissions = { fullDiskAccess: true, automation: "denied", contacts: "granted" };
   await expect(host.handle({ tool: "SendIMessage", botId: "b", callId: "c", arguments: { text: "hi", to: "+15555550100" } })).rejects.toThrow("has not granted OutcomeGo Automation for Messages");
   expect(prompts).toBe(3);
+});
+
+test("HostScreen dispatches before Messages checks, validates arguments, and enforces screenGate", async () => {
+  let enabled = false;
+  const logs: HostScreenLogEntry[] = [];
+  const backend = new FakeScreenBackend();
+  const controller = new ScreenController({
+    backend,
+    machineId: "mac-cap",
+    getLabel: () => "Cap Mac",
+    isEnabled: () => enabled,
+    logger: createHostScreenLogger((entry) => logs.push(entry)),
+    settleMs: 0,
+  });
+
+  // Non-macOS platform rejects HostScreen cleanly.
+  const linuxHost = new HostCapabilities(undefined, undefined, "linux", undefined, undefined, {
+    enabled: async () => true,
+    controller,
+  });
+  await expect(
+    linuxHost.handle({ tool: "HostScreen", botId: "bot-1", arguments: { action: "screenshot" } })
+  ).rejects.toThrow("screen_unsupported");
+
+  const macHost = new HostCapabilities(undefined, undefined, "darwin", undefined, undefined, {
+    enabled: async () => enabled,
+    controller,
+  });
+
+  // Invalid arguments are rejected by parseHostScreenInput before entering ScreenController,
+  // never echo plaintext text/key values, and record an invalid_arguments metadata log.
+  const secretInvalidText = "CAP_SECRET_TEXT_400_LEAK";
+  const secretInvalidKey = "ctrl+alt+CAP_SECRET_KEY";
+  let invalidErr: Error | undefined;
+  try {
+    await macHost.handle({
+      tool: "HostScreen",
+      botId: "bot-1",
+      callId: "call-invalid-args",
+      arguments: {
+        action: "type",
+        text: secretInvalidText,
+        holdDurationMs: 500,
+        then: [{ action: "key", key: secretInvalidKey }],
+      },
+    });
+  } catch (error) {
+    invalidErr = error as Error;
+  }
+  expect(invalidErr).toBeDefined();
+  expect(invalidErr!.message).toContain("invalid_arguments:");
+  expect(invalidErr!.message).toContain("Invalid HostScreen arguments");
+  expect(invalidErr!.message).not.toContain(secretInvalidText);
+  expect(invalidErr!.message).not.toContain(secretInvalidKey);
+  expect(backend.capturedCalls).toHaveLength(0);
+  expect(logs.at(-1)).toMatchObject({
+    callId: "call-invalid-args",
+    result: "error",
+    reasonCode: "invalid_arguments",
+    actions: ["type", "key"],
+  });
+  expect(JSON.stringify(logs)).not.toContain(secretInvalidText);
+  expect(JSON.stringify(logs)).not.toContain(secretInvalidKey);
+
+  // Disabled switch rejects HostScreen and logs screen_off metadata.
+  await expect(
+    macHost.handle({
+      tool: "HostScreen",
+      botId: "bot-1",
+      callId: "call-off",
+      arguments: { action: "screenshot" },
+    })
+  ).rejects.toThrow("screen_off");
+  expect(backend.capturedCalls).toHaveLength(0);
+  expect(logs.at(-1)).toMatchObject({ result: "error", reasonCode: "screen_off", actions: ["screenshot"] });
+
+  // Enabled switch runs screenshot -> click end-to-end.
+  enabled = true;
+  const shot = await macHost.handle({
+    tool: "HostScreen",
+    botId: "bot-1",
+    callId: "call-shot",
+    arguments: { action: "screenshot" },
+  });
+  expect(shot).toMatchObject({
+    kind: "image",
+    mimeType: "image/jpeg",
+    actions: ["screenshot"],
+    machineId: "mac-cap",
+  });
+  const click = await macHost.handle({
+    tool: "HostScreen",
+    botId: "bot-1",
+    callId: "call-click",
+    arguments: { action: "click", x: 100, y: 200 },
+  });
+  expect(click.actions).toEqual(["click"]);
+  expect(backend.injectedActions).toEqual([{ action: "click", x: 200, y: 400 }]);
+
+  controller.dispose();
 });

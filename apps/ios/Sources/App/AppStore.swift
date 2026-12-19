@@ -253,6 +253,12 @@ final class AppStore {
       questionReceiptOrder.removeAll()
       draftPresses.removeAll()
       draftPressFailures.removeAll()
+      // Signing out or switching space must not carry one space's stop
+      // state (or its trace) into the next.
+      stoppingTargets.removeAll()
+      stoppedNotices.removeAll()
+      for timeout in stoppingTimeouts.values { timeout.cancel() }
+      stoppingTimeouts.removeAll()
       memoryVersions.removeAll()
       unseenMemoryBots.removeAll()
       memoryReconnect += 1
@@ -385,32 +391,27 @@ final class AppStore {
 
   func isStopping(_ channelId: String) -> Bool { stoppingTargets[channelId] != nil }
 
-  /// Stops the generating reply in a direct chat, or the whole round in a
-  /// group. Queued runs behind a direct chat's reply are left alone, and
-  /// bot-to-bot and external chats cannot be stopped from here. Failure
-  /// restores the button and says so; it never claims a stop that the
-  /// server did not confirm.
-  func stopGeneration(_ channel: Channel) async {
+  /// Stops the generating reply in a direct chat. In a group the user
+  /// chose: `current` stops only the member generating now (the queue
+  /// behind it relays on), `all` ends the whole round. Queued runs are
+  /// left alone either way, and bot-to-bot and external chats cannot be
+  /// stopped from here. Failure restores the button and says so; it never
+  /// claims a stop that the server did not confirm.
+  func stopGeneration(_ channel: Channel, choice: GroupStopChoice = .all) async {
     guard stoppingTargets[channel.id] == nil else { return }
-    let runs = activeRuns(channel.id)
-    let targeted: Set<String>
-    let path: String
-    let body: JSON
-    if channel.isGroup {
-      targeted = Set(runs.map(\.id))
-      guard !targeted.isEmpty else { return }
-      path = StopGeneration.stopRoundPath(channel.id)
-      // Name the round being stopped: if a newer round has started by the
-      // time this lands, the server reports it stale instead of stopping
-      // work the user never saw.
-      body = StopGeneration.stopRoundBody(expectedRunIds: runs.map(\.id))
-    } else if channel.kind == "bot_dm", let target = StopGeneration.directChatTarget(in: runs) {
-      targeted = [target.id]
-      path = StopGeneration.cancelRunPath(target.id)
-      body = .object([:])
-    } else {
-      return
-    }
+    // The plan names what it stops from the runs visible now: a round
+    // stop carries those ids so a newer round is reported stale instead
+    // of stopped, and a current-bot stop with nobody generating any more
+    // resolves to nothing instead of escalating to the whole round.
+    guard
+      let plan = StopGeneration.plan(
+        channelKind: channel.kind, channelId: channel.id, choice: choice,
+        activeRuns: activeRuns(channel.id))
+    else { return }
+    let targeted = plan.targetedRunIds
+    let path = plan.path
+    let body = plan.body
+    let epoch = generation
     stoppingTargets[channel.id] = targeted
     stoppedNotices[channel.id] = nil
     // If the snapshot never drops the targeted runs, do not wedge the
@@ -430,16 +431,28 @@ final class AppStore {
       // path below restore the button.
       let response = try await request(path, method: "POST", body: body, timeout: 15)
       let landed =
-        channel.isGroup
+        plan.isRoundStop
         ? StopGeneration.shouldRecordNotice(roundStopResponse: response)
         : StopGeneration.shouldRecordNotice(cancelResponse: response)
+      // A sign-out or space switch while the request was in flight
+      // cleared this stop; its result must not land in the new session.
+      guard generation == epoch else { return }
       if landed {
         stoppedNotices[channel.id] = StoppedNotice(
           backgroundWorkPending: StopGeneration.backgroundWorkPending(in: response),
           at: Date(), targetedRunIds: targeted)
+        reconcileStopping(channel.id)
+      } else if stoppingTargets[channel.id] == targeted {
+        // Nothing was stopped on the user's behalf (stale round, or the
+        // run had already finished): unlock at once so a fresh tap can
+        // target whatever is running now, instead of waiting for runs
+        // this stop never owned to leave the snapshot.
+        stoppingTargets[channel.id] = nil
+        stoppingTimeouts[channel.id]?.cancel()
+        stoppingTimeouts[channel.id] = nil
       }
-      reconcileStopping(channel.id)
     } catch {
+      guard generation == epoch else { return }
       if stoppingTargets[channel.id] == targeted {
         stoppingTargets[channel.id] = nil
         stoppingTimeouts[channel.id]?.cancel()
@@ -557,6 +570,15 @@ final class AppStore {
         return
       }
       migrateSavedServer(for: saved)
+      if saved.needsSignIn {
+        // Retained entry whose sign-in expired: prefill re-login for that space.
+        routeToPrefilledSignIn(
+          saved,
+          message: L10n.text(
+            "Your saved sign-in for that space expired. Sign in again to continue.")
+        )
+        return
+      }
       // Restore the established account and its disk cache before doing any
       // networking. Slow identity/bootstrap/settings requests and outbox retries
       // must not trap the user behind the launch robot or hide Re-auth.
@@ -2069,10 +2091,128 @@ final class AppStore {
     }
   }
 
-  /// Switches explicitly to another saved space partition, clearing all in-memory state and
-  /// cancelling SSE/history/voice tasks before activating the target partition.
+  /// True while a saved-space switch is being verified, so switch buttons can disable.
+  var switchingSpace = false
+
+  /// Switches explicitly to another saved space partition. The target's saved sign-in
+  /// is verified first (same identity semantics as restore: personal offline tolerance,
+  /// enterprise fail-closed); a definitively dead sign-in expires the target entry's
+  /// token but keeps the entry, and the current session is left untouched. Only after
+  /// verification does it clear in-memory state and activate the target partition.
   func switchToPartition(_ target: SessionRecord) {
-    guard !testing else { return }
+    guard !testing, !switchingSpace else { return }
+    if target.partitionHash == record?.partitionHash { return }
+    if target.needsSignIn {
+      let expiredMessage = L10n.text(
+        "Your saved sign-in for that space expired. Sign in again to continue.")
+      if phase == .ready, record != nil {
+        // Keep the current active session intact; only route straight to
+        // prefilled re-login when there is no live session to preserve.
+        error = expiredMessage
+      } else {
+        routeToPrefilledSignIn(target, message: expiredMessage)
+      }
+      return
+    }
+    switchingSpace = true
+    let epoch = generation
+    Task { [weak self] in
+      guard let self else { return }
+      defer { switchingSpace = false }
+      let surfaceRejection: (String) -> Void = { message in
+        if self.phase == .ready, self.record != nil {
+          self.error = message
+        } else {
+          self.authError = message
+        }
+      }
+      do {
+        if target.isEnterprise {
+          let probe = try API(server: target.server, timeout: 15, spaceIntent: .enterprise)
+          let config = try await probe.probeAuthConfig(timeout: 15)
+          guard epoch == generation, !Task.isCancelled else { return }
+          try validateEnterpriseEndpointIntent(connectToEnterprise: true, authConfig: config)
+          let compatibility = ServerUpdatePolicy.evaluateEnterprise(
+            clientVersion: API.defaultClientVersion,
+            employeeInstance: nil,
+            hubRequirement: config.compatibility,
+            hubRelease: nil
+          )
+          if !compatibility.allowed {
+            let block = buildEnterpriseBlock(
+              server: probe.baseURL.absoluteString,
+              enterpriseName: config.space?.enterpriseName ?? target.enterpriseName,
+              result: compatibility
+            )
+            surfaceRejection(block.message)
+            return
+          }
+        }
+        let outcome = try await target.refreshIdentityOutcome(
+          fetch: {
+            try await API(
+              server: target.server,
+              token: target.token,
+              timeout: 15,
+              spaceIntent: target.isEnterprise ? .enterprise : .personal
+            ).request("/api/auth/get-session")
+          },
+          // Verification must not persist anything before the switch commits;
+          // activate() saves the verified record.
+          save: { _ in }
+        )
+        guard epoch == generation, !Task.isCancelled else { return }
+        switch outcome {
+        case .online(let verified):
+          commitSpaceSwitch(verified)
+        case .enterprisePausedOffline(_, let reason):
+          // Fail-closed target: stay in the current session and say why.
+          surfaceRejection(reason)
+        }
+      } catch {
+        guard epoch == generation, !Task.isCancelled else { return }
+        if let mismatch = error as? EndpointValidationFailure {
+          surfaceRejection(mismatch.message)
+          return
+        }
+        let apiError = error as? APIError
+        if let apiError, target.isEnterprise,
+          let block = enterpriseBlockFrom(
+            apiError,
+            server: target.server,
+            enterpriseName: target.enterpriseName
+          )
+        {
+          // Capability/upgrade blocks keep the target token intact.
+          surfaceRejection(block.message)
+          return
+        }
+        let isEnterpriseRevocation =
+          target.isEnterprise && apiError?.status == 403
+          && (apiError?.enterpriseCode == nil
+            || apiError?.enterpriseCode == .enterpriseSessionRevoked
+            || apiError?.enterpriseCode == .enterpriseMemberBlocked)
+        let isDefinitiveExpiry =
+          apiError?.unauthorized == true
+          || isEnterpriseRevocation
+          || (!target.isEnterprise && apiError?.status == 403)
+        if isDefinitiveExpiry {
+          try? SecureSession.expire(partitionHash: target.partitionHash)
+          let expiredMessage = L10n.text(
+            "Your saved sign-in for that space expired. Sign in again to continue.")
+          if phase == .ready, record != nil {
+            self.error = expiredMessage
+          } else {
+            routeToPrefilledSignIn(target, message: expiredMessage)
+          }
+        } else {
+          surfaceRejection(UserFacingError.message(error))
+        }
+      }
+    }
+  }
+
+  private func commitSpaceSwitch(_ target: SessionRecord) {
     let previous = record
     teardownActiveSpace(preserveCredentials: true, targetEnterprise: target.isEnterprise)
     #if canImport(UIKit)
@@ -2088,6 +2228,30 @@ final class AppStore {
       phase = .signedOut
       authError = UserFacingError.message(error)
     }
+  }
+
+  /// Lands on the sign-in flow prefilled for a retained expired entry, without
+  /// deleting any saved partition.
+  private func routeToPrefilledSignIn(_ target: SessionRecord, message: String) {
+    teardownActiveSpace(preserveCredentials: true, targetEnterprise: target.isEnterprise)
+    // Keep the retained entry active so a restart prefills the same space.
+    try? SecureSession.setActivePartition(target.partitionHash)
+    server = target.server
+    connectToEnterprise = target.isEnterprise
+    validatedServer = target.server
+    validatedAuthConfig = nil
+    validatedEnterpriseId = target.enterpriseId
+    validatedEnterpriseName = target.enterpriseName
+    if !target.userName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      let bucket = SpacePartitionKey.preAuthBucketHash(
+        spaceKind: target.isEnterprise ? .enterprise : .personal,
+        serverUrl: target.server,
+        enterpriseId: target.enterpriseId
+      )
+      UserDefaults.standard.set(target.userName, forKey: "last-username:" + bucket)
+    }
+    authPath = [.endpoint, .credentials]
+    authError = message
   }
 
   /// Leaves the currently active space for the sign-in flow without deleting saved partitions.
@@ -3764,7 +3928,10 @@ final class AppStore {
       record = nil
       userName = ""
       if !testing, let revokedPartition {
-        try? SecureSession.clear(partitionHash: revokedPartition)
+        // Keep the entry (without its token) for prefilled re-login; it stays the
+        // active pointer so a restart prefills the same space.
+        try? SecureSession.expire(partitionHash: revokedPartition)
+        try? SecureSession.setActivePartition(revokedPartition)
       }
       connectToEnterprise = wasEnterprise
       validatedServer = server

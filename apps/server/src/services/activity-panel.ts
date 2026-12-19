@@ -14,9 +14,11 @@ import type {
   PanelOverviewResponse,
   PanelScheduledTask,
   PanelTaskDetailResponse,
+  PanelTaskDismissResponse,
   PanelTaskStatus,
   PanelTaskSummary,
 } from "@outcomego/contracts/activity-panel";
+import { GOAL_OUTCOME_KINDS, OPEN_GOAL_STATUSES } from "@outcomego/contracts/outcome-state";
 import { resolveTaskPolicy } from "@outcomego/contracts/task-policy";
 import {
   deriveRequestDisplayState,
@@ -25,8 +27,14 @@ import {
   type RequestProgressState,
 } from "@outcomego/contracts/task-overview";
 import type { Prisma, PrismaClient } from "@outcomego/db";
-import { readFeatureSettings, readUserTimeZone } from "@outcomego/messaging";
+import { readFeatureSettings, readUserTimeZone, stopRequestProgress } from "@outcomego/messaging";
+import {
+  assertBotOwnership,
+  type BotOwnershipActor,
+} from "./bot-ownership-guard";
 import { readRequestTitles } from "./request-titles";
+
+export type { BotOwnershipActor };
 
 /**
  * The bot activity panel projection: Run / RunItem / Routine / approval records
@@ -40,6 +48,11 @@ export const PANEL_MASK = "********";
 
 /** Finished tasks stay visible this long; unfinished work never ages out. */
 const TASK_WINDOW_DAYS = 7;
+/** A finished run the owner removed from the panel (a stopped run stays listed as stopped). */
+const DISMISSED_RUN = {
+  requestStoppedAt: { not: null },
+  status: { in: ["completed", "failed", "interrupted"] },
+} satisfies Prisma.RunWhereInput;
 const OVERVIEW_RUN_LIMIT = 1000;
 const BOT_RUN_LIMIT = 300;
 const OP_LIMIT = 500;
@@ -254,6 +267,8 @@ export interface TaskStatusInput {
   reconciliations?: number;
   nextCheckAt?: Date | null;
   hasPendingApproval?: boolean;
+  /** When the run last changed; lets an abandoned owner wait lapse. */
+  updatedAt?: Date;
 }
 
 /**
@@ -283,6 +298,11 @@ export function derivePanelTaskStatus(
     );
     switch (display) {
       case "needs_owner":
+        // A bot blocked on the owner's input long ago and never answered is
+        // abandoned, not pending: it stops counting and stops headlining as
+        // waiting. A live approval object (handled above) never lapses.
+        if (input.updatedAt && now.getTime() - input.updatedAt.getTime() > TASK_WINDOW_DAYS * 86_400_000)
+          return "stopped";
         return "waiting_approval";
       case "waiting":
         return "submitted";
@@ -613,6 +633,11 @@ const TOOL_TITLES: Record<string, string> = {
   UninstallPlugin: "Uninstall a plugin",
   GetPlugin: "View a plugin",
   SearchPlugins: "Search plugins",
+  SearchEnterpriseTemplates: "Search enterprise templates",
+  GetEnterpriseTemplate: "View an enterprise template",
+  InstallEnterpriseTemplate: "Install an enterprise template",
+  InstallEnterpriseSkill: "Install an enterprise skill",
+  InvokeEnterpriseTemplate: "Use an enterprise template",
   ListCredentials: "List credentials",
   GetCredentialProviderStatus: "Check credential status",
   RequestCookieOriginApproval: "Request credential approval",
@@ -872,6 +897,11 @@ export interface PanelApprovalPorts {
     messageId: string,
     input: { action: "send" | "cancel" }
   ) => Promise<unknown>;
+  /** Send (`send`) or discard (`cancel`) an iMessage send approval card. */
+  mutateIMessageSend?: (
+    messageId: string,
+    input: { action: "send" | "cancel" }
+  ) => Promise<unknown>;
   /** Enqueue a bot wake after a rejection landed; idempotent per approval. */
   wakeAfterRejection?: (input: PanelRejectionWake) => Promise<void>;
 }
@@ -954,6 +984,57 @@ export class ActivityPanelService {
     private readonly ports?: PanelApprovalPorts
   ) {}
 
+  private historyStartCache: Date | null = null;
+
+  /**
+   * When the panel first ran on this server. Runs created before it are never
+   * listed (live work and live approvals excepted), so an upgrade starts a
+   * clean log instead of surfacing every old task. Stamped once, on first use
+   * after the upgrade, and never moved afterwards.
+   */
+  private async historyStart(now: Date): Promise<Date> {
+    if (this.historyStartCache) return this.historyStartCache;
+    const read = async () =>
+      (
+        await this.prisma.featureSettings.findUnique({
+          where: { id: "global" },
+          select: { activityPanelSince: true },
+        })
+      )?.activityPanelSince ?? null;
+    let since = await read();
+    if (!since) {
+      // The settings row may exist without the stamp, or not exist at all.
+      await this.prisma.featureSettings.updateMany({
+        where: { id: "global", activityPanelSince: null },
+        data: { activityPanelSince: now },
+      });
+      since = await read();
+    }
+    if (!since) {
+      await this.prisma.featureSettings
+        .create({ data: { id: "global", activityPanelSince: now } })
+        .catch(() => undefined);
+      since = (await read()) ?? now;
+    }
+    this.historyStartCache = since;
+    return since;
+  }
+
+  /**
+   * Ownership gate for every panel read and decision. Personal bots pass
+   * through the shared guard unchanged; an enterprise bot is visible and
+   * decidable only by its sole owner (epoch and lifecycle included), exactly
+   * like the bot routes. A missing actor fails closed for enterprise bots.
+   */
+  private async assertOwned(
+    botId: string | null | undefined,
+    actor: BotOwnershipActor | undefined,
+    operation: string
+  ): Promise<void> {
+    if (!botId) return;
+    await assertBotOwnership(this.prisma, botId, actor ?? {}, { operation });
+  }
+
   /**
    * Decide one queued approval object. Approve/reject land on the real record
    * through its existing mechanism; repeating the landed decision returns the
@@ -963,13 +1044,17 @@ export class ActivityPanelService {
    * firewall policy still to verify verbatim) return an explicit 409 rather
    * than a fabricated success. Undo has no existing mechanism to reuse — a
    * dismissed card cannot be un-dismissed — so it is a 501, never a fake
-   * restore. Unknown ids and another owner's goal are both 404.
+   * restore. Unknown ids and another owner's goal are both 404. The bot
+   * behind the approval is ownership-checked before anything is decided:
+   * a non-owner of an enterprise bot gets the guard's 403 and the record
+   * is left untouched.
    */
   async decideApproval(
     approvalId: string,
     action: PanelApprovalAction,
     ownerId = "local",
-    now = new Date()
+    now = new Date(),
+    actor?: BotOwnershipActor
   ): Promise<PanelApprovalDecisionResponse> {
     const [credential, network, outcome, draftCard] = await Promise.all([
       this.prisma.bitwardenReadApproval.findUnique({
@@ -1006,6 +1091,7 @@ export class ActivityPanelService {
         select: {
           id: true,
           ownerId: true,
+          botId: true,
           kind: true,
           status: true,
           currentRevision: { select: { revision: true, status: true } },
@@ -1016,6 +1102,7 @@ export class ActivityPanelService {
         select: {
           id: true,
           channelId: true,
+          sender: true,
           senderBotId: true,
           sourceRunId: true,
           metadata: true,
@@ -1024,16 +1111,51 @@ export class ActivityPanelService {
       }),
     ]);
     // Lease/search rows share the credential table but are not approvals.
-    if (credential && !credential.title.startsWith("__"))
+    if (credential && !credential.title.startsWith("__")) {
+      await this.assertOwned(credential.botId, actor, "activity_panel_approval");
       return this.decideCredential(credential, action, now);
-    if (network) return this.decideNetwork(network, action, now);
-    if (outcome && outcome.ownerId === ownerId) return this.decideOutcome(outcome, action, ownerId);
-    if (
-      draftCard?.senderBotId &&
-      !draftCard.channel.archivedAt &&
-      record(draftCard.metadata).type === "external-draft"
-    )
-      return this.decideExternalDraft(draftCard, action);
+    }
+    if (network) {
+      await this.assertOwned(network.botId, actor, "activity_panel_approval");
+      return this.decideNetwork(network, action, now);
+    }
+    if (outcome && outcome.ownerId === ownerId) {
+      await this.assertOwned(outcome.botId, actor, "activity_panel_approval");
+      return this.decideOutcome(outcome, action, ownerId);
+    }
+    if (draftCard?.senderBotId && !draftCard.channel.archivedAt) {
+      const cardType = text(record(draftCard.metadata).type);
+      if (cardType === "external-draft") {
+        await this.assertOwned(draftCard.senderBotId, actor, "activity_panel_approval");
+        return this.decideExternalDraft(draftCard, action);
+      }
+      if (cardType === "imessage-send") {
+        await this.assertOwned(draftCard.senderBotId, actor, "activity_panel_approval");
+        return this.decideIMessageSend(draftCard, action);
+      }
+      if (
+        (!draftCard.sender || draftCard.sender === "agent") &&
+        (cardType === "widget" ||
+          cardType === "secret-request" ||
+          cardType === "user-form" ||
+          cardType === "computer-handoff")
+      ) {
+        if (cardType === "widget") {
+          const [boundCredential, boundNetwork] = await Promise.all([
+            this.prisma.bitwardenReadApproval
+              .findUnique({ where: { widgetMessageId: draftCard.id }, select: { id: true } })
+              .catch(() => null),
+            this.prisma.computerNetworkPolicyApproval
+              .findUnique({ where: { widgetMessageId: draftCard.id }, select: { id: true } })
+              .catch(() => null),
+          ]);
+          if (boundCredential || boundNetwork)
+            throw new ApiError(404, "approval_not_found", "No approval has this ID");
+        }
+        await this.assertOwned(draftCard.senderBotId, actor, "activity_panel_approval");
+        return this.decideInteractiveCard(draftCard, cardType, action);
+      }
+    }
     throw new ApiError(404, "approval_not_found", "No approval has this ID");
   }
 
@@ -1390,6 +1512,188 @@ export class ActivityPanelService {
       afterState === "pending" || afterState === "sending"
     );
   }
+
+  /**
+   * An iMessage / SMS approval card, decided through the same mutate call as
+   * the chat card: approve sends, reject discards and wakes the bot.
+   */
+  private async decideIMessageSend(
+    row: {
+      id: string;
+      channelId: string;
+      senderBotId: string | null;
+      sourceRunId: string | null;
+      metadata: unknown;
+    },
+    action: PanelApprovalAction
+  ): Promise<PanelApprovalDecisionResponse> {
+    const kind = "imessage_send" as const;
+    if (action === "undo") this.undoUnsupported();
+    const metadata = record(row.metadata);
+    const imessage = record(metadata.imessage);
+    const state = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+    const wake = () =>
+      this.wakeRejected({
+        botId: row.senderBotId!,
+        channelId: row.channelId,
+        sourceRunId: row.sourceRunId ?? (typeof imessage.runId === "string" ? imessage.runId : null),
+        approvalId: row.id,
+        kind,
+      });
+    if (state === "sent") {
+      if (action === "approve") return this.decision(row.id, kind, action, "sent", false, true);
+      this.alreadyDecided("sent");
+    }
+    if (state === "dismissed") {
+      if (action === "reject") {
+        await wake();
+        return this.decision(row.id, kind, action, "dismissed", false, true);
+      }
+      this.alreadyDecided("dismissed");
+    }
+    if (state === "sending") {
+      if (action === "approve") return this.decision(row.id, kind, action, "sending", true, true);
+      throw new ApiError(409, "approval_not_settled", "This text message is already being sent");
+    }
+    if (state !== "pending") this.alreadyDecided(state);
+    const mutate = this.requirePorts().mutateIMessageSend;
+    if (!mutate)
+      throw new ApiError(
+        503,
+        "approval_decision_unavailable",
+        "Approval decisions are not configured"
+      );
+    if (action === "reject") this.requireRejectionWake();
+    await mutate(row.id, { action: action === "approve" ? "send" : "cancel" });
+    const after = await this.prisma.channelMessage.findUnique({
+      where: { id: row.id },
+      select: { metadata: true },
+    });
+    const afterState =
+      typeof record(after?.metadata).cardState === "string"
+        ? (record(after?.metadata).cardState as string)
+        : "pending";
+    if (action === "reject") {
+      if (afterState !== "dismissed")
+        throw new ApiError(
+          409,
+          "approval_not_settled",
+          "The text message did not settle; try again"
+        );
+      await wake();
+      return this.decision(row.id, kind, action, "dismissed", false);
+    }
+    return this.decision(
+      row.id,
+      kind,
+      action,
+      afterState,
+      afterState === "pending" || afterState === "sending"
+    );
+  }
+
+  /**
+   * An interactive chat card (choice widget, secret request, user form, or
+   * computer handoff). Answering requires the card itself in chat, so approve
+   * returns an explicit 409; a choice widget can still be dismissed (rejected)
+   * cleanly from the panel and wakes the bot.
+   */
+  private async decideInteractiveCard(
+    row: {
+      id: string;
+      channelId: string;
+      senderBotId: string | null;
+      sourceRunId: string | null;
+      metadata: unknown;
+    },
+    cardType: "widget" | "secret-request" | "user-form" | "computer-handoff",
+    action: PanelApprovalAction
+  ): Promise<PanelApprovalDecisionResponse> {
+    if (action === "undo") this.undoUnsupported();
+    const metadata = record(row.metadata);
+    if (cardType === "widget") {
+      const kind = "user_question" as const;
+      const wake = () =>
+        this.wakeRejected({
+          botId: row.senderBotId!,
+          channelId: row.channelId,
+          sourceRunId: row.sourceRunId,
+          approvalId: row.id,
+          kind,
+        });
+      if (typeof metadata.respondedValue === "string") this.alreadyDecided("answered");
+      if (metadata.widgetDismissed === true) {
+        if (action === "reject") {
+          await wake();
+          return this.decision(row.id, kind, action, "dismissed", false, true);
+        }
+        this.alreadyDecided("dismissed");
+      }
+      if (action === "approve") {
+        throw new ApiError(
+          409,
+          "approval_needs_chat_choice",
+          "Choose an option on the card in chat"
+        );
+      }
+      this.requireRejectionWake();
+      await this.requirePorts().dismissWidget(row.id, {
+        clientId: `panel:${row.id}:reject`,
+      });
+      const after = await this.prisma.channelMessage.findUnique({
+        where: { id: row.id },
+        select: { metadata: true },
+      });
+      const afterMeta = record(after?.metadata);
+      if (typeof afterMeta.respondedValue === "string") this.alreadyDecided("answered");
+      if (afterMeta.widgetDismissed !== true)
+        throw new ApiError(409, "approval_not_settled", "The question card did not settle; try again");
+      await wake();
+      return this.decision(row.id, kind, action, "dismissed", false);
+    }
+    if (cardType === "secret-request") {
+      if (metadata.secretProvided === true) this.alreadyDecided("provided");
+      throw new ApiError(
+        409,
+        "approval_needs_chat_action",
+        "Provide this secret on the card in chat"
+      );
+    }
+    if (cardType === "user-form") {
+      const cardState = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+      if (cardState === "submitted" || cardState === "dismissed") this.alreadyDecided(cardState);
+      if (cardState === "escalated") {
+        const handoffState =
+          typeof metadata.computerHandoffState === "string"
+            ? metadata.computerHandoffState
+            : "requested";
+        if (["completed", "skipped", "dismissed"].includes(handoffState))
+          this.alreadyDecided(handoffState);
+        throw new ApiError(
+          409,
+          "approval_needs_chat_action",
+          "Take over or skip this computer request on the card in chat"
+        );
+      }
+      throw new ApiError(
+        409,
+        "approval_needs_chat_action",
+        "Fill out or dismiss this form on the card in chat"
+      );
+    }
+    const handoffState =
+      typeof metadata.computerHandoffState === "string"
+        ? metadata.computerHandoffState
+        : "requested";
+    if (["completed", "skipped", "dismissed"].includes(handoffState))
+      this.alreadyDecided(handoffState);
+    throw new ApiError(
+      409,
+      "approval_needs_chat_action",
+      "Take over or skip this computer request on the card in chat"
+    );
+  }
+
   private async decideOutcome(
     row: {
       id: string;
@@ -1403,17 +1707,25 @@ export class ActivityPanelService {
     const kind =
       row.status === "decision_pending"
         ? "outcome_decision"
-        : row.status === "human_action_pending"
-          ? "human_action"
-          : "outcome_approval";
+        : row.status === "review_pending"
+          ? "outcome_review"
+          : row.status === "human_action_pending"
+            ? "human_action"
+            : "outcome_approval";
     if (action === "undo") this.undoUnsupported();
-    // A decision offers options to choose between and a human action is work
-    // to perform and report; neither collapses to approve/reject safely.
+    // A decision offers options to choose between, a review inspects deliverables,
+    // and a human action is work to perform and report; none collapses to approve/reject safely.
     if (row.status === "decision_pending")
       throw new ApiError(
         409,
         "approval_needs_choice",
         "This goal is waiting on a choice between options; decide it on the goal page"
+      );
+    if (row.status === "review_pending")
+      throw new ApiError(
+        409,
+        "approval_needs_review",
+        "This goal is waiting for your review; inspect and accept it on the goal page"
       );
     if (row.status === "human_action_pending")
       throw new ApiError(
@@ -1498,9 +1810,17 @@ export class ActivityPanelService {
     return [...new Set(values.filter((value) => value.length >= 4))].slice(0, 1000);
   }
 
-  /** Global totals plus every active bot's headline, from one read. */
-  async overview(ownerId = "local", now = new Date()): Promise<PanelOverviewResponse> {
-    const bots = await this.bots();
+  /**
+   * Global totals plus every active bot's headline, from one read. Enterprise
+   * bots the actor does not solely own are left out entirely — neither their
+   * headline nor their counts may leak into another employee's overview.
+   */
+  async overview(
+    ownerId = "local",
+    now = new Date(),
+    actor?: BotOwnershipActor
+  ): Promise<PanelOverviewResponse> {
+    const bots = (await this.bots()).filter((bot) => this.visibleTo(bot, actor));
     const botIds = bots.map((bot) => bot.id);
     const [secrets, policy] = await Promise.all([this.knownSecrets(), this.policy()]);
     const approvals = await this.approvals(botIds, ownerId, now, secrets);
@@ -1525,17 +1845,54 @@ export class ActivityPanelService {
     };
   }
 
-  /** One bot: headline, scheduled routines, today/earlier tasks, approval queue, goals. */
+  /**
+   * Pending non-outcome approvals and interactive chat cards visible to the
+   * caller across all active bots. Used by `/api/needs-me` so the Outcome
+   * dashboard's "Needs your action" queue surfaces chat cards and send/access
+   * approvals from the same masked projection without duplicating Outcome rows.
+   */
+  async pendingChatApprovals(
+    ownerId = "local",
+    now = new Date(),
+    actor?: BotOwnershipActor
+  ): Promise<PanelApprovalItem[]> {
+    const bots = (await this.bots()).filter((bot) => this.visibleTo(bot, actor));
+    const botIds = bots.map((bot) => bot.id);
+    if (!botIds.length) return [];
+    const secrets = await this.knownSecrets();
+    const all = await this.approvals(botIds, ownerId, now, secrets);
+    const nonOutcome = all.filter(
+      (row) => !row.kind.startsWith("outcome_") && row.kind !== "human_action"
+    );
+    const runIds = [...new Set(nonOutcome.flatMap((row) => (row.taskId ? [row.taskId] : [])))];
+    if (!runIds.length) return nonOutcome;
+    const cancelled = await this.prisma.run
+      .findMany({
+        where: { id: { in: runIds }, status: "cancelled" },
+        select: { id: true },
+      })
+      .catch(() => [] as Array<{ id: string }>);
+    const cancelledIds = new Set(cancelled.map((row) => row.id));
+    return nonOutcome.filter((row) => !row.taskId || !cancelledIds.has(row.taskId));
+  }
+
+  /**
+   * One bot: headline, scheduled routines, today/earlier tasks, approval
+   * queue, goals. A non-owner of an enterprise bot gets the guard's 403;
+   * an unknown or inactive bot stays a plain null (route 404).
+   */
   async botPanel(
     botId: string,
     ownerId = "local",
-    now = new Date()
+    now = new Date(),
+    actor?: BotOwnershipActor
   ): Promise<PanelBotResponse | null> {
     const bot = await this.prisma.bot.findFirst({
       where: { id: botId, status: "active", subagentIdentity: { is: null } },
       select: { id: true, name: true, updatedAt: true },
     });
     if (!bot) return null;
+    await this.assertOwned(botId, actor, "activity_panel_bot");
     const secrets = await this.knownSecrets();
     const [approvals, scheduled, goals, policy, timeZone] = await Promise.all([
       this.approvals([botId], ownerId, now, secrets),
@@ -1562,19 +1919,57 @@ export class ActivityPanelService {
       earlier: grouped.earlier,
       approvals,
       goals,
+      failedSince: new Date(now.getTime() - policy.recentHours * 3_600_000).toISOString(),
       generatedAt: now.toISOString(),
       truncated: tasks.truncated,
     };
   }
 
-  /** One task with its masked ops; pending approvals anchored to it ride along as ops. */
+  /**
+   * Owner action: remove a finished task from the panel. A task that is
+   * still queued or running is not dismissable (stop it instead). The record
+   * is marked request-stopped, the same flag "stop and remove a tracked
+   * request" sets, and finished runs carrying it are no longer listed.
+   * Idempotent; the bot is ownership-checked first.
+   */
+  async dismissTask(
+    taskId: string,
+    actor?: BotOwnershipActor,
+    now = new Date()
+  ): Promise<PanelTaskDismissResponse> {
+    const row = await this.prisma.run.findUnique({
+      where: { id: taskId },
+      select: { id: true, botId: true, status: true, requestStoppedAt: true, requestProgress: true },
+    });
+    if (!row) throw new ApiError(404, "task_not_found", "No task has this ID");
+    await this.assertOwned(row.botId, actor, "activity_panel_task_dismiss");
+    if (row.status === "queued" || row.status === "running")
+      throw new ApiError(409, "task_still_running", "This task is still running; stop it instead");
+    if (row.requestStoppedAt) return { id: row.id, dismissed: true };
+    await this.prisma.$transaction(async (tx) => {
+      // Parked workers of a blocked request are closed by the shared stop.
+      if (row.requestProgress) await stopRequestProgress(tx, row.botId, row.id);
+      await tx.run.updateMany({
+        where: { id: row.id, requestStoppedAt: null },
+        data: { requestStoppedAt: now, requestNextCheckAt: null },
+      });
+    });
+    return { id: row.id, dismissed: true };
+  }
+
+  /**
+   * One task with its masked ops; pending approvals anchored to it ride
+   * along as ops. The task's bot is ownership-checked before any op leaves.
+   */
   async taskDetail(
     taskId: string,
     ownerId = "local",
-    now = new Date()
+    now = new Date(),
+    actor?: BotOwnershipActor
   ): Promise<PanelTaskDetailResponse | null> {
     const row = await this.prisma.run.findUnique({ where: { id: taskId }, select: runRows });
     if (!row) return null;
+    await this.assertOwned(row.botId, actor, "activity_panel_task");
     const secrets = await this.knownSecrets();
     const opSelect = {
       id: true,
@@ -1658,8 +2053,41 @@ export class ActivityPanelService {
     return this.prisma.bot.findMany({
       where: { status: "active", subagentIdentity: { is: null } },
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-      select: { id: true, name: true, updatedAt: true },
+      select: {
+        id: true,
+        name: true,
+        updatedAt: true,
+        spaceType: true,
+        enterpriseId: true,
+        ownerUserId: true,
+        ownershipEpoch: true,
+        enterpriseLifecycleStatus: true,
+      },
     });
+  }
+
+  /**
+   * The overview filter mirrors assertBotOwnership's enterprise rules
+   * (sole owner, same enterprise, active lifecycle, current epoch) without
+   * a guard round-trip per bot; single-bot reads and decisions still go
+   * through the guard itself, audit trail included.
+   */
+  private visibleTo(
+    bot: {
+      spaceType: string;
+      enterpriseId: string | null;
+      ownerUserId: string | null;
+      ownershipEpoch: number;
+      enterpriseLifecycleStatus: string;
+    },
+    actor?: BotOwnershipActor
+  ): boolean {
+    if (bot.spaceType !== "enterprise") return true;
+    if (!actor?.userId || !bot.ownerUserId || actor.userId !== bot.ownerUserId) return false;
+    if (actor.enterpriseId && bot.enterpriseId && actor.enterpriseId !== bot.enterpriseId)
+      return false;
+    if (actor.requestedEpoch != null && actor.requestedEpoch !== bot.ownershipEpoch) return false;
+    return bot.enterpriseLifecycleStatus === "active";
   }
 
   /**
@@ -1678,6 +2106,7 @@ export class ActivityPanelService {
   ): Promise<{ rows: PanelTaskSummary[]; truncated: boolean }> {
     if (!botIds.length) return { rows: [], truncated: false };
     const cutoff = new Date(now.getTime() - TASK_WINDOW_DAYS * 86_400_000);
+    const historyStart = await this.historyStart(now);
     const approvalRunIds = approvals.flatMap((approval) =>
       approval.taskId ? [approval.taskId] : []
     );
@@ -1686,10 +2115,17 @@ export class ActivityPanelService {
         where: {
           botId: { in: [...botIds] },
           origin: { not: "bootstrap" },
+          NOT: DISMISSED_RUN,
           OR: [
             { status: { in: ["queued", "running"] } },
-            { requestProgress: { path: ["state"], equals: "blocked" } },
-            { requestProgress: { path: ["state"], equals: "waiting" } },
+            {
+              createdAt: { gte: historyStart },
+              requestProgress: { path: ["state"], equals: "blocked" },
+            },
+            {
+              createdAt: { gte: historyStart },
+              requestProgress: { path: ["state"], equals: "waiting" },
+            },
             ...(approvalRunIds.length ? [{ id: { in: approvalRunIds } }] : []),
           ],
         },
@@ -1700,7 +2136,9 @@ export class ActivityPanelService {
         where: {
           botId: { in: [...botIds] },
           origin: { not: "bootstrap" },
+          NOT: DISMISSED_RUN,
           status: { in: ["completed", "failed", "interrupted", "cancelled"] },
+          createdAt: { gte: historyStart },
           updatedAt: { gte: cutoff },
         },
         orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
@@ -1750,6 +2188,7 @@ export class ActivityPanelService {
         reconciliations: row.requestReconciliations,
         nextCheckAt: row.requestNextCheckAt,
         hasPendingApproval: Boolean(approval),
+        updatedAt: row.updatedAt,
       },
       now,
       { checkOverdueMinutes }
@@ -1779,11 +2218,12 @@ export class ActivityPanelService {
   }
 
   /**
-   * The pending approval queue from the real approval records: credential
-   * reads, network-policy changes, outcomes waiting on the owner, and
-   * external-message draft cards still awaiting review (their record is the
-   * card message itself; decided through the same mutate call as the card).
-   * Every item carries the fields the decision needs, masked.
+   * The pending approval queue from the real approval and interactive-card
+   * records: credential reads, network-policy changes, outcomes waiting on the
+   * owner (approval, decision, review, human action), external-message /
+   * iMessage draft cards awaiting review, and open interactive chat cards
+   * (choice widgets, secret requests, user forms, computer handoffs) within
+   * the active window. Every item carries masked fields.
    */
   private async approvals(
     botIds: readonly string[],
@@ -1792,13 +2232,16 @@ export class ActivityPanelService {
     secrets: readonly string[]
   ): Promise<PanelApprovalItem[]> {
     if (!botIds.length) return [];
-    const [credential, network, outcomes, draftCards] = await Promise.all([
+    const cardCutoff = new Date(now.getTime() - TASK_WINDOW_DAYS * 86_400_000);
+    const [credential, network, outcomes, cardMessages] = await Promise.all([
       this.prisma.bitwardenReadApproval.findMany({
         where: { botId: { in: [...botIds] }, status: "pending", expiresAt: { gt: now } },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
         select: {
           id: true,
           botId: true,
+          channelId: true,
+          widgetMessageId: true,
           title: true,
           hostname: true,
           instanceName: true,
@@ -1819,6 +2262,8 @@ export class ActivityPanelService {
         select: {
           id: true,
           botId: true,
+          channelId: true,
+          widgetMessageId: true,
           mode: true,
           rules: true,
           status: true,
@@ -1832,7 +2277,9 @@ export class ActivityPanelService {
           ownerId,
           botId: { in: [...botIds] },
           kind: { in: ["standard", "tracked"] },
-          status: { in: ["pending_approval", "decision_pending", "human_action_pending"] },
+          status: {
+            in: ["pending_approval", "decision_pending", "review_pending", "human_action_pending"],
+          },
         },
         orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
         select: {
@@ -1847,18 +2294,33 @@ export class ActivityPanelService {
           },
         },
       }),
-      // Draft cards: pending is an absent cardState or "pending". Recent
-      // first so live cards are never crowded out by settled history.
+      // Draft / send cards (no expiry window) plus recent interactive chat
+      // cards (choice widgets, secrets, forms, computer handoffs). Recent first
+      // so live cards are never crowded out by settled history.
       this.prisma.channelMessage.findMany({
         where: {
+          sender: "agent",
           senderBotId: { in: [...botIds] },
           channel: { archivedAt: null },
-          metadata: { path: ["type"], equals: "external-draft" },
+          OR: [
+            { metadata: { path: ["type"], equals: "external-draft" } },
+            { metadata: { path: ["type"], equals: "imessage-send" } },
+            {
+              createdAt: { gte: cardCutoff },
+              OR: [
+                { metadata: { path: ["type"], equals: "widget" } },
+                { metadata: { path: ["type"], equals: "secret-request" } },
+                { metadata: { path: ["type"], equals: "user-form" } },
+                { metadata: { path: ["type"], equals: "computer-handoff" } },
+              ],
+            },
+          ],
         },
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         take: 500,
         select: {
           id: true,
+          channelId: true,
           senderBotId: true,
           sourceRunId: true,
           metadata: true,
@@ -1866,41 +2328,236 @@ export class ActivityPanelService {
         },
       }),
     ]);
-    const drafts: PanelApprovalItem[] = [];
-    for (const row of draftCards) {
+
+    // Widgets owned by a Bitwarden or firewall approval (live, denied, or
+    // expired) have their own lifecycle and must never surface as generic
+    // user_question cards.
+    const boundWidgetIds = new Set<string>();
+    for (const row of credential) if (row.widgetMessageId) boundWidgetIds.add(row.widgetMessageId);
+    for (const row of network) if (row.widgetMessageId) boundWidgetIds.add(row.widgetMessageId);
+    const candidateWidgetIds = cardMessages
+      .filter((row) => {
+        if (boundWidgetIds.has(row.id) || row.createdAt < cardCutoff) return false;
+        const metadata = record(row.metadata);
+        return (
+          metadata.type === "widget" &&
+          typeof metadata.respondedValue !== "string" &&
+          metadata.widgetDismissed !== true
+        );
+      })
+      .map((row) => row.id);
+    if (candidateWidgetIds.length > 0) {
+      const candidateSet = new Set(candidateWidgetIds);
+      const [boundCredRows, boundNetRows] = await Promise.all([
+        this.prisma.bitwardenReadApproval
+          .findMany({
+            where: { widgetMessageId: { in: candidateWidgetIds } },
+            select: { widgetMessageId: true },
+          })
+          .catch(() => [] as Array<{ widgetMessageId?: string | null }>),
+        this.prisma.computerNetworkPolicyApproval
+          .findMany({
+            where: { widgetMessageId: { in: candidateWidgetIds } },
+            select: { widgetMessageId: true },
+          })
+          .catch(() => [] as Array<{ widgetMessageId?: string | null }>),
+      ]);
+      for (const row of [...boundCredRows, ...boundNetRows]) {
+        if (row.widgetMessageId && candidateSet.has(row.widgetMessageId)) {
+          boundWidgetIds.add(row.widgetMessageId);
+        }
+      }
+    }
+
+    const cardItems: PanelApprovalItem[] = [];
+    for (const row of cardMessages) {
+      if (!row.senderBotId) continue;
       const metadata = record(row.metadata);
-      const state = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
-      if (state !== "pending") continue;
-      const draft = record(metadata.draft);
-      const recipient =
-        [draft.to, draft.cc]
-          .flatMap((rows) =>
-            Array.isArray(rows)
-              ? rows.filter((item): item is string => typeof item === "string")
-              : []
-          )
-          .join(", ") ||
-        text(draft.target) ||
-        "";
-      const subject = text(draft.subject);
-      drafts.push({
-        id: row.id,
-        botId: row.senderBotId!,
-        kind: "external_draft",
-        title: maskLine(
-          `Review message draft${recipient ? ` · ${recipient}` : ""}`,
-          TITLE_LIMIT,
-          secrets
-        ),
-        detail: subject ? maskLine(subject, DETAIL_LIMIT, secrets) : undefined,
-        createdAt: row.createdAt.toISOString(),
-        expiresAt: null,
-        taskId: row.sourceRunId ?? (typeof draft.runId === "string" ? draft.runId : undefined),
-        recipient: recipient ? maskLine(recipient, DETAIL_LIMIT, secrets) : undefined,
-        subject: subject ? maskLine(subject, DETAIL_LIMIT, secrets) : undefined,
-        bodyPreview:
-          typeof draft.body === "string" ? maskBlock(draft.body, 600, secrets) : undefined,
-      });
+      const cardType = text(metadata.type);
+      const baseLink = {
+        ...(row.channelId ? { channelId: row.channelId } : {}),
+        messageId: row.id,
+      };
+      if (cardType === "external-draft") {
+        const state = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+        if (state !== "pending") continue;
+        const draft = record(metadata.draft);
+        const recipient =
+          [draft.to, draft.cc]
+            .flatMap((rows) =>
+              Array.isArray(rows)
+                ? rows.filter((item): item is string => typeof item === "string")
+                : []
+            )
+            .join(", ") ||
+          text(draft.target) ||
+          "";
+        const subject = text(draft.subject);
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "external_draft",
+          title: maskLine(
+            `Review message draft${recipient ? ` · ${recipient}` : ""}`,
+            TITLE_LIMIT,
+            secrets
+          ),
+          detail: subject ? maskLine(subject, DETAIL_LIMIT, secrets) : undefined,
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId: row.sourceRunId ?? (typeof draft.runId === "string" ? draft.runId : undefined),
+          ...baseLink,
+          recipient: recipient ? maskLine(recipient, DETAIL_LIMIT, secrets) : undefined,
+          subject: subject ? maskLine(subject, DETAIL_LIMIT, secrets) : undefined,
+          bodyPreview:
+            typeof draft.body === "string" ? maskBlock(draft.body, 600, secrets) : undefined,
+        });
+        continue;
+      }
+      if (cardType === "imessage-send") {
+        const state = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+        if (state !== "pending") continue;
+        const imessage = record(metadata.imessage);
+        const recipient =
+          text(imessage.recipientLabel) ??
+          text(imessage.recipientName) ??
+          text(imessage.to) ??
+          text(imessage.chatId) ??
+          "";
+        const machineLabel = text(imessage.machineLabel);
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "imessage_send",
+          title: maskLine(
+            `Review text message${recipient ? ` · ${recipient}` : ""}`,
+            TITLE_LIMIT,
+            secrets
+          ),
+          detail: machineLabel ? maskLine(machineLabel, DETAIL_LIMIT, secrets) : undefined,
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId:
+            row.sourceRunId ?? (typeof imessage.runId === "string" ? imessage.runId : undefined),
+          ...baseLink,
+          recipient: recipient ? maskLine(recipient, DETAIL_LIMIT, secrets) : undefined,
+          bodyPreview:
+            typeof imessage.text === "string" ? maskBlock(imessage.text, 600, secrets) : undefined,
+        });
+        continue;
+      }
+      if (row.createdAt < cardCutoff) continue;
+      if (cardType === "widget") {
+        if (
+          boundWidgetIds.has(row.id) ||
+          typeof metadata.respondedValue === "string" ||
+          metadata.widgetDismissed === true
+        ) {
+          continue;
+        }
+        const widget = record(metadata.widget);
+        const prompt = text(widget.prompt);
+        if (!prompt) continue;
+        const optionLabels = Array.isArray(widget.options)
+          ? widget.options
+              .flatMap((candidate) => {
+                const label = text(record(candidate).label);
+                return label ? [label] : [];
+              })
+              .slice(0, 6)
+          : [];
+        const detailRaw =
+          optionLabels.length > 0 ? optionLabels.join(" / ") : (text(widget.helpText) ?? "");
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "user_question",
+          title: maskLine(`Choose an option · ${prompt}`, TITLE_LIMIT, secrets),
+          detail: detailRaw ? maskLine(detailRaw, DETAIL_LIMIT, secrets) : undefined,
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId: row.sourceRunId ?? undefined,
+          ...baseLink,
+        });
+        continue;
+      }
+      if (cardType === "secret-request") {
+        if (metadata.secretProvided === true) continue;
+        const secretReq = record(metadata.secretRequest ?? metadata.secret);
+        const label = text(secretReq.label);
+        if (!label) continue;
+        const description = text(secretReq.description);
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "secret_request",
+          title: maskLine(`Provide secret · ${label}`, TITLE_LIMIT, secrets),
+          detail: description ? maskLine(description, DETAIL_LIMIT, secrets) : undefined,
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId: row.sourceRunId ?? undefined,
+          ...baseLink,
+        });
+        continue;
+      }
+      if (cardType === "user-form") {
+        const form = record(metadata.form);
+        const formTitle = text(form.title) ?? text(form.summary) ?? "Form";
+        const cardState = typeof metadata.cardState === "string" ? metadata.cardState : "pending";
+        if (cardState === "submitted" || cardState === "dismissed") continue;
+        if (cardState === "escalated") {
+          const handoffState =
+            typeof metadata.computerHandoffState === "string"
+              ? metadata.computerHandoffState
+              : "requested";
+          if (["completed", "skipped", "dismissed"].includes(handoffState)) continue;
+          cardItems.push({
+            id: row.id,
+            botId: row.senderBotId,
+            kind: "computer_handoff",
+            title: maskLine(`Take over computer · ${formTitle}`, TITLE_LIMIT, secrets),
+            createdAt: row.createdAt.toISOString(),
+            expiresAt: null,
+            taskId: row.sourceRunId ?? undefined,
+            ...baseLink,
+          });
+          continue;
+        }
+        const summary = text(form.summary);
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "user_form",
+          title: maskLine(`Fill out form · ${formTitle}`, TITLE_LIMIT, secrets),
+          detail:
+            summary && summary !== formTitle ? maskLine(summary, DETAIL_LIMIT, secrets) : undefined,
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId: row.sourceRunId ?? undefined,
+          ...baseLink,
+        });
+        continue;
+      }
+      if (cardType === "computer-handoff") {
+        const handoffState =
+          typeof metadata.computerHandoffState === "string"
+            ? metadata.computerHandoffState
+            : "requested";
+        if (["completed", "skipped", "dismissed"].includes(handoffState)) continue;
+        const handoff = record(metadata.computerHandoff);
+        const reason = text(handoff.reason);
+        if (!reason) continue;
+        cardItems.push({
+          id: row.id,
+          botId: row.senderBotId,
+          kind: "computer_handoff",
+          title: maskLine(`Take over computer · ${reason}`, TITLE_LIMIT, secrets),
+          createdAt: row.createdAt.toISOString(),
+          expiresAt: null,
+          taskId: row.sourceRunId ?? undefined,
+          ...baseLink,
+        });
+      }
     }
     const items: PanelApprovalItem[] = [
       // Lease/search rows share the credential table but are not approvals.
@@ -1929,6 +2586,8 @@ export class ActivityPanelService {
             createdAt: row.createdAt.toISOString(),
             expiresAt: row.expiresAt.toISOString(),
             taskId: row.sourceRunId,
+            ...(row.channelId ? { channelId: row.channelId } : {}),
+            ...(row.widgetMessageId ? { messageId: row.widgetMessageId } : {}),
             instanceName: row.instanceName
               ? maskLine(row.instanceName, TITLE_LIMIT, secrets)
               : undefined,
@@ -1948,6 +2607,8 @@ export class ActivityPanelService {
         createdAt: row.createdAt.toISOString(),
         expiresAt: row.expiresAt.toISOString(),
         taskId: row.sourceRunId,
+        ...(row.channelId ? { channelId: row.channelId } : {}),
+        ...(row.widgetMessageId ? { messageId: row.widgetMessageId } : {}),
         networkMode: row.mode,
         rulesSummary: summarizeNetworkRules(row.rules, secrets),
       })),
@@ -1958,9 +2619,19 @@ export class ActivityPanelService {
           ? "outcome_approval"
           : row.status === "decision_pending"
             ? "outcome_decision"
-            : "human_action") as PanelApprovalKind,
+            : row.status === "review_pending"
+              ? "outcome_review"
+              : "human_action") as PanelApprovalKind,
         title: maskLine(
-          `${row.status === "pending_approval" ? "Approve goal" : row.status === "decision_pending" ? "Goal needs a decision" : "Goal needs your action"} · ${row.title}`,
+          `${
+            row.status === "pending_approval"
+              ? "Approve goal"
+              : row.status === "decision_pending"
+                ? "Goal needs a decision"
+                : row.status === "review_pending"
+                  ? "Goal needs your review"
+                  : "Goal needs your action"
+          } · ${row.title}`,
           TITLE_LIMIT,
           secrets
         ),
@@ -1969,7 +2640,7 @@ export class ActivityPanelService {
         expiresAt: null,
         contractSummary: summarizeContract(row.currentRevision, row.description, secrets),
       })),
-      ...drafts,
+      ...cardItems,
     ];
     return items.sort((a, b) =>
       a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : 1
@@ -2056,20 +2727,9 @@ export class ActivityPanelService {
       where: {
         ownerId,
         botId,
-        kind: { in: ["standard", "tracked"] },
-        status: {
-          in: [
-            "planning",
-            "pending_approval",
-            "approved",
-            "running",
-            "review_pending",
-            "decision_pending",
-            "human_action_pending",
-            "paused",
-            "failed",
-          ],
-        },
+        // Same kinds and open statuses as the goal list the chat header opens.
+        kind: { in: [...GOAL_OUTCOME_KINDS] },
+        status: { in: [...OPEN_GOAL_STATUSES] },
       },
       orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
       take: 50,

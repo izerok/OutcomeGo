@@ -12,6 +12,7 @@ import {
   SquareTerminal,
 } from "lucide-react";
 import { type CSSProperties, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { isEnterpriseSpace } from "../../../client/auth";
 import { API_BASE } from "../../../client/http";
 import { useI18n } from "../../../lib/i18n";
 import { shortHost } from "../../../lib/server-address";
@@ -151,20 +152,24 @@ function Packet({
 const CURVES = EDGES.map(([from, to]) => ({ from, to, ...edgeCurve(node(from), node(to)) }));
 
 const ENTERPRISE_NODES: NodeSpec[] = [
-  { id: "here", label: "This Mac", icon: Laptop, x: 260, y: 34, kind: "node" },
-  { id: "server", label: "Enterprise Hub", icon: Building2, x: 260, y: 126, kind: "node" },
-  { id: "instance", label: "Employee instance", icon: Server, x: 260, y: 230, kind: "node" },
-  { id: "computer", label: "Bot computer", icon: Cpu, x: 138, y: 336, kind: "chip" },
-  { id: "model", label: "Enterprise models", icon: Sparkles, x: 274, y: 336, kind: "chip" },
-  { id: "files", label: "Workspace", icon: FolderOpen, x: 398, y: 336, kind: "chip" },
+  { id: "here", label: "This Mac", icon: Laptop, x: 260, y: 26, kind: "node" },
+  { id: "server", label: "Enterprise Hub", icon: Building2, x: 260, y: 112, kind: "node" },
+  { id: "model", label: "Enterprise models", icon: Sparkles, x: 84, y: 216, kind: "chip" },
+  { id: "instance", label: "Employee instance", icon: Server, x: 260, y: 216, kind: "node" },
+  { id: "web", label: "Enterprise web gateway", icon: Globe, x: 436, y: 216, kind: "chip" },
+  { id: "database", label: "Dedicated database", icon: Database, x: 94, y: 322, kind: "node" },
+  { id: "computer", label: "Dedicated cloud computer", icon: Cpu, x: 260, y: 322, kind: "node" },
+  { id: "queue", label: "Task queue", icon: ListChecks, x: 426, y: 322, kind: "node" },
 ];
 
 const ENTERPRISE_EDGES = [
   ["here", "server"],
+  ["server", "model"],
   ["server", "instance"],
+  ["server", "web"],
+  ["instance", "database"],
   ["instance", "computer"],
-  ["instance", "model"],
-  ["instance", "files"],
+  ["instance", "queue"],
 ] as const;
 
 const enterpriseNode = (id: string) =>
@@ -186,12 +191,15 @@ const ENTERPRISE_CURVES = ENTERPRISE_EDGES.map(([from, to]) => ({
 export function TopologyVisual({
   states,
   unreachable = false,
+  enterprise,
   enterpriseUnassigned = false,
 }: {
   states: CheckState[];
   unreachable?: boolean;
+  enterprise?: boolean;
   enterpriseUnassigned?: boolean;
 }) {
+  const isEnterprise = enterprise ?? (enterpriseUnassigned || isEnterpriseSpace());
   const [server, database, queue, computer] = states;
   const { t } = useI18n();
   const tool: NodeState =
@@ -200,15 +208,37 @@ export function TopologyVisual({
       : computer === "failed" || computer === "blocked"
         ? "blocked"
         : "pending";
-  const nodeState: Record<string, NodeState> = enterpriseUnassigned
-    ? {
-        here: "ready",
-        server: "ready",
-        instance: "waiting",
-        computer: "blocked",
-        model: "blocked",
-        files: "blocked",
-      }
+  const hubState: NodeState = enterpriseUnassigned
+    ? "ready"
+    : unreachable
+      ? "failed"
+      : server === "ready" || database === "ready" || queue === "ready" || computer === "ready"
+        ? "ready"
+        : server ?? "pending";
+  const hubGatewayState: NodeState =
+    hubState === "ready" ? "ready" : hubState === "failed" ? "blocked" : "pending";
+  const nodeState: Record<string, NodeState> = isEnterprise
+    ? enterpriseUnassigned
+      ? {
+          here: "ready",
+          server: "ready",
+          model: "ready",
+          web: "ready",
+          instance: "waiting",
+          database: "blocked",
+          computer: "blocked",
+          queue: "blocked",
+        }
+      : {
+          here: "ready",
+          server: hubState,
+          model: hubGatewayState,
+          web: hubGatewayState,
+          instance: unreachable ? "blocked" : (server ?? "pending"),
+          database: unreachable ? "blocked" : (database ?? "pending"),
+          computer: unreachable ? "blocked" : (computer ?? "pending"),
+          queue: unreachable ? "blocked" : (queue ?? "pending"),
+        }
     : {
         here: "ready",
         server: server ?? "pending",
@@ -220,8 +250,8 @@ export function TopologyVisual({
         terminal: tool,
         model: "next",
       };
-  const activeNodes = enterpriseUnassigned ? ENTERPRISE_NODES : NODES;
-  const activeCurves = enterpriseUnassigned ? ENTERPRISE_CURVES : CURVES;
+  const activeNodes = isEnterprise ? ENTERPRISE_NODES : NODES;
+  const activeCurves = isEnterprise ? ENTERPRISE_CURVES : CURVES;
   // An edge is up once both ends are; it shows a problem when its target failed or is waiting.
   const edgeState = (from: string, to: string): NodeState => {
     const target = nodeState[to];
@@ -273,7 +303,7 @@ export function TopologyVisual({
           ))}
         </svg>
         {activeCurves.map((curve, index) =>
-          !enterpriseUnassigned && curve.to === "model" ? null : (
+          !isEnterprise && curve.to === "model" ? null : (
             <Packet
               key={`${curve.from}-${curve.to}`}
               live={edgeState(curve.from, curve.to) === "ready"}

@@ -1048,6 +1048,10 @@ export class OutcomeService {
 
   async ownerForBotTurn(authMode: "required" | "disabled"): Promise<string> {
     if (authMode === "disabled") return "local";
+    const space = getServerSpaceConfig();
+    if (space.spaceKind === "enterprise" && space.enterpriseOwnerUserId) {
+      return space.enterpriseOwnerUserId;
+    }
     const owners = await this.prisma.user.findMany({ take: 2, select: { id: true } });
     if (owners.length !== 1) throw new ApiError(403, "outcome_owner_unavailable", "A single OutcomeGo owner is required");
     return owners[0]!.id;

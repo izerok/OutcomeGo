@@ -156,7 +156,7 @@ describe("AccountPool (personal multi-account slots)", () => {
       providerId: "openai",
       authType: "api_key",
       priority: 0,
-      capabilities: ["chat", "utility"],
+      capabilities: ["chat", "background"],
       supportsImageInput: false,
     });
     pool.upsertSlot({
@@ -164,14 +164,14 @@ describe("AccountPool (personal multi-account slots)", () => {
       providerId: "openai",
       authType: "api_key",
       priority: 1,
-      capabilities: ["chat", "computer_use", "image_generate"],
+      capabilities: ["chat", "automation", "image_gen"],
       supportsImageInput: true,
     });
 
     expect(
-      pool.selectSlot("openai", { capability: "computer_use", requiresImageInput: true })?.profileId
+      pool.selectSlot("openai", { capability: "automation", requiresImageInput: true })?.profileId
     ).toBe("vision-capable");
-    expect(pool.selectSlot("openai", { capability: "image_generate" })?.profileId).toBe(
+    expect(pool.selectSlot("openai", { capability: "image_gen" })?.profileId).toBe(
       "vision-capable"
     );
     expect(pool.selectSlot("openai", { capability: "chat" })?.profileId).toBe("text-only");

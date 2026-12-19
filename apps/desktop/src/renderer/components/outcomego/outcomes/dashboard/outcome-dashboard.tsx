@@ -9,6 +9,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
+import type { PanelApprovalItem } from "@outcomego/contracts/activity-panel";
 import { OUTCOME_LIMITS } from "@outcomego/contracts/outcome-state";
 import { OutcomeGoClientError } from "@outcomego/client-core";
 import type { OutcomeInboxCategory, OutcomeInboxItemView } from "@outcomego/contracts/outcome-inbox";
@@ -16,10 +17,23 @@ import type { OutcomeSummary } from "@outcomego/contracts/outcomes";
 import { resolveTaskPolicy } from "@outcomego/contracts/task-policy";
 import type { ActivityItem, ActivityResponse, NeedsMeItem, OutcomeTodoAttentionItem, OutcomeTodoDigest, OutcomeTodoUpcomingItem, PluginWorkActivityItem, PluginWorkNeedsMeItem, PluginWorkSyncStatus } from "@outcomego/contracts/task-overview";
 import type { OutcomeDetail } from "@outcomego/contracts/outcomes";
+import { toast } from "sonner";
+import { type ActivityApproval, activityPanelApi } from "../../../../client/activity-panel-api";
 import type { OutcomeClient } from "../../../../client/outcome-api";
+import { subscribeActivityRefresh } from "../../../../lib/activity-events";
+import {
+  approvalErrorGuidanceKey,
+  approvalKindLabelKey,
+  approvalTitleParts,
+  approvedToastKey,
+  errorMessage,
+  errorStatus,
+  isChatCardActionKind,
+} from "../../../../lib/activity-panel";
 import { subscribeOutcomeListRefresh } from "../../../../lib/outcome-events";
 import { useI18n } from "../../../../lib/i18n";
 import { GOAL_OUTCOME_KINDS } from "../../../../lib/outcome-kinds";
+import { ApprovalConfirmDialog, useActivityPanel } from "../../activity-panel";
 import type { InboxClient } from "../inbox/inbox-api";
 import { ExecutionAvatar, type OutcomeExecutionBot } from "../execution-avatar";
 import { OutcomeButton } from "../outcome-ui";
@@ -61,6 +75,8 @@ interface Loaded {
   queueSync: PluginWorkSyncStatus[];
   /** Requests waiting on the owner. Empty when this server has no such call or it failed: the steps still show. */
   requests: NeedsMeItem[];
+  /** Pending chat cards and send/access approvals from the server's masked projection. */
+  approvals: PanelApprovalItem[];
   todos: OutcomeTodoAttentionItem[];
   /** The owner's to-dos and the bots' one-off scheduled tasks within the upcoming window, as one list. */
   upcomingTodos: OutcomeTodoUpcomingItem[];
@@ -224,6 +240,109 @@ function RequestRow({
   );
 }
 
+function toActivityApproval(item: PanelApprovalItem): ActivityApproval {
+  return {
+    id: item.id,
+    botId: item.botId,
+    kind: item.kind,
+    title: item.title,
+    detail: item.detail,
+    createdAt: item.createdAt,
+    expiresAt: item.expiresAt ?? undefined,
+    taskId: item.taskId,
+    channelId: item.channelId,
+    messageId: item.messageId,
+    recipient: item.recipient,
+    subject: item.subject,
+    body: item.bodyPreview,
+    instanceName: item.instanceName,
+    candidateCount: item.candidateCount,
+    networkMode: item.networkMode,
+    rulesSummary: item.rulesSummary,
+    contractSummary: item.contractSummary,
+  };
+}
+
+function ApprovalRow({
+  item,
+  botName,
+  canOpenChat,
+  busy,
+  onPrimary,
+  onReject,
+}: {
+  item: PanelApprovalItem;
+  botName: string;
+  canOpenChat: boolean;
+  busy: boolean;
+  onPrimary: () => void;
+  onReject?: () => void;
+}) {
+  const { t } = useI18n();
+  const parts = approvalTitleParts(item.title);
+  const title = parts ? (parts.rest ? `${t(parts.key)} · ${parts.rest}` : t(parts.key)) : item.title;
+  const chatCard = isChatCardActionKind(item.kind);
+  const clickable = chatCard ? canOpenChat : true;
+  const actionLabel = chatCard ? t("Handle in chat") : t("Review and approve…");
+  const rejectLabel = item.kind === "user_question" ? t("Dismiss") : t("Reject");
+  const body = (
+    <>
+      <span className="min-w-0 flex-1">
+        <span className="outcome-row-title">{title}</span>
+        <span className="outcome-row-meta">
+          <span className="outcome-dash-tag" data-zone="blocked">
+            {t(approvalKindLabelKey(item.kind))}
+          </span>
+          {` · ${botName}`}
+          {item.detail ? ` · ${brief(item.detail)}` : ""}
+        </span>
+      </span>
+      <Waiting since={item.createdAt} />
+      {clickable && (
+        <span className="outcome-dash-act">
+          {actionLabel}
+          <ChevronRight aria-hidden="true" className="size-3" />
+        </span>
+      )}
+    </>
+  );
+  return (
+    <li
+      data-needs-me-approval={item.id}
+      data-approval-kind={item.kind}
+      data-zone="blocked"
+      className={onReject ? "outcome-dash-request-item" : undefined}
+    >
+      {clickable ? (
+        <button
+          type="button"
+          className="outcome-row outcome-dash-step"
+          disabled={busy}
+          onClick={onPrimary}
+        >
+          {body}
+        </button>
+      ) : (
+        <div className="outcome-row outcome-dash-step">{body}</div>
+      )}
+      {onReject && (
+        <button
+          type="button"
+          className="outcome-dash-remove"
+          data-approval-reject={item.id}
+          disabled={busy}
+          aria-label={rejectLabel}
+          title={rejectLabel}
+          onClick={onReject}
+        >
+          <X aria-hidden="true" className="size-3" />
+          <span>{rejectLabel}</span>
+        </button>
+      )}
+    </li>
+  );
+}
+
 function PluginWorkRow({ item, onAcknowledge, acknowledging }: {
   item: PluginWorkNeedsMeItem;
   onAcknowledge?: (() => void) | undefined;
@@ -371,8 +490,8 @@ export function OutcomeDashboard({
   onShowGoals: () => void;
   onCreateGoal?: () => void;
   onCreateIdea?: () => void;
-  /** Opens a channel's conversation: where a request or a channel routine leads. Without it those rows are text only. */
-  onOpenChannel?: (channelId: string) => void;
+  /** Opens a channel's conversation (and optionally focuses a specific message card). */
+  onOpenChannel?: (channelId: string, messageId?: string) => void;
   onOpenGroupTasks?: (channelId: string) => void;
   onOpenRoutine?: (routineId: string, botId: string) => void;
   /** The owner's choices for the activity area; each falls back to the policy's initial value. */
@@ -381,6 +500,7 @@ export function OutcomeDashboard({
   onBusyChange?: (busy: boolean) => void;
 }) {
   const { t, locale } = useI18n();
+  const { refresh: refreshActivityPanel } = useActivityPanel();
   const cardMaxItems = activityPolicy?.cardMaxItems ?? (DEFAULT_POLICY["activity.cardMaxItems"] as number);
   const [showAll, setShowAll] = useState(false);
   const [completedExpanded, setCompletedExpanded] = useState(false);
@@ -395,6 +515,8 @@ export function OutcomeDashboard({
   const [removeError, setRemoveError] = useState(false);
   const [acknowledgingIds, setAcknowledgingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [acknowledgeError, setAcknowledgeError] = useState(false);
+  const [confirmingApproval, setConfirmingApproval] = useState<ActivityApproval | null>(null);
+  const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
   const inProgressRef = useRef<HTMLElement>(null);
   const generation = useRef(0);
   async function load() {
@@ -418,7 +540,7 @@ export function OutcomeDashboard({
         activity: activity?.items ?? null,
         outcomeDigests: activity?.outcomeDigests ?? {},
         pluginActivity: activity?.pluginWork ?? [], outcomeFoldedWork: activity?.outcomeFoldedWork, activitySync: activity?.pluginWorkSync,
-        requests: needsMe?.items ?? [], todos: needsMe?.todos ?? [],
+        requests: needsMe?.items ?? [], approvals: needsMe?.approvals ?? [], todos: needsMe?.todos ?? [],
         pluginQueue: needsMe?.pluginWork ?? [], queueSync: needsMe?.pluginWorkSync ?? activity?.pluginWorkSync ?? [],
         upcomingTodos: needsMe?.upcomingTodos ?? [],
         todoDigest: needsMe?.todoDigest ?? null });
@@ -436,11 +558,13 @@ export function OutcomeDashboard({
     window.addEventListener("focus", refresh);
     const interval = window.setInterval(refresh, 30_000);
     const unsubscribe = subscribeOutcomeListRefresh(refresh);
+    const unsubscribeActivity = subscribeActivityRefresh(refresh);
     return () => {
       generation.current++;
       window.removeEventListener("focus", refresh);
       window.clearInterval(interval);
       unsubscribe();
+      unsubscribeActivity();
     };
   }, [outcomes, inbox, showAll]);
   useEffect(() => {
@@ -453,7 +577,7 @@ export function OutcomeDashboard({
   const goals = data?.outcomes ?? [];
   const stats = summarizeOutcomes(goals);
   const attention = attentionRows(data?.steps ?? [], goals);
-  const entries = needsMeQueue(attention, data?.requests ?? [], data?.todos, data?.pluginQueue);
+  const entries = needsMeQueue(attention, data?.requests ?? [], data?.todos, data?.pluginQueue, data?.approvals ?? []);
   const first = entries[0];
   const focus = first?.kind === "step" ? first.row : undefined;
   const queue = focus ? entries.slice(1) : entries;
@@ -526,6 +650,56 @@ export function OutcomeDashboard({
         next.delete(item.key);
         return next;
       });
+    }
+  }
+  async function decideApproval(item: { id: string; kind: string }, decision: "approve" | "reject") {
+    if (busyApprovalId) return;
+    setBusyApprovalId(item.id);
+    try {
+      const result = await activityPanelApi.decideApproval(item.id, decision);
+      setConfirmingApproval(null);
+      if (result.pending) {
+        toast.info(
+          result.status === "sending"
+            ? t("Sending…")
+            : t("Send didn't finish. It's still waiting.")
+        );
+        void load();
+        refreshActivityPanel();
+        return;
+      }
+      setData((current) =>
+        current
+          ? { ...current, approvals: current.approvals.filter((entry) => entry.id !== item.id) }
+          : current
+      );
+      if (decision === "approve") {
+        toast.success(t(approvedToastKey(result.kind || item.kind)));
+      } else {
+        toast.success(t((result.kind || item.kind) === "user_question" ? "Dismissed" : "Rejected"));
+      }
+      void load();
+      refreshActivityPanel();
+    } catch (err) {
+      const guidance = approvalErrorGuidanceKey(err);
+      if (guidance) {
+        toast.error(t(guidance));
+      } else if (errorStatus(err) >= 400 && errorMessage(err)) {
+        toast.error(errorMessage(err) ?? "");
+      } else {
+        toast.error(
+          decision === "approve"
+            ? t("Couldn't approve. It's still waiting.")
+            : t("Couldn't reject. It's still waiting.")
+        );
+      }
+      if (errorStatus(err) === 409) {
+        setConfirmingApproval(null);
+        void load();
+        refreshActivityPanel();
+      }
+    } finally {
+      setBusyApprovalId(null);
     }
   }
   async function removeRequest(itemKey: string) {
@@ -615,7 +789,7 @@ export function OutcomeDashboard({
           title={t("Needs your action")}
           count={entries.length > 0 ? attentionCount : undefined}
           action={
-            !allQueue && queue.length > rowLimit && entries.some((entry) => entry.kind === "todo" || entry.kind === "plugin_work")
+            !allQueue && queue.length > rowLimit && entries.some((entry) => entry.kind === "todo" || entry.kind === "plugin_work" || entry.kind === "approval")
               ? { label: t("View all"), onClick: () => setAllQueue(true) }
               : (!allQueue && queue.length > rowLimit) || data?.moreSteps
               ? { label: t("View all"), onClick: onShowSteps }
@@ -647,7 +821,29 @@ export function OutcomeDashboard({
         {queue.length > 0 && (
           <ul className="outcome-rows outcome-dash-queue">
             {visibleQueue.map((entry) =>
-              entry.kind === "request" ? (
+              entry.kind === "approval" ? (
+                <ApprovalRow
+                  key={entry.key}
+                  item={entry.item}
+                  botName={bots.find((bot) => bot.id === entry.item.botId)?.name ?? t("Bot")}
+                  canOpenChat={Boolean(entry.item.channelId && onOpenChannel)}
+                  busy={busyApprovalId === entry.item.id}
+                  onPrimary={() => {
+                    if (isChatCardActionKind(entry.item.kind)) {
+                      if (entry.item.channelId) {
+                        onOpenChannel?.(entry.item.channelId, entry.item.messageId);
+                      }
+                    } else {
+                      setConfirmingApproval(toActivityApproval(entry.item));
+                    }
+                  }}
+                  onReject={
+                    !isChatCardActionKind(entry.item.kind) || entry.item.kind === "user_question"
+                      ? () => void decideApproval(entry.item, "reject")
+                      : undefined
+                  }
+                />
+              ) : entry.kind === "request" ? (
                 <RequestRow
                   key={entry.key}
                   item={entry.item}
@@ -838,6 +1034,14 @@ export function OutcomeDashboard({
           onRemove={outcomes.stopRequest ? (item) => void removeRequest(item.id) : undefined}
           canRemove={(item) => item.type === "request" && Boolean(outcomes.stopRequest)}
           removingIds={removingIds}
+        />
+      )}
+      {confirmingApproval && (
+        <ApprovalConfirmDialog
+          approval={confirmingApproval}
+          busy={busyApprovalId === confirmingApproval.id}
+          onCancel={() => setConfirmingApproval(null)}
+          onConfirm={() => void decideApproval(confirmingApproval, "approve")}
         />
       )}
     </section></PluginAgentIconsProvider>

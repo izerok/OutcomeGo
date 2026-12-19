@@ -224,7 +224,7 @@ fun SettingsScreen(
         Column(Modifier.fillMaxSize()) {
             SettingsHeader(
                 title = text("Settings", "设置"),
-                subtitle = text("Application preferences", "应用偏好"),
+                subtitle = "",
                 backLabel = text("Back", "返回"),
                 onBack = onBack,
             )
@@ -247,9 +247,9 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    .padding(horizontal = SpatialSpacing.md),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp),
+                    .padding(horizontal = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp),
             ) {
                 item {
                     val spaceConnectedLabel = if (isEnterpriseSpace) {
@@ -269,9 +269,8 @@ fun SettingsScreen(
                     }
                 }
 
-                item { SettingsSectionTitle(text("Saved servers", "已保存的服务器")) }
                 item {
-                    SettingsGroup {
+                    SettingsSection(text("Saved servers", "已保存的服务器")) {
                         savedServers.forEach { saved ->
                             SettingsRow(
                                 saved.server,
@@ -325,14 +324,9 @@ fun SettingsScreen(
                     }
                 }
 
-item { SettingsSectionTitle(text("Appearance", "外观")) }
                 item {
-                    SettingsGroup {
-                        SettingsRow(
-                            text("Theme", "主题"),
-                            text("Choose the app theme", "选择应用主题"),
-                            inline = false,
-                        ) {
+                    SettingsSection(text("Appearance", "外观与语言")) {
+                        SettingsRow(text("Theme", "主题"), "", inline = false) {
                             SettingsSegmented(
                                 choices = AppSettings.Appearance.entries,
                                 selected = settings.appearance,
@@ -347,11 +341,7 @@ item { SettingsSectionTitle(text("Appearance", "外观")) }
                             )
                         }
                         SettingsDivider()
-                        SettingsRow(
-                            text("Accent", "强调色"),
-                            text("Choose the interface accent", "选择界面强调色"),
-                            inline = false,
-                        ) {
+                        SettingsRow(text("Accent", "强调色"), "", inline = false) {
                             SettingsSegmented(
                                 choices = AppSettings.Accent.entries,
                                 selected = settings.accent,
@@ -367,6 +357,16 @@ item { SettingsSectionTitle(text("Appearance", "外观")) }
                             )
                         }
                         SettingsDivider()
+                        SettingsRow(text("Language", "界面语言"), "") {
+                            SettingsSegmented(
+                                choices = AppSettings.Language.entries,
+                                selected = language,
+                                label = { choice -> if (choice == AppSettings.Language.Chinese) "中文" else "English" },
+                                onSelected = { onChange(settings.copy(language = it)) },
+                                modifier = Modifier.width(140.dp),
+                            )
+                        }
+                        SettingsDivider()
                         SettingsToggleRow(
                             text("App haptics", "应用触感反馈"),
                             text("Vibrate for important interactions", "重要交互时提供震动反馈"),
@@ -378,30 +378,11 @@ item { SettingsSectionTitle(text("Appearance", "外观")) }
                     }
                 }
 
-                item { SettingsSectionTitle(text("Language", "语言")) }
                 item {
-                    SettingsGroup {
-                        SettingsRow(
-                            text("Interface language", "界面语言"),
-                            text("Choose the language used by settings", "选择设置页面使用的语言"),
-                            inline = false,
-                        ) {
-                            SettingsSegmented(
-                                choices = AppSettings.Language.entries,
-                                selected = language,
-                                label = { choice -> if (choice == AppSettings.Language.Chinese) "中文" else "English" },
-                                onSelected = { onChange(settings.copy(language = it)) },
-                            )
-                        }
-                    }
-                }
-
-                item { SettingsSectionTitle(text("Preferences", "偏好设置")) }
-                item {
-                    SettingsGroup {
+                    SettingsSection(text("Preferences", "偏好设置")) {
                         SettingsRow(
                             text("Time zone", "时区"),
-                            text("Used for routines and timestamps", "用于例行任务和时间戳"),
+                            text("Used for routines and timestamps", "用于定时任务和时间戳"),
                             inline = false,
                         ) {
                             SearchableTimeZoneSelector(
@@ -416,35 +397,31 @@ item { SettingsSectionTitle(text("Appearance", "外观")) }
                                 },
                             )
                         }
-                    }
-                }
-
-                item {
-                    SettingsGroup {
+                        SettingsDivider()
                         SettingsActionRow(
                             text("Plugins", "插件"),
                             text("Tools and skills for OutcomeGo", "OutcomeGo 的工具和技能"),
                             onPlugins,
                         )
+                        if (calendarAvailable) {
+                            SettingsDivider()
+                            SettingsActionRow(
+                                text("Calendar", "日历"),
+                                text("Subscriptions and sync accounts for calendar apps", "供日历应用使用的订阅和同步账号"),
+                                onCalendar,
+                            )
+                        }
                     }
                 }
 
-                if (calendarAvailable) item {
-                    SettingsGroup {
-                        SettingsActionRow(
-                            text("Calendar", "日历"),
-                            text("Subscriptions and sync accounts for calendar apps", "供日历应用使用的订阅和同步账号"),
-                            onCalendar,
-                        )
-                    }
-                }
-
-                item { SettingsSectionTitle(text("Server", "服务器")) }
                 item {
                     val entries = remember(isEnterpriseSpace) {
                         visibleServerSettingsEntries(isEnterpriseSpace)
                     }
-                    SettingsGroup {
+                    SettingsSection(
+                        if (isEnterpriseSpace) text("Enterprise space", "企业空间")
+                        else text("Server", "服务器"),
+                    ) {
                         entries.forEachIndexed { index, entry ->
                             if (index > 0) SettingsDivider()
                             when (entry) {
@@ -475,12 +452,7 @@ item { SettingsSectionTitle(text("Appearance", "外观")) }
                                 )
                             }
                         }
-                    }
-                }
-
-                item { SettingsSectionTitle(text("Updates", "更新")) }
-                item {
-                    SettingsGroup {
+                        if (entries.isNotEmpty()) SettingsDivider()
                         UpdatesSettingsEntryRow(
                             title = text("App and server updates", "应用与服务端更新"),
                             description = updateIndicator.settingsSummary(
@@ -499,9 +471,8 @@ item { SettingsSectionTitle(text("Appearance", "外观")) }
                     }
                 }
 
-                item { SettingsSectionTitle(text("Bot", "Bot")) }
                 item {
-                    SettingsGroup {
+                    SettingsSection(text("Bot", "Bot")) {
                         val notificationsEnabled = settings.notifications.messages ||
                             settings.notifications.mentions ||
                             settings.notifications.routineRuns
@@ -526,7 +497,7 @@ item { SettingsSectionTitle(text("Appearance", "外观")) }
                             Box(
                                 Modifier
                                     .fillMaxWidth()
-                                    .padding(start = 18.dp, end = 18.dp, bottom = 8.dp),
+                                    .padding(start = 14.dp, end = 14.dp, bottom = 6.dp),
                             ) {
                                 TextButton(onClick = { settingsScope.launch { updateStreamSetting(null) } }) {
                                     Text(text("Try again", "重试"))
@@ -536,9 +507,8 @@ item { SettingsSectionTitle(text("Appearance", "外观")) }
                     }
                 }
 
-                item { SettingsSectionTitle(text("Connections", "连接")) }
                 item {
-                    SettingsGroup {
+                    SettingsSection(text("Connections", "连接")) {
                         val sharing = networkSharing.state != ProviderState.STOPPED
                         val status = when (networkSharing.state) {
                             ProviderState.READY -> text("Sharing is active", "共享已开启")
@@ -595,12 +565,13 @@ item { SettingsSectionTitle(text("Appearance", "外观")) }
                                     haptic.play(HapticEffect.Light)
                                     confirmSignOut = true
                                 }
-                                .padding(vertical = 15.dp),
+                                .padding(vertical = 12.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
                                 text("Sign out", "退出登录"),
                                 color = SpatialTheme.colors.danger,
+                                fontSize = 14.5.sp,
                                 fontWeight = FontWeight.Medium,
                             )
                         }
@@ -663,28 +634,38 @@ internal fun SettingsHeader(
         Modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .padding(horizontal = SpatialSpacing.md, vertical = SpatialSpacing.sm),
+            .padding(horizontal = 14.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(SpatialSpacing.sm),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         SpatialIconOrb(
             icon = Icons.AutoMirrored.Filled.ArrowBack,
             contentDescription = backLabel,
             onClick = onBack,
-            size = 42.dp,
+            size = 38.dp,
+            iconSize = 18.dp,
             tier = GlassTier.Subtle,
         )
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
                 title,
-                style = MaterialTheme.typography.headlineSmall,
+                style = MaterialTheme.typography.titleLarge.copy(
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
                 color = SpatialTheme.colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = SpatialTheme.colors.textSecondary,
-            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    color = SpatialTheme.colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         trailing?.invoke()
     }
@@ -705,13 +686,13 @@ private fun AccountSettingsRow(
                 haptic.play(HapticEffect.Light)
                 onClick()
             }
-            .padding(horizontal = 18.dp, vertical = 16.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Box(
             Modifier
-                .size(44.dp)
+                .size(38.dp)
                 .clip(CircleShape)
                 .background(MaterialTheme.colorScheme.primary),
             contentAlignment = Alignment.Center,
@@ -719,35 +700,48 @@ private fun AccountSettingsRow(
             Text(
                 accountName.take(1).uppercase().ifBlank { "O" },
                 color = MaterialTheme.colorScheme.onPrimary,
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                accountName.ifBlank { "OutcomeGo" },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = SpatialTheme.colors.textPrimary,
-            )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    accountName.ifBlank { "OutcomeGo" },
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = SpatialTheme.colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Text(
+                    connectedLabel,
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Text(
                 server,
-                fontSize = 13.sp,
+                fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 color = SpatialTheme.colors.textSecondary,
-            )
-            Text(
-                connectedLabel,
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.tertiary,
-                fontWeight = FontWeight.Medium,
             )
         }
         Icon(
             Icons.AutoMirrored.Filled.KeyboardArrowRight,
             contentDescription = null,
             tint = SpatialTheme.colors.textTertiary,
+            modifier = Modifier.size(18.dp),
         )
     }
 }
@@ -769,8 +763,8 @@ private fun UpdatesSettingsEntryRow(
                 haptic.play(HapticEffect.Light)
                 onClick()
             }
-            .padding(horizontal = 18.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SettingsRowText(title, description, Modifier.weight(1f))
@@ -802,6 +796,7 @@ private fun UpdatesSettingsEntryRow(
             Icons.AutoMirrored.Filled.KeyboardArrowRight,
             contentDescription = null,
             tint = colors.textTertiary,
+            modifier = Modifier.size(18.dp),
         )
     }
 }

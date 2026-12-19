@@ -1,6 +1,6 @@
 {
   "name": "@outcomego/desktop",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "GPL-3.0-only",
   "author": "OutcomeGo contributors",
   "main": "dist-electron/main.js",
@@ -23,6 +23,7 @@
     "@types/node": "22.19.19",
     "@types/react": "19.2.8",
     "@types/react-dom": "19.2.3",
+    "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "6.1.0",
     "bplist-parser": "0.3.2",
     "class-variance-authority": "0.7.1",
@@ -53,6 +54,7 @@
     "vite": "8.2.2",
     "voice-glow": "0.3.0",
     "wait-on": "9.1.0",
+    "ws": "8.21.3",
     "xlsx": "file:../../vendor/sheetjs/xlsx-0.20.3.tgz",
     "maplibre-gl": "5.6.2",
     "@outcomego/plugins": "workspace:*"
@@ -67,6 +69,7 @@
     "asar": true,
     "asarUnpack": [
       "dist-electron/screenbot-keys",
+      "dist-electron/screen-input",
       "dist-electron/dock-drag.exe",
       "dist-electron/file-open.exe"
     ],
@@ -133,7 +136,7 @@
     "build:main": "bun build src/main/index.ts --outdir dist-electron --entry-naming main.js --chunk-naming 'chunks/[name]-[hash].[ext]' --splitting --target node --format esm --external electron --minify --keep-names",
     "build:utility": "bun build src/main/host/utility.ts --outfile dist-electron/host-utility.js --target node --format esm --external electron --minify",
     "build:server-updater": "bun build ../cli/src/main.ts --outfile dist-electron/outcomego-cli.js --target node --format esm --minify",
-    "build:preload": "bun build src/preload/index.ts --outfile dist-electron/preload.cjs --target node --format cjs --external electron --minify --keep-names && bun build src/preload/screenbot.ts --outfile dist-electron/screenbot-preload.cjs --target node --format cjs --external electron --minify --keep-names && bun build src/preload/botdock.ts --outfile dist-electron/botdock-preload.cjs --target node --format cjs --external electron --minify --keep-names",
+    "build:preload": "bun build src/preload/index.ts --outfile dist-electron/preload.cjs --target node --format cjs --external electron --minify --keep-names && bun build src/preload/screenbot.ts --outfile dist-electron/screenbot-preload.cjs --target node --format cjs --external electron --minify --keep-names && bun build src/preload/botdock.ts --outfile dist-electron/botdock-preload.cjs --target node --format cjs --external electron --minify --keep-names && bun build src/preload/screen-control-overlay.ts --outfile dist-electron/screen-control-overlay-preload.cjs --target node --format cjs --external electron --minify --keep-names && bun build src/preload/screen-control-confirm.ts --outfile dist-electron/screen-control-confirm-preload.cjs --target node --format cjs --external electron --minify --keep-names",
     "build:web": "vite build",
     "build:electron": "bun run build:main && bun run build:utility && bun run build:server-updater && bun run build:preload && bun run build:native",
     "build": "bun run clean && bun run build:web && bun run build:electron",
@@ -179,7 +182,7 @@
     "test:native:e2e": "bun test/host/fixtures/capability-integration.ts",
     "test:chat-transition-motion": "bun scripts/analyze-chat-transitions.ts",
     "test:browser-network": "bun scripts/test-browser-network.ts",
-    "build:native": "bun run scripts/build-screenbot-keys.ts && bun run scripts/build-dock-drag-helper.ts",
+    "build:native": "bun run scripts/build-screenbot-keys.ts && bun run scripts/build-screen-input.ts && bun run scripts/build-dock-drag-helper.ts",
     "test:chat-gradient": "bun scripts/test-chat-gradient.ts",
     "test:question-history:chaos": "bun scripts/test-question-history-chaos.ts",
     "test:activity-history": "bun scripts/test-activity-history.ts",

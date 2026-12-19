@@ -72,7 +72,7 @@ internal fun calendarKindLabel(kind: String, chinese: Boolean): String = when (k
     "work_item" -> if (chinese) "Bot 任务" else "Bot tasks"
     "todo" -> if (chinese) "待办" else "To-dos"
     "follow_up" -> if (chinese) "跟进" else "Follow-ups"
-    "routine_run" -> if (chinese) "例行任务" else "Routines"
+    "routine_run" -> if (chinese) "定时任务" else "Routines"
     "scheduled_once" -> if (chinese) "即将执行的工作" else "Upcoming work"
     else -> kind
 }

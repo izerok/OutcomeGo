@@ -40,7 +40,10 @@ const parseInferenceInput = (input: unknown): ServerInferenceSettings => {
     );
   }
   try {
-    return serverInferenceSettings(value.providerId, value.modelId, value.reasoning);
+    return serverInferenceSettings(value.providerId, value.modelId, value.reasoning, {
+      contextWindowLimit: value.contextWindowLimit,
+      compactionThresholdPercent: value.compactionThresholdPercent,
+    });
   } catch (error) {
     throw new ApiError(
       400,

@@ -610,7 +610,7 @@ struct ActivityPanelSheet: View {
             Text(activityTemplateText(task.title))
               .font(.system(size: 14, weight: .medium))
               .foregroundStyle(NativePalette.text).lineLimit(1)
-            tagPill(activityLocalized(task.status.labelKey), status: task.status)
+            tagPill(activityLocalized(task.statusLabelKey), status: task.status)
           }
           if let sub = taskSubline(task) {
             Text(sub).font(.system(size: 12.5)).monospacedDigit()
@@ -627,6 +627,15 @@ struct ActivityPanelSheet: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
+    .contextMenu {
+      if task.status.isDismissable {
+        Button(role: .destructive) {
+          Task { await dismissTask(task) }
+        } label: {
+          Label(L10n.text("Remove from list"), systemImage: "trash")
+        }
+      }
+    }
     .accessibilityIdentifier("activity-task-\(task.id)")
   }
 
@@ -641,7 +650,7 @@ struct ActivityPanelSheet: View {
     // A detail line that only repeats the status pill adds nothing.
     if let detailLine = task.detailLine {
       let detail = activityTemplateText(detailLine)
-      if detail != activityLocalized(task.status.labelKey) { parts.append(detail) }
+      if detail != activityLocalized(task.statusLabelKey) { parts.append(detail) }
     }
     if let waited {
       parts.append(
@@ -872,6 +881,28 @@ struct ActivityPanelSheet: View {
     }
   }
 
+  /// Removes a finished task from the panel. It leaves the list at once; if the
+  /// server refuses (still running, not yours) the row comes back with a notice.
+  private func dismissTask(_ task: ActivityTaskSummary) async {
+    let before = data
+    data?.today.removeAll { $0.id == task.id }
+    data?.earlier.removeAll { $0.id == task.id }
+    do {
+      _ = try await store.request(
+        ActivityPanelAPI.dismissPath(task.id), method: "POST", body: .object([:]))
+      reloadCounter += 1
+    } catch let error as APIError {
+      data = before
+      toast = ActivityToast(
+        text: error.message.isEmpty ? L10n.text("Couldn't remove. Try again.") : error.message,
+        isError: true)
+      reloadCounter += 1
+    } catch {
+      data = before
+      toast = ActivityToast(text: L10n.text("Couldn't remove. Try again."), isError: true)
+    }
+  }
+
   /// One approval object, decided once. A 409 closes the confirm layer and
   /// resyncs the queue with the server instead of blind-approving past it.
   private func decide(_ approval: ActivityApproval, approve: Bool) async {
@@ -884,12 +915,23 @@ struct ActivityPanelSheet: View {
         method: "POST", body: .object([:])
       ).decode(ActivityApprovalDecision.self)
       confirming = nil
-      toast = ActivityToast(
-        text: approve
-          ? activityLocalized(
-            activityApprovedToastKey(kind: result.kind.isEmpty ? approval.kind : result.kind))
-          : L10n.text("Rejected"),
-        isError: false)
+      if result.pending {
+        // Still in the queue afterwards (draft mid-send, or reopened after
+        // a failed send): say so instead of reporting a send that has not
+        // landed. The reload below keeps the entry visible.
+        toast = ActivityToast(
+          text: result.status == "sending"
+            ? L10n.text("Sending…")
+            : L10n.text("Send didn't finish. It's still waiting."),
+          isError: false)
+      } else {
+        toast = ActivityToast(
+          text: approve
+            ? activityLocalized(
+              activityApprovedToastKey(kind: result.kind.isEmpty ? approval.kind : result.kind))
+            : L10n.text("Rejected"),
+          isError: false)
+      }
       reloadCounter += 1
     } catch let error as APIError {
       if let guidance = activityApprovalGuidanceKey(code: error.code) {

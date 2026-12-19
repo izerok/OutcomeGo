@@ -6,6 +6,7 @@ import type { CostBearerRef, RetryBudget } from "./model-governance";
 export const COMPUTER_API_PATHS = {
   turns: "/v1/turns",
   inference: "/v1/infer",
+  inferenceStream: "/v1/infer/stream",
   inferenceProviders: "/v1/inference/providers",
   inferenceCustomProviders: "/v1/inference/custom-providers",
   inferenceCustomProvider: (providerId: string) =>
@@ -87,6 +88,9 @@ export const HOST_BRIDGE_PATHS = {
   transfer: "/v1/file-transfer",
   machines: "/v1/machines",
   capabilities: "/v1/capabilities",
+  screenVoiceSession: "/v1/screen/voice-session",
+  screenSyncFrame: "/v1/screen/sync-frame",
+  screenAxList: "/v1/screen/ax-list",
 } as const;
 
 export const HOST_INLINE_OUTPUT_MAX_BYTES = 100_000;
@@ -294,6 +298,130 @@ export interface ComputerInferenceResponse {
   modelId?: string | null;
   usage?: ComputerInferenceUsage;
 }
+
+export interface ComputerStreamInferenceImage {
+  mimeType: "image/jpeg" | "image/png" | "image/webp";
+  data: string;
+}
+
+export interface ComputerStreamInferenceMessage {
+  role: "user" | "assistant";
+  text: string;
+  images?: ComputerStreamInferenceImage[];
+}
+
+export interface ComputerStreamInferenceRequest {
+  instructions: string;
+  messages: ComputerStreamInferenceMessage[];
+  model?: string;
+  reasoning: PiReasoningLevel;
+  maxTokens?: number;
+  timeoutMs: number;
+  cwd?: string;
+}
+
+export type ComputerStreamInferenceEvent =
+  | { type: "delta"; text: string }
+  | {
+      type: "done";
+      text: string;
+      providerId?: string | null;
+      modelId?: string | null;
+      usage?: ComputerInferenceUsage;
+    }
+  | { type: "error"; code?: string; message: string };
+
+const STREAM_INFERENCE_ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+export const parseComputerStreamInferenceRequest = (
+  value: unknown
+): ComputerStreamInferenceRequest => {
+  const input = isRecord(value) ? value : {};
+  const instructions = requiredString(input.instructions, "Stream inference instructions");
+  if (!instructions.trim() || instructions.length > 20_000) {
+    throw new Error("Stream inference instructions are invalid");
+  }
+  if (!Array.isArray(input.messages) || input.messages.length === 0 || input.messages.length > 40) {
+    throw new Error("Stream inference messages are invalid");
+  }
+  let totalChars = 0;
+  let totalImages = 0;
+  const messages: ComputerStreamInferenceMessage[] = input.messages.map((raw) => {
+    if (!isRecord(raw) || (raw.role !== "user" && raw.role !== "assistant")) {
+      throw new Error("Stream inference message role is invalid");
+    }
+    const text = typeof raw.text === "string" ? raw.text : "";
+    totalChars += text.length;
+    if (totalChars > 200_000) {
+      throw new Error("Stream inference messages exceed size limit");
+    }
+    let images: ComputerStreamInferenceImage[] | undefined;
+    if (raw.images !== undefined) {
+      if (!Array.isArray(raw.images) || raw.role !== "user") {
+        throw new Error("Stream inference images are invalid");
+      }
+      images = raw.images.map((item) => {
+        if (
+          !isRecord(item) ||
+          typeof item.mimeType !== "string" ||
+          !STREAM_INFERENCE_ALLOWED_IMAGE_MIMES.has(item.mimeType) ||
+          typeof item.data !== "string" ||
+          !item.data.trim() ||
+          item.data.length > 4_000_000
+        ) {
+          throw new Error("Stream inference image entry is invalid");
+        }
+        totalImages += 1;
+        if (totalImages > 2) {
+          throw new Error("Stream inference accepts at most 2 images");
+        }
+        return {
+          mimeType: item.mimeType as ComputerStreamInferenceImage["mimeType"],
+          data: item.data,
+        };
+      });
+    }
+    if (!text.trim() && (!images || images.length === 0)) {
+      throw new Error("Stream inference message cannot be empty");
+    }
+    return {
+      role: raw.role,
+      text,
+      ...(images && images.length > 0 ? { images } : {}),
+    };
+  });
+  if (input.model !== undefined && (typeof input.model !== "string" || !input.model.trim())) {
+    throw new Error("Stream inference model is invalid");
+  }
+  const reasoning = input.reasoning === undefined ? "off" : normalizePiReasoningLevel(input.reasoning);
+  const timeoutMs =
+    input.timeoutMs === undefined
+      ? 30_000
+      : typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+        ? Math.max(1_000, Math.min(90_000, Math.round(input.timeoutMs)))
+        : (() => {
+            throw new Error("Stream inference timeout is invalid");
+          })();
+  let maxTokens: number | undefined;
+  if (input.maxTokens !== undefined) {
+    if (typeof input.maxTokens !== "number" || !Number.isFinite(input.maxTokens)) {
+      throw new Error("Stream inference maxTokens is invalid");
+    }
+    maxTokens = Math.max(64, Math.min(8_192, Math.round(input.maxTokens)));
+  }
+  if (input.cwd !== undefined && typeof input.cwd !== "string") {
+    throw new Error("Stream inference cwd is invalid");
+  }
+  return {
+    instructions,
+    messages,
+    ...(typeof input.model === "string" ? { model: input.model.trim() } : {}),
+    reasoning,
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    timeoutMs,
+    ...(typeof input.cwd === "string" ? { cwd: input.cwd } : {}),
+  };
+};
 
 export const parseComputerInferenceRequest = (value: unknown): ComputerInferenceRequest => {
   const input = isRecord(value) ? value : {};

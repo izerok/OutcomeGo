@@ -30,11 +30,101 @@ export interface EnterpriseTemplateExportPreviewResult {
   canSubmit: boolean;
 }
 
+export interface EnterpriseKnowledgeFileRef {
+  fileId: string;
+  originalFilename: string;
+  normalizedFilename: string;
+  normalizedFormat: "md" | "csv" | "json" | "yaml";
+  conversionMethod: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  downloadPath: string;
+}
+
+export interface EnterpriseTemplatePermissionsView {
+  canSubmitTemplate: boolean;
+  isEnterpriseAdmin: boolean;
+  inSubmitterAllowlist: boolean;
+  memberStatus: string;
+  memberType: string;
+  reason: string;
+}
+
+export interface EnterpriseAssetCatalogItem {
+  assetId: string;
+  assetKey: string;
+  kind: "knowledge" | "skill" | "mcp" | "plugin";
+  name: string;
+  description: string;
+  version: string;
+  approvalState: "APPROVED" | "SUSPENDED" | "DEPRECATED";
+  riskLevel: "low" | "medium" | "high";
+  audienceScopeType: string;
+  usageGuidelines: string;
+  handoverRetainable: boolean;
+  hasSkillBody?: boolean;
+  skillBody?: string | null;
+  knowledgeFiles?: EnterpriseKnowledgeFileRef[];
+}
+
+export interface EnterpriseMySubmissionItem {
+  templateId: string;
+  templateType: "role_bot" | "outcome_workflow";
+  slug: string;
+  name: string;
+  description: string;
+  versionId: string;
+  version: number;
+  state: "DRAFT" | "IN_REVIEW" | "PUBLISHED" | "REJECTED" | "REVOKED";
+  changeSummary: string;
+  upgradeImpact: string;
+  audienceScopeType: string;
+  sanitizationPassed: boolean;
+  reviewComment: string | null;
+  revokedReason: string | null;
+  submittedAt: string;
+  reviewedAt: string | null;
+  publishedAt: string | null;
+  knowledgeFileIds: string[];
+}
+
+export interface EnterpriseSkillInstallationView {
+  id: string;
+  assetId: string;
+  assetKey: string;
+  assetName: string;
+  assetVersion: string;
+  scopeType: "workspace" | "bot";
+  botId: string | null;
+  savedSkillSlug: string;
+  contentSha256: string;
+  policyStatus: "active" | "suspended_by_policy" | "uninstalled";
+  suspendedReason: string | null;
+  lastPolicyVersion: string;
+  installedAt: string;
+  updatedAt: string;
+}
+
+export interface EnterpriseSkillCatalogEntry {
+  assetId: string;
+  assetKey: string;
+  name: string;
+  description: string;
+  version: string;
+  riskLevel: "low" | "medium" | "high";
+  approvalState: "APPROVED" | "SUSPENDED" | "DEPRECATED";
+  hasSkillBody: boolean;
+  skillBodyPreview: string | null;
+  handoverRetainable: boolean;
+  installations: EnterpriseSkillInstallationView[];
+}
+
 export interface SubmitEnterpriseTemplateInput {
   clientRequestId: string;
   sourceType: EnterpriseTemplateSourceType;
-  sourceId: string;
-  confirmedDraft: EnterpriseBotTemplateV1 | OutcomeWorkflowTemplateV1;
+  sourceId?: string | null;
+  confirmedDraft: EnterpriseBotTemplateV1 | OutcomeWorkflowTemplateV1 | Record<string, unknown>;
   audienceHint?: string | Record<string, unknown> | null;
   confirmedBlockerResolutions?: string[];
 }
@@ -56,7 +146,10 @@ export interface EnterpriseTemplateCatalogItem {
   audienceLabel?: string | null;
   capabilityHints: TemplateCapabilityHint[];
   roleSlots?: RoleSlotSpec[];
-  requiredPlugins?: Array<{ pluginId: string; scopeHint?: string }>;
+  requiredPlugins?: Array<{ pluginId: string; assetKey?: string; kind?: string; scopeHint?: string }>;
+  knowledgeRefs?: Array<{ assetKey: string; minVersion?: string; required?: boolean }>;
+  knowledgeFiles?: EnterpriseKnowledgeFileRef[];
+  professionalCapabilityLayer?: Record<string, unknown>;
   mandatoryPolicies?: TemplatePolicyDirective[];
   hasNewerVersion?: boolean;
   revokedReason?: string | null;
@@ -267,6 +360,15 @@ export const sanitizeEnterpriseTemplateCatalogItem = (
     capabilityHints,
     ...(roleSlots ? { roleSlots } : {}),
     ...(requiredPlugins ? { requiredPlugins } : {}),
+    ...(Array.isArray(record.knowledgeRefs)
+      ? { knowledgeRefs: record.knowledgeRefs as EnterpriseTemplateCatalogItem["knowledgeRefs"] }
+      : {}),
+    ...(Array.isArray(record.knowledgeFiles)
+      ? { knowledgeFiles: record.knowledgeFiles as EnterpriseKnowledgeFileRef[] }
+      : {}),
+    ...(isRecord(record.professionalCapabilityLayer)
+      ? { professionalCapabilityLayer: record.professionalCapabilityLayer }
+      : {}),
     ...(mandatoryPolicies ? { mandatoryPolicies } : {}),
     ...(typeof record.hasNewerVersion === "boolean"
       ? { hasNewerVersion: record.hasNewerVersion }
@@ -350,7 +452,7 @@ export const createEnterpriseTemplateClient = (transport: Transport) => ({
     input: SubmitEnterpriseTemplateInput,
     signal?: AbortSignal
   ): Promise<SubmitEnterpriseTemplateResult> => {
-    const sourceId = requireNonEmptyId(input.sourceId, "sourceId");
+    const sourceId = input.sourceId?.trim() || undefined;
     const clientRequestId = requireNonEmptyId(input.clientRequestId, "clientRequestId");
     const leakedFields = findDisallowedEnterpriseTemplateFields(input.confirmedDraft);
     if (leakedFields.length > 0) {
@@ -372,13 +474,107 @@ export const createEnterpriseTemplateClient = (transport: Transport) => ({
         signal,
         body: JSON.stringify({
           ...input,
-          sourceId,
+          ...(sourceId ? { sourceId } : {}),
           clientRequestId,
           audienceHint: normalizedAudienceHint,
         }),
       }
     );
   },
+
+  getPermissions: (signal?: AbortSignal): Promise<EnterpriseTemplatePermissionsView> =>
+    transport.request<EnterpriseTemplatePermissionsView>("/api/enterprise/templates/permissions", {
+      signal,
+    }),
+
+  listAssets: (
+    query: { kind?: "knowledge" | "skill" | "mcp" | "plugin" } = {},
+    signal?: AbortSignal
+  ): Promise<{ items: EnterpriseAssetCatalogItem[]; notice?: string; mandatoryPolicyVersion?: number }> => {
+    const params = new URLSearchParams();
+    if (query.kind) params.set("kind", query.kind);
+    const qs = params.toString();
+    return transport.request<{
+      items: EnterpriseAssetCatalogItem[];
+      notice?: string;
+      mandatoryPolicyVersion?: number;
+    }>(`/api/enterprise/templates/assets${qs ? `?${qs}` : ""}`, { signal });
+  },
+
+  listMySubmissions: (signal?: AbortSignal): Promise<{ items: EnterpriseMySubmissionItem[] }> =>
+    transport.request<{ items: EnterpriseMySubmissionItem[] }>(
+      "/api/enterprise/templates/submissions/mine",
+      { signal }
+    ),
+
+  uploadKnowledgeFile: (
+    file: File,
+    signal?: AbortSignal
+  ): Promise<{ file: EnterpriseKnowledgeFileRef }> => {
+    const formData = new FormData();
+    formData.append("file", file);
+    return transport.request<{ file: EnterpriseKnowledgeFileRef }>(
+      "/api/enterprise/templates/knowledge-files",
+      {
+        method: "POST",
+        signal,
+        body: formData,
+      }
+    );
+  },
+
+  listEnterpriseSkills: (signal?: AbortSignal): Promise<{
+    items: EnterpriseSkillCatalogEntry[];
+    suspendedInstallations: EnterpriseSkillInstallationView[];
+    mandatoryPolicyVersion: number;
+  }> =>
+    transport.request<{
+      items: EnterpriseSkillCatalogEntry[];
+      suspendedInstallations: EnterpriseSkillInstallationView[];
+      mandatoryPolicyVersion: number;
+    }>("/api/enterprise/skills/catalog", { signal }),
+
+  installEnterpriseSkill: (
+    assetId: string,
+    input: { scopeType: "workspace" | "bot"; botId?: string | null },
+    signal?: AbortSignal
+  ): Promise<{ installation: EnterpriseSkillInstallationView }> => {
+    const id = requireNonEmptyId(assetId, "assetId");
+    return transport.request<{ installation: EnterpriseSkillInstallationView }>(
+      `/api/enterprise/skills/${encodeURIComponent(id)}/install`,
+      {
+        method: "POST",
+        signal,
+        body: JSON.stringify(input),
+      }
+    );
+  },
+
+  uninstallEnterpriseSkill: (
+    assetId: string,
+    input: { scopeType?: "workspace" | "bot"; botId?: string | null } = {},
+    signal?: AbortSignal
+  ): Promise<{ uninstalled: boolean; removedCount: number }> => {
+    const id = requireNonEmptyId(assetId, "assetId");
+    const params = new URLSearchParams();
+    if (input.scopeType) params.set("scopeType", input.scopeType);
+    if (input.botId) params.set("botId", input.botId);
+    const qs = params.toString();
+    return transport.request<{ uninstalled: boolean; removedCount: number }>(
+      `/api/enterprise/skills/${encodeURIComponent(id)}/install${qs ? `?${qs}` : ""}`,
+      {
+        method: "DELETE",
+        signal,
+      }
+    );
+  },
+
+  syncEnterpriseSkillPolicy: (signal?: AbortSignal): Promise<PullTemplateDirectivesResult> =>
+    transport.request<PullTemplateDirectivesResult>("/api/enterprise/skills/sync-policy", {
+      method: "POST",
+      signal,
+      body: JSON.stringify({}),
+    }),
 
   listCatalog: async (
     query: EnterpriseTemplateCatalogQuery = {},

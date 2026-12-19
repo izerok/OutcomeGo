@@ -461,13 +461,13 @@ describe("resolveTurnImageGeneration enterprise & personal space isolation", () 
       spaceMode: "enterprise",
       enterprisePolicy: {
         policyConfirmed: true,
-        enabledCapabilities: ["chat", "image_generate", "image_edit"],
+        enabledCapabilities: ["chat", "image_gen", "image_edit"],
         maxCallsPerTurn: 4,
       },
       env: {},
     });
     expect(both).toEqual({
-      generateModel: { providerId: "hub-managed", modelId: "image_generate" },
+      generateModel: { providerId: "hub-managed", modelId: "image_gen" },
       editModel: { providerId: "hub-managed", modelId: "image_edit" },
       maxCallsPerTurn: 4,
     });
@@ -491,7 +491,7 @@ describe("resolveTurnImageGeneration enterprise & personal space isolation", () 
       env: { OUTCOMEGO_SPACE_MODE: "enterprise" },
       enterprisePolicy: {
         policyConfirmed: false,
-        enabledCapabilities: ["image_generate"],
+        enabledCapabilities: ["image_gen"],
       },
     });
     expect(unconfirmed).toBeNull();

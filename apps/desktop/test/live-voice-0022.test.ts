@@ -14,6 +14,7 @@ import {
 } from "../src/renderer/lib/live-voice-audio";
 import {
   buildHelloPayload,
+  canOfferVoiceScreen,
   CLIENT_VOICE_FEATURES,
   LiveVoiceTransport,
   parseReadyNegotiation,
@@ -37,6 +38,7 @@ import { defaultVoiceLabel, voiceName, voiceOptionLabel, volcengineVoiceLabel } 
 import { VOLCENGINE_VOICES } from "../src/renderer/lib/volcengine-voices";
 import {
   classifyVoiceServerError,
+  formatVoiceScreenErrorNotice,
   isStaleVoiceGeneration,
 } from "../src/renderer/hooks/use-live-voice";
 
@@ -588,10 +590,15 @@ describe("Spec 002.2 enterprise hiding and legacy server payload compatibility",
       removeSttCompatibleKey: false, removeTtsCompatibleKey: false,
     };
     expect(buildVoiceSettingsPayload(view, draft, removals)).not.toHaveProperty("geminiApiKey");
+    draft.realtimeMode = "live";
     draft.geminiApiKey = " example-key ";
     draft.transcribeNotes = true;
     const payload = buildVoiceSettingsPayload(view, draft, removals);
     expect(payload.enabled).toBe(false);
+    expect(payload.realtimeMode).toBe("live");
+    draft.realtimeMode = "cascaded";
+    expect(buildVoiceSettingsPayload(view, draft, removals).realtimeMode).toBe("cascaded");
+    draft.realtimeMode = "live";
     expect(payload.geminiApiKey).toBe("example-key");
     expect(payload.routing?.transcribeNotes).toBe(true);
     expect(payload.routing?.stt).toEqual({ kind: "gemini", model: "gemini-transcribe-live-1", language: "" });
@@ -907,4 +914,44 @@ describe("Spec 002.2 review fixes: recoverable errors, stale generation filterin
       defaultVoiceId: "custom-v1",
     });
   });
+});
+
+test("voice screen switch requires a personal Mac, local readiness and server negotiation", async () => {
+  expect(canOfferVoiceScreen("darwin", true, "mac")).toBe(false);
+  expect(canOfferVoiceScreen("win32", false, "mac")).toBe(false);
+  expect(canOfferVoiceScreen("darwin", false, null)).toBe(false);
+  const socket = new FakeWebSocket();
+  const transport = new LiveVoiceTransport(sampleTicket(), {
+    createSocket: () => {
+      queueMicrotask(() => socket.onopen?.());
+      return socket as unknown as WebSocket;
+    },
+  });
+  await transport.connect();
+  transport.hello(true, {
+    capabilities: { splitSpeech: true, pauseOutput: true, pushToTalk: true, managedModels: true },
+    screenControl: canOfferVoiceScreen("darwin", false, "mac"),
+  });
+  expect(JSON.parse(socket.sent[0] as string).features).toContain("screenControl");
+  transport.setScreenControl(true, "mac");
+  expect(socket.sent).toHaveLength(1);
+  transport.sendFrame(new Uint8Array([1]));
+  expect(socket.sent).toHaveLength(1);
+  socket.emitControl({ type: "ready", features: ["screenControl"] });
+  transport.setScreenControl(true, "mac");
+  expect(JSON.parse(socket.sent[1] as string)).toMatchObject({
+    type: "screen_control.set", enabled: true, machineId: "mac", sessionId: "sess-0022",
+  });
+  transport.sendFrame(new Uint8Array([2]));
+  expect(socket.sent.at(-1)).toEqual(new Uint8Array([2]));
+});
+
+test("formatVoiceScreenErrorNotice surfaces actionable notices for failure reasonCodes only", () => {
+  expect(formatVoiceScreenErrorNotice(undefined)).toBeNull();
+  expect(formatVoiceScreenErrorNotice("user_stopped")).toBeNull();
+  expect(formatVoiceScreenErrorNotice("user_took_over")).toBeNull();
+  expect(formatVoiceScreenErrorNotice("screen_failed")).toContain("screen_failed");
+  expect(formatVoiceScreenErrorNotice("input_monitor_unavailable")).toContain("input_monitor_unavailable");
+  expect(formatVoiceScreenErrorNotice("permission_missing")).toBeTruthy();
+  expect(formatVoiceScreenErrorNotice("screen_off")).toBeTruthy();
 });

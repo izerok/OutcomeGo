@@ -23,10 +23,65 @@ const messagesView = (row: { messagesEnabled: boolean; messagesPermissions: unkn
   const messages: MachineMessagesState = !permissions ? "unavailable" : !row.messagesEnabled ? "off" : permissions.fullDiskAccess ? "ready" : "needs_permission";
   return { messages, messagesPermissions: permissions ? { fullDiskAccess: !!permissions.fullDiskAccess, automation: permissions.automation ?? "unknown", contacts: permissions.contacts ?? "unknown" } : null };
 };
+export type MachineScreenState = MachineMessagesState;
+/** What tools and clients may see of a Mac's screen control state; enterprise spaces never offer it. */
+const screenView = (row: { screenEnabled: boolean; screenPermissions: unknown }, enterprise: boolean) => {
+  const permissions = enterprise ? null : row.screenPermissions as { screenRecording?: boolean; accessibility?: boolean } | null;
+  // Without accessibility a Mac can still take screenshots; the desktop refuses input actions itself.
+  const screen: MachineScreenState = !permissions ? "unavailable" : !row.screenEnabled ? "off" : permissions.screenRecording ? "ready" : "needs_permission";
+  return { screen, screenPermissions: permissions ? { screenRecording: !!permissions.screenRecording, accessibility: !!permissions.accessibility } : null };
+};
+
+type MachineRow = Awaited<ReturnType<MachineService["list"]>>[number];
+/** How one desktop capability names its state, error codes and model-facing errors when picking a Mac. */
+interface MachinePick {
+  code: "messages" | "screen";
+  state: (machine: MachineRow) => MachineMessagesState;
+  rosterState: (machine: MachineRow) => string;
+  disabled: (label: string, roster: string) => string;
+  offline: (label: string, roster: string) => string;
+  unsupported: (label: string, roster: string) => string;
+  off: (label: string, roster: string) => string;
+  ambiguous: (roster: string) => string;
+  allOff: (roster: string) => string;
+  noneConnected: (roster: string) => string;
+}
+
+const MESSAGES_PICK: MachinePick = {
+  code: "messages",
+  state: machine => machine.messages,
+  rosterState: machine => `messages ${machine.messages}`,
+  disabled: (label, roster) => `${label} is disabled in Settings → Computer, so Messages can't be used there.${roster}`,
+  offline: (label, roster) => `${label} is offline: its OutcomeGo desktop app must be open and the Mac awake.${roster}`,
+  unsupported: label => `${label} can't use Messages: it isn't a Mac, or its OutcomeGo app needs an update.`,
+  off: label => `Messages is turned off on ${label}. Only the user can turn it on, in that Mac's OutcomeGo Settings → Computer → Messages. Do not retry while it stays off.`,
+  ambiguous: roster => `Messages is on for more than one connected Mac. Pass machineId to choose one, or ask the user which Mac to use.${roster}`,
+  allOff: roster => `Messages is turned off on every connected Mac. Only the user can turn it on, in that Mac's OutcomeGo Settings → Computer → Messages. Do not retry while it stays off.${roster}`,
+  noneConnected: roster => `No Mac with Messages turned on is connected: the OutcomeGo desktop app must be open on a Mac that is awake and online.${roster}`,
+};
+
+const SCREEN_PICK: MachinePick = {
+  code: "screen",
+  state: machine => machine.screen,
+  rosterState: machine => `screen ${machine.screen}`,
+  disabled: (label, roster) => `${label} is disabled in Settings → Computer, so its screen can't be used.${roster}`,
+  offline: (label, roster) => `${label} is offline: its OutcomeGo desktop app must be open and the Mac awake.${roster}`,
+  unsupported: (label, roster) => `${label} can't share its screen: it isn't a Mac, or its OutcomeGo app needs an update.${roster}`,
+  off: (label, roster) => `Screen control is turned off on ${label}. Only the user can turn it on, in that Mac's OutcomeGo Settings → Computer. Do not retry while it stays off.${roster}`,
+  ambiguous: roster => `Screen control is on for more than one connected Mac. Pass machineId to choose one, or ask the user which Mac to use.${roster}`,
+  allOff: roster => `Screen control is turned off on every connected Mac. Only the user can turn it on, in that Mac's OutcomeGo Settings → Computer. Do not retry while it stays off.${roster}`,
+  noneConnected: roster => `No Mac with screen control turned on is connected: the OutcomeGo desktop app must be open on a Mac that is awake and online.${roster}`,
+};
+
 export class MachineService {
   onNetworkRevoke: (machineId: string) => void = () => {};
+  onScreenRevoke: (machineId: string) => void = () => {};
   private grantGuard?: HostMachineGrantService;
   constructor(private readonly db: PrismaClient, private readonly token: string, private readonly fetcher: typeof fetch = fetch, readonly relay = new MachineRelay(), private readonly authDisabled = false) {}
+
+  isEnterpriseMode(): boolean {
+    return this.grantGuard?.isEnterpriseMode() ?? false;
+  }
 
   setGrantGuard(guard: HostMachineGrantService) {
     this.grantGuard = guard;
@@ -35,6 +90,7 @@ export class MachineService {
       prevOnRevoke(machineId);
       this.relay.disconnect(machineId);
       this.onNetworkRevoke(machineId);
+      this.onScreenRevoke(machineId);
     };
   }
 
@@ -44,6 +100,7 @@ export class MachineService {
 
   async list(probe = false) {
     const rows = await this.db.hostMachine.findMany({ orderBy: { createdAt: "asc" } });
+    const enterprise = this.grantGuard?.isEnterpriseMode() ?? false;
     return Promise.all(rows.map(async row => {
       let connected = row.transport === "relay" ? this.relay.connected(row.machineId) && await this.sessionValid(row.authSessionId) : false;
       if (row.enabled && row.transport === "direct" && probe && row.bridgeUrl) try {
@@ -53,33 +110,49 @@ export class MachineService {
       } catch { /* Offline machines remain in the roster. */ }
       else if (row.transport === "direct" && !probe) connected = !!(row.lastSeenAt && Date.now() - row.lastSeenAt.getTime() < 60_000);
       // Never return enrollment credentials or session identifiers to clients/tools.
-      return { machineId: row.machineId, label: row.label, bridgeUrl: row.bridgeUrl, transport: row.transport, enabled: row.enabled, lastSeenAt: row.lastSeenAt, connected: row.enabled && connected, ...messagesView(row) };
+      return { machineId: row.machineId, label: row.label, bridgeUrl: row.bridgeUrl, transport: row.transport, enabled: row.enabled, lastSeenAt: row.lastSeenAt, connected: row.enabled && connected, ...messagesView(row), ...screenView(row, enterprise) };
     }));
   }
 
   /** The Mac a Messages tool runs on: the one named, else the user's latest source Mac, else the only ready one. */
-  async messagesMachine(botId: string, channelId?: string, requested?: string) {
+  messagesMachine(botId: string, channelId?: string, requested?: string) {
+    return this.pickMachine(MESSAGES_PICK, botId, channelId, requested);
+  }
+
+  /** The Mac whose screen HostScreen controls, chosen like messagesMachine. Enterprise spaces never offer it. */
+  async screenMachine(botId: string, channelId?: string, requested?: string, voice = false) {
+    if (this.grantGuard?.isEnterpriseMode()) throw new ApiError(403, "screen_space_unsupported", "Screen control of the user's Mac is not available in an enterprise space. Do not retry; tell the user it is only available in a personal space.");
+    try {
+      return await this.pickMachine(SCREEN_PICK, botId, channelId, requested);
+    } catch (error) {
+      if (voice && error instanceof ApiError && error.code === "screen_machine_off")
+        throw new ApiError(409, "screen_off", "Screen control is disabled.");
+      throw error;
+    }
+  }
+
+  private async pickMachine(pick: MachinePick, botId: string, channelId?: string, requested?: string) {
     if (requested !== undefined && (typeof requested !== "string" || requested.length > 128)) throw new ApiError(400, "machine_context_invalid", "Invalid machineId");
     const machines = (await this.list()).filter(machine => machine.transport === "relay");
-    const usable = machines.filter(machine => machine.connected && machine.messages !== "off" && machine.messages !== "unavailable");
+    const usable = machines.filter(machine => machine.connected && pick.state(machine) !== "off" && pick.state(machine) !== "unavailable");
     const roster = () => machines.length
-      ? ` Computers: ${machines.map(machine => `${machine.label} (${machine.machineId}): ${machine.connected ? `messages ${machine.messages}` : machine.enabled ? "offline" : "disabled"}`).join("; ")}.`
+      ? ` Computers: ${machines.map(machine => `${machine.label} (${machine.machineId}): ${machine.connected ? pick.rosterState(machine) : machine.enabled ? "offline" : "disabled"}`).join("; ")}.`
       : "";
     if (requested) {
       const machine = machines.find(row => row.machineId === requested);
-      if (!machine) throw new ApiError(404, "messages_machine_unknown", `No computer has machineId ${requested}. Call ListMachines and use one of its machine IDs.${roster()}`);
-      if (!machine.enabled) throw new ApiError(409, "messages_machine_disabled", `${machine.label} is disabled in Settings → Computer, so Messages can't be used there.${roster()}`);
-      if (!machine.connected) throw new ApiError(409, "messages_machine_offline", `${machine.label} is offline: its OutcomeGo desktop app must be open and the Mac awake.${roster()}`);
-      if (machine.messages === "unavailable") throw new ApiError(409, "messages_machine_unsupported", `${machine.label} can't use Messages: it isn't a Mac, or its OutcomeGo app needs an update.`);
-      if (machine.messages === "off") throw new ApiError(409, "messages_machine_off", `Messages is turned off on ${machine.label}. Only the user can turn it on, in that Mac's OutcomeGo Settings → Computer → Messages. Do not retry while it stays off.`);
+      if (!machine) throw new ApiError(404, `${pick.code}_machine_unknown`, `No computer has machineId ${requested}. Call ListMachines and use one of its machine IDs.${roster()}`);
+      if (!machine.enabled) throw new ApiError(409, `${pick.code}_machine_disabled`, pick.disabled(machine.label, roster()));
+      if (!machine.connected) throw new ApiError(409, `${pick.code}_machine_offline`, pick.offline(machine.label, roster()));
+      if (pick.state(machine) === "unavailable") throw new ApiError(409, `${pick.code}_machine_unsupported`, pick.unsupported(machine.label, roster()));
+      if (pick.state(machine) === "off") throw new ApiError(409, `${pick.code}_machine_off`, pick.off(machine.label, roster()));
       return { machineId: machine.machineId, label: machine.label };
     }
     const { machineId: preferred } = await this.preferred(botId, channelId);
     const chosen = usable.find(machine => machine.machineId === preferred) ?? (usable.length === 1 ? usable[0] : undefined);
     if (chosen) return { machineId: chosen.machineId, label: chosen.label };
-    if (usable.length > 1) throw new ApiError(409, "messages_machine_ambiguous", `Messages is on for more than one connected Mac. Pass machineId to choose one, or ask the user which Mac to use.${roster()}`);
-    if (machines.some(machine => machine.connected && machine.messages === "off")) throw new ApiError(409, "messages_machine_off", `Messages is turned off on every connected Mac. Only the user can turn it on, in that Mac's OutcomeGo Settings → Computer → Messages. Do not retry while it stays off.${roster()}`);
-    throw new ApiError(409, "messages_machine_offline", `No Mac with Messages turned on is connected: the OutcomeGo desktop app must be open on a Mac that is awake and online.${roster()}`);
+    if (usable.length > 1) throw new ApiError(409, `${pick.code}_machine_ambiguous`, pick.ambiguous(roster()));
+    if (machines.some(machine => machine.connected && pick.state(machine) === "off")) throw new ApiError(409, `${pick.code}_machine_off`, pick.allOff(roster()));
+    throw new ApiError(409, `${pick.code}_machine_offline`, pick.noneConnected(roster()));
   }
 
   /** Grants a Mac reports; turning Messages on or off there withdraws every send permission. */
@@ -102,6 +175,23 @@ export class MachineService {
       }
       await tx.hostMachine.update({ where: { machineId }, data: { messagesEnabled: enabled, messagesPermissions: permissions ?? Prisma.DbNull } });
     });
+  }
+
+  /** Screen control state a Mac reports. A heartbeat without it (an older app, not a Mac) clears it. */
+  private async reportScreen(machineId: string, raw: unknown) {
+    if (this.grantGuard?.isEnterpriseMode()) return;
+    const input = raw as Record<string, unknown> | undefined;
+    const reported = !!input && typeof input === "object" && !Array.isArray(input) && typeof input.enabled === "boolean";
+    const enabled = reported ? (input.enabled as boolean) : false;
+    await this.db.hostMachine.updateMany({
+      where: { machineId },
+      data: reported
+        ? { screenEnabled: enabled, screenPermissions: { screenRecording: input.screenRecording === true, accessibility: input.accessibility === true } }
+        : { screenEnabled: false, screenPermissions: Prisma.DbNull },
+    });
+    if (!enabled) {
+      this.onScreenRevoke(machineId);
+    }
   }
 
   async messagesSettings(machineId: string) {
@@ -209,6 +299,7 @@ export class MachineService {
     });
     this.relay.disconnect(input.machineId);
     this.onNetworkRevoke(input.machineId);
+    this.onScreenRevoke(input.machineId);
     return { machineId: input.machineId, credential };
   }
 
@@ -260,13 +351,15 @@ export class MachineService {
     const input = raw as { label?: unknown };
     if (typeof input?.label !== "string" || !input.label.trim() || input.label.length > 200) throw new ApiError(400, "machine_identity_invalid", "Invalid desktop status");
     const updated = await this.db.hostMachine.updateMany({ where: { machineId, enabled: true, transport: "relay" }, data: { label: input.label.trim(), lastSeenAt: new Date() } });
-    if (updated.count) await this.reportMessages(machineId, (raw as { messages?: unknown }).messages);
+    if (!updated.count) return;
+    await this.reportMessages(machineId, (raw as { messages?: unknown }).messages);
+    await this.reportScreen(machineId, (raw as { screen?: unknown }).screen);
   }
 
   async revokeSession(authSessionId: string) {
     const rows = await this.db.hostMachine.findMany({ where: { authSessionId }, select: { machineId: true } });
     await this.db.hostMachine.updateMany({ where: { authSessionId }, data: { credentialHash: null, lastSeenAt: null } });
-    for (const row of rows) { this.relay.disconnect(row.machineId); this.onNetworkRevoke(row.machineId); }
+    for (const row of rows) { this.relay.disconnect(row.machineId); this.onNetworkRevoke(row.machineId); this.onScreenRevoke(row.machineId); }
   }
 
   async setEnabled(machineId: string, enabled: boolean) {
@@ -274,6 +367,7 @@ export class MachineService {
     if (!enabled) {
       this.relay.disconnect(machineId);
       this.onNetworkRevoke(machineId);
+      this.onScreenRevoke(machineId);
       if (this.grantGuard) {
         await this.grantGuard.revokeAllForMachine(machineId, "machine_disabled").catch(() => undefined);
       }
@@ -284,6 +378,7 @@ export class MachineService {
   async remove(machineId: string) {
     await this.db.hostMachine.deleteMany({ where: { machineId } });
     this.relay.disconnect(machineId);
+    this.onScreenRevoke(machineId);
     return { removed: true };
   }
   async display(computerId?: string | null) {

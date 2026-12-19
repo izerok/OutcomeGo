@@ -4,6 +4,7 @@ import { extname, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
   isReleaseArtifactLocation,
+  matchesResignedMacExecutable,
   releaseArtifactKind,
   validatePackagedPackageJson,
   validatePackagedTopLevel,
@@ -152,9 +153,11 @@ const readAsarInventory = async (path: string) => {
         if (packaged.unpacked) {
           try {
             const packagedBytes = await readFile(resolve(`${path}.unpacked`, current.packagePath));
-            // electron-builder re-signs this generated universal helper after packaging.
+            // electron-builder re-signs unpacked macOS helpers during packaging.
             const matches =
               sourceBytes.equals(packagedBytes) ||
+              (current.packagePath === "dist-electron/screen-input" &&
+                await matchesResignedMacExecutable(sourceBytes, packagedBytes)) ||
               (current.packagePath === "dist-electron/screenbot-keys" &&
                 process.platform === "darwin" &&
                 packagedBytes.byteLength > 0);

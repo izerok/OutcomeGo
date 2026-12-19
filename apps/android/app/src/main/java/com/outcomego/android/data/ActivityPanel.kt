@@ -23,6 +23,19 @@ enum class PanelStatus {
     WaitingApproval, Failed, Running, Verifying, Submitted, Idle, Done, Queued, Stopped,
 }
 
+/**
+ * A task waits for one of two reasons: an approval object is anchored to it (the owner can approve it), or the
+ * bot is blocked on the owner's input with nothing to approve. Only the first is an approval.
+ */
+internal fun panelTaskWaitsOnApproval(task: PanelTask): Boolean =
+    task.status == PanelStatus.WaitingApproval && task.approvalId != null
+
+/** A live task is stopped, not removed; every finished or waiting state can be removed from the panel. */
+internal fun panelTaskDismissable(status: PanelStatus): Boolean = when (status) {
+    PanelStatus.Running, PanelStatus.Verifying, PanelStatus.Queued -> false
+    else -> true
+}
+
 internal fun panelStatusOf(value: String?, fallback: PanelStatus): PanelStatus = when (value) {
     "waiting_approval" -> PanelStatus.WaitingApproval
     "failed" -> PanelStatus.Failed
@@ -510,7 +523,7 @@ internal fun panelHeadline(summary: PanelBotSummary, label: String): PanelHeadli
 /* Approval kinds --------------------------------------------------- */
 
 private val PANEL_EXTERNAL_APPROVAL_KINDS = setOf(
-    "external_send", "external_message", "external_draft",
+    "external_send", "external_message", "external_draft", "imessage_send",
     "message_send", "send_message", "draft_send",
 )
 
@@ -544,7 +557,8 @@ internal fun panelApprovedLabel(kind: String): PanelApprovedLabel = when {
 }
 
 enum class PanelApprovalKindLabel {
-    ExternalSend, CredentialRead, NetworkPolicy, GoalApproval, GoalDecision, NeedsYou, Request,
+    ExternalSend, CredentialRead, NetworkPolicy, GoalApproval, GoalDecision, GoalReview,
+    NeedsYou, NeedsChoice, SecretNeeded, FormToFill, ComputerHandoff, Request,
 }
 
 internal fun panelApprovalKindLabel(kind: String): PanelApprovalKindLabel = when {
@@ -553,7 +567,12 @@ internal fun panelApprovalKindLabel(kind: String): PanelApprovalKindLabel = when
     kind == "network_policy" -> PanelApprovalKindLabel.NetworkPolicy
     kind == "outcome_approval" -> PanelApprovalKindLabel.GoalApproval
     kind == "outcome_decision" -> PanelApprovalKindLabel.GoalDecision
+    kind == "outcome_review" -> PanelApprovalKindLabel.GoalReview
     kind == "human_action" -> PanelApprovalKindLabel.NeedsYou
+    kind == "user_question" -> PanelApprovalKindLabel.NeedsChoice
+    kind == "secret_request" -> PanelApprovalKindLabel.SecretNeeded
+    kind == "user_form" -> PanelApprovalKindLabel.FormToFill
+    kind == "computer_handoff" -> PanelApprovalKindLabel.ComputerHandoff
     else -> PanelApprovalKindLabel.Request
 }
 
@@ -563,9 +582,9 @@ internal fun panelApprovalKindLabel(kind: String): PanelApprovalKindLabel = when
  * instead of a generic failure, and never to a blind retry of the approval.
  */
 enum class PanelApprovalGuidance {
-    NeedsSelection, NeedsVerification, RejectUnsupported, NeedsChoice, NeedsHumanAction,
-    Expired, AlreadyDecided, NotPending, NotSettled, CardMissing, Unsupported, NotFound,
-    DecisionUnavailable,
+    NeedsSelection, NeedsVerification, RejectUnsupported, NeedsChoice, NeedsReview,
+    NeedsHumanAction, NeedsChatChoice, NeedsChatAction, Expired, AlreadyDecided,
+    NotPending, NotSettled, CardMissing, Unsupported, NotFound, DecisionUnavailable,
 }
 
 internal fun panelApprovalGuidance(code: String?): PanelApprovalGuidance? =
@@ -574,7 +593,10 @@ internal fun panelApprovalGuidance(code: String?): PanelApprovalGuidance? =
         "needs_verification" -> PanelApprovalGuidance.NeedsVerification
         "reject_unsupported" -> PanelApprovalGuidance.RejectUnsupported
         "needs_choice" -> PanelApprovalGuidance.NeedsChoice
+        "needs_review" -> PanelApprovalGuidance.NeedsReview
         "needs_human_action" -> PanelApprovalGuidance.NeedsHumanAction
+        "needs_chat_choice" -> PanelApprovalGuidance.NeedsChatChoice
+        "needs_chat_action" -> PanelApprovalGuidance.NeedsChatAction
         "expired" -> PanelApprovalGuidance.Expired
         "already_decided" -> PanelApprovalGuidance.AlreadyDecided
         "not_pending" -> PanelApprovalGuidance.NotPending
@@ -835,8 +857,14 @@ private val PANEL_APPROVAL_TITLE_PREFIX_ZH: Map<String, String> = mapOf(
     "Approve network policy change" to "批准网络策略变更",
     "Approve goal" to "批准目标",
     "Goal needs a decision" to "目标需要你决定",
+    "Goal needs your review" to "目标待你验收",
     "Goal needs your action" to "目标需要你处理",
     "Review message draft" to "审阅消息草稿",
+    "Review text message" to "审阅短信草稿",
+    "Choose an option" to "请你选择",
+    "Provide secret" to "提供密钥",
+    "Fill out form" to "填写表单",
+    "Take over computer" to "接管电脑",
 )
 
 /**

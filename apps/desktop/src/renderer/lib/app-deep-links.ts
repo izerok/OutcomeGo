@@ -25,6 +25,8 @@ const ENTERPRISE_BLOCKED_SETTINGS_ANCHORS = new Set<SettingsAnchor>([
   "inference-provider",
   "inference-model",
   "inference-reasoning",
+  "web-search-provider",
+  "web-fetch-provider",
 ]);
 
 export const isEnterpriseBlockedSettingsAnchor = (anchor: SettingsAnchor): boolean =>

@@ -14,6 +14,7 @@ export interface ResolvedSttStage {
   kind: VoiceRouteKind;
   baseUrl: string;
   apiKey: string;
+  resolveRequestHeaders?: (signal?: AbortSignal) => Promise<Record<string, string>>;
   model: string;
   language: string;
   // Cloud-specific metadata when kind is volcengine/deepgram
@@ -25,6 +26,7 @@ export interface ResolvedTtsStage {
   kind: VoiceRouteKind;
   baseUrl: string;
   apiKey: string;
+  resolveRequestHeaders?: (signal?: AbortSignal) => Promise<Record<string, string>>;
   model: string;
   voice: string;
   language: string;
@@ -118,6 +120,7 @@ export class VoiceProviderRegistry {
         kind: "compatible",
         baseUrl: stage.baseUrl,
         apiKey: stage.apiKey || undefined,
+        resolveRequestHeaders: stage.resolveRequestHeaders,
         model: stage.model,
         language: stage.language,
         fetchImpl: this.options.fetchImpl,
@@ -183,6 +186,7 @@ export class VoiceProviderRegistry {
         kind: "compatible",
         baseUrl: stage.baseUrl,
         apiKey: stage.apiKey || undefined,
+        resolveRequestHeaders: stage.resolveRequestHeaders,
         model: stage.model,
         voice: stage.voice,
         format: stage.format,

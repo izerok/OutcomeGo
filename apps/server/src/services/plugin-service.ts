@@ -62,6 +62,10 @@ import { migrateLegacyBitwardenInstallation } from "./plugin/bitwarden-migration
 import { appendEvent, forwardServiceMethod, serviceEffect, toJson } from "./service-utils";
 import { ConnectorFileTransfers } from "./plugin/file-transfers";
 import { parseAuthMode } from "../auth-mode";
+import {
+  EnterprisePluginPolicyService,
+  type EffectiveEnterprisePluginPolicy,
+} from "./enterprise-plugin-policy-service";
 
 // Health checks before stopped processes resumed on use wrote this for every
 // connection whose process was missing after a restart.
@@ -115,6 +119,8 @@ export class PluginService {
   onConnectionReady?: (tx: Prisma.TransactionClient, connectionId: string) => Promise<void>;
   beforeConnectionsRemoved?: (tx: Prisma.TransactionClient, connectionIds: string[]) => Promise<void>;
 
+  readonly enterprisePluginPolicy: EnterprisePluginPolicyService;
+
   constructor(
     private readonly prisma: PrismaClient,
     private readonly computerFetch?: (path: string, init?: RequestInit) => Promise<Response>,
@@ -123,8 +129,13 @@ export class PluginService {
       "syncPluginSkillCache" | "writeConnectorSecret"
     >,
     /** The skill library the Bots read; the management view and its skill routes use it. */
-    skillLibrary?: Pick<AgentDataStore, "listSkills" | "saveLibrarySkill" | "deleteLibrarySkill">
+    skillLibrary?: Pick<AgentDataStore, "listSkills" | "saveLibrarySkill" | "deleteLibrarySkill">,
+    enterprisePluginPolicy?: EnterprisePluginPolicyService
   ) {
+    this.enterprisePluginPolicy = enterprisePluginPolicy ?? new EnterprisePluginPolicyService();
+    this.enterprisePluginPolicy.setOnPolicyInvalidated((policy) =>
+      this.enforceRevokedPlugins(policy)
+    );
     this.management = new PluginManagement(
       prisma,
       () => this.marketplace.plugins(),
@@ -139,7 +150,8 @@ export class PluginService {
       () => this.catalog(),
       (key) => this.definition(key),
       this.publicUrl,
-      skillLibrary
+      skillLibrary,
+      this.enterprisePluginPolicy
     );
 
     this.transport = new PluginTransport(prisma, this.http, this.publicUrl, computerFetch);
@@ -169,10 +181,15 @@ export class PluginService {
       (id) => this.connect(id),
       (...args) => this.executeInvocation(...args),
       agentData,
-      id => this.transport.providerAccessToken(id)
+      id => this.transport.providerAccessToken(id),
+      this.enterprisePluginPolicy
     );
 
-    this.invocations = new PluginInvocations(prisma, (...args) => this.executeInvocation(...args));
+    this.invocations = new PluginInvocations(
+      prisma,
+      (...args) => this.executeInvocation(...args),
+      this.enterprisePluginPolicy
+    );
     if (computerFetch) {
       this.healthTimer = setInterval(() => {
         void this.refreshLocalConnections();
@@ -185,16 +202,58 @@ export class PluginService {
 
   deliverConnectedChannel = forwardServiceMethod(() => this.connectors.deliverConnectedChannel);
 
-  syncFileCaches = async (): Promise<void> => {
-    if (!this.agentData) return;
+  syncEnterpriseCatalog = async () => {
+    if (!this.enterprisePluginPolicy.isEnterpriseManaged()) return { synced: false };
+    const builtIn = await this.marketplace.plugins();
+    return this.enterprisePluginPolicy.syncBuiltinCatalogToHub(builtIn);
+  };
+
+  /**
+   * Spec 017.7.2: Enforces revoked plugin permissions immediately upon Hub policy directive:
+   * - Stops active MCP/stdio/http runtimes for revoked installed plugins
+   * - Strips revoked plugin skills from Bot runtime skill cache via syncFileCaches()
+   * - Preserves stored DB credentials and installation records so employee can unbind/uninstall cleanly.
+   */
+  enforceRevokedPlugins = async (policy: EffectiveEnterprisePluginPolicy): Promise<void> => {
+    if (!policy.managed) return;
     const installations = await this.prisma.pluginInstallation.findMany({
       where: { status: "installed" },
-      orderBy: { installedAt: "asc" },
+      include: { connections: true },
     });
+    for (const inst of installations) {
+      const stillAllowed =
+        policy.policyStatus === "synced" &&
+        policy.allowedPluginKeys.has(inst.pluginKey.toLowerCase());
+      if (stillAllowed) continue;
+      for (const conn of inst.connections) {
+        await this.stopRuntime(conn.id, conn.transport).catch(() => undefined);
+      }
+    }
+    await this.syncFileCaches().catch(() => undefined);
+  };
+
+  syncFileCaches = async (): Promise<void> => {
+    if (!this.agentData) return;
+    const [installations, enterprisePolicy] = await Promise.all([
+      this.prisma.pluginInstallation.findMany({
+        where: { status: "installed" },
+        orderBy: { installedAt: "asc" },
+      }),
+      this.enterprisePluginPolicy.isEnterpriseManaged()
+        ? this.enterprisePluginPolicy.getEffectivePolicy()
+        : Promise.resolve(undefined),
+    ]);
+    const allowedInstallations = enterprisePolicy?.managed
+      ? enterprisePolicy.policyStatus === "synced"
+        ? installations.filter((inst) =>
+            enterprisePolicy.allowedPluginKeys.has(inst.pluginKey.toLowerCase())
+          )
+        : []
+      : installations;
     try {
       const privateSkills = await this.prisma.pluginPrivateSkill.findMany();
       await this.agentData.syncPluginSkillCache([
-        ...installations.flatMap((installation) => {
+        ...allowedInstallations.flatMap((installation) => {
           const plugin = definitionFromManifest(installation.manifest);
           if (!plugin) return [];
           return [
@@ -247,7 +306,22 @@ export class PluginService {
   };
 
   private catalog = async (): Promise<PluginDefinition[]> => {
-    return this.management.catalog();
+    const localCatalog = await this.management.catalog();
+    if (!this.enterprisePluginPolicy.isEnterpriseManaged()) {
+      return localCatalog;
+    }
+    const enterpriseHosted =
+      await this.enterprisePluginPolicy.resolveEnterpriseCatalogDefinitions();
+    if (enterpriseHosted.length === 0) {
+      return localCatalog;
+    }
+    const merged = new Map<string, PluginDefinition>(
+      localCatalog.map((plugin) => [plugin.key, plugin])
+    );
+    for (const plugin of enterpriseHosted) {
+      merged.set(plugin.key, plugin);
+    }
+    return [...merged.values()];
   };
 
   private definition = async (pluginKey: string): Promise<PluginDefinition | undefined> =>
@@ -474,13 +548,24 @@ export class PluginService {
   };
 
   install = (pluginKey: string, values: Record<string, ConfigValue> = {}) =>
-    this.installations.install(pluginKey, values);
+    serviceEffect(async () => {
+      await this.enterprisePluginPolicy.assertPluginInstallAllowed(pluginKey);
+      return Effect.runPromise(this.installations.install(pluginKey, values));
+    });
 
-  addCustomMcp = forwardServiceMethod(() => this.installations.addCustomMcp);
+  addCustomMcp = (input: Parameters<PluginInstallations["addCustomMcp"]>[0]) =>
+    serviceEffect(async () => {
+      await this.enterprisePluginPolicy.assertCustomMcpAllowed();
+      return Effect.runPromise(this.installations.addCustomMcp(input));
+    });
 
   uninstall = forwardServiceMethod(() => this.installations.uninstall);
 
-  updateEnvironment = forwardServiceMethod(() => this.installations.updateEnvironment);
+  updateEnvironment = (pluginKey: string, values: Record<string, ConfigValue>) =>
+    serviceEffect(async () => {
+      await this.enterprisePluginPolicy.assertPluginAllowed(pluginKey, { mode: "manage" });
+      return Effect.runPromise(this.installations.updateEnvironment(pluginKey, values));
+    });
 
   testTool = (connectionId: string, input: PluginTestInput) =>
     serviceEffect(async () => {

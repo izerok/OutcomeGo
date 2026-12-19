@@ -60,7 +60,7 @@ function GroupReaders({ readers }: { readers: BotView[] }) {
                 className="group-reader-breathe"
                 style={{ animationDelay: `${index * -400}ms` }}
               >
-                <BotAvatar bot={seat.bot} className="!size-[18px]" mode="still" />
+                <BotAvatar bot={seat.bot} size="chip" mode="still" />
               </span>
             </span>
           </span>

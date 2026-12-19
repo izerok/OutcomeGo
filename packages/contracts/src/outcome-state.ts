@@ -65,3 +65,17 @@ export const workThreadIsFinished = (status: WorkItemStatus) =>
 
 export const workThreadCanStop = (thread: Pick<OutcomeWorkThreadView, "status" | "waitingOnDependency">) =>
   !workThreadIsFinished(thread.status) && !thread.waitingOnDependency;
+
+/** The kinds shown as goals (execution-focused); shared by every goal list so entry points never disagree. */
+export const GOAL_OUTCOME_KINDS = ["standard", "tracked", "scheduled_once"] as const satisfies readonly OutcomeKind[];
+
+export const GOAL_OUTCOME_STATUSES: readonly OutcomeStatus[] = [
+  ...new Set(GOAL_OUTCOME_KINDS.flatMap((kind): readonly OutcomeStatus[] => OUTCOME_STATUSES_BY_KIND[kind])),
+];
+
+/** Goal statuses that are finished; everything else is still "open" in a goal list. */
+export const FINISHED_GOAL_STATUSES: ReadonlySet<OutcomeStatus> = new Set<OutcomeStatus>(["accepted", "cancelled"]);
+
+export const OPEN_GOAL_STATUSES: readonly OutcomeStatus[] = GOAL_OUTCOME_STATUSES.filter(
+  (status) => !FINISHED_GOAL_STATUSES.has(status),
+);

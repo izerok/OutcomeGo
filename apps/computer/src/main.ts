@@ -20,6 +20,7 @@ import {
 import {
   COMPUTER_API_PATHS,
   parseComputerInferenceRequest,
+  parseComputerStreamInferenceRequest,
 } from "@outcomego/contracts/service-protocol";
 import { parseImageGenerationTestInput } from "@outcomego/contracts/image-generation";
 import { Schema } from "effect";
@@ -362,7 +363,10 @@ const server = Bun.serve({
         if (!body || typeof body.providerId !== "string" || typeof body.modelId !== "string") {
           return json({ error: "providerId, modelId, and reasoning are required" }, 400);
         }
-        const settings = serverInferenceSettings(body.providerId, body.modelId, body.reasoning);
+        const settings = serverInferenceSettings(body.providerId, body.modelId, body.reasoning, {
+          contextWindowLimit: body.contextWindowLimit,
+          compactionThresholdPercent: body.compactionThresholdPercent,
+        });
         await runtime.verifyInferenceSettings(settings);
         return json({ settings });
       }
@@ -976,6 +980,63 @@ const server = Bun.serve({
           typeof body.sessionPath === "string" ? body.sessionPath : undefined
         );
         return json({ ok: true });
+      }
+
+      if (request.method === "POST" && url.pathname === COMPUTER_API_PATHS.inferenceStream) {
+        const rawBody = await request.json();
+        const isolation = extractRequestIsolationContext(request, rawBody, url.searchParams);
+        if (isolation.controlTokenEpoch !== undefined) {
+          const bodyEpochCheck = lifecycle.validateAndAdvanceEpochs(isolation.controlTokenEpoch);
+          if (!bodyEpochCheck.ok) {
+            return json(
+              {
+                error: bodyEpochCheck.error,
+                currentControlEpoch: bodyEpochCheck.currentControlEpoch,
+              },
+              bodyEpochCheck.status
+            );
+          }
+        }
+        const body = parseComputerStreamInferenceRequest(rawBody);
+        const cwd = safePath(
+          typeof body.cwd === "string" ? body.cwd : workspaceRoot,
+          isolation.directoryScope
+        );
+        const abort = new AbortController();
+        const signal = AbortSignal.any([request.signal, abort.signal]);
+        const encoder = new TextEncoder();
+        const iterator = runtime.streamInfer({ ...body, cwd, signal });
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const next = await iterator.next();
+              if (next.done) {
+                controller.close();
+                return;
+              }
+              controller.enqueue(encoder.encode(JSON.stringify(next.value) + "\n"));
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              controller.enqueue(
+                encoder.encode(
+                  JSON.stringify({ type: "error", code: "inference_failed", message }) + "\n"
+                )
+              );
+              controller.close();
+            }
+          },
+          cancel() {
+            abort.abort();
+            void iterator.return?.();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "content-type": "application/x-ndjson; charset=utf-8",
+            "cache-control": "no-store",
+          },
+        });
       }
 
       if (request.method === "POST" && url.pathname === COMPUTER_API_PATHS.inference) {

@@ -123,7 +123,7 @@ export const resolveGroupResponderIds = (
 };
 
 /**
- * specs/020: who a user message wakes in a coordinated group. @all/@everyone wakes everyone,
+ * specs/021: who a user message wakes in a coordinated group. @all/@everyone wakes everyone,
  * @member wakes only the named members, and a plain message follows the wake policy:
  * chief_first wakes only the coordinator, all_turns wakes everyone. A coordinator who is
  * not among the (active) members falls back to the first member so the user is not left
@@ -221,7 +221,7 @@ export const resolveVoiceResponders = (
 };
 
 /**
- * specs/020: who a spoken transcript wakes in a coordinated group. Naming a
+ * specs/021: who a spoken transcript wakes in a coordinated group. Naming a
  * participant (or everyone) wakes exactly them, like a text @; a transcript that
  * names nobody follows the wake policy among the voice participants: all_turns
  * wakes every participant, chief_first wakes the coordinator when they are in the

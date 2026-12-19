@@ -715,12 +715,15 @@ model SavedSkill {
   frontmatter Json     @default("{}")
   sourceTemplateId String?
   sourceTemplateVersion String?
+  enterpriseAssetId String?
+  managedByEnterprise Boolean @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([name], map: "outcomego_saved_skill_name_idx")
   @@index([updatedAt], map: "outcomego_saved_skill_updated_at_idx")
   @@index([sourceTemplateId, sourceTemplateVersion], map: "outcomego_saved_skill_source_template_idx")
+  @@index([enterpriseAssetId], map: "outcomego_saved_skill_enterprise_asset_idx")
   @@map("outcomego_saved_skill")
 }
 
@@ -2120,6 +2123,10 @@ model HostMachine {
   // Skips the approval card for every SendIMessage on this Mac.
   messagesSendWithoutAsking Boolean @default(false)
   messagesAllowedRecipients MessagesAllowedRecipient[]
+  // Screen control as the desktop reports it; null permissions mean no report (not a Mac,
+  // or an older app). Ignored in enterprise spaces.
+  screenEnabled Boolean @default(false)
+  screenPermissions Json?
   grants HostMachineGrant[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2241,6 +2248,8 @@ model FeatureSettings {
   environmentNote String?
   /// Owner-tunable business numbers (specs/004.10 design §2.6): only the keys the owner changed, stored flat.
   taskPolicy Json?
+  /// When the activity panel first ran on this server: older runs are never listed, so an upgrade starts with a clean log.
+  activityPanelSince DateTime?
   updatedAt DateTime @updatedAt
   @@map("outcomego_feature_settings")
 }
@@ -2997,9 +3006,9 @@ model GroupTask {
   assignee Bot? @relation("GroupTaskAssignee", fields: [assigneeBotId], references: [id], onDelete: SetNull)
   /// Completion summary, blocked reason or cancel reason.
   note String?
-  /// specs/020: evidence a member attached when reporting delegated work.
+  /// specs/021: evidence a member attached when reporting delegated work.
   evidence String?
-  /// specs/020: set atomically when the delegation fence woke the coordinator once (parent task).
+  /// specs/021: set atomically when the delegation fence woke the coordinator once (parent task).
   summaryWokenAt DateTime?
   /// Monotonic; every successful change adds one.
   revision Int @default(1)
@@ -3023,23 +3032,6 @@ model GroupTaskRequest {
 
   @@index([taskId], map: "outcomego_group_task_request_task_id_idx")
   @@map("outcomego_group_task_request")
-}
-
-/// specs/021-统筹群模式: the one goal a coordinated group works towards. Stages are a JSON list
-/// of { title, status, evidence, reworkReason }; status is drafting/active/paused/complete/stopped.
-model GroupGoal {
-  id String @id @default(uuid()) @db.Uuid
-  channelId String @unique @db.Uuid
-  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
-  title String @default("")
-  criteria String @default("")
-  status String @default("drafting")
-  stages Json @default("[]")
-  revision Int @default(1)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-
-  @@map("outcomego_group_goal")
 }
 
 // ---------------------------------------------------------------------------
@@ -3310,4 +3302,75 @@ model TemplateProvenance {
   @@index([spaceId, templateId, templateVersion], map: "outcomego_template_provenance_space_template_idx")
   @@index([spaceId, policyStatus], map: "outcomego_template_provenance_space_policy_status_idx")
   @@map("outcomego_template_provenance")
+}
+
+/// specs/021-统筹群模式: the one goal a coordinated group works towards. Stages are a JSON list
+/// of { title, status, evidence, reworkReason }; status is drafting/active/paused/complete/stopped.
+model GroupGoal {
+  id String @id @default(uuid()) @db.Uuid
+  channelId String @unique @db.Uuid
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  title String @default("")
+  criteria String @default("")
+  status String @default("drafting")
+  stages Json @default("[]")
+  revision Int @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("outcomego_group_goal")
+}
+
+/// Spec 017.7.1: Independent enterprise skill installations synchronized from Hub 006.1.
+/// Managed skills live in isolated `enterprise-skills/` directories and are physically removed
+/// immediately when Hub publishes a TOOL_SUSPENDED PolicyDirective.
+model EnterpriseSkillInstallation {
+  id String @id @default(uuid()) @db.Uuid
+  enterpriseId String
+  ownerUserId String
+  assetId String
+  assetKey String
+  assetName String
+  assetVersion String
+  scopeType String
+  botId String? @db.Uuid
+  savedSkillSlug String @unique
+  contentSha256 String
+  policyStatus String @default("active")
+  suspendedReason String?
+  lastPolicyVersion String @default("1")
+  installedAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([enterpriseId, policyStatus], map: "outcomego_ent_skill_inst_ent_status_idx")
+  @@index([enterpriseId, assetId], map: "outcomego_ent_skill_inst_ent_asset_idx")
+  @@index([enterpriseId, assetKey], map: "outcomego_ent_skill_inst_ent_key_idx")
+  @@index([botId], map: "outcomego_ent_skill_inst_bot_idx")
+  @@map("outcomego_enterprise_skill_installation")
+}
+
+/// Spec 017.7.1: Read-only normalized enterprise knowledge pack files downloaded from Hub 006.1
+/// and mounted into `<botDir>/enterprise-knowledge/` for Agent retrieval & Read.
+model EnterpriseKnowledgeMount {
+  id String @id @default(uuid()) @db.Uuid
+  enterpriseId String
+  botId String @db.Uuid
+  assetId String?
+  assetKey String?
+  fileId String
+  originalFilename String
+  normalizedFilename String
+  normalizedFormat String @default("md")
+  localRelPath String
+  sha256 String
+  policyStatus String @default("active")
+  suspendedReason String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([enterpriseId, botId, policyStatus], map: "outcomego_ent_knowledge_mount_bot_status_idx")
+  @@index([enterpriseId, assetId], map: "outcomego_ent_knowledge_mount_asset_idx")
+  @@index([enterpriseId, assetKey], map: "outcomego_ent_knowledge_mount_key_idx")
+  @@index([enterpriseId, fileId], map: "outcomego_ent_knowledge_mount_file_idx")
+  @@map("outcomego_enterprise_knowledge_mount")
 }

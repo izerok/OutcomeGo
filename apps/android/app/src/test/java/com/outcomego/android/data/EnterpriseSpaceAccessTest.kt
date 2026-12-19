@@ -230,7 +230,8 @@ class EnterpriseSpaceAccessTest {
         assertTrue(personalRestored is SessionRestoreResult.Restored)
         assertEquals("personal", (personalRestored as SessionRestoreResult.Restored).session.spaceKind)
 
-        // Enterprise space 401 -> clears ONLY enterprise partition & returns EnterpriseRevoked
+        // Enterprise space 401 -> expires ONLY the enterprise entry (kept for prefilled
+        // re-login) & returns EnterpriseRevoked
         val sharedPrefs = InMemorySharedPreferences()
         val sharedStore = AndroidSecureSessionStore(sharedPrefs)
         sharedStore.write(
@@ -268,8 +269,8 @@ class EnterpriseSpaceAccessTest {
         )
         val revokedResult = revokedGateway.restoreSessionState()
         assertTrue(revokedResult is SessionRestoreResult.EnterpriseRevoked)
-        assertNull(sharedStore.read(entHash))
-        assertNotNull(sharedStore.read(personalHash))
+        assertEquals("", sharedStore.read(entHash)?.token)
+        assertEquals("personal-token", sharedStore.read(personalHash)?.token)
 
         // Enterprise space network failure -> EnterprisePausedOffline & blocks write operations without falling back
         sharedStore.write(
@@ -394,7 +395,7 @@ class EnterpriseSpaceAccessTest {
         assertTrue(restrictedError is OutcomeGoRequestException)
         assertNotNull(restrictedStore.read(entHash))
 
-        // 3. 403 enterprise_session_revoked -> clears enterprise partition (signOut)
+        // 3. 403 enterprise_session_revoked -> expires the entry but keeps it for prefilled re-login
         val (revokedGateway, revokedStore) = restoredEnterpriseGateway { req ->
             if (req.path == "/api/auth/sign-out") MobileResponse(200, body = "{}")
             else MobileResponse(
@@ -403,8 +404,9 @@ class EnterpriseSpaceAccessTest {
             )
         }
         val revokedError = runCatching { revokedGateway.pollEvents(0) }.exceptionOrNull()
-        assertTrue(revokedError is OutcomeGoRequestException)
-        assertNull(revokedStore.read(entHash))
+        assertTrue(revokedError is SessionExpiredException)
+        assertEquals("", revokedStore.read(entHash)?.token)
+        assertTrue(revokedGateway.listSavedSpaces().single().needsSignIn)
     }
 
     @Test
@@ -490,6 +492,151 @@ class EnterpriseSpaceAccessTest {
         assertTrue(switchedBack is SessionRestoreResult.Restored)
         assertEquals("Alice", (switchedBack as SessionRestoreResult.Restored).session.accountName)
         assertTrue(switchedBack.session.isEnterprise)
+    }
+
+    @Test
+    fun switchValidationRejectsDeadPersonalTargetAndKeepsCurrentSession() = runBlocking {
+        val currentHash = computeSessionPartitionHash("personal", "https://current.example.com", null, "user-1")
+        val deadHash = computeSessionPartitionHash("personal", "https://dead.example.com", null, "user-2")
+        val store = AndroidSecureSessionStore(InMemorySharedPreferences())
+        store.write(
+            deadHash,
+            Session(
+                server = "https://dead.example.com",
+                token = "tok-dead",
+                userId = "user-2",
+                createdAt = "2026-12-15T00:00:00Z",
+                spaceKind = "personal",
+            ),
+        )
+        store.write(
+            currentHash,
+            Session(
+                server = "https://current.example.com",
+                token = "tok-current",
+                userId = "user-1",
+                createdAt = "2026-12-15T00:00:00Z",
+                spaceKind = "personal",
+            ),
+        )
+        val gateway = buildGateway(
+            transport = FakeTransport { server, _, req ->
+                when {
+                    server == "https://dead.example.com" && req.path == "/api/auth/get-session" ->
+                        MobileResponse(401, body = """{"error":{"message":"Expired"}}""")
+                    req.path == "/api/auth/get-session" ->
+                        MobileResponse(200, body = """{"user":{"id":"user-1","username":"jackson"}}""")
+                    else -> MobileResponse(200, body = "{}")
+                }
+            },
+            sessionStore = store,
+        )
+        assertTrue(gateway.restoreSessionState() is SessionRestoreResult.Restored)
+
+        val validation = gateway.validatePartition(deadHash)
+        assertTrue(validation is SpaceSwitchValidation.Rejected)
+        assertTrue((validation as SpaceSwitchValidation.Rejected).needsSignIn)
+        // Current session untouched; dead entry retained without its token.
+        assertEquals("tok-current", store.read(currentHash)?.token)
+        assertEquals("", store.read(deadHash)?.token)
+        assertTrue(gateway.listSavedSpaces().first { it.partitionHash == deadHash }.needsSignIn)
+
+        val rejected = gateway.switchToPartition(deadHash)
+        assertTrue(rejected is SessionRestoreResult.SwitchRejected)
+        assertEquals(currentHash, gateway.listSavedSpaces().first().partitionHash)
+    }
+
+    @Test
+    fun switchValidationAllowsOfflinePersonalTarget() = runBlocking {
+        val hash = computeSessionPartitionHash("personal", "https://offline.example.com", null, "user-1")
+        val store = AndroidSecureSessionStore(InMemorySharedPreferences())
+        store.write(
+            hash,
+            Session(
+                server = "https://offline.example.com",
+                token = "tok-offline",
+                userId = "user-1",
+                createdAt = "2026-12-15T00:00:00Z",
+                spaceKind = "personal",
+            ),
+        )
+        val gateway = buildGateway(
+            transport = FakeTransport { _, _, _ -> throw IOException("unreachable") },
+            sessionStore = store,
+        )
+        assertEquals(SpaceSwitchValidation.Allowed, gateway.validatePartition(hash))
+        assertEquals("tok-offline", store.read(hash)?.token)
+    }
+
+    @Test
+    fun restorePersonal401ExpiresEntryAndPrefillsInsteadOfDeleting() = runBlocking {
+        val hash = computeSessionPartitionHash("personal", "https://home.example.com", null, "user-1")
+        val store = AndroidSecureSessionStore(InMemorySharedPreferences())
+        store.write(
+            hash,
+            Session(
+                server = "https://home.example.com",
+                token = "tok-expired",
+                userId = "user-1",
+                createdAt = "2026-12-15T00:00:00Z",
+                spaceKind = "personal",
+            ),
+        )
+        val gateway = buildGateway(
+            transport = FakeTransport { _, _, _ ->
+                MobileResponse(401, body = """{"error":{"message":"Expired"}}""")
+            },
+            sessionStore = store,
+        )
+        val result = gateway.restoreSessionState()
+        assertTrue(result is SessionRestoreResult.SessionExpired)
+        assertEquals("https://home.example.com", (result as SessionRestoreResult.SessionExpired).server)
+        assertEquals("user-1", result.userId)
+        assertEquals("", store.read(hash)?.token)
+        assertTrue(gateway.listSavedSpaces().single().needsSignIn)
+
+        // Restarting with the retained entry reports the same prefill, not a blank sign-in.
+        val again = gateway.restoreSessionState()
+        assertTrue(again is SessionRestoreResult.SessionExpired)
+    }
+
+    @Test
+    fun stale401AfterSwitchDoesNotExpireNewSession() = runBlocking {
+        val hash = computeSessionPartitionHash("personal", "https://home.example.com", null, "user-1")
+        val store = AndroidSecureSessionStore(InMemorySharedPreferences())
+        store.write(
+            hash,
+            Session(
+                server = "https://home.example.com",
+                token = "tok-live",
+                userId = "user-1",
+                createdAt = "2026-12-15T00:00:00Z",
+                spaceKind = "personal",
+            ),
+        )
+        lateinit var gateway: HttpMobileGateway
+        var firstPoll = true
+        gateway = buildGateway(
+            transport = FakeTransport { _, _, req ->
+                when {
+                    req.path == "/api/auth/get-session" ->
+                        MobileResponse(200, body = """{"user":{"id":"user-1","username":"jackson"}}""")
+                    firstPoll -> {
+                        firstPoll = false
+                        // Simulate a space switch landing while this poll is in flight,
+                        // then the old space's 401 arriving late.
+                        gateway.switchSpaceToSignIn()
+                        MobileResponse(401, body = """{"error":{"message":"Expired"}}""")
+                    }
+                    else -> MobileResponse(200, body = "{}")
+                }
+            },
+            sessionStore = store,
+        )
+        assertTrue(gateway.restoreSessionState() is SessionRestoreResult.Restored)
+        val error = runCatching { gateway.pollEvents(0) }.exceptionOrNull()
+        assertTrue(error is OutcomeGoRequestException)
+        assertEquals("tok-live", store.read(hash)?.token)
     }
 
     private fun buildGateway(

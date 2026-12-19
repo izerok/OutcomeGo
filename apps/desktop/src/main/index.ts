@@ -69,6 +69,20 @@ import {
 import { DurableSendJournalStore } from "./durable-send-journal-store";
 import { startHostBridge } from "./host/bridge";
 import { HostCapabilities } from "./host/capabilities";
+import { ElectronScreenConfirmWindow } from "./host/screen/confirm-window";
+import { ScreenController } from "./host/screen/controller";
+import { ElectronScreenBackend } from "./host/screen/electron-capture";
+import {
+  DesktopScreenStreamClient,
+  handleScreenEnrollmentConnectionChange,
+  HostScreenFrameStream,
+} from "./host/screen/frame-stream";
+import { ElectronScreenControlOverlay } from "./host/screen/overlay";
+import {
+  resolveDevTargetApp,
+  ScreenPermissionsCoordinator,
+} from "./host/screen/permissions";
+import { normalizeHighRiskRuleConfig } from "./host/screen/risk-guard";
 import { NativeActionReceipts } from "./host/action-receipts";
 import { isAddressInUseError } from "./host/bridge-listener";
 import { HostJobManager } from "./host/job-manager";
@@ -198,6 +212,35 @@ const messagesAccess =
         ),
       ])
     : null;
+// Screen control is macOS-only in Phase 1. The native helper runs from app.asar.unpacked when packaged.
+const screenInputHelperPath =
+  process.platform === "darwin"
+    ? join(
+        import.meta.dirname.replace(/app\.asar(?=[\\/]|$)/, "app.asar.unpacked"),
+        "screen-input"
+      )
+    : null;
+const screenBackend =
+  process.platform === "darwin"
+    ? new ElectronScreenBackend({ helperPath: screenInputHelperPath })
+    : null;
+const screenPermissionsCoordinator = screenBackend
+  ? new ScreenPermissionsCoordinator({
+      readPermissions: () => screenBackend.permissions(),
+      requestScreenRecording: () => screenBackend.requestScreenRecording(),
+      requestAccessibilityPrompt: () => systemPreferences.isTrustedAccessibilityClient(true),
+      openExternal: (url) => shell.openExternal(url),
+      reportEnrollment: async () => {
+        await machineEnrollment?.report();
+      },
+      devTargetApp: resolveDevTargetApp(app.isPackaged, process.execPath),
+    })
+  : null;
+let screenControlOverlay: ElectronScreenControlOverlay | null = null;
+let screenControlConfirmWindow: ElectronScreenConfirmWindow | null = null;
+let screenStreamClient: DesktopScreenStreamClient | null = null;
+let screenFrameStream: HostScreenFrameStream | null = null;
+let screenController: ScreenController | null = null;
 let enrollmentServerUrl: string | null = null;
 let enrollmentPartitionKey: string | null = null;
 const windowBackground = () => (nativeTheme.shouldUseDarkColors ? "#080808" : "#fbfbfb");
@@ -1319,6 +1362,7 @@ const computerSettingsView = (settings: ComputerSettings) => ({
   ...settings,
   machine: { ...localMachine, label: settings.machineLabel ?? localMachine.label },
   messagesSupported: !!messagesAccess,
+  screenControlSupported: !!screenBackend,
 });
 let computerClipboardActive = false;
 ipcMain.on("outcomego:computer-clipboard-active", (event, active: unknown) => {
@@ -1360,7 +1404,13 @@ ipcMain.handle("outcomego:computer:update", async (event, input: unknown) => {
   if (
     !record ||
     !Object.keys(record).length ||
-    Object.keys(record).some((key) => key !== "machineLabel" && key !== "messagesEnabled")
+    Object.keys(record).some(
+      (key) =>
+        key !== "machineLabel" &&
+        key !== "messagesEnabled" &&
+        key !== "screenControlEnabled" &&
+        key !== "screenConfirmRules"
+    )
   )
     throw new Error("Invalid computer settings");
   if (
@@ -1373,12 +1423,34 @@ ipcMain.handle("outcomego:computer:update", async (event, input: unknown) => {
     (typeof record.messagesEnabled !== "boolean" || !messagesAccess)
   )
     throw new Error("Messages is available on a Mac only");
+  if (
+    "screenControlEnabled" in record &&
+    (typeof record.screenControlEnabled !== "boolean" || !screenBackend)
+  )
+    throw new Error("Screen control is available on a Mac only");
+  if (
+    "screenConfirmRules" in record &&
+    (!record.screenConfirmRules ||
+      typeof record.screenConfirmRules !== "object" ||
+      Array.isArray(record.screenConfirmRules) ||
+      !screenBackend)
+  )
+    throw new Error("Invalid screen confirmation rules");
   const updated = await requireComputerSettings(event).update({
     ...(typeof record.machineLabel === "string" ? { machineLabel: record.machineLabel } : {}),
     ...(typeof record.messagesEnabled === "boolean"
       ? { messagesEnabled: record.messagesEnabled }
       : {}),
+    ...(typeof record.screenControlEnabled === "boolean"
+      ? { screenControlEnabled: record.screenControlEnabled }
+      : {}),
+    ...("screenConfirmRules" in record
+      ? { screenConfirmRules: normalizeHighRiskRuleConfig(record.screenConfirmRules) }
+      : {}),
   });
+  if (record.screenControlEnabled === false) {
+    screenController?.abortAll("screen_off");
+  }
   await machineEnrollment?.report();
   return computerSettingsView(updated);
 });
@@ -1434,6 +1506,40 @@ ipcMain.handle("outcomego:computer:messages-permissions", async (event, request:
     return permissions;
   }
   return messagesAccess.permissions(0);
+});
+ipcMain.handle("outcomego:computer:screen-permissions", async (event, request: unknown) => {
+  requireAuthSender(event);
+  if (!screenPermissionsCoordinator) return null;
+  return screenPermissionsCoordinator.handle(request);
+});
+const personalScreenSpace = () =>
+  authTokenStore?.activeSpaceKind() === "personal" &&
+  enrollmentPartitionKey === authTokenStore.getActivePartitionSync();
+
+ipcMain.handle("outcomego:computer:voice-screen-machine", async (event) => {
+  requireAuthSender(event);
+  if (!screenBackend || !personalScreenSpace() || !machineEnrollment?.status().connected ||
+      !(await computerSettings?.read())?.screenControlEnabled) return null;
+  const permissions = await screenBackend.permissions();
+  return permissions.accessibility && permissions.screenRecording ? localMachine.machineId : null;
+});
+ipcMain.handle("outcomego:computer:voice-screen-stop", async (event, voiceSessionId: string) => {
+  requireAuthSender(event);
+  await screenController?.voiceSession({ action: "stop", voiceSessionId });
+});
+ipcMain.handle("outcomego:computer:screen-state", (event) => {
+  requireAuthSender(event);
+  return screenController?.state() ?? "idle";
+});
+ipcMain.handle("outcomego:computer:screen-resume", (event) => {
+  requireAuthSender(event);
+  screenController?.resume();
+  return screenController?.state() ?? "idle";
+});
+ipcMain.handle("outcomego:computer:screen-stop", (event) => {
+  requireAuthSender(event);
+  screenController?.stop();
+  return screenController?.state() ?? "idle";
 });
 
 ipcMain.handle("outcomego:performance-snapshot", async (event) => {
@@ -1501,15 +1607,20 @@ const createWindow = async () => {
   });
   // Only a new document: subframe loads and in-page navigation keep the page (and its answers).
   mainWindow.webContents.on("did-start-navigation", (details) => {
-    if (details.isMainFrame && !details.isSameDocument) screenbot.abandonRequests();
+    if (details.isMainFrame && !details.isSameDocument) {
+      screenController?.endVoiceSessions();
+      screenbot.abandonRequests();
+    }
   });
   mainWindow.webContents.on("render-process-gone", () => {
+    screenController?.endVoiceSessions();
     screenBotShortcut.setRecording(false);
     screenbot.abandonRequests();
     // The page that knew what to show is gone; the reloaded one publishes again.
     botDock.reset();
   });
   mainWindow.once("closed", () => {
+    screenController?.endVoiceSessions();
     disposeWindowActivity();
     screenBotShortcut.setRecording(false);
     screenbot.closeOverlay();
@@ -1862,6 +1973,7 @@ ipcMain.handle("outcomego:application-menu-locale", (event, locale: unknown) => 
   applicationMenuLocale = locale;
   rebuildApplicationMenu();
   backgroundTray?.refresh();
+  screenControlOverlay?.refreshLocale();
 });
 
 let trayState: import("../renderer/lib/local-deploy-contract").LocalServerStatus["stack"]["state"] = "not-installed";
@@ -2276,7 +2388,6 @@ if (!hasSingleInstanceLock) {
       // Screenshots and attachments half-written when the app last stopped can't be sent.
       void sweepIncompleteDeliveryStages(deliveryStageDirectory()).catch(() => undefined);
       scheduleDesktopUpdateChecks();
-      const port = Number(process.env.OUTCOMEGO_HOST_BRIDGE_PORT ?? 8791);
       const token = resolveControlToken({
         environmentToken: process.env.OUTCOMEGO_CONTROL_TOKEN,
         cwd: process.cwd(),
@@ -2286,16 +2397,94 @@ if (!hasSingleInstanceLock) {
       });
       const legacyBridge = token !== "local-compose-only-change-me";
       const bridgeToken = legacyBridge ? token : randomBytes(32).toString("base64url");
-      const startBridge = (bridgePort: number) =>
+      const port = process.env.OUTCOMEGO_HOST_BRIDGE_PORT
+        ? Number(process.env.OUTCOMEGO_HOST_BRIDGE_PORT)
+        : legacyBridge
+          ? 8791
+          : 0;
+      if (screenBackend) {
+        screenControlOverlay = new ElectronScreenControlOverlay({
+          preloadPath: join(import.meta.dirname, "screen-control-overlay-preload.cjs"),
+          loadPage: async (window) => {
+            const rendererUrl = devRendererUrl();
+            if (rendererUrl) {
+              await window.loadURL(
+                new URL(
+                  "screen-control-overlay.html",
+                  rendererUrl.endsWith("/") ? rendererUrl : `${rendererUrl}/`
+                ).href
+              );
+            } else {
+              await window.loadFile(
+                join(import.meta.dirname, "..", "dist", "screen-control-overlay.html")
+              );
+            }
+          },
+          locale: () => applicationMenuLocale,
+          onStop: () => screenController?.terminate(),
+          onResume: () => screenController?.resume(),
+        });
+        screenControlConfirmWindow = new ElectronScreenConfirmWindow({
+          preloadPath: join(import.meta.dirname, "screen-control-confirm-preload.cjs"),
+          loadPage: async (window) => {
+            const rendererUrl = devRendererUrl();
+            if (rendererUrl) {
+              await window.loadURL(
+                new URL(
+                  "screen-control-confirm.html",
+                  rendererUrl.endsWith("/") ? rendererUrl : `${rendererUrl}/`
+                ).href
+              );
+            } else {
+              await window.loadFile(
+                join(import.meta.dirname, "..", "dist", "screen-control-confirm.html")
+              );
+            }
+          },
+          locale: () => applicationMenuLocale,
+        });
+        screenStreamClient = new DesktopScreenStreamClient({
+          machineId: localMachine.machineId,
+        });
+        screenFrameStream = new HostScreenFrameStream({
+          backend: screenBackend,
+          sink: screenStreamClient,
+          onVoicePermissionLost: () => screenController?.abortAll("screen_off"),
+          isEnabled: async () => (await computerSettings!.read()).screenControlEnabled,
+        });
+        screenController = new ScreenController({
+          backend: screenBackend,
+          machineId: localMachine.machineId,
+          getLabel: async () => (await computerSettings!.read()).machineLabel ?? localMachine.label,
+          isEnabled: async () => (await computerSettings!.read()).screenControlEnabled,
+          overlay: screenControlOverlay,
+          frameStream: screenFrameStream,
+          confirmer: screenControlConfirmWindow,
+          getRiskRules: async () => (await computerSettings!.read()).screenConfirmRules,
+          onStateChange: (state, reason) => {
+            mainWindow?.webContents.send("outcomego:computer:screen-state-changed", state, reason);
+          },
+          onGrantMissing: () => {
+            mainWindow?.webContents.send("outcomego:screen-grants-needed");
+            if (process.platform === "darwin" && !mainWindow?.isFocused())
+              app.dock?.bounce("informational");
+          },
+        });
+      }
+      const startBridge = (
+        bridgePort: number,
+        hostname = legacyBridge ? "0.0.0.0" : "127.0.0.1"
+      ) =>
         startHostBridge({
           token: bridgeToken,
           port: bridgePort,
-          hostname: legacyBridge ? "0.0.0.0" : "127.0.0.1",
+          hostname,
           terminalDir: join(app.getPath("userData"), "host-terminals"),
           computerSettings: computerSettings!,
           machineId: localMachine.machineId,
           machineLabel: localMachine.label,
           runJob: hostJobs.run,
+          screen: screenController ? { controller: screenController, isPersonal: personalScreenSpace } : undefined,
           capabilities: new HostCapabilities(
             undefined,
             undefined,
@@ -2309,14 +2498,20 @@ if (!hasSingleInstanceLock) {
                 if (process.platform === "darwin" && !mainWindow?.isFocused())
                   app.dock?.bounce("informational");
               },
-            }
+            },
+            screenController
+              ? {
+                  enabled: async () => (await computerSettings!.read()).screenControlEnabled,
+                  controller: screenController,
+                }
+              : undefined
           ),
         });
       try {
         hostBridge = await startBridge(port);
       } catch (error) {
         if (!isAddressInUseError(error)) throw error;
-        hostBridge = await startBridge(0);
+        hostBridge = await startBridge(0, "127.0.0.1");
       }
       const address = hostBridge.address();
       if (!address || typeof address === "string")
@@ -2327,6 +2522,11 @@ if (!hasSingleInstanceLock) {
         localToken: bridgeToken,
         onConnection: (connection) => {
           void browserNetwork?.configure(connection);
+          handleScreenEnrollmentConnectionChange(connection, {
+            screenStreamClient,
+            screenFrameStream,
+            screenController,
+          });
         },
         getToken: async () => (await authTokenStore!.read(enrollmentPartitionKey ?? undefined)).token,
         getIdentity: async () => {
@@ -2341,6 +2541,18 @@ if (!hasSingleInstanceLock) {
                   },
                 }
               : {}),
+            ...(screenBackend
+              ? {
+                  screen: {
+                    enabled: settings.screenControlEnabled,
+                    ...await (async () => {
+                      const permissions = await screenBackend.permissions();
+                      screenPermissionsCoordinator?.noteReported(permissions);
+                      return permissions;
+                    })(),
+                  },
+                }
+              : {}),
           };
         },
       });
@@ -2349,7 +2561,10 @@ if (!hasSingleInstanceLock) {
         localMachine.machineId,
         new NetworkConsentStore(join(app.getPath("userData"), "browser-network-consent.json"))
       );
-      powerMonitor.on("suspend", () => browserNetwork?.setSuspended(true));
+      powerMonitor.on("suspend", () => {
+        browserNetwork?.setSuspended(true);
+        screenController?.abortAll("system_suspend");
+      });
       powerMonitor.on("resume", () => browserNetwork?.setSuspended(false));
       if (enrollmentServerUrl) machineEnrollment.configure(enrollmentServerUrl);
 
@@ -2400,6 +2615,12 @@ app.on("before-quit", (event) => {
   screenBotShortcut.dispose();
   screenbot.dispose();
   botDock.dispose();
+  screenController?.dispose();
+  screenFrameStream?.dispose();
+  screenStreamClient?.stop("disposed");
+  screenControlOverlay?.dispose();
+  screenControlConfirmWindow?.dispose();
+  screenBackend?.dispose();
   isQuitting = true;
   mainWindow?.webContents.send("outcomego:notifications:activity-changed");
   if (desktopUpdateTimer) clearInterval(desktopUpdateTimer);

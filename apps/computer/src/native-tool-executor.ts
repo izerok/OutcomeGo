@@ -1,5 +1,6 @@
 import { MachineDirectory } from "./machine-directory";
-import { DESKTOP_MESSAGES_TOOLS } from "@outcomego/contracts/desktop-capability-names";
+import { sanitizeHostScreenError } from "./host-screen-privacy";
+import { DESKTOP_MESSAGES_TOOLS, HOST_SCREEN_TOOL_NAME } from "@outcomego/contracts/desktop-capability-names";
 import type { TaskConfiguration } from "@outcomego/contracts/task-configuration";
 import type { ChildProcess } from "node:child_process";
 import { Readable } from "node:stream";
@@ -104,7 +105,33 @@ const textResult = (
 export interface CopyFileInput { computer_path?: string; box_path?: string; machineId: string }
 
 export class NativeToolExecutor {
-  async desktopCapability(tool: string, botId: string, args: unknown, signal?: AbortSignal, callId?: string, channelId?: string): Promise<Record<string, any>> {
+  async desktopCapability(
+    tool: string,
+    botId: string,
+    args: unknown,
+    signal?: AbortSignal,
+    callId?: string,
+    channelId?: string,
+    routeBotId?: string
+  ): Promise<Record<string, any>> {
+    if (tool === HOST_SCREEN_TOOL_NAME) {
+      // HostScreen runs only on a Mac with screen control enabled; the server picks one when the call names none.
+      const { machineId: requested, ...rest } = (args ?? {}) as Record<string, unknown>;
+      if (!this.machines) throw new Error("HostScreen needs the OutcomeGo server's computer directory");
+      const selectionBotId = routeBotId ?? botId;
+      const selectionChannelId = routeBotId && routeBotId !== botId ? undefined : channelId;
+      const machineId = await this.machines.screenMachine(
+        selectionBotId,
+        selectionChannelId,
+        typeof requested === "string" ? requested : undefined,
+        signal
+      );
+      try {
+        return await this.hostFetch(HOST_BRIDGE_PATHS.capabilities, { tool, botId, arguments: rest, callId, machineId }, signal, undefined, 15 * 60_000);
+      } catch (error) {
+        throw sanitizeHostScreenError(error, rest);
+      }
+    }
     if (!(DESKTOP_MESSAGES_TOOLS as readonly string[]).includes(tool)) {
       const machineId = await this.machines?.preferred(botId, channelId, signal);
       return this.hostFetch(HOST_BRIDGE_PATHS.capabilities, { tool, botId, arguments: args, callId, machineId }, signal, undefined, 15 * 60_000);
@@ -119,6 +146,11 @@ export class NativeToolExecutor {
   /** Whether any connected Mac offers Messages right now. */
   messagesAvailable(signal?: AbortSignal): Promise<boolean> {
     return this.machines ? this.machines.messagesAvailable(signal).catch(() => false) : Promise.resolve(false);
+  }
+
+  /** Whether any connected Mac offers screen control right now. */
+  screenAvailable(signal?: AbortSignal): Promise<boolean> {
+    return this.machines ? this.machines.screenAvailable(signal).catch(() => false) : Promise.resolve(false);
   }
   private readonly shellJobs: ShellJobRegistry;
   private readonly liveShells = new Map<string, { scope: string; channelId?: string; background: boolean; stop: () => void }>();
@@ -229,6 +261,7 @@ export class NativeToolExecutor {
     routing: {
       channelId?: string;
       automationRunId?: string;
+      voiceTaskRunId?: string;
       secrets?: string[];
       secretEnvironment?: Record<string, string>;
       allowedRoot?: string;
@@ -261,7 +294,9 @@ export class NativeToolExecutor {
     const savedEnvironment = await loadShellEnvironment(this.terminalDir, scope, environment ?? { ...process.env, ...AGENT_SEARCH_PATHS }, environment);
     const secrets = routing.secrets ?? [];
 
-    const shellId = String(randomInt(100000, 2147483647));
+    // The durable shell receipt and the completion wake both preserve this identifier.
+    const prefix = routing.voiceTaskRunId ? "voice_" + routing.voiceTaskRunId + "_" : "";
+    const shellId = prefix + randomInt(100000, 2147483647);
     const outputPath = resolve(this.terminalDir, `${shellId}.log`);
     const outputFile = createWriteStream(outputPath, {
       flags: "wx",
@@ -559,7 +594,7 @@ export class NativeToolExecutor {
 
   async listMachines(signal?: AbortSignal): Promise<AgentToolResult<Record<string, unknown>>> {
     const response = this.machines ? {machines:await this.machines.list(signal)} : await this.hostFetch(HOST_BRIDGE_PATHS.machines,{},signal,parseHostMachinesResponse);
-    return textResult(JSON.stringify({ machines: response.machines.map(machine => ({ machineId:machine.machineId, label:machine.label, connected:(machine as HostMachine & {connected?:boolean}).connected ?? true, messages:(machine as {messages?:string}).messages ?? "unavailable" })) }, null, 2), {
+    return textResult(JSON.stringify({ machines: response.machines.map(machine => ({ machineId:machine.machineId, label:machine.label, connected:(machine as HostMachine & {connected?:boolean}).connected ?? true, messages:(machine as {messages?:string}).messages ?? "unavailable", screen:(machine as {screen?:string}).screen ?? "unavailable" })) }, null, 2), {
       machines: response.machines,
     });
   }

@@ -9,6 +9,9 @@ import { publicWebUrl, validatePublicWebUrl } from "./public-web-url";
 import { MAX_WEB_DOWNLOAD } from "./builtin-fetch";
 
 export interface FetchConfiguration {
+  mode?: "hub_proxy";
+  proxyUrl?: string;
+  controlToken?: string;
   /** Omitted: the built-in fetcher. null: fetch is turned off. */
   provider?: FetchProvider | null;
   apiKey?: string;
@@ -173,8 +176,11 @@ export class FetchProviderClient {
       throw new Error("WebFetch requires a URL of at most 8000 characters");
     publicWebUrl(value);
     const configured = await this.configuration(signal);
-    const provider = configured.provider === undefined ? DEFAULT_FETCH_PROVIDER : configured.provider;
     signal?.throwIfAborted();
+    if (configured.mode === "hub_proxy" && configured.proxyUrl) {
+      return this.fetchViaHubProxy(configured.proxyUrl, configured.controlToken ?? "", value, signal);
+    }
+    const provider = configured.provider === undefined ? DEFAULT_FETCH_PROVIDER : configured.provider;
     const entries = configured.providers?.length
       ? configured.providers
       : provider
@@ -211,6 +217,82 @@ export class FetchProviderClient {
       };
     if (attempts.length === 1) throw new Error(first);
     throw new Error(`Web fetch failed after trying ${attempts.length} provider${attempts.length === 1 ? "" : "s"}: ${errors.join(" | ")}`);
+  }
+
+  private async fetchViaHubProxy(
+    proxyUrl: string,
+    controlToken: string,
+    value: string,
+    signal?: AbortSignal,
+  ): Promise<FetchResult> {
+    const validatedUrl = (await this.validate(value, signal)).href;
+    const timeout = AbortSignal.timeout(65_000);
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let response: Response;
+    try {
+      response = await this.request(proxyUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${controlToken}`,
+        },
+        body: JSON.stringify({ url: validatedUrl }),
+        redirect: "error",
+        signal: requestSignal,
+      });
+    } catch {
+      signal?.throwIfAborted();
+      throw new Error("Enterprise Hub web fetch gateway could not be reached. Retry shortly or contact your administrator.");
+    }
+    if (!response.ok) {
+      const detail = await providerMessage(response);
+      if (response.status === 403) {
+        return {
+          configured: false,
+          provider: null,
+          message:
+            detail ||
+            "Web fetch is disabled for your account or department by your enterprise administrator. Never ask for API keys.",
+        };
+      }
+      if (response.status === 503) {
+        return {
+          configured: false,
+          provider: null,
+          message:
+            detail ||
+            "Enterprise web fetch is turned off in OutcomeGo Hub. Contact your enterprise administrator.",
+        };
+      }
+      throw new Error(detail || `Enterprise web fetch failed (HTTP ${response.status}).`);
+    }
+    const body = await boundedJson(response, MAX_WEB_DOWNLOAD);
+    signal?.throwIfAborted();
+    if (body.mode === "builtin") {
+      return { configured: true, provider: "builtin" };
+    }
+    const providerRaw = text(body.provider);
+    const provider = (
+      providerRaw && providerRaw !== "builtin" && providerRaw in FETCH_PROVIDERS ? providerRaw : "exa"
+    ) as Exclude<FetchProvider, "builtin">;
+    const content = text(body.text);
+    if (!content.trim()) {
+      throw new Error("Enterprise Hub web fetch returned empty page content.");
+    }
+    const rawProv = record(body.provenance);
+    const sourceRaw = text(rawProv.source);
+    const provenance: FetchProvenance = {
+      source: sourceRaw === "cached" || sourceRaw === "crawled" ? sourceRaw : "unknown",
+    };
+    const note = text(body.note) || undefined;
+    return {
+      configured: true,
+      provider,
+      url: text(body.url) || validatedUrl,
+      text: content,
+      provenance,
+      ...(note ? { note } : {}),
+    };
   }
 
   private async fetchOne(provider: Exclude<FetchProvider, "builtin">, apiKey: string, value: string, signal?: AbortSignal): Promise<FetchResult> {

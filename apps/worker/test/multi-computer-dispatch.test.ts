@@ -135,20 +135,16 @@ describe("Spec 017.5 · P0-1 Worker multi-computer turn dispatch", () => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url.includes("/api/v1/models/authorize-invocation")) {
           return Response.json({
-            authorized: true,
+            allowed: true,
+            decision: "allow",
+            reasonCode: "OK",
             invocationId: "inv-1",
-            capability: "chat",
-            providerId: "hub-managed",
-            modelId: "chat-primary",
-            reasoning: "medium",
-            hubRouteHandle: "handle-short-1",
-            invocationHandle: "handle-short-1",
-            invocationToken: "tok-short-1",
-            hubGatewayUrl: "https://hub.acme.example/api/v1/models/gateway",
-            costBearer: { enterpriseId: "ent-acme" },
+            capabilitySlot: "chat",
+            executionLeaseId: "lease_short_1",
+            gatewayUrl: "https://hub.acme.example/api/v1/models/gateway",
           });
         }
-        return Response.json({ policyConfirmed: true, enabledCapabilities: [] });
+        return Response.json({ enterpriseId: "ent-acme", capabilities: {}, acpAllowed: false });
       };
       worker.prisma = {
         $executeRaw: async () => 0,
@@ -285,7 +281,9 @@ describe("Spec 017.5 · P0-1 Worker multi-computer turn dispatch", () => {
     }
   });
 
-  test("personal mode bots fall back to worker.computerUrl without enterprise isolation headers or targetComputerContext", async () => {
+  for (const digest of [false, true]) test(digest
+    ? "voice-digest-silent crosses WakeWorker dispatch with no reply, preview, speech or plugin capabilities"
+    : "personal mode bots fall back to worker.computerUrl without enterprise isolation headers or targetComputerContext", async () => {
     delete process.env.OUTCOMEGO_SERVER_KIND;
     delete process.env.OUTCOMEGO_ENTERPRISE_ID;
 
@@ -347,7 +345,7 @@ describe("Spec 017.5 · P0-1 Worker multi-computer turn dispatch", () => {
             inferenceReasoning: null,
           }),
         },
-        channelMessage: { findUnique: async () => null },
+        channelMessage: { findUnique: async () => digest ? { metadata: { voice: {} } } : null },
         externalMessageReceipt: { findFirst: async () => null },
         appSettings: { findUnique: async () => null },
         featureSettings: { findUnique: async () => null },
@@ -363,6 +361,7 @@ describe("Spec 017.5 · P0-1 Worker multi-computer turn dispatch", () => {
       worker.messaging = {
         platformPrompt: async () => ({
           instructions: "Personal prompt",
+          directTextReply: digest, replyPreview: digest,
           userInfo: {},
           todoUpdate: "",
         }),
@@ -391,8 +390,8 @@ describe("Spec 017.5 · P0-1 Worker multi-computer turn dispatch", () => {
         deliveryId: null,
         triggerMessageId: "msg-1",
         inboxId: "inbox-1",
-        inboxType: "user.message",
-        origin: "user",
+        inboxType: digest ? "voice-digest-silent" : "user.message",
+        origin: digest ? "event" : "user",
         runtimeProfile: "agent",
         subagentType: null,
         content: "Hello personal bot",
@@ -413,6 +412,13 @@ describe("Spec 017.5 · P0-1 Worker multi-computer turn dispatch", () => {
       expect(req.headers[WORKER_CONTROL_EPOCH_HEADER]).toBeUndefined();
       expect(req.headers[WORKER_DIRECTORY_SCOPE_HEADER]).toBeUndefined();
       expect(req.body.targetComputerContext).toBeUndefined();
+      if (digest) {
+        expect(req.body).toMatchObject({
+          requestSource: "voice-digest-silent", runtimeEngine: "pi", disableHostScreen: true, dynamicNamespaces: [],
+        });
+        for (const field of ["voiceSpeech", "voiceNarration", "directTextReply", "replyPreviewAttempt", "pluginRuntimePackages"])
+          expect(req.body).not.toHaveProperty(field);
+      }
     } finally {
       defaultComputer.server.stop(true);
     }

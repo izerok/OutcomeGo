@@ -1425,6 +1425,9 @@ export function PluginDetail({
   );
   const [dismissedSetupIds, setDismissedSetupIds] = useState<string[]>([]);
   const install = installFor(data, plugin.key);
+  const enterpriseBlocked =
+    install?.enterpriseGovernance?.state === "revoked" ||
+    install?.enterpriseGovernance?.state === "policy_unavailable";
   const setupFieldHasValue = (field: PluginCatalogItemView["setupFields"][number]) => {
     const value = setupValues[field.key] ?? field.default;
     if (field.type === "boolean") return value === true;
@@ -1447,7 +1450,7 @@ export function PluginDetail({
     .filter((entry) => entry.pluginKey === plugin.key)
     .slice(0, 8);
   const dshSetup = setupConnection && supportsDshWorkWebhook(setupConnection);
-  const setupCard = setupConnection && plugin.setup ? <PluginSetupCard
+  const setupCard = !enterpriseBlocked && setupConnection && plugin.setup ? <PluginSetupCard
     key={setupConnection.id}
     busy={busy === setupConnection.id}
     connection={setupConnection}
@@ -1515,7 +1518,30 @@ export function PluginDetail({
         {plugin.description}
       </p>
 
-      {install?.status === "installed" && plugin.key === "dingtalk-workspace" ? (
+      {enterpriseBlocked ? (
+        <div
+          role="alert"
+          data-testid="enterprise-plugin-revoked-banner"
+          className="mt-4 max-w-[720px] rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[12px] leading-5 text-amber-800 dark:text-amber-200"
+        >
+          <div className="font-medium">
+            {install?.enterpriseGovernance?.state === "policy_unavailable"
+              ? "暂时无法连接企业 Hub 校验插件权限"
+              : "企业权限已收回"}
+          </div>
+          <p className="mt-1">
+            {install?.enterpriseGovernance?.reason ||
+              "管理员已收回你所在部门对该插件的使用权限，已停止新操作与工具调用；本地历史凭据已保留，你可随时点击右上角「卸载」或断开/移除账号。"}
+          </p>
+        </div>
+      ) : install?.enterpriseGovernance?.usageGuidelines ? (
+        <div className="mt-3 max-w-[720px] rounded-[10px] bg-black/[0.03] px-3.5 py-2.5 text-[12px] leading-5 text-foreground-secondary dark:bg-white/[0.04]">
+          <span className="font-medium text-foreground">企业使用规范：</span>
+          {install.enterpriseGovernance.usageGuidelines}
+        </div>
+      ) : null}
+
+      {install?.status === "installed" && !enterpriseBlocked && plugin.key === "dingtalk-workspace" ? (
         <Suspense fallback={null}>
           <DingTalkSetup onStatusChange={onDingTalkStatusChange} />
         </Suspense>
@@ -1524,7 +1550,7 @@ export function PluginDetail({
         <h3 className="mb-2 text-[13px] font-medium">{t("Usage tips")}</h3>
         <p className="mb-3 text-[12px] text-foreground-secondary">{t("Choose a recipe to fill your Bot’s message box. Review and send it when ready.")}</p>
         <div className="grid gap-2 sm:grid-cols-2">{plugin.usageTips.map((tip) => <button key={tip.title} type="button"
-          disabled={!install || !onUseRecipe} onClick={() => onUseRecipe?.(tip.prompt)}
+          disabled={!install || !onUseRecipe || enterpriseBlocked} onClick={() => onUseRecipe?.(tip.prompt)}
           className="rounded-[10px] bg-foreground/[0.045] p-3 text-left hover:bg-foreground/[0.08] disabled:opacity-45">
           <span className="block text-[12px] font-medium">{tip.title}</span>
           <span className="mt-1 block text-[11px] leading-4 text-foreground-secondary">{tip.prompt}</span>
