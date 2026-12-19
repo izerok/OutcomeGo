@@ -15,14 +15,14 @@ export async function assertEnterpriseConnectionAllowed(
   app: RouteContext["app"],
   connectionId: string
 ): Promise<void> {
-  if (!isEnterpriseModelManaged() && !app.plugins.enterprisePluginPolicy.isEnterpriseManaged()) return;
+  if (!isEnterpriseModelManaged() && !app.plugins.enterprisePluginPolicy?.isEnterpriseManaged()) return;
   const connection = await app.prisma?.pluginConnection?.findUnique({
     where: { id: connectionId },
     select: { installation: { select: { pluginKey: true } } },
   });
   if (connection?.installation?.pluginKey) {
-    if (app.plugins.enterprisePluginPolicy.isEnterpriseManaged()) {
-      await app.plugins.enterprisePluginPolicy.assertPluginAllowed(
+    if (app.plugins.enterprisePluginPolicy?.isEnterpriseManaged()) {
+      await app.plugins.enterprisePluginPolicy!.assertPluginAllowed(
         connection.installation.pluginKey,
         { mode: "manage" }
       );
@@ -36,8 +36,8 @@ export async function assertEnterprisePluginActionAllowed(
   app: RouteContext["app"],
   pluginKey: string
 ): Promise<void> {
-  if (app.plugins.enterprisePluginPolicy.isEnterpriseManaged()) {
-    await app.plugins.enterprisePluginPolicy.assertPluginAllowed(pluginKey, { mode: "manage" });
+  if (app.plugins.enterprisePluginPolicy?.isEnterpriseManaged()) {
+    await app.plugins.enterprisePluginPolicy!.assertPluginAllowed(pluginKey, { mode: "manage" });
     return;
   }
   assertEnterprisePluginAllowed(pluginKey);
@@ -47,8 +47,8 @@ export async function assertEnterprisePluginSourceActionAllowed(
   app: RouteContext["app"],
   sourceUrl?: string | null
 ): Promise<void> {
-  if (app.plugins.enterprisePluginPolicy.isEnterpriseManaged()) {
-    await app.plugins.enterprisePluginPolicy.assertCustomPluginSourceAllowed(sourceUrl);
+  if (app.plugins.enterprisePluginPolicy?.isEnterpriseManaged()) {
+    await app.plugins.enterprisePluginPolicy!.assertCustomPluginSourceAllowed(sourceUrl);
     return;
   }
   assertEnterprisePluginSourceAllowed(sourceUrl);

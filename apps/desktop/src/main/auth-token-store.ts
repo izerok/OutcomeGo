@@ -339,7 +339,7 @@ export class DesktopAuthTokenStore {
   }
 
   activeSpaceKind(): AuthTokenPartitionMeta["spaceKind"] {
-    return this.state.partitions[this.getActivePartitionSync()]?.spaceKind;
+    return this.state?.partitions[this.getActivePartitionSync()]?.spaceKind;
   }
 
   getActivePartitionSync(): string {

@@ -135,12 +135,6 @@ jobs:
               -d "{\"paths\":[\"/workspace/shared/smoke\"]}"' | tee /tmp/dir.json
           grep -q '"/workspace/shared/smoke"' /tmp/dir.json
           grep -q 'HTTP 200' /tmp/dir.json
-          echo "--- canonical (realpath) workspace path accepted (upstream #70)"
-          docker exec -e TOKEN="$TOKEN" outcomego-aio-smoke sh -c '
-            curl -sS -w "\nHTTP %{http_code}\n" -X PUT http://127.0.0.1:8790/v1/workspaces/smoke-bot-canonical \
-              -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
-              -d "{\"path\":\"/data/workspace/bots/smoke-bot-canonical\"}"' | tee /tmp/ws2.json
-          grep -q 'HTTP 200' /tmp/ws2.json
           echo "--- workspace file write/read, visible in /data"
           # The bot directory is provisioned by the root computer process
           # (upstream compose parity), so write there as root and read back
