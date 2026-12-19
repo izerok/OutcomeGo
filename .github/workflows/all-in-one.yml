@@ -218,12 +218,12 @@ jobs:
           }, re.source);
           for (let i=0;i<10;i++){
             if (await page.$("[data-back-to-bot-list]")) break;
-            const clicked = await clickByText(/^start exploring$/)
-              || await clickByText(/^skip( for now)?$/)
-              || await clickByText(/^create a bot$/)
-              || await clickByText(/^continue$/)
-              || await clickByText(/^get started$/);
-            console.log(`mobile-flow step ${i}:`, clicked);
+            const clicked = await clickByText(/^start exploring/)
+              || await clickByText(/^skip/)
+              || await clickByText(/^create a bot/)
+              || await clickByText(/^continue/)
+              || await clickByText(/^get started/);
+            console.log(`mobile-flow step ${i}:`, clicked, await page.evaluate(() => [...document.querySelectorAll("button")].map(e=>(e.innerText||"").trim()).filter(Boolean).slice(0,12).join(" | ")));
             await page.waitForTimeout(4000);
           }
           await page.waitForSelector("[data-back-to-bot-list]", { timeout: 60000 });
