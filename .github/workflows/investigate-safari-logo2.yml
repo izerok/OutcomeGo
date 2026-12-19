@@ -1,0 +1,106 @@
+name: Investigate Safari logo bundle
+on:
+  push:
+    branches: [investigate/safari-logo2]
+permissions:
+  contents: read
+  packages: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Pull published image and extract web bundle
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          docker pull ghcr.io/izerok/outcomego-all-in-one:upstream-v0.2.1-safari
+          docker image inspect ghcr.io/izerok/outcomego-all-in-one:upstream-v0.2.1-safari --format 'id={{.Id}} digests={{.RepoDigests}} size={{.Size}}'
+          cid=$(docker create ghcr.io/izerok/outcomego-all-in-one:upstream-v0.2.1-safari)
+          mkdir -p /tmp/web
+          docker cp "$cid:/opt/outcomego/server/web/." /tmp/web/
+          docker rm "$cid"
+          echo "--- web tree"
+          find /tmp/web -type f | sort | head -100
+          echo "--- counts"
+          find /tmp/web -name '*.js' | wc -l; find /tmp/web -name '*.css' | wc -l
+          du -sh /tmp/web
+          echo "--- index.html"
+          cat /tmp/web/index.html
+      - name: Feature strings and API scan
+        run: |
+          set -uo pipefail
+          cd /tmp/web
+          echo "--- feature strings (file:count)"
+          for s in "Load failed" "Try again" "requestIdleCallback" "AbortSignal.any" "randomUUID" "outcomego-boot-shell" "Loading workspace"; do
+            echo "== $s"
+            grep -rl -- "$s" . | head -10 || true
+            grep -r -- "$s" . | wc -l
+          done
+          echo "--- API occurrences across JS (total lines matching)"
+          for s in structuredClone ResizeObserver IntersectionObserver "Array.fromAsync" findLast findLastIndex "Object.hasOwn" "Promise.withResolvers" "URL.canParse" "crypto.subtle" "navigator.clipboard" Notification visualViewport matchMedia "document.getAnimations" "Element.prototype" "replaceChildren" "queueMicrotask" "globalThis" "BigInt" "WeakRef" "FinalizationRegistry" "navigator.storage" "showOpenFilePicker" "OffscreenCanvas" "createImageBitmap" "CompressionStream" "DecompressionStream" "TextEncoderStream" "ReadableStream" "WritableStream" "TransformStream" "navigator.locks" "navigator.wakeLock" "scheduler" "requestIdleCallback" "AbortSignal.timeout" "AbortSignal.any" "AbortController" "CSS.supports" "adoptedStyleSheets" "ShadowRoot" "customElements" "BroadcastChannel" "SharedWorker" "Atomics" "SharedArrayBuffer" "WebAssembly" "importScripts" "navigator.serviceWorker" "matchMedia" "getComputedStyle" "scrollIntoView" "setPointerCapture" "PointerEvent" "TouchEvent" "KeyboardEvent" "ResizeObserver" "MutationObserver" "PerformanceObserver" "IntersectionObserver" "requestAnimationFrame" "cancelIdleCallback" "structuredClone" "Intl.Segmenter" "Intl.ListFormat" "Intl.DisplayNames" "Intl.RelativeTimeFormat" "Intl.NumberFormat" "DateTimeFormat" "toSorted" "toReversed" "toSpliced" "with(" "groupBy" "Object.groupBy" "Map.groupBy" "Promise.allSettled" "Promise.any" "String.prototype.replaceAll" "replaceAll" "at(-" ".at(" "hasOwn" "cause" "Error.cause" "AggregateError" "WeakMap" "Proxy" "Reflect" "Symbol.asyncIterator" "asyncIterator" "getOrInsert" "Float16Array" "Uint8Array.fromBase64" "toBase64" "RegExp.escape" "Iterator" "Set.prototype" "difference" "intersection" "isSubsetOf"; do
+            c=$(grep -r --include='*.js' -F -- "$s" . 2>/dev/null | wc -l)
+            if [ "$c" != "0" ]; then echo "$s $c"; fi
+          done
+          echo "--- CSS features"
+          for s in ":has(" "oklch" "color-mix" "@layer" "@container" "@property" "dvh" "svh" "lvh" "cqw" "text-wrap" "field-sizing" "interpolate-size" "anchor(" "scroll-timeline" "view-timeline" "@starting-style" "transition-behavior" "overlay" "light-dark("; do
+            c=$(grep -r --include='*.css' -F -- "$s" . 2>/dev/null | wc -l)
+            echo "$s $c"
+          done
+          echo "--- regex flags / syntax markers in JS"
+          for s in '/v' 'using ' 'await using' 'static {' '#private' 'import(' 'import.meta' 'export {' 'class ' '?.' '??' '**' '...' '=>'; do
+            c=$(grep -r --include='*.js' -F -- "$s" . 2>/dev/null | wc -l)
+            echo "$s $c"
+          done
+      - name: Syntax parse per chunk at Safari targets (esbuild)
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/scan && cd /tmp/scan && npm init -y >/dev/null 2>&1 && npm i --no-audit --no-fund esbuild@0.25.5 acorn@8.14.1 >/dev/null 2>&1 && echo installed
+          cat > /tmp/scan/scan.mjs <<'EOF'
+          import { transform } from 'esbuild';
+          import * as acorn from 'acorn';
+          import { readdirSync, readFileSync, statSync } from 'node:fs';
+          import { join } from 'node:path';
+          const root='/tmp/web';
+          const files=[];
+          const walk=(d)=>{for(const e of readdirSync(d,{withFileTypes:true})){const p=join(d,e.name); if(e.isDirectory())walk(p); else if(e.name.endsWith('.js'))files.push(p);}};
+          walk(root); files.sort();
+          console.log('js files',files.length);
+          for(const target of ['safari18','safari17','safari16.4','safari16','safari15','safari14']){
+            let ok=0; const fails=[];
+            for(const f of files){
+              const code=readFileSync(f,'utf8');
+              try{ await transform(code,{loader:'js',target,format:'esm'}); ok++; }
+              catch(e){ fails.push(f.replace(root+'/','')+' :: '+String(e.message||e).split('\n').slice(0,4).join(' | ')); }
+            }
+            console.log(`ESBUILD target=${target} ok=${ok}/${files.length} fails=${fails.length}`);
+            for(const x of fails.slice(0,20)) console.log('  FAIL',x);
+          }
+          for(const ecma of [2024,2023,2022,2021,2020]){
+            let ok=0; const fails=[];
+            for(const f of files){
+              const code=readFileSync(f,'utf8');
+              try{ acorn.parse(code,{ecmaVersion:ecma,sourceType:'module'}); ok++; }
+              catch(e){ fails.push(f.replace(root+'/','')+' :: '+e.message); }
+            }
+            console.log(`ACORN ecma=${ecma} ok=${ok}/${files.length} fails=${fails.length}`);
+            for(const x of fails.slice(0,20)) console.log('  FAIL',x);
+          }
+          // entry chunk identification
+          const html=readFileSync(join(root,'index.html'),'utf8');
+          console.log('--- index.html script/link refs');
+          for(const m of html.matchAll(/(?:src|href)="([^"]+)"/g)) console.log(m[1]);
+          EOF
+          node /tmp/scan/scan.mjs
+      - name: Entry chunk head and imports
+        run: |
+          set -uo pipefail
+          cd /tmp/web
+          entry=$(grep -oE 'assets/[^"]+\.js' index.html | head -1)
+          echo "entry=$entry size=$(stat -c%s "$entry")"
+          head -c 2000 "$entry"; echo
+          echo "--- modulepreload refs"
+          grep -oE 'assets/[^"]+' index.html | sort -u
+          echo "--- largest js"
+          find . -name '*.js' -printf '%s %p\n' | sort -nr | head -20
