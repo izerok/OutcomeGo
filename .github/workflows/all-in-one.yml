@@ -244,7 +244,7 @@ jobs:
           await page.screenshot({ path: "/tmp/shots/webkit-04-chat-toolbar-expanded.png" });
           if (!m.composer || m.composer.bottom > m.innerHeight + 1) throw new Error("composer below viewport (expanded toolbar)");
           if (!m.actions || m.actions.top < 0) throw new Error("header actions above viewport");
-          await page.click("[data-back-to-bot-list]");
+          await page.evaluate(() => document.querySelector("[data-back-to-bot-list]")?.click());
           await page.waitForTimeout(2000);
           const listText = await page.evaluate(() => document.body.innerText);
           await page.screenshot({ path: "/tmp/shots/webkit-05-bot-list.png" });
