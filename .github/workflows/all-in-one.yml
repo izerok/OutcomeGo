@@ -1,0 +1,379 @@
+name: All-in-one image
+
+# Build, smoke-test and publish the single-container image
+# (deploy/all-in-one) from the PURE upstream v0.2.2 baseline (head
+# d1068ae; no fork-only features). Fork-sync AIO is a separate tag
+# (:v0.2.2-fork-d1068ae) built from the sync branch. Publishes to GHCR as outcomego-all-in-one with an immutable sha
+# tag plus :upstream-v0.2.2; older tags, :edge and :latest are not
+# touched.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [aio/upstream-v0.2.2]
+    paths:
+      - deploy/all-in-one/**
+      - docker/**
+      - apps/server/**
+      - apps/worker/**
+      - apps/computer/**
+      - apps/desktop/**
+      - packages/**
+      - .github/workflows/all-in-one.yml
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: all-in-one-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-smoke-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build all-in-one image
+        env:
+          TAG: outcomego-all-in-one:smoke
+          OUTCOMEGO_VERSION: "0.2.2"
+        run: docker buildx bake -f deploy/all-in-one/docker-bake.hcl --load --set '*.cache-from=type=gha' --set '*.cache-to=type=gha,mode=max'
+      - name: Image size
+        run: |
+          size=$(docker image inspect outcomego-all-in-one:smoke --format '{{.Size}}')
+          awk -v s="$size" 'BEGIN { printf "image size %.2f GiB (%d bytes)\n", s/1073741824, s }'
+      - name: Smoke test (boot, health, owner login, restart persistence)
+        run: |
+          set -euo pipefail
+          docker volume create outcomego-aio-smoke-data
+          run_container() {
+            docker run -d --name outcomego-aio-smoke \
+              --cap-add ALL \
+              --security-opt seccomp=unconfined \
+              --security-opt apparmor=unconfined \
+              --security-opt label=disable \
+              --security-opt systempaths=unconfined \
+              --device /dev/net/tun:/dev/net/tun \
+              --cgroupns private \
+              -e OUTCOMEGO_OWNER_USERNAME=smoke \
+              -e OUTCOMEGO_OWNER_PASSWORD=smoke-password-123 \
+              -p 127.0.0.1:8787:8787 \
+              -v outcomego-aio-smoke-data:/data \
+              outcomego-all-in-one:smoke
+          }
+          wait_healthy() {
+            for i in $(seq 1 60); do
+              if [ "$(docker inspect -f '{{.State.Running}}' outcomego-aio-smoke 2>/dev/null)" != "true" ]; then
+                echo "container exited during boot" >&2
+                docker logs --tail 200 outcomego-aio-smoke >&2 || true
+                return 1
+              fi
+              if curl -fsS http://127.0.0.1:8787/api/v0/health | grep -q '"status":"ready"'; then
+                echo "health ready after ${i}0s (approx)"; return 0
+              fi
+              sleep 10
+            done
+            echo "health never became ready" >&2
+            docker logs --tail 200 outcomego-aio-smoke >&2 || true
+            return 1
+          }
+          run_container
+          wait_healthy
+          echo "--- processes under supervisord"
+          # Health can answer while supervisord still reports STARTING
+          # (startsecs not yet elapsed); wait for all four to settle.
+          for i in $(seq 1 30); do
+            running=$(docker exec outcomego-aio-smoke supervisorctl -c /etc/supervisor/supervisord.conf status | grep -c RUNNING || true)
+            [ "$running" = "4" ] && break
+            sleep 2
+          done
+          docker exec outcomego-aio-smoke supervisorctl -c /etc/supervisor/supervisord.conf status
+          test "$(docker exec outcomego-aio-smoke supervisorctl -c /etc/supervisor/supervisord.conf status | grep -c RUNNING)" = "4"
+          echo "--- computer health (internal 8790)"
+          docker exec outcomego-aio-smoke curl -fsS http://127.0.0.1:8790/health/live || \
+            docker exec outcomego-aio-smoke curl -fsS http://127.0.0.1:8790/health
+          echo "--- owner login"
+          code=$(curl -sS -o /tmp/login.json -w '%{http_code}' \
+            -X POST http://127.0.0.1:8787/api/auth/login \
+            -H 'content-type: application/json' \
+            -H 'origin: http://127.0.0.1:8787' \
+            -d '{"username":"smoke","password":"smoke-password-123"}')
+          echo "login HTTP $code"
+          test "$code" = "200"
+          echo "--- canonical paths are bind mounts, not symlinks"
+          docker exec outcomego-aio-smoke sh -c '
+            for p in /workspace /home/box /asset-store /box-store /usr/local; do
+              test ! -L "$p" || { echo "$p is still a symlink -> $(readlink "$p")"; exit 1; }
+              test "$(realpath "$p")" = "$p" || { echo "$p realpath is $(realpath "$p")"; exit 1; }
+              awk -v p="$p" '\''$2 == p { f = 1 } END { exit !f }'\'' /proc/mounts || { echo "$p is not a mountpoint"; exit 1; }
+              echo "$p bind mount ok"
+            done'
+          echo "--- bind sources are the matching /data subdirectories"
+          for pair in "/workspace workspace" "/home/box home" "/asset-store asset-store" "/box-store box-store" "/usr/local local"; do
+            set -- $pair
+            docker exec -u box outcomego-aio-smoke sh -c "echo $1 > $1/.aio-bind-probe"
+            test "$(docker exec outcomego-aio-smoke cat /data/$2/.aio-bind-probe)" = "$1"
+            echo "$1 <- /data/$2 ok"
+          done
+          echo "--- workspace provisioning (lexical containment vs realpath)"
+          TOKEN=$(docker exec outcomego-aio-smoke sed -n 's/^OUTCOMEGO_CONTROL_TOKEN=//p' /data/etc/outcomego.env)
+          echo "::add-mask::$TOKEN"
+          docker exec -e TOKEN="$TOKEN" outcomego-aio-smoke sh -c '
+            curl -sS -w "\nHTTP %{http_code}\n" -X PUT http://127.0.0.1:8790/v1/workspaces/smoke-bot \
+              -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+              -d "{\"path\":\"/workspace/bots/smoke-bot\"}"' | tee /tmp/ws.json
+          grep -q '"path":"/workspace/bots/smoke-bot"' /tmp/ws.json
+          grep -q 'HTTP 200' /tmp/ws.json
+          docker exec -e TOKEN="$TOKEN" outcomego-aio-smoke sh -c '
+            curl -sS -w "\nHTTP %{http_code}\n" -X PUT http://127.0.0.1:8790/v1/directories \
+              -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+              -d "{\"paths\":[\"/workspace/shared/smoke\"]}"' | tee /tmp/dir.json
+          grep -q '"/workspace/shared/smoke"' /tmp/dir.json
+          grep -q 'HTTP 200' /tmp/dir.json
+          echo "--- workspace file write/read, visible in /data"
+          # The bot directory is provisioned by the root computer process
+          # (upstream compose parity), so write there as root and read back
+          # as box; the workspace root itself is box-owned and box-writable.
+          docker exec outcomego-aio-smoke sh -c 'ls -ld /workspace /workspace/bots /workspace/bots/smoke-bot; echo smoke-workspace-ok > /workspace/bots/smoke-bot/probe.txt'
+          test "$(docker exec -u box outcomego-aio-smoke cat /workspace/bots/smoke-bot/probe.txt)" = "smoke-workspace-ok"
+          test "$(docker exec outcomego-aio-smoke cat /data/workspace/bots/smoke-bot/probe.txt)" = "smoke-workspace-ok"
+          docker exec -u box outcomego-aio-smoke sh -c 'echo box-ok > /workspace/.aio-box-probe && cat /workspace/.aio-box-probe' 
+          echo "--- backup script"
+          docker exec outcomego-aio-smoke outcomego-backup
+          echo "--- restart persistence (same volume, no owner env)"
+          docker rm -f outcomego-aio-smoke
+          docker run -d --name outcomego-aio-smoke \
+            --cap-add ALL \
+            --security-opt seccomp=unconfined \
+            --security-opt apparmor=unconfined \
+            --security-opt label=disable \
+            --security-opt systempaths=unconfined \
+            --device /dev/net/tun:/dev/net/tun \
+            --cgroupns private \
+            -p 127.0.0.1:8787:8787 \
+            -v outcomego-aio-smoke-data:/data \
+            outcomego-all-in-one:smoke
+          wait_healthy
+          code=$(curl -sS -o /tmp/login2.json -w '%{http_code}' \
+            -X POST http://127.0.0.1:8787/api/auth/login \
+            -H 'content-type: application/json' \
+            -H 'origin: http://127.0.0.1:8787' \
+            -d '{"username":"smoke","password":"smoke-password-123"}')
+          echo "login after restart HTTP $code"
+          test "$code" = "200"
+          echo "--- workspace data survives restart on same volume"
+          test "$(docker exec outcomego-aio-smoke cat /workspace/bots/smoke-bot/probe.txt)" = "smoke-workspace-ok"
+          docker exec outcomego-aio-smoke sh -c 'test ! -L /workspace && test "$(realpath /workspace)" = /workspace && echo "/workspace bind mount ok after recreate"'
+          echo "--- docker restart (same container) rebinds and keeps data"
+          docker restart outcomego-aio-smoke
+          wait_healthy
+          test "$(docker exec outcomego-aio-smoke cat /workspace/bots/smoke-bot/probe.txt)" = "smoke-workspace-ok"
+          docker exec outcomego-aio-smoke sh -c 'test ! -L /workspace && test "$(realpath /workspace)" = /workspace && echo "/workspace bind mount ok after docker restart"'
+          docker logs --tail 50 outcomego-aio-smoke
+      - name: WebKit (iOS Safari) login verification
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/shots && cd /tmp/shots
+          npm init -y >/dev/null 2>&1
+          npm i playwright --no-fund --no-audit >/dev/null 2>&1
+          npx playwright install --with-deps webkit
+          cat > webkit.mjs <<'JS'
+          import { webkit, devices } from "playwright";
+          const browser = await webkit.launch();
+          const context = await browser.newContext({ ...devices["iPhone 13"] });
+          const page = await context.newPage();
+          const logs = [];
+          page.on("pageerror", e => logs.push(`pageerror: ${e.message}`));
+          page.on("requestfailed", r => logs.push(`reqfail: ${r.url()} ${r.failure()?.errorText}`));
+          console.log("UA:", await page.evaluate(() => navigator.userAgent));
+          console.log("requestIdleCallback:", await page.evaluate(() => typeof window.requestIdleCallback));
+          console.log("AbortSignal.any:", await page.evaluate(() => typeof AbortSignal.any));
+          await page.goto("http://127.0.0.1:8787/", { waitUntil: "networkidle", timeout: 60000 });
+          await page.waitForTimeout(3000);
+          await page.screenshot({ path: "/tmp/shots/webkit-01-login.png" });
+          for (const inp of await page.$$("input")) {
+            const meta = await inp.evaluate(e => ({type:e.type, v:e.value}));
+            if (meta.type === "password") await inp.fill("smoke-password-123");
+            else if ((meta.type === "text" || meta.type === "email" || !meta.type) && !meta.v) await inp.fill("smoke");
+          }
+          await page.evaluate(() => {
+            const b = [...document.querySelectorAll("button")].find(e => /sign in|log in|登录/i.test(e.innerText||"") && !e.disabled);
+            if (b) b.click();
+          });
+          let text = "";
+          for (let i=0;i<10;i++){
+            await page.waitForTimeout(5000);
+            text = await page.evaluate(() => document.body.innerText);
+            console.log(`wait-login ${i}:`, text.slice(0,120).replace(/\n/g," "));
+            if (!/Sign in to your server/.test(text) && text.trim().length > 50) break;
+          }
+          await page.screenshot({ path: "/tmp/shots/webkit-02-after-login.png" });
+          // Mobile layout regression: walk onboarding into a bot chat, then
+          // assert the back-to-bot-list entry, header actions and composer
+          // stay inside the visual viewport in both Safari toolbar states
+          // (844 = toolbar collapsed, 664 = toolbar expanded).
+          const clickByText = async (re) => page.evaluate((src) => {
+            const rx = new RegExp(src, "i");
+            const b = [...document.querySelectorAll("button")].find(e => rx.test((e.innerText||"").trim()) && !e.disabled);
+            if (b) { b.click(); return b.innerText.trim(); }
+            return null;
+          }, re.source);
+          for (let i=0;i<10;i++){
+            if (await page.$("[data-back-to-bot-list]")) break;
+            const clicked = await clickByText(/^start exploring/)
+              || await clickByText(/^skip/)
+              || await clickByText(/^create a bot/)
+              || await clickByText(/^continue/)
+              || await clickByText(/^get started/);
+            console.log(`mobile-flow step ${i}:`, clicked, await page.evaluate(() => [...document.querySelectorAll("button")].map(e=>(e.innerText||"").trim()).filter(Boolean).slice(0,12).join(" | ")));
+            await page.waitForTimeout(4000);
+          }
+          await page.waitForSelector("[data-back-to-bot-list]", { timeout: 60000 });
+          await page.waitForSelector("[data-composer-dock]", { timeout: 60000 });
+          const measure = () => page.evaluate(() => {
+            const r = (sel) => { const e=document.querySelector(sel); if(!e) return null; const b=e.getBoundingClientRect(); return {top:b.top,bottom:b.bottom,left:b.left,right:b.right,width:b.width,height:b.height}; };
+            const editor = document.querySelector("[data-prompt-editor] [contenteditable]");
+            return { innerHeight: window.innerHeight, visualHeight: window.visualViewport?.height, visualOffsetTop: window.visualViewport?.offsetTop, back: r("[data-back-to-bot-list]"), actions: r("[data-chat-header-actions]"), composer: r("[data-composer-dock]"), editorFontSize: editor ? parseFloat(getComputedStyle(editor).fontSize) : null, editorFocused: Boolean(editor && (document.activeElement === editor || editor.contains(document.activeElement))), editorContentEditable: editor?.getAttribute("contenteditable") };
+          });
+          let m = await measure();
+          console.log("MOBILE collapsed:", JSON.stringify(m));
+          await page.screenshot({ path: "/tmp/shots/webkit-03-chat-toolbar-collapsed.png" });
+          if (!m.back || m.back.width < 24 || m.back.top < 0) throw new Error("back-to-bot-list not visible");
+          if (!m.composer || m.composer.bottom > m.innerHeight + 1) throw new Error("composer below viewport (collapsed)");
+          await page.setViewportSize({ width: 390, height: 664 });
+          await page.waitForTimeout(1500);
+          m = await measure();
+          console.log("MOBILE expanded:", JSON.stringify(m));
+          await page.screenshot({ path: "/tmp/shots/webkit-04-chat-toolbar-expanded.png" });
+          if (!m.composer || m.composer.bottom > m.innerHeight + 1) throw new Error("composer below viewport (expanded toolbar)");
+          if (!m.actions || m.actions.top < 0) throw new Error("header actions above viewport");
+          // Keyboard state: focus the composer (editable text must be >=16px
+          // or iOS Safari auto-zooms the whole page), then shrink the
+          // viewport to keyboard height and assert the back entry and
+          // composer stay inside the visual viewport.
+          await page.evaluate(() => document.querySelector("[data-prompt-editor] [contenteditable]")?.focus());
+          await page.keyboard.type("hi");
+          await page.setViewportSize({ width: 390, height: 430 });
+          await page.waitForTimeout(1500);
+          // Playwright viewport resize blurs the editor; a real keyboard
+          // keeps focus, so restore it before measuring the keyboard state.
+          await page.evaluate(() => document.querySelector("[data-prompt-editor] [contenteditable]")?.focus());
+          await page.waitForTimeout(500);
+          m = await measure();
+          console.log("MOBILE keyboard:", JSON.stringify(m));
+          await page.screenshot({ path: "/tmp/shots/webkit-05-chat-keyboard.png" });
+          // Focus itself is not asserted: with no model connected the
+          // composer may be disabled in this smoke, and Playwright resize
+          // blurs regardless. The zoom regression is the font-size below;
+          // keyboard geometry is the shrunk visual viewport.
+          if (!m.editorFontSize || m.editorFontSize < 16) throw new Error(`composer editor font-size ${m.editorFontSize}px triggers iOS focus zoom`);
+          if (!m.back || m.back.top < 0 || m.back.bottom > m.innerHeight + 1) throw new Error("back-to-bot-list outside visual viewport (keyboard)");
+          if (!m.composer || m.composer.bottom > m.innerHeight + 1) throw new Error("composer below viewport (keyboard)");
+          if (!m.actions || m.actions.top < 0) throw new Error("header actions above viewport (keyboard)");
+          await page.setViewportSize({ width: 390, height: 664 });
+          await page.waitForTimeout(1000);
+          await page.evaluate(() => document.querySelector("[data-back-to-bot-list]")?.click());
+          await page.waitForTimeout(2000);
+          const listText = await page.evaluate(() => document.body.innerText);
+          await page.screenshot({ path: "/tmp/shots/webkit-06-bot-list.png" });
+          console.log("MOBILE bot list:", listText.slice(0,300).replace(/\n/g," "));
+          if (!/New Bot|Outcome|Go/.test(listText)) throw new Error("bot list did not appear after back");
+          console.log("MOBILE LAYOUT OK: back entry, header and composer inside viewport, bot list reachable");
+          console.log("\n=== WEBKIT AFTER LOGIN ===\n" + text.slice(0,2000));
+          console.log("\n=== WEBKIT LOGS ===\n" + logs.join("\n"));
+          await browser.close();
+          if (/Sign in to your server/.test(text)) { console.error("WEBKIT LOGIN FAILED: still on sign-in"); process.exit(1); }
+          if (!/All systems go|Start exploring|Create a bot|New Bot|Bots do the work|Outcome/.test(text)) {
+            console.error("WEBKIT WORKSPACE DID NOT RENDER (logo-only regression?)"); process.exit(1);
+          }
+          console.log("WEBKIT LOGIN OK: workspace rendered, not logo-only");
+          JS
+          node webkit.mjs 2>&1 | tee /tmp/shots/webkit-log.txt
+          ls -la /tmp/shots/webkit-*.png
+      - name: Screenshot web UI (login, onboarding, create bot)
+        # Evidence artifact for visual inspection; the hard regression gate is
+        # the API smoke above, so UI-flow flakiness must not block publishing.
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/shots && cd /tmp/shots
+          npm init -y >/dev/null 2>&1
+          npm i puppeteer-core@23 --no-fund --no-audit >/dev/null 2>&1
+          cat > shot.mjs <<'JS'
+          import puppeteer from "puppeteer-core";
+          import { execSync } from "node:child_process";
+          const chrome = execSync("command -v google-chrome || command -v google-chrome-stable || command -v chromium-browser || command -v chromium").toString().trim();
+          const browser = await puppeteer.launch({ executablePath: chrome, headless: "new", args: ["--no-sandbox","--disable-gpu","--window-size=1440,950"] });
+          const page = await browser.newPage();
+          await page.setViewport({ width: 1440, height: 950 });
+          const logs = [];
+          page.on("pageerror", e => logs.push(`pageerror: ${e.message}`));
+          page.on("requestfailed", r => logs.push(`reqfail: ${r.url()} ${r.failure()?.errorText}`));
+          const dump = async (name) => {
+            await page.screenshot({ path: `/tmp/shots/${name}.png` });
+            const text = await page.evaluate(() => document.body.innerText.slice(0, 2000));
+            console.log(`\n=== ${name} url=${page.url()} ===\n${text}`);
+            return text;
+          };
+          await page.goto("http://127.0.0.1:8787/", { waitUntil: "networkidle2", timeout: 60000 }).catch(e=>logs.push("goto "+e.message));
+          await new Promise(r=>setTimeout(r,3000));
+          await dump("01-login");
+          for (const inp of await page.$$("input")) {
+            const meta = await inp.evaluate(e => ({type:e.type, v:e.value}));
+            if (meta.type === "password") await inp.type("smoke-password-123");
+            else if ((meta.type === "text" || meta.type === "email" || !meta.type) && !meta.v) await inp.type("smoke");
+          }
+          await page.evaluate(() => {
+            const b = [...document.querySelectorAll("button")].find(e => /sign in|log in|登录/i.test(e.innerText||"") && !e.disabled);
+            if (b) b.click();
+          });
+          for (let i=0;i<8;i++){ await new Promise(r=>setTimeout(r,6000)); const t=await page.evaluate(()=>document.body.innerText); if(!/Sign in to your server/.test(t)) break; }
+          let text = await dump("02-after-login");
+          if (/Sign in to your server/.test(text)) { console.error("LOGIN FAILED in UI"); process.exit(1); }
+          for (let step=3; step<=9; step++) {
+            const c = await page.evaluate(() => {
+              const btns=[...document.querySelectorAll("button")].filter(e=>!e.disabled);
+              const pref=[/^skip/i,/^start exploring/i,/^create a bot/i,/^continue/i,/^next/i,/^create/i,/^get started/i,/^done/i,/^finish/i];
+              for (const re of pref) { const b=btns.find(e=>re.test((e.innerText||"").trim())); if(b){b.click();return b.innerText.trim();} }
+              return null;
+            });
+            console.log(`step${step} clicked`, c);
+            if (!c) break;
+            await new Promise(r=>setTimeout(r,6000));
+            text = await dump(`0${step}-next`);
+          }
+          console.log("\n=== LOGS ===\n" + logs.join("\n"));
+          await browser.close();
+          JS
+          node shot.mjs 2>&1 | tee /tmp/shots/log.txt
+          ls -la /tmp/shots/*.png
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: aio-workspace-screenshot
+          path: |
+            /tmp/shots/*.png
+            /tmp/shots/log.txt
+            /tmp/shots/webkit-log.txt
+      - name: Dump logs on failure
+        if: failure()
+        run: docker logs --tail 300 outcomego-aio-smoke || true
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish to GHCR
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/outcomego-all-in-one"
+          docker tag outcomego-all-in-one:smoke "$image:sha-${GITHUB_SHA::12}"
+          docker tag outcomego-all-in-one:smoke "$image:upstream-v0.2.2"
+          docker push "$image:sha-${GITHUB_SHA::12}"
+          docker push "$image:upstream-v0.2.2"
+          echo "published $image:sha-${GITHUB_SHA::12} and :upstream-v0.2.2"
