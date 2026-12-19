@@ -314,14 +314,15 @@ public struct API: Sendable {
     }
     return (result, http)
   }
-  public func signIn(username: String, password: String) async throws -> (token: String, user: JSON)
-  {
+  public func signIn(
+    username: String, password: String, timeout: TimeInterval? = nil
+  ) async throws -> (token: String, user: JSON) {
     let body: JSON = .object([
       "username": .string(username.trimmingCharacters(in: .whitespacesAndNewlines)),
       "password": .string(password), "rememberMe": .bool(true),
     ])
     let (data, response) = try await raw(
-      "/api/auth/login", method: "POST", data: JSONEncoder().encode(body))
+      "/api/auth/login", method: "POST", data: JSONEncoder().encode(body), timeout: timeout)
     guard
       let token = response.value(forHTTPHeaderField: "set-auth-token")?.trimmingCharacters(
         in: .whitespacesAndNewlines), !token.isEmpty
@@ -363,8 +364,8 @@ public struct API: Sendable {
     }
   }
 
-  public func validateServer() async throws -> String {
-    try await probeAuthConfig().mode
+  public func validateServer(timeout: TimeInterval? = nil) async throws -> String {
+    try await probeAuthConfig(timeout: timeout).mode
   }
 
   public func fetchSystemVersion(timeout: TimeInterval? = nil) async throws -> ServerRelease {

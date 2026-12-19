@@ -150,6 +150,8 @@ final class AppStore {
   }
   private var catchUpSync: UUID?
   var connecting = false
+  /// Saved-server entry a switch is currently verifying, for its row spinner.
+  private(set) var connectingServerID: String?
   var busy: Set<String> = []
   var draftPresses: [String: DraftPress] = [:]
   var draftPressFailures: [String: String] = [:]
@@ -594,6 +596,7 @@ final class AppStore {
   func cancelAuthentication() {
     authGeneration = UUID()
     connecting = false
+    connectingServerID = nil
     foundServer = nil
     clearAuthenticationError()
   }
@@ -708,6 +711,9 @@ final class AppStore {
   /// erased too, unless it is the live session (sign out first for that).
   func removeServer(_ entry: SavedServer) {
     guard entry.id != currentServerID else { return }
+    // Deleting the entry a switch is verifying must not let it land and
+    // rememberServer resurrect it.
+    if entry.id == connectingServerID { cancelAuthentication() }
     savedServers.removeAll { $0.id == entry.id }
     persistSavedServers()
     guard !testing else { return }
@@ -724,23 +730,37 @@ final class AppStore {
   /// One-tap switch: verify the saved token against bootstrap before touching
   /// the live session, so a dead token or unreachable server changes nothing.
   func switchServer(_ entry: SavedServer) async {
-    guard entry.id != currentServerID, !connecting else { return }
+    // A tap on another server supersedes an in-flight switch: the auth epoch
+    // fences the stale attempt, so one unreachable entry can never lock the
+    // list while its verification times out.
+    guard entry.id != currentServerID else { return }
     if finishPendingResetBeforeSavedServerAction() { return }
     guard entry.mode != "required" || entry.token != nil else {
       beginServerReauthentication(entry)
       return
     }
     connecting = true
+    connectingServerID = entry.id
     let epoch = UUID()
     authGeneration = epoch
-    defer { if authGeneration == epoch { connecting = false } }
+    defer {
+      if authGeneration == epoch {
+        connecting = false
+        connectingServerID = nil
+      }
+    }
     do {
       let next = entry.sessionRecord()
-      let candidate = try API(server: next.server, token: next.token)
+      // Short verification budget: an unreachable target fails in seconds,
+      // not after the default 35s request timeout twice over.
+      let candidate = try API(server: next.server, token: next.token, timeout: 8)
+      // Identity check and bootstrap run together; neither waits on the other.
+      async let bootstrapFetch = candidate.get(
+        "/api/v0/client-bootstrap", as: Bootstrap.self, timeout: 8)
       if entry.mode == "required" {
         // The token must still belong to the account this entry names; a
         // token now issued to someone else must not silently switch identity.
-        let session = try await candidate.request("/api/auth/get-session")
+        let session = try await candidate.request("/api/auth/get-session", timeout: 8)
         guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
         if session["session"] == .null {
           throw APIError(L10n.text("Your session expired. Sign in again."), status: 401)
@@ -752,8 +772,7 @@ final class AppStore {
               "The saved sign-in for \(entry.name) belongs to a different account. Remove it and sign in again."))
         }
       }
-      let bootstrap = try await candidate.get(
-        "/api/v0/client-bootstrap", as: Bootstrap.self)
+      let bootstrap = try await bootstrapFetch
       guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
       try await activateVerified(next, bootstrap: bootstrap, epoch: epoch)
       // Only a switch that actually landed refreshes the entry.
@@ -900,8 +919,8 @@ final class AppStore {
     do {
       try finishPendingLocalReset()
       let intent: OutcomeGoSpaceIntent = connectToEnterprise ? .enterprise : .personal
-      let candidate = try API(server: server, timeout: 15, spaceIntent: intent)
-      let config = try await candidate.probeAuthConfig(timeout: 15)
+      let candidate = try API(server: server, timeout: 10, spaceIntent: intent)
+      let config = try await candidate.probeAuthConfig(timeout: 10)
       guard authGeneration == epoch, !Task.isCancelled else { return }
       try validateEnterpriseEndpointIntent(connectToEnterprise: connectToEnterprise, authConfig: config)
       // Show what was found for a moment, then move on. The version is a nicety for personal
@@ -973,8 +992,8 @@ final class AppStore {
     do {
       try finishPendingLocalReset()
       let intent: OutcomeGoSpaceIntent = connectToEnterprise ? .enterprise : .personal
-      let candidate = try API(server: server, timeout: 15, spaceIntent: intent)
-      let config = try await candidate.probeAuthConfig(timeout: 15)
+      let candidate = try API(server: server, timeout: 10, spaceIntent: intent)
+      let config = try await candidate.probeAuthConfig(timeout: 10)
       guard authGeneration == epoch, !Task.isCancelled else { return }
       try validateEnterpriseEndpointIntent(connectToEnterprise: connectToEnterprise, authConfig: config)
       let release = try? await candidate.fetchSystemVersion(timeout: 4)
@@ -1087,7 +1106,7 @@ final class AppStore {
       guard !username.trimmingCharacters(in: .whitespaces).isEmpty, !password.isEmpty else {
         throw APIError(L10n.text("Enter your OutcomeGo username and password."))
       }
-      let response = try await candidate.signIn(username: username, password: password)
+      let response = try await candidate.signIn(username: username, password: password, timeout: 10)
       guard !response.user["id"].string.isEmpty else {
         throw APIError(L10n.text("The server did not identify your account."))
       }
@@ -1118,10 +1137,12 @@ final class AppStore {
     let sessionAPI = try API(
       server: next.server,
       token: next.token,
+      timeout: 10,
       spaceIntent: isEnterprise ? .enterprise : .personal
     )
-    let bootstrap = try await sessionAPI.get("/api/v0/client-bootstrap", as: Bootstrap.self)
-    guard authGeneration == epoch, !Task.isCancelled else { return }
+    let bootstrap = try await sessionAPI.get(
+      "/api/v0/client-bootstrap", as: Bootstrap.self, timeout: 10)
+    guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
     if let ctx = bootstrap.spaceContext {
       if isEnterprise {
         if ctx.policyState == .revoked {
@@ -1208,24 +1229,22 @@ final class AppStore {
       if let current = record, current.partitionHash != next.partitionHash {
         previous = current
       }
-      if let previous {
-        do {
-          try await NativeNotifications.shared.retire()
-          guard authGeneration == epoch, !Task.isCancelled else { throw CancellationError() }
-        } catch {
-          NativeNotifications.shared.bind(previous)
-          Task { await NativeNotifications.shared.resume() }
-          throw error
-        }
-      }
+      // Capture the old registration now, retire it in the background only
+      // after the new session lands: awaiting the old server here made an
+      // unreachable entry block switching for the full retire timeout, even
+      // though its failure was already swallowed.
+      let pendingRetire = previous.map { _ in NativeNotifications.shared.prepareRetire() }
     #endif
     do {
       // The notification prompt waits until first-run setup is finished.
       try activate(next, persistSession: !testing, requestPushPermission: false)
       apply(bootstrap)
+      #if canImport(UIKit)
+        if let pendingRetire { NativeNotifications.shared.commitRetire(pendingRetire) }
+      #endif
     } catch {
       #if canImport(UIKit)
-        // Retire already dropped the old registration; if the old session is
+        // The prepared retire was never committed; if the old session is
         // still the live one, put its push binding back before rethrowing.
         if let previous, record?.server == previous.server, record?.userID == previous.userID {
           NativeNotifications.shared.bind(previous)
@@ -1247,7 +1266,9 @@ final class AppStore {
     startEvents()
     authError = nil
     authPath = []
-    await routePendingDeepLink()
+    // Deep-link context loads must not hold the connecting window (and its
+    // row spinner) hostage to a slow server.
+    Task { await routePendingDeepLink() }
   }
   private func activate(
     _ next: SessionRecord, persistSession: Bool = false, requestPushPermission: Bool = true
@@ -1290,6 +1311,9 @@ final class AppStore {
     enterprisePauseReason = nil
     enterpriseConnectionState = next.isEnterprise ? next.connectionState : .enterpriseOnline
     generation = epoch
+    stoppingTargets.removeAll()
+    for timeout in stoppingTimeouts.values { timeout.cancel() }
+    stoppingTimeouts.removeAll()
     activeSendID = nil
     checkingSendID = nil
     sending = false
@@ -3688,6 +3712,9 @@ final class AppStore {
   }
   func signOut() async {
     guard let api, !busy.contains("sign-out") else { return }
+    // Fence any in-flight switch/add: it must not land after sign-out and
+    // resurrect a session the user just left.
+    cancelAuthentication()
     busy.insert("sign-out")
     #if canImport(UIKit)
       // Fence delayed fixes before notification retirement or remote sign-out awaits.
@@ -3699,17 +3726,21 @@ final class AppStore {
       let wasEnterprise = record?.isEnterprise == true
       stopLiveVoice()
       mobileNetworkProvider.stop(revokeConsent: false)
+      // Capture remote cleanup now, commit it only after the local clear
+      // succeeds; it then runs in the background so an unreachable server
+      // cannot trap the user in a signed-in session.
       #if canImport(UIKit)
-        try await NativeNotifications.shared.retire()
+        let pendingRetire = NativeNotifications.shared.prepareRetire()
+      #endif
+      if !testing { try SecureSession.clear() }
+      if !testing, let exitingHash { try SecureSession.clear(partitionHash: exitingHash) }
+      #if canImport(UIKit)
+        NativeNotifications.shared.commitRetire(pendingRetire)
       #endif
       if api.token != nil {
-        do { try await api.signOut() } catch let failure
-          as APIError where [401, 403].contains(failure.status)
-        {
-          // Already expired.
-        }
+        let remote = api
+        Task { try? await remote.signOut() }
       }
-      if !testing, let exitingHash { try SecureSession.clear(partitionHash: exitingHash) }
       // Sign-out removes this server's saved entry too, unlike expiry which
       // keeps it for prefill; clearing the session alone would leave the
       // entry and its token behind.
@@ -3865,6 +3896,10 @@ final class AppStore {
   }
   func handle(_ error: Error, quiet: Bool = false) {
     if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+    // While the add/reauthenticate flow is up (phase signedOut on top of a
+    // live session), a late 401 from the old server must not tear down that
+    // session or hijack the form; the auth flow owns its own errors.
+    if phase != .ready, (error as? APIError)?.unauthorized == true { return }
     let apiError = error as? APIError
     let isEnterpriseRevocation =
       isEnterpriseSpace && apiError?.status == 403
@@ -3897,6 +3932,8 @@ final class AppStore {
       cancelConnectionCheck()
       connectionUnavailable = false
       generation = UUID()
+      connecting = false
+      connectingServerID = nil
       activeSendID = nil
       checkingSendID = nil
       flushPersistence()

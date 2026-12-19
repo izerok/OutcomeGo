@@ -146,7 +146,7 @@ struct SignInView: View {
           label: L10n.text("Back to \(store.currentServerName)")
         ) {
           store.returnToSession()
-        }.disabled(store.connecting)
+        }
       }
       // The live session is the "Back to ..." link above; listing it again
       // as a saved server would offer switching to where you already are.
@@ -162,7 +162,7 @@ struct SignInView: View {
           } else {
             Task { await store.switchServer(entry) }
           }
-        }.disabled(store.connecting)
+        }
       }
       WizardPrimaryButton(title: L10n.text("Get started"), identifier: "get-started") {
         store.clearAuthenticationError()
