@@ -7,7 +7,10 @@
 #
 # WARNING: the bot desktop supervisor needs the same privilege level as the
 # upstream computer service (cap_add ALL, unconfined seccomp/apparmor,
-# /dev/net/tun), and in this form the database and server secrets live in the
+# /dev/net/tun) -- cap_add ALL also provides the CAP_SYS_ADMIN the entrypoint
+# needs to bind-mount /data subdirectories over /workspace, /home/box,
+# /asset-store, /box-store and /usr/local -- and in this form the database
+# and server secrets live in the
 # same container the bots can sudo in. Single-user self-hosting only; for
 # multi-tenant isolation use deploy/compose.yaml (four containers) instead.
 

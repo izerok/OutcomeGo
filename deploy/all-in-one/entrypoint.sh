@@ -16,36 +16,71 @@ PGBIN=/usr/lib/postgresql/17/bin
 export PATH=/usr/lib/outcomego/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 [ "$(id -u)" -eq 0 ] || { echo "all-in-one entrypoint must run as root" >&2; exit 1; }
-# The image WORKDIR is /workspace, which is about to become a symlink into
-# /data; do not sit in a directory we delete.
+# The image WORKDIR is /workspace, which is about to become a bind mount
+# of /data/workspace; do not sit in a directory we replace.
 cd /
 
-# --- /data layout + hard-coded path symlinks --------------------------------
+# --- /data layout + hard-coded path bind mounts ------------------------------
+# The application hard-codes /workspace, /home/box, /asset-store, /box-store
+# and /usr/local, and its path containment checks are lexical: they resolve
+# ".." textually but do not follow symlinks, then re-check the realpath of a
+# provisioned directory against the lexical root. With /workspace as a
+# symlink into /data, realpath(/workspace/bots/<id>) is
+# /data/workspace/bots/<id>, which fails that check ("Path escapes the
+# shared workspace root") and bot workspace provisioning breaks. Upstream's
+# compose form mounts real volumes at the canonical paths, so realpath and
+# lexical path agree. Replicate that here with bind mounts instead of
+# symlinks: same /data layout (existing volumes upgrade in place, no data
+# moves), but every canonical path is a real directory.
 mkdir -p "$ETC" "$DATA/home" "$DATA/workspace" "$DATA/asset-store" \
   "$DATA/box-store" "$DATA/local" "$DATA/backups" "$PGDATA"
-link_into_data() { # link_into_data <path> <target>
-  if [ -L "$1" ]; then
-    [ "$(readlink "$1")" = "$2" ] || { rm "$1"; ln -s "$2" "$1"; }
-  elif [ -d "$1" ]; then
-    # Seed the volume from image content on first boot, then replace.
-    if [ -z "$(ls -A "$2" 2>/dev/null)" ] && [ -n "$(ls -A "$1" 2>/dev/null)" ]; then
-      cp -a "$1"/. "$2"/
-    fi
-    rm -rf "$1"
-    ln -s "$2" "$1"
-  elif [ -e "$1" ]; then
-    echo "refusing to replace non-directory $1" >&2; exit 1
-  else
-    ln -s "$2" "$1"
-  fi
-}
-link_into_data /home/box "$DATA/home"
-link_into_data /workspace "$DATA/workspace"
-link_into_data /asset-store "$DATA/asset-store"
-link_into_data /box-store "$DATA/box-store"
 chown box:box "$DATA/home" "$DATA/workspace" "$DATA/asset-store" "$DATA/box-store" "$DATA/local"
 chmod 0700 "$DATA/home" "$DATA/asset-store" "$DATA/box-store"
 chmod 0755 "$DATA/workspace"
+is_mounted() { awk -v p="$1" '$2 == p { f = 1 } END { exit !f }' /proc/mounts; }
+bind_into_data() { # bind_into_data <path> <target>
+  if is_mounted "$1"; then
+    return 0
+  fi
+  if [ -L "$1" ]; then
+    rm "$1"
+    mkdir -p "$1"
+  elif [ -d "$1" ]; then
+    # Seed the volume from image content on first boot; the bind mount then
+    # covers the image directory.
+    if [ -z "$(ls -A "$2" 2>/dev/null)" ] && [ -n "$(ls -A "$1" 2>/dev/null)" ]; then
+      cp -a "$1"/. "$2"/
+    fi
+  elif [ -e "$1" ]; then
+    echo "refusing to replace non-directory $1" >&2; exit 1
+  else
+    mkdir -p "$1"
+  fi
+  if mount_err="$(mount --bind "$2" "$1" 2>&1)"; then
+    mount --make-private "$1" 2>/dev/null || true
+  else
+    echo "[aio] WARNING: mount --bind $2 $1 failed: $mount_err" >&2
+    # No CAP_SYS_ADMIN (compose grants cap_add ALL, which includes it).
+    # Fall back to the old symlink so the container still starts, but say
+    # plainly that workspace provisioning will hit the containment check.
+    echo "[aio] WARNING: bind mount $2 -> $1 failed (missing CAP_SYS_ADMIN?);" >&2
+    echo "[aio] WARNING: falling back to a symlink; bot workspace provisioning" >&2
+    echo "[aio] WARNING: may fail with 'Path escapes the shared workspace root'." >&2
+    echo "[aio] WARNING: run with cap_add ALL as in deploy/all-in-one/compose.yaml." >&2
+    rmdir "$1" 2>/dev/null || rm -rf "$1"
+    ln -s "$2" "$1"
+  fi
+}
+bind_into_data /home/box "$DATA/home"
+bind_into_data /workspace "$DATA/workspace"
+bind_into_data /asset-store "$DATA/asset-store"
+bind_into_data /box-store "$DATA/box-store"
+bind_into_data /usr/local "$DATA/local"
+# Re-apply ownership/modes through the canonical paths: first-boot seeding
+# (cp -a) can reset the target root's attributes to the image directory's.
+chown box:box /home/box /workspace /asset-store /box-store /usr/local
+chmod 0700 /home/box /asset-store /box-store
+chmod 0755 /workspace
 chown postgres:postgres "$PGDATA"
 chmod 0700 "$PGDATA"
 mkdir -p /var/run/postgresql

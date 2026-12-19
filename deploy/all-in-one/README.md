@@ -66,6 +66,19 @@ bot 桌面屏幕是 6200 起的独立端口（每桌面一个），默认**不�
 | `/data/local` | bot 自装软件（映射到 `/usr/local`） |
 | `/data/backups` | pg_dump 备份 |
 
+映射方式是入口脚本在容器启动时做的 **bind mount**（不是符号链接）：
+应用的路径越界校验是纯词法的，建 bot 工作区时先词法校验
+`/workspace/bots/<id>`、再拿 `realpath` 复检；若 `/workspace` 是指向
+`/data/workspace` 的符号链接，realpath 落在 `/data/...`，会被误判
+「Path escapes the shared workspace root」而建不了工作区。bind mount 让
+词法路径与 realpath 一致，与上游四容器形态把真实卷挂在规范路径上等价。
+数据布局不变，旧 `/data` 卷直接升级、不用迁移。bind mount 需要
+`CAP_SYS_ADMIN`（compose 的 `cap_add: ALL` 已含，AppArmor 宿主还要
+compose 里整套 `security_opt` unconfined，缺一可能仍被拒）；拿不到时
+入口脚本会大声警告并退回符号链接，此时容器能起、但建 bot 工作区可能
+报上面的错，容器健康状态也会如实显示 unhealthy（健康检查含规范路径
+非符号链接断言）。rootless/Podman 未验证。
+
 ## 备份、升级、回滚
 
 ```bash
@@ -73,7 +86,9 @@ docker exec outcomego outcomego-backup   # pg_dump 到 /data/backups/<时间戳>
 ```
 
 整卷备份：停容器后打包 `/data` 卷。升级：拉新镜像 tag 重建容器，`/data`
-不动；启动时若镜像版本变化会先自动 pg_dump 一份
+不动；同一 tag 原地更新时要显式 `docker compose pull`（或
+`docker pull ghcr.io/izerok/outcomego-all-in-one:upstream-v0.2.1`），
+直接 `up -d` 不会拿到新镜像。启动时若镜像版本变化会先自动 pg_dump 一份
 `pre-upgrade-<旧>-to-<新>-<时间戳>.dump`，再跑 schema 迁移。回滚：换回旧
 tag 重建；若新版迁移已改 schema 且旧版不兼容，用 pre-upgrade dump 恢复：
 
@@ -110,3 +125,6 @@ bake 会先用未修改的上游 `docker/computer.Dockerfile` 与
 - 每桌面 cgroup 内存限额关闭，容器 `mem_limit` 是总上限。
 - 镜像只发 linux/amd64；arm64 待 CI 矩阵验证。
 - 单点：四进程同容器，容器级故障全停；单进程崩溃由 supervisord 拉起。
+- 不给 `CAP_SYS_ADMIN` 时规范路径退回符号链接，建 bot 工作区可能被
+  应用的词法路径校验误拒（见数据布局一节）；按 compose 示例给
+  `cap_add: ALL` 即无此问题。

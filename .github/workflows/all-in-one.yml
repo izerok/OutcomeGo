@@ -95,6 +95,39 @@ jobs:
             -d '{"username":"smoke","password":"smoke-password-123"}')
           echo "login HTTP $code"; head -c 300 /tmp/login.json; echo
           test "$code" = "200"
+          echo "--- canonical paths are bind mounts, not symlinks"
+          docker exec outcomego-aio-smoke sh -c '
+            for p in /workspace /home/box /asset-store /box-store /usr/local; do
+              test ! -L "$p" || { echo "$p is still a symlink -> $(readlink "$p")"; exit 1; }
+              test "$(realpath "$p")" = "$p" || { echo "$p realpath is $(realpath "$p")"; exit 1; }
+              awk -v p="$p" '\''$2 == p { f = 1 } END { exit !f }'\'' /proc/mounts || { echo "$p is not a mountpoint"; exit 1; }
+              echo "$p bind mount ok"
+            done'
+          echo "--- bind sources are the matching /data subdirectories"
+          for pair in "/workspace workspace" "/home/box home" "/asset-store asset-store" "/box-store box-store" "/usr/local local"; do
+            set -- $pair
+            docker exec -u box outcomego-aio-smoke sh -c "echo $1 > $1/.aio-bind-probe"
+            test "$(docker exec outcomego-aio-smoke cat /data/$2/.aio-bind-probe)" = "$1"
+            echo "$1 <- /data/$2 ok"
+          done
+          echo "--- workspace provisioning (lexical containment vs realpath)"
+          TOKEN=$(docker exec outcomego-aio-smoke sed -n 's/^OUTCOMEGO_CONTROL_TOKEN=//p' /data/etc/outcomego.env)
+          echo "::add-mask::$TOKEN"
+          docker exec -e TOKEN="$TOKEN" outcomego-aio-smoke sh -c '
+            curl -sS -w "\nHTTP %{http_code}\n" -X PUT http://127.0.0.1:8790/v1/workspaces/smoke-bot \
+              -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+              -d "{\"path\":\"/workspace/bots/smoke-bot\"}"' | tee /tmp/ws.json
+          grep -q '"path":"/workspace/bots/smoke-bot"' /tmp/ws.json
+          grep -q 'HTTP 200' /tmp/ws.json
+          docker exec -e TOKEN="$TOKEN" outcomego-aio-smoke sh -c '
+            curl -sS -w "\nHTTP %{http_code}\n" -X PUT http://127.0.0.1:8790/v1/directories \
+              -H "authorization: Bearer $TOKEN" -H "content-type: application/json" \
+              -d "{\"paths\":[\"/workspace/shared/smoke\"]}"' | tee /tmp/dir.json
+          grep -q '"/workspace/shared/smoke"' /tmp/dir.json
+          grep -q 'HTTP 200' /tmp/dir.json
+          echo "--- workspace file write/read as box, visible in /data"
+          docker exec -u box outcomego-aio-smoke sh -c 'echo smoke-workspace-ok > /workspace/bots/smoke-bot/probe.txt && cat /workspace/bots/smoke-bot/probe.txt'
+          test "$(docker exec outcomego-aio-smoke cat /data/workspace/bots/smoke-bot/probe.txt)" = "smoke-workspace-ok"
           echo "--- backup script"
           docker exec outcomego-aio-smoke outcomego-backup
           echo "--- restart persistence (same volume, no owner env)"
@@ -118,19 +151,79 @@ jobs:
             -d '{"username":"smoke","password":"smoke-password-123"}')
           echo "login after restart HTTP $code"
           test "$code" = "200"
+          echo "--- workspace data survives restart on same volume"
+          test "$(docker exec outcomego-aio-smoke cat /workspace/bots/smoke-bot/probe.txt)" = "smoke-workspace-ok"
+          docker exec outcomego-aio-smoke sh -c 'test ! -L /workspace && test "$(realpath /workspace)" = /workspace && echo "/workspace bind mount ok after recreate"'
+          echo "--- docker restart (same container) rebinds and keeps data"
+          docker restart outcomego-aio-smoke
+          wait_healthy
+          test "$(docker exec outcomego-aio-smoke cat /workspace/bots/smoke-bot/probe.txt)" = "smoke-workspace-ok"
+          docker exec outcomego-aio-smoke sh -c 'test ! -L /workspace && test "$(realpath /workspace)" = /workspace && echo "/workspace bind mount ok after docker restart"'
           docker logs --tail 50 outcomego-aio-smoke
-      - name: Screenshot web login page
+      - name: Screenshot web UI (login, onboarding, create bot)
+        # Evidence artifact for visual inspection; the hard regression gate is
+        # the API smoke above, so UI-flow flakiness must not block publishing.
+        continue-on-error: true
         run: |
           set -euo pipefail
-          chrome="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium-browser || command -v chromium)"
-          "$chrome" --headless=new --no-sandbox --disable-gpu \
-            --window-size=1280,900 --virtual-time-budget=15000 \
-            --screenshot=/tmp/aio-login.png http://127.0.0.1:8787/
-          ls -la /tmp/aio-login.png
+          mkdir -p /tmp/shots && cd /tmp/shots
+          npm init -y >/dev/null 2>&1
+          npm i puppeteer-core@23 --no-fund --no-audit >/dev/null 2>&1
+          cat > shot.mjs <<'JS'
+          import puppeteer from "puppeteer-core";
+          import { execSync } from "node:child_process";
+          const chrome = execSync("command -v google-chrome || command -v google-chrome-stable || command -v chromium-browser || command -v chromium").toString().trim();
+          const browser = await puppeteer.launch({ executablePath: chrome, headless: "new", args: ["--no-sandbox","--disable-gpu","--window-size=1440,950"] });
+          const page = await browser.newPage();
+          await page.setViewport({ width: 1440, height: 950 });
+          const logs = [];
+          page.on("pageerror", e => logs.push(`pageerror: ${e.message}`));
+          page.on("requestfailed", r => logs.push(`reqfail: ${r.url()} ${r.failure()?.errorText}`));
+          const dump = async (name) => {
+            await page.screenshot({ path: `/tmp/shots/${name}.png` });
+            const text = await page.evaluate(() => document.body.innerText.slice(0, 2000));
+            console.log(`\n=== ${name} url=${page.url()} ===\n${text}`);
+            return text;
+          };
+          await page.goto("http://127.0.0.1:8787/", { waitUntil: "networkidle2", timeout: 60000 }).catch(e=>logs.push("goto "+e.message));
+          await new Promise(r=>setTimeout(r,3000));
+          await dump("01-login");
+          for (const inp of await page.$$("input")) {
+            const meta = await inp.evaluate(e => ({type:e.type, v:e.value}));
+            if (meta.type === "password") await inp.type("smoke-password-123");
+            else if ((meta.type === "text" || meta.type === "email" || !meta.type) && !meta.v) await inp.type("smoke");
+          }
+          await page.evaluate(() => {
+            const b = [...document.querySelectorAll("button")].find(e => /sign in|log in|登录/i.test(e.innerText||"") && !e.disabled);
+            if (b) b.click();
+          });
+          for (let i=0;i<8;i++){ await new Promise(r=>setTimeout(r,6000)); const t=await page.evaluate(()=>document.body.innerText); if(!/Sign in to your server/.test(t)) break; }
+          let text = await dump("02-after-login");
+          if (/Sign in to your server/.test(text)) { console.error("LOGIN FAILED in UI"); process.exit(1); }
+          for (let step=3; step<=9; step++) {
+            const c = await page.evaluate(() => {
+              const btns=[...document.querySelectorAll("button")].filter(e=>!e.disabled);
+              const pref=[/^skip/i,/^start exploring/i,/^create a bot/i,/^continue/i,/^next/i,/^create/i,/^get started/i,/^done/i,/^finish/i];
+              for (const re of pref) { const b=btns.find(e=>re.test((e.innerText||"").trim())); if(b){b.click();return b.innerText.trim();} }
+              return null;
+            });
+            console.log(`step${step} clicked`, c);
+            if (!c) break;
+            await new Promise(r=>setTimeout(r,6000));
+            text = await dump(`0${step}-next`);
+          }
+          console.log("\n=== LOGS ===\n" + logs.join("\n"));
+          await browser.close();
+          JS
+          node shot.mjs 2>&1 | tee /tmp/shots/log.txt
+          ls -la /tmp/shots/*.png
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
         with:
-          name: aio-login-screenshot
-          path: /tmp/aio-login.png
+          name: aio-workspace-screenshot
+          path: |
+            /tmp/shots/*.png
+            /tmp/shots/log.txt
       - name: Dump logs on failure
         if: failure()
         run: docker logs --tail 300 outcomego-aio-smoke || true

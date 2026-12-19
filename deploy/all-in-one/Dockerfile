@@ -62,10 +62,14 @@ COPY deploy/all-in-one/worker-run.sh /usr/local-aio/bin/outcomego-worker-run
 COPY deploy/all-in-one/supervisord.conf /etc/supervisor/supervisord.conf
 
 # /data is the single volume. The application hard-codes /home/box, /workspace,
-# /asset-store, /box-store and /usr/local, so those become symlinks into /data
-# at container start (entrypoint); /usr/local is linked here because the image
+# /asset-store, /box-store and /usr/local, so the entrypoint bind-mounts the
+# matching /data subdirectories over those paths at container start (bind
+# mounts, not symlinks: the app's lexical path containment re-checks realpath
+# against the lexical root, which a symlinked /workspace fails). /usr/local
+# is a symlink here only as a pre-entrypoint placeholder because the image
 # ships it empty by design (bots install into it) and nothing at build time
-# may write there after this point.
+# may write there after this point; the entrypoint replaces it with the bind
+# mount before any application process starts.
 RUN chmod 0755 /usr/lib/outcomego/bin/outcomego-aio-entrypoint \
       /usr/local-aio/bin/outcomego-create-account \
       /usr/local-aio/bin/outcomego-backup \
@@ -83,7 +87,10 @@ ENV OUTCOMEGO_VERSION=${OUTCOMEGO_VERSION} \
 VOLUME ["/data"]
 EXPOSE 8787
 
+# The ! -L checks make the symlink fallback (bind mount unavailable) show up
+# as unhealthy instead of a healthy-looking container whose bot workspace
+# provisioning is broken.
 HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=6 \
-  CMD /usr/lib/outcomego/bin/bun -e "const r=await fetch('http://127.0.0.1:8787/api/v0/health');const b=await r.json();process.exit(r.ok&&b.status==='ready'?0:1)"
+  CMD test ! -L /workspace && test ! -L /home/box && test ! -L /asset-store && test ! -L /box-store && test ! -L /usr/local && /usr/lib/outcomego/bin/bun -e "const r=await fetch('http://127.0.0.1:8787/api/v0/health');const b=await r.json();process.exit(r.ok&&b.status==='ready'?0:1)"
 
 ENTRYPOINT ["tini", "--", "/usr/lib/outcomego/bin/outcomego-aio-entrypoint"]
