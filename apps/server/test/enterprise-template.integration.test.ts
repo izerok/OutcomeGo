@@ -804,6 +804,8 @@ describe.skipIf(!databaseUrl)("Spec 017.7 enterprise templates & policy schedule
       },
     });
 
+    const pluginConnsBefore = await prisma.pluginConnection.count();
+
     // Zhang San imports tpl_ops_bot@1
     const zhangImport = await makeRouteRequest(
       services,
@@ -875,14 +877,16 @@ describe.skipIf(!databaseUrl)("Spec 017.7 enterprise templates & policy schedule
     expect(zhangSkills[0]!.slug).not.toBe(liSkills[0]!.slug);
 
     // Verify routine was written ONLY as an unenabled draft file (0 Routine DB rows) and zero plugin credentials inherited.
-    const [zhangRoutines, liRoutines, pluginConns] = await Promise.all([
+    const [zhangRoutines, liRoutines, pluginConnsAfter, slackPluginConns] = await Promise.all([
       prisma.routine.count({ where: { botId: zhangBotId } }),
       prisma.routine.count({ where: { botId: liBotId } }),
       prisma.pluginConnection.count(),
+      prisma.pluginConnection.count({ where: { installation: { pluginKey: "slack-enterprise" } } }),
     ]);
     expect(zhangRoutines).toBe(0);
     expect(liRoutines).toBe(0);
-    expect(pluginConns).toBe(0);
+    expect(pluginConnsAfter).toBe(pluginConnsBefore);
+    expect(slackPluginConns).toBe(0);
 
     const draftRoutineText = await readFile(
       join(tempDir, "agents", liBotId, "template-routines", "0-monthly-kpi-check.md"),
