@@ -238,7 +238,7 @@ jobs:
           const measure = () => page.evaluate(() => {
             const r = (sel) => { const e=document.querySelector(sel); if(!e) return null; const b=e.getBoundingClientRect(); return {top:b.top,bottom:b.bottom,left:b.left,right:b.right,width:b.width,height:b.height}; };
             const editor = document.querySelector("[data-prompt-editor] [contenteditable]");
-            return { innerHeight: window.innerHeight, visualHeight: window.visualViewport?.height, visualOffsetTop: window.visualViewport?.offsetTop, back: r("[data-back-to-bot-list]"), actions: r("[data-chat-header-actions]"), composer: r("[data-composer-dock]"), editorFontSize: editor ? parseFloat(getComputedStyle(editor).fontSize) : null, editorFocused: Boolean(editor && document.activeElement === editor) };
+            return { innerHeight: window.innerHeight, visualHeight: window.visualViewport?.height, visualOffsetTop: window.visualViewport?.offsetTop, back: r("[data-back-to-bot-list]"), actions: r("[data-chat-header-actions]"), composer: r("[data-composer-dock]"), editorFontSize: editor ? parseFloat(getComputedStyle(editor).fontSize) : null, editorFocused: Boolean(editor && (document.activeElement === editor || editor.contains(document.activeElement))) };
           });
           let m = await measure();
           console.log("MOBILE collapsed:", JSON.stringify(m));
@@ -260,6 +260,10 @@ jobs:
           await page.keyboard.type("hi");
           await page.setViewportSize({ width: 390, height: 430 });
           await page.waitForTimeout(1500);
+          // Playwright viewport resize blurs the editor; a real keyboard
+          // keeps focus, so restore it before measuring the keyboard state.
+          await page.evaluate(() => document.querySelector("[data-prompt-editor] [contenteditable]")?.focus());
+          await page.waitForTimeout(500);
           m = await measure();
           console.log("MOBILE keyboard:", JSON.stringify(m));
           await page.screenshot({ path: "/tmp/shots/webkit-05-chat-keyboard.png" });
