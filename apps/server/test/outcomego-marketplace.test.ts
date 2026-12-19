@@ -10,11 +10,12 @@ describe("outcomeGo marketplace", () => {
     const source = new OutcomeGoMarketplaceSource(undefined, bundledOutcomeGoMarketplace);
     const plugins = await source.plugins();
 
-    expect(plugins).toHaveLength(41);
+    expect(plugins).toHaveLength(42);
     expect(plugins.map((plugin) => plugin.key)).toContain("home-assistant");
     expect(plugins.map((plugin) => plugin.key)).toContain("x-search");
     expect(plugins.map((plugin) => plugin.key)).toEqual(
       expect.arrayContaining([
+        "bark-notify",
         "dingtalk-bot",
         "dingtalk-notify",
         "discord-notify",
