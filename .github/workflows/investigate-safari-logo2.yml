@@ -30,7 +30,7 @@ jobs:
           cat /tmp/web/index.html
       - name: Feature strings and API scan
         run: |
-          set -uo pipefail
+          set +e
           cd /tmp/web
           echo "--- feature strings (file:count)"
           for s in "Load failed" "Try again" "requestIdleCallback" "AbortSignal.any" "randomUUID" "outcomego-boot-shell" "Loading workspace"; do
@@ -55,7 +55,7 @@ jobs:
           done
       - name: Syntax parse per chunk at Safari targets (esbuild)
         run: |
-          set -uo pipefail
+          set +e
           mkdir -p /tmp/scan && cd /tmp/scan && npm init -y >/dev/null 2>&1 && npm i --no-audit --no-fund esbuild@0.25.5 acorn@8.14.1 >/dev/null 2>&1 && echo installed
           cat > /tmp/scan/scan.mjs <<'EOF'
           import { transform } from 'esbuild';
@@ -95,7 +95,7 @@ jobs:
           node /tmp/scan/scan.mjs
       - name: Entry chunk head and imports
         run: |
-          set -uo pipefail
+          set +e
           cd /tmp/web
           entry=$(grep -oE 'assets/[^"]+\.js' index.html | head -1)
           echo "entry=$entry size=$(stat -c%s "$entry")"
