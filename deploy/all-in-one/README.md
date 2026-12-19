@@ -14,11 +14,11 @@ server、worker、computer（bot 虚拟桌面）和 PostgreSQL 全部装进一�
 8787**。宿主机上不装 CLI、不留常驻服务、不建托管虚拟机，删掉容器、卷和镜像
 即卸载干净。
 
-本镜像基于 **fork 同步基线**构建：上游头 `b2978a5`（0.2.2 版本同步）（v0.2.1 之上含
+本镜像基于 **fork 同步基线**构建：上游头 `d1068ae`（v0.2.2 正式版）（v0.2.1 之上含
 #66/#67 Safari 修复、#64 Bark、#69 移动 Web 布局、#70 workspace
 符号链接校验）+ fork 独有功能（多服务器切换、首启 setup 码建 owner、
 通知渠道）。旧数据卷原地升级：首启自动备份并跑 schema 迁移。
-镜像：`ghcr.io/izerok/outcomego-all-in-one:v0.2.2-fork-b2978a5`
+镜像：`ghcr.io/izerok/outcomego-all-in-one:v0.2.2-fork-d1068ae`
 （旧 tag `upstream-v0.2.1` 含 workspace 符号链接缺陷不要再用；
 `upstream-v0.2.1-safari`/`-safari-mobile` 为纯上游基线、无 fork 功能）。
 五路径 bind mount 保留：上游 #70 已修符号链接校验（冒烟含 canonical
@@ -93,7 +93,7 @@ docker exec outcomego outcomego-backup   # pg_dump 到 /data/backups/<时间戳>
 
 整卷备份：停容器后打包 `/data` 卷。升级：拉新镜像 tag 重建容器，`/data`
 不动；同一 tag 原地更新时要显式 `docker compose pull`（或
-`docker pull ghcr.io/izerok/outcomego-all-in-one:v0.2.2-fork-b2978a5`），
+`docker pull ghcr.io/izerok/outcomego-all-in-one:v0.2.2-fork-d1068ae`），
 直接 `up -d` 不会拿到新镜像。启动时若镜像版本变化会先自动 pg_dump 一份
 `pre-upgrade-<旧>-to-<新>-<时间戳>.dump`，再跑 schema 迁移。回滚：换回旧
 tag 重建；若新版迁移已改 schema 且旧版不兼容，用 pre-upgrade dump 恢复：

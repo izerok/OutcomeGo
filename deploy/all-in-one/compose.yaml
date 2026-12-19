@@ -1,5 +1,5 @@
 # OutcomeGo all-in-one: one container, one volume, one published port.
-# Fork sync baseline (upstream head b2978a5 + fork features,
+# Fork sync baseline (upstream head d1068ae (v0.2.2) + fork features,
 # PRs #66/#67; no fork-only features).
 #
 #   docker compose -f deploy/all-in-one/compose.yaml up -d
@@ -19,7 +19,7 @@ name: outcomego-aio
 
 services:
   outcomego:
-    image: ${OUTCOMEGO_AIO_IMAGE:-ghcr.io/izerok/outcomego-all-in-one:v0.2.2-fork-b2978a5}
+    image: ${OUTCOMEGO_AIO_IMAGE:-ghcr.io/izerok/outcomego-all-in-one:v0.2.2-fork-d1068ae}
     container_name: outcomego
     hostname: outcomego
     restart: unless-stopped

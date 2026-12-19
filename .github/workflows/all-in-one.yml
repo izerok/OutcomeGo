@@ -1,10 +1,10 @@
 name: All-in-one image
 
 # Build, smoke-test and publish the single-container image
-# (deploy/all-in-one) from the fork sync baseline (upstream head b2978a5
+# (deploy/all-in-one) from the fork sync baseline (upstream head d1068ae (v0.2.2)
 # incl. PRs #64/#69/#70, plus fork-only server switching / first-boot
 # setup). Publishes to GHCR as outcomego-all-in-one with an immutable sha
-# tag plus :v0.2.2-fork-b2978a5; older tags, :edge and :latest are not
+# tag plus :v0.2.2-fork-d1068ae; older tags, :edge and :latest are not
 # touched.
 
 on:
@@ -373,7 +373,7 @@ jobs:
           set -euo pipefail
           image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/outcomego-all-in-one"
           docker tag outcomego-all-in-one:smoke "$image:sha-${GITHUB_SHA::12}"
-          docker tag outcomego-all-in-one:smoke "$image:v0.2.2-fork-b2978a5"
+          docker tag outcomego-all-in-one:smoke "$image:v0.2.2-fork-d1068ae"
           docker push "$image:sha-${GITHUB_SHA::12}"
-          docker push "$image:v0.2.2-fork-b2978a5"
-          echo "published $image:sha-${GITHUB_SHA::12} and :v0.2.2-fork-b2978a5"
+          docker push "$image:v0.2.2-fork-d1068ae"
+          echo "published $image:sha-${GITHUB_SHA::12} and :v0.2.2-fork-d1068ae"
