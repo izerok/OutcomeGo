@@ -317,6 +317,8 @@ export default function App() {
   const [newGroupDialog, setNewGroupDialog] = useState(false);
   const [deleteGroupTarget, setDeleteGroupTarget] = useState<ChannelView | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  // Mobile Web starts on the bot list; selecting a channel closes it.
+  const [mobileBotListOpen, setMobileBotListOpen] = useState(true);
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [sidebarLayout, setSidebarLayout] = useState({
     compact: false,
@@ -612,9 +614,33 @@ export default function App() {
   }, [appReady]);
 
   useEffect(() => {
-    const handleResize = () => setViewportWidth(window.innerWidth);
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
+    // iOS Safari shrinks and offsets the visual viewport when the keyboard
+    // opens, while 100dvh keeps tracking the layout viewport. Mirror the
+    // visual viewport into CSS variables so the mobile shell (header with
+    // the back entry, transcript, composer) stays inside what is visible.
+    const root = document.documentElement;
+    const syncViewport = () => {
+      setViewportWidth(window.innerWidth);
+      const visual = window.visualViewport;
+      if (!visual) return;
+      root.style.setProperty("--app-visual-viewport-width", `${visual.width}px`);
+      root.style.setProperty("--app-visual-viewport-height", `${visual.height}px`);
+      root.style.setProperty("--app-visual-viewport-offset-left", `${visual.offsetLeft}px`);
+      root.style.setProperty("--app-visual-viewport-offset-top", `${visual.offsetTop}px`);
+    };
+    syncViewport();
+    window.addEventListener("resize", syncViewport);
+    window.visualViewport?.addEventListener("resize", syncViewport);
+    window.visualViewport?.addEventListener("scroll", syncViewport);
+    return () => {
+      window.removeEventListener("resize", syncViewport);
+      window.visualViewport?.removeEventListener("resize", syncViewport);
+      window.visualViewport?.removeEventListener("scroll", syncViewport);
+      root.style.removeProperty("--app-visual-viewport-width");
+      root.style.removeProperty("--app-visual-viewport-height");
+      root.style.removeProperty("--app-visual-viewport-offset-left");
+      root.style.removeProperty("--app-visual-viewport-offset-top");
+    };
   }, []);
   useEffect(() => {
     const handleDeepLink = (event: Event) => {
@@ -1070,6 +1096,7 @@ export default function App() {
       a2aExchangeTrigger.current = null;
       restoreA2AFocusAfterClose.current = false;
       setNewBotPicker(false);
+      setMobileBotListOpen(false);
       markChannelRead(id);
       setSelectedId(id);
       setInspectorMode("summary");
@@ -1570,7 +1597,7 @@ export default function App() {
       );
     }
     return (
-      <main className="grid h-screen place-items-center bg-background text-foreground">
+      <main className="grid h-dvh place-items-center bg-background text-foreground">
         <div className="text-center">
           <LoadingOrb aria-hidden className="mx-auto" size={28} />
           <p className="mt-3 text-sm">{t("Connecting to OutcomeGo…")}</p>
@@ -1618,7 +1645,10 @@ export default function App() {
           onOpenMessage={openChannelMessage}
           onOpenOverview={outcomesEnabled ? openPendingOverview : undefined}
         >
-        <main className="relative flex h-screen overflow-hidden bg-background text-foreground">
+        <main
+          className="relative flex h-dvh overflow-hidden bg-background text-foreground"
+          data-app-shell=""
+        >
           {notificationOpening && (
             <div
               role={notificationOpening.error ? "alert" : "status"}
@@ -1641,7 +1671,16 @@ export default function App() {
             </div>
           )}
           <div aria-hidden="true" className="electron-window-drag-strip" />
-          <div className={viewportWidth <= 760 ? "hidden" : "contents"}>
+          <div
+            className={
+              viewportWidth <= 760
+                ? mobileBotListOpen
+                  ? "absolute inset-0 z-40 flex bg-sidebar pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)] [&>aside]:w-full!"
+                  : "hidden"
+                : "contents"
+            }
+            data-mobile-bot-list={viewportWidth <= 760 ? "" : undefined}
+          >
           <Sidebar
             itemsByRun={index.itemsByRun}
             activeRunByChannel={index.activeRunByChannel}
@@ -1657,17 +1696,40 @@ export default function App() {
             onDeleteChannel={setDeleteGroupTarget}
             onEditChannel={editSidebarChannel}
             onLayoutChange={handleSidebarLayoutChange}
-            onNewBot={openNewBot}
-            onNewGroup={openNewGroup}
-            onOpenPlugins={openPlugins}
-            onOpenSettings={openSettings}
+            onNewBot={() => {
+              setMobileBotListOpen(false);
+              openNewBot();
+            }}
+            onNewGroup={() => {
+              setMobileBotListOpen(false);
+              openNewGroup();
+            }}
+            onOpenPlugins={() => {
+              setMobileBotListOpen(false);
+              openPlugins();
+            }}
+            onOpenSettings={() => {
+              setMobileBotListOpen(false);
+              openSettings();
+            }}
             onPreloadSearch={preloadSearchDialog}
-            onSearch={openSearch}
-            onNewIdea={outcomesEnabled ? openQuickIdea : undefined}
+            onSearch={() => {
+              setMobileBotListOpen(false);
+              openSearch();
+            }}
+            onNewIdea={
+              outcomesEnabled
+                ? () => {
+                    setMobileBotListOpen(false);
+                    openQuickIdea();
+                  }
+                : undefined
+            }
             newIdeaActive={quickIdeaOpen}
             onOpenOutcomes={
               outcomesEnabled
                 ? () => {
+                    setMobileBotListOpen(false);
                     setWorkThread(null);
                     setOutcomeTarget({});
                     setNewBotPicker(false);
@@ -1677,6 +1739,7 @@ export default function App() {
             onOpenCalendar={
               outcomesEnabled
                 ? () => {
+                    setMobileBotListOpen(false);
                     setWorkThread(null);
                     setOutcomeTarget({ section: "calendar" });
                     setNewBotPicker(false);
@@ -1736,7 +1799,11 @@ export default function App() {
               />
             </Suspense>
           )}
-          <section className="relative flex min-w-0 flex-1 flex-col" data-workspace-main="">
+          <section
+            className="relative flex min-w-0 flex-1 flex-col"
+            data-workspace-main=""
+            inert={viewportWidth <= 760 && mobileBotListOpen}
+          >
             {outcomeTarget && (
               <Suspense
                 fallback={
@@ -1795,6 +1862,14 @@ export default function App() {
                   onShowSettings={() => setInspectorMode("settings")}
                   onShowSummary={() =>
                     setInspectorMode(inspectorMode === "routine" ? routineReturnMode : "summary")
+                  }
+                  onBackToBotList={
+                    viewportWidth <= 760
+                      ? () => {
+                          (document.activeElement as HTMLElement | null)?.blur();
+                          setMobileBotListOpen(true);
+                        }
+                      : undefined
                   }
                   exchange={
                     a2aExchange && a2aExchangeChannel

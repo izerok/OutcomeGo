@@ -2398,6 +2398,7 @@ export const sourceTranslations: Record<string, string> = {
   Assistant: "助手",
   "Attachment previews unavailable.\n{files}": "附件预览不可用。\n{files}",
   "Auto-approved by your rule: {rule}": "已按你的规则自动批准：{rule}",
+  "Back to bot list": "返回 Bot 列表",
   "Back to details": "返回详情",
   Bot: "机器人",
   "Cancel voice note": "取消语音消息",
