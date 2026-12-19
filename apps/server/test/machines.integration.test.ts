@@ -181,3 +181,76 @@ test.skipIf(!process.env.OUTCOMEGO_TEST_DATABASE_URL)("HostScreen picks a connec
   expect((await states())["MacBook Air"]).toBe("ready");
  }finally{service.relay.close();await db.hostMachine.deleteMany({where:{machineId:{in:[air,mini,old,gone]}}});await db.$disconnect();}
 });
+
+test.skipIf(!process.env.OUTCOMEGO_TEST_DATABASE_URL)("hardwareFingerprint deduplicates re-enrollments, preserves relations, tracks deviceKind, and supports cleanup",async()=>{
+ const db=createPrismaClient(process.env.OUTCOMEGO_TEST_DATABASE_URL!);
+ const service=new MachineService(db,"fixture",undefined,undefined,true);
+ const oldMac=crypto.randomUUID(),newMac=crypto.randomUUID(),otherMac=crypto.randomUUID();
+ const legacyDupA=crypto.randomUUID(),legacyDupB=crypto.randomUUID(),phone=crypto.randomUUID();
+ const fpA="a".repeat(64),fpB="b".repeat(64),fpPhone="c".repeat(64);
+ const createdIds=[oldMac,newMac,otherMac,legacyDupA,legacyDupB,phone];
+ const browserSettingsId=`test-browser-net-${crypto.randomUUID()}`;
+ try{
+  // 1. Old desktop enrolls with fingerprint fpA, configures Messages + BrowserNetwork, and connects.
+  await service.enroll({machineId:oldMac,label:"Jackson-MacMN.local",deviceKind:"desktop",hardwareFingerprint:fpA},null);
+  service.relay.connect(oldMac);
+  await service.heartbeat(oldMac,{label:"Jackson-MacMN.local",messages:{enabled:true,fullDiskAccess:true,automation:"granted",contacts:"granted"}});
+  await service.allowMessagesRecipient(oldMac,"Alex@Example.com","Alex");
+  await service.updateMessagesSettings(oldMac,{sendWithoutAsking:true});
+  await db.browserNetworkSettings.create({data:{id:browserSettingsId,mode:"device",machineId:oldMac,sourceOrder:[oldMac,"server"]}});
+
+  // 2. Same physical Mac re-enrolls with a new UUID and the same hardwareFingerprint -> replaces oldMac.
+  await service.enroll({machineId:newMac,label:"Jackson-MacMN.local",deviceKind:"desktop",hardwareFingerprint:fpA},null);
+  expect(service.relay.connected(oldMac)).toBe(false);
+  expect(await db.hostMachine.findUnique({where:{machineId:oldMac}})).toBeNull();
+  expect(await db.hostMachine.findUnique({where:{machineId:newMac}})).not.toBeNull();
+  expect(await service.messagesSettings(newMac)).toMatchObject({
+   sendWithoutAsking:true,
+   allowedRecipients:[{recipient:"alex@example.com",recipientName:"Alex"}],
+  });
+  expect(await db.browserNetworkSettings.findUnique({where:{id:browserSettingsId}})).toMatchObject({
+   machineId:newMac,
+   sourceOrder:[newMac,"server"],
+  });
+
+  // 3. Mobile device enrolls with deviceKind="mobile" and notes connection time; never leaks fingerprint.
+  await service.enroll({machineId:phone,label:"Xiaomi M154FF",deviceKind:"mobile",hardwareFingerprint:fpPhone},null);
+  await service.noteConnected(phone);
+  service.relay.connect(phone);
+  const roster=await service.list();
+  const phoneRow=roster.find(row=>row.machineId===phone);
+  expect(phoneRow).toMatchObject({deviceKind:"mobile",connected:true,messages:"unavailable"});
+  expect(phoneRow?.lastSeenAt).not.toBeNull();
+  expect(JSON.stringify(roster)).not.toContain(fpA);
+  expect(JSON.stringify(roster)).not.toContain(fpPhone);
+  service.relay.disconnect(phone);
+
+  // 4. Disabled device cannot bypass disable by enrolling a fresh UUID with the same hardwareFingerprint.
+  await service.setEnabled(phone,false);
+  await expect(service.enroll({machineId:crypto.randomUUID(),label:"Xiaomi M154FF",deviceKind:"mobile",hardwareFingerprint:fpPhone},null)).rejects.toThrow("disabled");
+
+  // 5. Cleanup duplicates: removes legacy (no-fingerprint) offline duplicates of an online Mac,
+  //    but keeps another physical Mac that has a distinct hardwareFingerprint even with the same label.
+  service.relay.connect(newMac);
+  await service.enroll({machineId:legacyDupA,label:"Jackson-MacMN.local"},null);
+  await service.enroll({machineId:legacyDupB,label:"Jackson-MacMN.local"},null);
+  await service.enroll({machineId:otherMac,label:"Jackson-MacMN.local",deviceKind:"desktop",hardwareFingerprint:fpB},null);
+
+  const dupResult=await service.cleanup({mode:"duplicates",excludeMachineId:newMac});
+  expect(dupResult.removedMachineIds.sort()).toEqual([legacyDupA,legacyDupB].sort());
+  expect(await db.hostMachine.findUnique({where:{machineId:newMac}})).not.toBeNull();
+  expect(await db.hostMachine.findUnique({where:{machineId:otherMac}})).not.toBeNull();
+
+  // 6. Cleanup offline: removes offline rows (otherMac, phone) while keeping online/excluded newMac.
+  const offlineResult=await service.cleanup({mode:"offline",excludeMachineId:newMac});
+  expect(offlineResult.removedMachineIds).toContain(otherMac);
+  expect(offlineResult.removedMachineIds).toContain(phone);
+  expect(offlineResult.removedMachineIds).not.toContain(newMac);
+  expect(await db.hostMachine.findUnique({where:{machineId:newMac}})).not.toBeNull();
+ }finally{
+  service.relay.close();
+  await db.browserNetworkSettings.deleteMany({where:{id:browserSettingsId}});
+  await db.hostMachine.deleteMany({where:{machineId:{in:createdIds}}});
+  await db.$disconnect();
+ }
+});
