@@ -917,17 +917,6 @@ interface FeatureGateway {
         sourceId: String,
     ): Result<EnterpriseTemplateExportPreviewSummary> =
         Result.failure(UnsupportedOperationException("Enterprise template export is not available for this session."))
-    /** Stops one generating run (and its subagents); queued runs behind it survive. */
-    suspend fun cancelRun(runId: String): Result<StopOutcome> =
-        Result.failure(UnsupportedOperationException("Stopping replies is not available for this session."))
-    /**
-     * Stops a group channel's current round. [expectedRunIds] are the runs
-     * active when Stop was tapped; when none of them is in the current
-     * round the server reports the request stale instead of stopping a
-     * newer round.
-     */
-    suspend fun stopChannelRound(channelId: String, expectedRunIds: List<String>): Result<StopOutcome> =
-        Result.failure(UnsupportedOperationException("Stopping replies is not available for this session."))
 }
 
 data class EnterpriseTemplateExportPreviewSummary(

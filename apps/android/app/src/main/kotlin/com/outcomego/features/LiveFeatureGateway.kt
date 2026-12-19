@@ -1115,23 +1115,6 @@ class LiveFeatureGateway(private val client: MobileFeatureApi) : FeatureGateway 
         )
     }.onFailure { if (it is CancellationException) throw it }
 
-    override suspend fun cancelRun(runId: String): Result<StopOutcome> = runCatching {
-        stopOutcomeFrom(client.request(HttpMethod.POST, "/api/v0/runs/${segment(runId)}/cancel"))
-    }.onFailure { if (it is CancellationException) throw it }
-
-    override suspend fun stopChannelRound(
-        channelId: String,
-        expectedRunIds: List<String>,
-    ): Result<StopOutcome> = runCatching {
-        stopOutcomeFrom(
-            client.request(
-                HttpMethod.POST,
-                "/api/v0/channels/${segment(channelId)}/round/stop",
-                stopRoundBody(expectedRunIds),
-            ),
-        )
-    }.onFailure { if (it is CancellationException) throw it }
-
     override suspend fun saveImageGeneration(settings: ImageGenerationSettings): Result<ImageGenerationSettings> = runCatching {
         val body = buildJsonObject {
             put("model", settings.model?.json() ?: JsonNull)
