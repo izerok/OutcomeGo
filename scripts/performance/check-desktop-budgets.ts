@@ -270,7 +270,8 @@ const lazyBudgets: Record<string, number> = {
   outcomeRouteView: 175_000,
   outcomeChatCard: 185_000,
   chatGoals: 185_000,
-  outcomeExecutionCard: 72_500,
+  // Adding safari16.4 to build.target emits ~1.35 KB of Safari CSS lowering/prefixes in outcome-ui.css: 72,565 bytes measured.
+  outcomeExecutionCard: 76_000,
   outcomeExecutionToolRow: 8_000,
   pluginAgentBadge: 50_000,
   groupTasksBottomSheet: 12_300,

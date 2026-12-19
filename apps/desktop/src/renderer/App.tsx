@@ -1,4 +1,5 @@
 import { startNotificationPresence } from "./lib/notification-presence";
+import { scheduleIdle } from "./lib/idle-callback";
 import { startTimeZoneReporting } from "./lib/time-zone";
 import { useI18n } from "./lib/i18n";
 import { authHeaders, changeServer, isEnterpriseSpace } from "./client/auth";
@@ -806,17 +807,17 @@ export default function App() {
     if (!appReady) return;
     // Search is frequent enough that evaluating it on the first click is visible,
     // but it should not compete with the initial shell/bootstrap paint. Warm the
-    // existing lazy boundary only after React has committed and Chromium is idle.
-    const idle = window.requestIdleCallback(preloadSearchDialog, { timeout: 2_000 });
+    // existing lazy boundary only after React has committed and the main thread is idle.
+    const cancelSearch = scheduleIdle(preloadSearchDialog, { timeout: 2_000 });
     // Rich messages otherwise show their raw Markdown until the renderer for
     // code, tables, math or diagrams first loads.
-    const renderers = window.requestIdleCallback(
+    const cancelRenderers = scheduleIdle(
       () => void preloadMessageRenderers().catch(() => undefined),
       { timeout: 4_000 }
     );
     return () => {
-      window.cancelIdleCallback(idle);
-      window.cancelIdleCallback(renderers);
+      cancelSearch();
+      cancelRenderers();
     };
   }, [appReady]);
   const {

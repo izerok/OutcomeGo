@@ -33,6 +33,7 @@ import { useVoiceShortcuts } from "../../hooks/use-voice-shortcuts";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import { fileDragContainsFiles, filesFromClipboard } from "../../lib/file-drop";
+import { scheduleIdle } from "../../lib/idle-callback";
 import type { MentionOption } from "../../lib/mentions";
 import { composerTrailingAction } from "../../lib/stop-after-send";
 import { insertVoiceTranscript, voiceInsertionRange } from "../../lib/voice-insertion";
@@ -287,10 +288,7 @@ export function PromptInput({
   };
   useEffect(() => {
     if (!voice.available) return;
-    const idle = window.requestIdleCallback?.(() => void loadVoiceMemoLayer());
-    return () => {
-      if (idle !== undefined) window.cancelIdleCallback?.(idle);
-    };
+    return scheduleIdle(() => void loadVoiceMemoLayer());
   }, [voice.available]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
