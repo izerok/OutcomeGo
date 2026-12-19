@@ -330,24 +330,31 @@ struct SettingsView: View {
     }.navigationTitle("Bot notifications")
   }
 }
-/// One computer: its name, a status dot, and "Computer · Online now · Messages on".
+/// One device: its name, a status dot, and "Computer/Mobile · Online now · Messages on".
 struct ManagedDeviceRow: View {
   let machine: JSON
   private static let messagesLabels = ["ready": "Messages on", "needs_permission": "Messages needs permissions", "off": "Messages off"]
   var body: some View {
+    let isMobile = machine["deviceKind"].string == "mobile"
     let online = machine["enabled"].bool && machine["connected"].bool
-    let status: String = !machine["enabled"].bool ? "Disabled" : online ? "Online now" : ManageDevicesView.lastOpened(machine["lastSeenAt"].string)
-    let messages: String = Self.messagesLabels[machine["messages"].string].map { " · " + $0 } ?? ""
+    let lastSeen = machine["lastSeenAt"].string
+    let status: String = !machine["enabled"].bool
+      ? L10n.text("Disabled")
+      : online
+        ? L10n.text("Online now")
+        : (isMobile && lastSeen.isEmpty ? L10n.text("Offline") : ManageDevicesView.lastOpened(lastSeen))
+    let kindLabel = isMobile ? L10n.text("Mobile") : L10n.text("Computer")
+    let messages: String = isMobile ? "" : (Self.messagesLabels[machine["messages"].string].map { " · " + L10n.text($0) } ?? "")
     HStack(spacing: 12) {
-      Image(systemName: "desktopcomputer").foregroundStyle(NativePalette.muted)
+      Image(systemName: isMobile ? "iphone" : "desktopcomputer").foregroundStyle(NativePalette.muted)
       VStack(alignment: .leading, spacing: 2) {
         Text(verbatim: machine["label"].string)
         // The dot is part of the text so it stays beside the first line when the status wraps.
         (Text(Image(systemName: "circle.fill")).font(.system(size: 6)).foregroundStyle(online ? Color.green : Color.gray.opacity(0.5))
-          + Text(verbatim: "  Computer · " + status + messages).font(.footnote).foregroundStyle(NativePalette.muted))
+          + Text(verbatim: "  " + kindLabel + " · " + status + messages).font(.footnote).foregroundStyle(NativePalette.muted))
       }
     }.accessibilityElement(children: .ignore)
-      .accessibilityLabel(machine["label"].string + ", Computer, " + status + messages.replacingOccurrences(of: " · ", with: ", "))
+      .accessibilityLabel(machine["label"].string + ", " + kindLabel + ", " + status + messages.replacingOccurrences(of: " · ", with: ", "))
   }
 }
 
@@ -387,7 +394,23 @@ struct ManageDevicesView: View {
       }
     }
   }
+  private func cleanupOffline() {
+    busy = true
+    Task {
+      defer { busy = false }
+      do {
+        _ = try await store.request(
+          "/api/v0/server-settings/machines/cleanup",
+          method: "POST",
+          body: .object(["mode": .string("offline")]))
+        await load()
+      } catch {
+        failure = UserFacingError.message(error)
+      }
+    }
+  }
   var body: some View {
+    let hasOffline = machines.contains { !$0["connected"].bool }
     NativeForm {
       if let failure { InlineFailure(message: failure) }
       Section {
@@ -409,6 +432,12 @@ struct ManageDevicesView: View {
         }
       } footer: {
         Text("Turn on Messages in the desktop app on each Mac, under Settings → Computer.")
+      }
+      if hasOffline {
+        Section {
+          Button("Remove offline devices", role: .destructive) { cleanupOffline() }
+            .disabled(busy)
+        }
       }
     }
     .navigationTitle("Manage devices")
