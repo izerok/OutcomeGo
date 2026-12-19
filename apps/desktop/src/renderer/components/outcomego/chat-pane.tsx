@@ -2071,7 +2071,7 @@ export const ChatPane = memo(function ChatPane({
             initialContentPending={initialHistoryPending}
             warmLayout={conversationLayoutIsWarm(channel.id, historyGeneration)}
             overlayScrollbars
-            className="max-w-none gap-1 px-4 pt-11"
+            className="max-w-none gap-1 px-4 pt-[calc(2.75rem_+_env(safe-area-inset-top))]"
             style={{
               paddingBottom: `calc(${24 + restingThinkingSpace}px + var(--composer-overlap, 0px))`,
             }}

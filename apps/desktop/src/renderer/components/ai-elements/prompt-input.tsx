@@ -817,7 +817,12 @@ export function PromptInput({
 
   return (
     <form
-      className={cn("relative z-[3] w-full px-4 pb-4", docked && "pointer-events-auto")}
+      className={cn(
+        "relative z-[3] w-full px-4",
+        docked
+          ? "pointer-events-auto pb-[calc(1rem_+_env(safe-area-inset-bottom))]"
+          : "pb-4"
+      )}
       onDragEnter={
         dropTargetRef
           ? undefined

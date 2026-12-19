@@ -41,6 +41,7 @@ export function DesktopHeader({
   onOpenChatGoals,
   onShowSettings,
   onShowSummary,
+  onBackToBotList,
 }: {
   agentNameById: ReadonlyMap<string, string>;
   botById: ReadonlyMap<string, BotView>;
@@ -61,6 +62,7 @@ export function DesktopHeader({
   onOpenChatGoals?: () => void;
   onShowSettings: () => void;
   onShowSummary: () => void;
+  onBackToBotList?: () => void;
 }) {
   const { t } = useI18n();
   const computerRef = useRef<HTMLButtonElement>(null);
@@ -121,7 +123,7 @@ export function DesktopHeader({
     // The whole bar moves the window; buttons opt out via the global no-drag rule.
     <header
       className={cn(
-        "electron-drag pointer-events-none absolute inset-x-0 top-0 z-30 flex h-11 items-center",
+        "electron-drag pointer-events-none absolute inset-x-0 top-0 z-30 flex h-[calc(2.75rem_+_env(safe-area-inset-top))] items-center pt-[env(safe-area-inset-top)]",
         // Bot chats have no title bar: the floating glass action pill sits
         // cleanly above scrolling messages with no hard top divider line.
         selected?.kind === "bot_dm" ? "bg-transparent" : "bg-background"
@@ -135,6 +137,17 @@ export function DesktopHeader({
               selected.kind === "group" ? "px-3" : "px-4"
             )}
           >
+            {onBackToBotList ? (
+              <button
+                aria-label={t("Back to bot list")}
+                className="electron-no-drag pointer-events-auto -ml-1 mr-1 inline-flex size-8 shrink-0 items-center justify-center rounded-full text-foreground-secondary outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                data-back-to-bot-list=""
+                onClick={onBackToBotList}
+                type="button"
+              >
+                <ChevronLeft className="size-5" />
+              </button>
+            ) : null}
             <h2
               aria-label={selected.name}
               className="pointer-events-auto inline-flex h-6 max-w-full items-center gap-1.5 overflow-hidden"

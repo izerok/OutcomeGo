@@ -4,19 +4,20 @@ name: All-in-one image
 # (deploy/all-in-one) on the upstream v0.2.1 + iOS Safari fixes baseline
 # (upstream head 96a1a5d, PRs #66/#67; no upstream release contains them
 # yet). Publishes to GHCR as outcomego-all-in-one with an immutable sha tag
-# plus :upstream-v0.2.1-safari; :upstream-v0.2.1, :edge and :latest are
+# plus :upstream-v0.2.1-safari-mobile; :upstream-v0.2.1, :edge and :latest are
 # not touched by this branch.
 
 on:
   workflow_dispatch:
   push:
-    branches: [feat/aio-upstream-v021-safari]
+    branches: [feat/aio-upstream-v021-safari-mobile]
     paths:
       - deploy/all-in-one/**
       - docker/**
       - apps/server/**
       - apps/worker/**
       - apps/computer/**
+      - apps/desktop/**
       - packages/**
       - .github/workflows/all-in-one.yml
 
@@ -205,6 +206,51 @@ jobs:
             if (!/Sign in to your server/.test(text) && text.trim().length > 50) break;
           }
           await page.screenshot({ path: "/tmp/shots/webkit-02-after-login.png" });
+          // Mobile layout regression: walk onboarding into a bot chat, then
+          // assert the back-to-bot-list entry, header actions and composer
+          // stay inside the visual viewport in both Safari toolbar states
+          // (844 = toolbar collapsed, 664 = toolbar expanded).
+          const clickByText = async (re) => page.evaluate((src) => {
+            const rx = new RegExp(src, "i");
+            const b = [...document.querySelectorAll("button")].find(e => rx.test((e.innerText||"").trim()) && !e.disabled);
+            if (b) { b.click(); return b.innerText.trim(); }
+            return null;
+          }, re.source);
+          for (let i=0;i<10;i++){
+            if (await page.$("[data-back-to-bot-list]")) break;
+            const clicked = await clickByText(/^start exploring$/)
+              || await clickByText(/^skip( for now)?$/)
+              || await clickByText(/^create a bot$/)
+              || await clickByText(/^continue$/)
+              || await clickByText(/^get started$/);
+            console.log(`mobile-flow step ${i}:`, clicked);
+            await page.waitForTimeout(4000);
+          }
+          await page.waitForSelector("[data-back-to-bot-list]", { timeout: 60000 });
+          await page.waitForSelector("[data-composer-dock]", { timeout: 60000 });
+          const measure = () => page.evaluate(() => {
+            const r = (sel) => { const e=document.querySelector(sel); if(!e) return null; const b=e.getBoundingClientRect(); return {top:b.top,bottom:b.bottom,left:b.left,right:b.right,width:b.width,height:b.height}; };
+            return { innerHeight: window.innerHeight, back: r("[data-back-to-bot-list]"), actions: r("[data-chat-header-actions]"), composer: r("[data-composer-dock]") };
+          });
+          let m = await measure();
+          console.log("MOBILE collapsed:", JSON.stringify(m));
+          await page.screenshot({ path: "/tmp/shots/webkit-03-chat-toolbar-collapsed.png" });
+          if (!m.back || m.back.width < 24 || m.back.top < 0) throw new Error("back-to-bot-list not visible");
+          if (!m.composer || m.composer.bottom > m.innerHeight + 1) throw new Error("composer below viewport (collapsed)");
+          await page.setViewportSize({ width: 390, height: 664 });
+          await page.waitForTimeout(1500);
+          m = await measure();
+          console.log("MOBILE expanded:", JSON.stringify(m));
+          await page.screenshot({ path: "/tmp/shots/webkit-04-chat-toolbar-expanded.png" });
+          if (!m.composer || m.composer.bottom > m.innerHeight + 1) throw new Error("composer below viewport (expanded toolbar)");
+          if (!m.actions || m.actions.top < 0) throw new Error("header actions above viewport");
+          await page.click("[data-back-to-bot-list]");
+          await page.waitForTimeout(2000);
+          const listText = await page.evaluate(() => document.body.innerText);
+          await page.screenshot({ path: "/tmp/shots/webkit-05-bot-list.png" });
+          console.log("MOBILE bot list:", listText.slice(0,300).replace(/\n/g," "));
+          if (!/New Bot|Outcome|Go/.test(listText)) throw new Error("bot list did not appear after back");
+          console.log("MOBILE LAYOUT OK: back entry, header and composer inside viewport, bot list reachable");
           console.log("\n=== WEBKIT AFTER LOGIN ===\n" + text.slice(0,2000));
           console.log("\n=== WEBKIT LOGS ===\n" + logs.join("\n"));
           await browser.close();
@@ -280,6 +326,7 @@ jobs:
           path: |
             /tmp/shots/*.png
             /tmp/shots/log.txt
+            /tmp/shots/webkit-log.txt
       - name: Dump logs on failure
         if: failure()
         run: docker logs --tail 300 outcomego-aio-smoke || true
@@ -293,7 +340,7 @@ jobs:
           set -euo pipefail
           image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/outcomego-all-in-one"
           docker tag outcomego-all-in-one:smoke "$image:sha-${GITHUB_SHA::12}"
-          docker tag outcomego-all-in-one:smoke "$image:upstream-v0.2.1-safari"
+          docker tag outcomego-all-in-one:smoke "$image:upstream-v0.2.1-safari-mobile"
           docker push "$image:sha-${GITHUB_SHA::12}"
-          docker push "$image:upstream-v0.2.1-safari"
-          echo "published $image:sha-${GITHUB_SHA::12} and :upstream-v0.2.1-safari"
+          docker push "$image:upstream-v0.2.1-safari-mobile"
+          echo "published $image:sha-${GITHUB_SHA::12} and :upstream-v0.2.1-safari-mobile"
