@@ -141,7 +141,8 @@ const startupCssBytes = result.renderer.startup.files
 // v0.1.0-beta.17 adds the desktop detail, library, and ScreenBot styles; the measured
 // startup stylesheet is 226,840 bytes.
 // v0.2.0 adds enterprise workspace, model usage, cloud computers, and redesigned server picker styles: 240,218 bytes measured.
-atMost("startup CSS bytes", startupCssBytes, 246_000);
+// v0.2.2 adds Safari 16.4 CSS lowering, mobile Web dvh/safe-area fixes, and device management styles: 246,516 bytes measured.
+atMost("startup CSS bytes", startupCssBytes, 250_000);
 // September 16: worker isolation and the complete memory/plugin/settings UI
 // measure 15.90 MB / 3.887 MB gzip. Account for the worker's separate runtime;
 // retain the existing entry, CSS and grammar-total ceilings.
@@ -179,7 +180,8 @@ atMost("startup CSS bytes", startupCssBytes, 246_000);
 // v0.1.8 adds CalDAV sync & ICS subscription UI plus Google AI Ultra onboarding/model settings: 19,186,274 bytes measured.
 // v0.1.9 adds Web hosted mode, browser Notification settings, upcoming schedule merge, and plugin clickable links: 19,203,439 bytes measured.
 // v0.2.0 adds enterprise workspace, personal model usage, Gemini Live & local voice, multi-cloud computers, custom MCP JSON import, and 8 notification channel plugins: 19,587,060 bytes measured.
-atMost("renderer bytes", result.renderer.bytes, 19_760_000);
+// v0.2.2 adds Bark plugin catalog, refactored enterprise template & plugin governance UI, cascaded voice settings, and device cleanup UI: 19,762,288 bytes measured.
+atMost("renderer bytes", result.renderer.bytes, 19_850_000);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -233,7 +235,8 @@ for (const [path, { platform, maximum }] of nativeHelperBudgets) {
   }
 }
 // v0.1.3 adds macOS local-network permission check and IPC handlers: 182,431 bytes measured.
-electronFileBudget("main.js", 220_000);
+// v0.2.2 adds hardware-fingerprint machineId derivation and loopback bridge port probing: 220,382 bytes measured.
+electronFileBudget("main.js", 225_000);
 const screenChunks = result.electron.files.filter(file => /^chunks\/host-screen(?:-[^.]+)?\.js$/.test(file.path));
 if (screenChunks.length !== 1) failures.push("Expected exactly one lazy screen validator chunk");
 else atMost("Electron screen validator chunk bytes", screenChunks[0]!.bytes, 520_000);
@@ -449,7 +452,8 @@ const lazyBudgets: Record<string, number> = {
   settingsServer: 44_000,
   // v0.2.0 adds lazy enterprise collaboration hub and template center routes: 33,457 and 19,095 bytes measured.
   enterpriseCollabHub: 40_000,
-  enterpriseTemplateCenter: 25_000,
+  // v0.2.2 expands lazy enterprise template center with whitelist gating, skill selection, knowledge packages, and enterprise skill install/uninstall: 44,946 bytes measured.
+  enterpriseTemplateCenter: 50_000,
   liveVoice: 800_000,
   // Search and Fetch pages with inlined 40 px WebP logos (~10 KB of the total).
   // Beta.15 adds the shared provider icon catalog, provider status controls, and
