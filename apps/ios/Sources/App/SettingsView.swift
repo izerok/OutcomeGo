@@ -335,7 +335,7 @@ struct SettingsView: View {
 /// One device: its name, a status dot, and "Computer/Mobile · Online now · Messages on".
 struct ManagedDeviceRow: View {
   let machine: JSON
-  private static let messagesLabels = ["ready": "Messages on", "needs_permission": "Messages needs permissions", "off": "Messages off"]
+  private static let messagesLabels: [String: LocalizedStringResource] = ["ready": "Messages on", "needs_permission": "Messages needs permissions", "off": "Messages off"]
   var body: some View {
     let isMobile = machine["deviceKind"].string == "mobile"
     let online = machine["enabled"].bool && machine["connected"].bool
