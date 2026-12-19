@@ -278,14 +278,15 @@ public struct API: Sendable {
     }
     return (result, http)
   }
-  public func signIn(username: String, password: String) async throws -> (token: String, user: JSON)
-  {
+  public func signIn(
+    username: String, password: String, timeout: TimeInterval? = nil
+  ) async throws -> (token: String, user: JSON) {
     let body: JSON = .object([
       "username": .string(username.trimmingCharacters(in: .whitespacesAndNewlines)),
       "password": .string(password), "rememberMe": .bool(true),
     ])
     let (data, response) = try await raw(
-      "/api/auth/login", method: "POST", data: JSONEncoder().encode(body))
+      "/api/auth/login", method: "POST", data: JSONEncoder().encode(body), timeout: timeout)
     guard
       let token = response.value(forHTTPHeaderField: "set-auth-token")?.trimmingCharacters(
         in: .whitespacesAndNewlines), !token.isEmpty
@@ -296,9 +297,9 @@ public struct API: Sendable {
     }
     return (token, try JSONDecoder().decode(JSON.self, from: data)["user"])
   }
-  public func validateServer() async throws -> String {
+  public func validateServer(timeout: TimeInterval? = nil) async throws -> String {
     do {
-      let config = try await request("/api/auth/config")
+      let config = try await request("/api/auth/config", timeout: timeout)
       guard ["required", "disabled"].contains(config["mode"].string) else {
         throw APIError(L10n.text("This address is reachable, but it is not a compatible OutcomeGo server."))
       }

@@ -252,6 +252,44 @@ final class NativeNotifications {
       if current == epoch, registeredKey == key, self.token != token { registerToken() }
     }
   }
+  /// A captured old-server registration, retired off the critical path.
+  struct PreparedRetire {
+    fileprivate let api: API?
+    fileprivate let installationID: String?
+    fileprivate let pendingRegistration: Task<Void, Never>?
+    fileprivate let scope: String
+  }
+
+  /// Capture the current registration for background retirement. Call before
+  /// bind() repoints notifications at a new session; commit only once that
+  /// session has actually landed, so a failed switch keeps its registration.
+  func prepareRetire() -> PreparedRetire {
+    presence?.setActive(false)
+    presence = nil
+    return PreparedRetire(
+      api: api,
+      installationID: defaults.string(forKey: "native-push-installation:" + reads.scope),
+      pendingRegistration: registering, scope: reads.scope)
+  }
+
+  /// Retire a prepared registration in the background. Awaiting an in-flight
+  /// registration first keeps its late response from re-enabling the old
+  /// server after the delete; failures are swallowed (stale registrations
+  /// expire server-side) and never block switching or sign-out.
+  func commitRetire(_ prepared: PreparedRetire) {
+    Task { [weak self] in
+      await prepared.pendingRegistration?.value
+      // A fast re-login to the same account re-registers the same
+      // installation; the stale delete must not kill that live registration.
+      guard self?.session.map(Self.scope) != prepared.scope else { return }
+      if let api = prepared.api, let installationID = prepared.installationID {
+        _ = try? await api.request(
+          "/api/v0/notification-devices/" + API.segment(installationID), method: "DELETE",
+          timeout: 5)
+      }
+    }
+  }
+
   /// Await a registration already in flight before unregistering. Otherwise its
   /// late response could re-enable notifications after logout or a server switch.
   func retire() async throws {
@@ -271,7 +309,8 @@ final class NativeNotifications {
     }
     do {
       _ = try await api.request(
-        "/api/v0/notification-devices/" + API.segment(installationID), method: "DELETE")
+        "/api/v0/notification-devices/" + API.segment(installationID), method: "DELETE",
+        timeout: 5)
     } catch let error as APIError where [401, 403, 404].contains(error.status) {
       // Missing device or expired session cannot receive server notifications.
     } catch {
@@ -307,6 +346,7 @@ final class NativeNotifications {
     pendingOutcomeTap = nil
     let oldAPI = api
     let installationID = defaults.string(forKey: "native-push-installation:" + reads.scope)
+    let oldScope = reads.scope
     let pendingRegistration = registering
     reset()
     token = nil
@@ -314,11 +354,13 @@ final class NativeNotifications {
     failure = nil
     changingPermission = false
     UIApplication.shared.unregisterForRemoteNotifications()
-    Task {
+    Task { [weak self] in
       await pendingRegistration?.value
+      guard self?.session.map(Self.scope) != oldScope else { return }
       if let oldAPI, let installationID {
         _ = try? await oldAPI.request(
-          "/api/v0/notification-devices/" + API.segment(installationID), method: "DELETE")
+          "/api/v0/notification-devices/" + API.segment(installationID), method: "DELETE",
+          timeout: 5)
       }
     }
   }
