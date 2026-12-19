@@ -614,9 +614,33 @@ export default function App() {
   }, [appReady]);
 
   useEffect(() => {
-    const handleResize = () => setViewportWidth(window.innerWidth);
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
+    // iOS Safari shrinks and offsets the visual viewport when the keyboard
+    // opens, while 100dvh keeps tracking the layout viewport. Mirror the
+    // visual viewport into CSS variables so the mobile shell (header with
+    // the back entry, transcript, composer) stays inside what is visible.
+    const root = document.documentElement;
+    const syncViewport = () => {
+      setViewportWidth(window.innerWidth);
+      const visual = window.visualViewport;
+      if (!visual) return;
+      root.style.setProperty("--app-visual-viewport-width", `${visual.width}px`);
+      root.style.setProperty("--app-visual-viewport-height", `${visual.height}px`);
+      root.style.setProperty("--app-visual-viewport-offset-left", `${visual.offsetLeft}px`);
+      root.style.setProperty("--app-visual-viewport-offset-top", `${visual.offsetTop}px`);
+    };
+    syncViewport();
+    window.addEventListener("resize", syncViewport);
+    window.visualViewport?.addEventListener("resize", syncViewport);
+    window.visualViewport?.addEventListener("scroll", syncViewport);
+    return () => {
+      window.removeEventListener("resize", syncViewport);
+      window.visualViewport?.removeEventListener("resize", syncViewport);
+      window.visualViewport?.removeEventListener("scroll", syncViewport);
+      root.style.removeProperty("--app-visual-viewport-width");
+      root.style.removeProperty("--app-visual-viewport-height");
+      root.style.removeProperty("--app-visual-viewport-offset-left");
+      root.style.removeProperty("--app-visual-viewport-offset-top");
+    };
   }, []);
   useEffect(() => {
     const handleDeepLink = (event: Event) => {
@@ -1621,7 +1645,10 @@ export default function App() {
           onOpenMessage={openChannelMessage}
           onOpenOverview={outcomesEnabled ? openPendingOverview : undefined}
         >
-        <main className="relative flex h-dvh overflow-hidden bg-background text-foreground">
+        <main
+          className="relative flex h-dvh overflow-hidden bg-background text-foreground"
+          data-app-shell=""
+        >
           {notificationOpening && (
             <div
               role={notificationOpening.error ? "alert" : "status"}

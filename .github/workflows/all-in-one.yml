@@ -230,7 +230,8 @@ jobs:
           await page.waitForSelector("[data-composer-dock]", { timeout: 60000 });
           const measure = () => page.evaluate(() => {
             const r = (sel) => { const e=document.querySelector(sel); if(!e) return null; const b=e.getBoundingClientRect(); return {top:b.top,bottom:b.bottom,left:b.left,right:b.right,width:b.width,height:b.height}; };
-            return { innerHeight: window.innerHeight, back: r("[data-back-to-bot-list]"), actions: r("[data-chat-header-actions]"), composer: r("[data-composer-dock]") };
+            const editor = document.querySelector("[data-prompt-editor] [contenteditable]");
+            return { innerHeight: window.innerHeight, visualHeight: window.visualViewport?.height, visualOffsetTop: window.visualViewport?.offsetTop, back: r("[data-back-to-bot-list]"), actions: r("[data-chat-header-actions]"), composer: r("[data-composer-dock]"), editorFontSize: editor ? parseFloat(getComputedStyle(editor).fontSize) : null, editorFocused: Boolean(editor && document.activeElement === editor) };
           });
           let m = await measure();
           console.log("MOBILE collapsed:", JSON.stringify(m));
@@ -244,10 +245,28 @@ jobs:
           await page.screenshot({ path: "/tmp/shots/webkit-04-chat-toolbar-expanded.png" });
           if (!m.composer || m.composer.bottom > m.innerHeight + 1) throw new Error("composer below viewport (expanded toolbar)");
           if (!m.actions || m.actions.top < 0) throw new Error("header actions above viewport");
+          // Keyboard state: focus the composer (editable text must be >=16px
+          // or iOS Safari auto-zooms the whole page), then shrink the
+          // viewport to keyboard height and assert the back entry and
+          // composer stay inside the visual viewport.
+          await page.evaluate(() => document.querySelector("[data-prompt-editor] [contenteditable]")?.focus());
+          await page.keyboard.type("hi");
+          await page.setViewportSize({ width: 390, height: 430 });
+          await page.waitForTimeout(1500);
+          m = await measure();
+          console.log("MOBILE keyboard:", JSON.stringify(m));
+          await page.screenshot({ path: "/tmp/shots/webkit-05-chat-keyboard.png" });
+          if (!m.editorFocused) throw new Error("composer editor lost focus in keyboard state");
+          if (!m.editorFontSize || m.editorFontSize < 16) throw new Error(`composer editor font-size ${m.editorFontSize}px triggers iOS focus zoom`);
+          if (!m.back || m.back.top < 0 || m.back.bottom > m.innerHeight + 1) throw new Error("back-to-bot-list outside visual viewport (keyboard)");
+          if (!m.composer || m.composer.bottom > m.innerHeight + 1) throw new Error("composer below viewport (keyboard)");
+          if (!m.actions || m.actions.top < 0) throw new Error("header actions above viewport (keyboard)");
+          await page.setViewportSize({ width: 390, height: 664 });
+          await page.waitForTimeout(1000);
           await page.evaluate(() => document.querySelector("[data-back-to-bot-list]")?.click());
           await page.waitForTimeout(2000);
           const listText = await page.evaluate(() => document.body.innerText);
-          await page.screenshot({ path: "/tmp/shots/webkit-05-bot-list.png" });
+          await page.screenshot({ path: "/tmp/shots/webkit-06-bot-list.png" });
           console.log("MOBILE bot list:", listText.slice(0,300).replace(/\n/g," "));
           if (!/New Bot|Outcome|Go/.test(listText)) throw new Error("bot list did not appear after back");
           console.log("MOBILE LAYOUT OK: back entry, header and composer inside viewport, bot list reachable");

@@ -407,6 +407,30 @@ body {
   color: var(--foreground);
 }
 
+/* Mobile Web: anchor the shell to the visual viewport so the on-screen
+   keyboard cannot push the header (and its back entry) out of view, and
+   keep editable text at 16px so iOS Safari does not auto-zoom on focus. */
+@media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
+  [data-app-shell] {
+    width: var(--app-visual-viewport-width, 100%);
+    height: var(--app-visual-viewport-height, 100dvh);
+    transform: translate3d(
+      var(--app-visual-viewport-offset-left, 0px),
+      var(--app-visual-viewport-offset-top, 0px),
+      0
+    );
+  }
+}
+
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select,
+  [contenteditable]:not([contenteditable="false"]) {
+    font-size: 16px !important;
+  }
+}
+
 html {
   color-scheme: light;
 }
