@@ -277,7 +277,7 @@ export class AdministrationService {
           summaryRoundIds: [] as string[],
         };
       }
-      // specs/020: the cap follows the group mode and overflow refuses the whole
+      // specs/021: the cap follows the group mode and overflow refuses the whole
       // update; the coordinator of a coordinated group cannot be removed here
       // (reassign in settings first, which also resends owed summaries).
       const memberLimit = groupMaxMembers(channel.groupMode);

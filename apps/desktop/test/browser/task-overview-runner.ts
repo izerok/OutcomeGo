@@ -164,7 +164,7 @@ try {
       await page.waitForFunction(() => document.querySelector('[data-settings-anchor="goal-schedule"]')?.classList.contains("settings-anchor-target"));
       const settingsNav = page.getByRole("navigation", { name: copy("Settings sections") });
       const sections = await settingsNav.getByRole("button").allTextContents();
-      assert.deepEqual(sections.slice(sections.indexOf(copy("Model")), sections.indexOf(copy("Model")) + 3), [copy("Model"), copy("Goal management"), copy("Voice notes")]);
+      assert.deepEqual(sections.slice(sections.indexOf(copy("Model")), sections.indexOf(copy("Model")) + 4), [copy("Model"), copy("Voice"), copy("Cloud computers"), copy("Goal management")]);
       await shot("settings");
       const field = page.locator(`[data-policy-input="${policy.key}"]`);
       await field.fill(String(policy.max));

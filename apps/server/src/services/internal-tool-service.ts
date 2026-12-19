@@ -59,6 +59,8 @@ import { CHECK_GROUP_TASK_WORK, isGroupTaskTool, requiresGroupTaskClaim } from "
 import type { GroupTaskTools } from "./group-task-tools";
 import { isGroupCoordinationTool } from "@outcomego/contracts/group-coordination";
 import { assertGroupCoordinationAccess, type GroupCoordinationTools } from "./group-coordination-tools";
+import { isEnterpriseTemplateTool } from "@outcomego/contracts/enterprise-template-tools";
+import type { EnterpriseTemplateTools } from "./enterprise-template-tools";
 import type { OutcomeChatTools } from "./outcome-chat-tools";
 import { isOutcomeThreadTool, type OutcomeThreadTools } from "./outcome-thread-tools";
 import { findOutcomeCredentialGrant } from "./outcome-credential-approval";
@@ -92,7 +94,7 @@ const groupRuntimeControls = new Set([
   REPLY_PREVIEW_CONTROL, "RefreshToolCatalog", "AcknowledgeCardOutcomes", "VoiceSpeak", "VoiceNarration",
 ]);
 const researchTools = new Set([
-  "ReadTranscript", "RecallMemory", "ReadAgentActivity", "ListSections", "SearchPlugins", "GetPlugin", "GetMcpServerStatus", "RefreshToolCatalog", "PluginCall",
+  "ReadTranscript", "RecallMemory", "ReadAgentActivity", "ListSections", "SearchPlugins", "GetPlugin", "GetMcpServerStatus", "RefreshToolCatalog", "PluginCall", "SearchEnterpriseTemplates", "GetEnterpriseTemplate",
 ]);
 const bitwardenCandidate = (
   value: unknown
@@ -148,6 +150,7 @@ export class InternalToolService {
     private readonly groupTaskTools?: Pick<GroupTaskTools, "assertWorkClaim" | "execute">,
     private readonly replyPreviews?: ReplyPreviews,
     private readonly groupCoordinationTools?: Pick<GroupCoordinationTools, "execute">,
+    private readonly enterpriseTemplateTools?: Pick<EnterpriseTemplateTools, "execute">,
   ) {}
 
   /**
@@ -323,6 +326,19 @@ export class InternalToolService {
           throw new ApiError(503, "group_coordination_unavailable", "Group coordination tools are not available");
         return this.groupCoordinationTools.execute(request, context, {
           requestId: run.delivery?.round.rootMessageId ?? run.id,
+        });
+      }
+      if (isEnterpriseTemplateTool(request.tool)) {
+        if (!this.enterpriseTemplateTools) {
+          throw new ApiError(
+            503,
+            "enterprise_template_tools_unavailable",
+            "Enterprise template tools are not registered on this server"
+          );
+        }
+        return this.enterpriseTemplateTools.execute(request, context, {
+          isSubagent: Boolean(childIdentity),
+          isBackgroundRun: backgroundRun,
         });
       }
       if (request.tool === GET_USER_LOCATION_TOOL.name) {

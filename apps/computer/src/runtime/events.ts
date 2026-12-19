@@ -7,6 +7,7 @@ import {
 } from "@outcomego/contracts";
 import { existsSync } from "node:fs";
 import type { BotAgentStore } from "../bot-agent-store";
+import { isEnterpriseComputerMode } from "../model-execution-gateway";
 import { safeToolResult, textFromContent, thinkingFromContent, toolItem } from "./content";
 import { observeGraphicalToolResult } from "./graphical-completion";
 import type { ActiveTurn } from "./types";
@@ -42,14 +43,19 @@ export function attachSession(active: ActiveTurn): void {
     return;
   }
   active.sessionAttached = true;
+  const enterprise = isEnterpriseComputerMode(active.enterprisePolicy);
   active.queue.push({
     type: "session.attached",
-    runtimeEngine: "pi",
-    inferenceProvider: active.modelRef.providerId,
+    runtimeEngine: active.runtimeEngine ?? "pi",
+    inferenceProvider: enterprise ? "hub-managed" : active.modelRef.providerId,
     contextSessionId: active.contextSessionId,
     sessionId: active.session.sessionId,
     sessionPath: active.sessionPath,
-    model: active.modelRef.modelId,
+    model: enterprise
+      ? active.subagentType === "computerUse"
+        ? "automation"
+        : "chat"
+      : active.modelRef.modelId,
   });
 }
 

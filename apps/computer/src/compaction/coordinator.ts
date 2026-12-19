@@ -106,6 +106,7 @@ export interface PendingSummary {
   modelKey: string;
   maxTokens: number;
   earlyThreshold?: number;
+  compactionRatio?: number;
   parked: boolean;
   tokensBefore: number | null;
   imageCount: number;
@@ -127,6 +128,7 @@ export interface BotObservation {
   maxTokens: number;
   modelKey?: string;
   earlyThreshold?: number;
+  compactionRatio?: number;
   tools?: readonly BotSummaryTool[];
   /** Usage from the currently streaming request already describes this prefix. */
   freshUsage?: boolean;
@@ -321,7 +323,7 @@ export class BotCompactionCoordinator {
     const completed = Boolean(
       pending?.result &&
         this.matches(pending, input, current) &&
-        shouldPersistBotSummary(usedTokens, input.maxTokens, input.earlyThreshold)
+        shouldPersistBotSummary(usedTokens, input.maxTokens, input.earlyThreshold, input.compactionRatio)
     );
     if (!completed && !shouldWaitForBotSummary(usedTokens, input.maxTokens, imageCount))
       return false;
@@ -432,6 +434,7 @@ export class BotCompactionCoordinator {
     maxTokens: number;
     modelKey?: string;
     earlyThreshold?: number;
+    compactionRatio?: number;
     tools?: readonly BotSummaryTool[];
   }): Promise<BotMessage[]> {
     const current = replaceBotUserInfo(
@@ -453,12 +456,13 @@ export class BotCompactionCoordinator {
     const usedTokens = await this.usedTokens(input, current);
     if (!ownsProjection()) return current;
     const earlyThreshold = pending.earlyThreshold ?? input.earlyThreshold;
+    const compactionRatio = pending.compactionRatio ?? input.compactionRatio;
     const warrantsMidLoopPersist =
       countBotImages(current) >= BOT_IMAGE_TRIGGER ||
       (pending.parked
-        ? shouldPersistBotSummary(usedTokens, input.maxTokens, earlyThreshold) ||
-          shouldStartBotSummary(pending.tokensBefore ?? 0, pending.maxTokens, earlyThreshold)
-        : shouldStartBotSummary(usedTokens, input.maxTokens, input.earlyThreshold));
+        ? shouldPersistBotSummary(usedTokens, input.maxTokens, earlyThreshold, compactionRatio) ||
+          shouldStartBotSummary(pending.tokensBefore ?? 0, pending.maxTokens, earlyThreshold, compactionRatio)
+        : shouldStartBotSummary(usedTokens, input.maxTokens, input.earlyThreshold, input.compactionRatio));
     if (!warrantsMidLoopPersist) return current;
     pending.projectedMidLoop = true;
     if (pending.parked) pending.reason = "pending_summary_adopted";
@@ -540,7 +544,7 @@ export class BotCompactionCoordinator {
     const reason: BotCompactionReason | null =
       imageCount >= BOT_IMAGE_TRIGGER
         ? "approaching_image_limit"
-        : shouldStartBotSummary(usedTokens, input.maxTokens, input.earlyThreshold)
+        : shouldStartBotSummary(usedTokens, input.maxTokens, input.earlyThreshold, input.compactionRatio)
           ? "approaching_token_limit"
           : null;
     if (this.prepared.has(input.contextSessionId)) return;
@@ -570,6 +574,7 @@ export class BotCompactionCoordinator {
       modelKey: input.modelKey ?? "",
       maxTokens: input.maxTokens,
       earlyThreshold: input.earlyThreshold,
+      compactionRatio: input.compactionRatio,
       parked: false,
       tokensBefore: usedTokens,
       imageCount,
@@ -779,6 +784,7 @@ export class BotCompactionCoordinator {
     maxTokens?: number;
     modelKey?: string;
     earlyThreshold?: number;
+    compactionRatio?: number;
     tools?: readonly BotSummaryTool[];
     systemPrompt: string;
     userInfoMessage?: BotMessage | null;
@@ -853,6 +859,7 @@ export class BotCompactionCoordinator {
         modelKey: input.modelKey ?? "",
         maxTokens: input.maxTokens ?? 0,
         earlyThreshold: input.earlyThreshold,
+        compactionRatio: input.compactionRatio,
         parked: false,
         tokensBefore: input.tokensBefore,
         imageCount: countBotImages(current),

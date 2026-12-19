@@ -97,6 +97,7 @@ import com.outcomego.platform.UpdateIndicatorState
 @Composable
 internal fun DirectoryScreen(
     accountName: String,
+    enterprisePolicyBanner: String? = null,
     rows: List<Conversation>,
     searchResults: List<SearchResult>,
     searchLoading: Boolean,
@@ -269,6 +270,25 @@ internal fun DirectoryScreen(
                         end = SpatialSpacing.md,
                     ),
                 ) {
+                    if (!enterprisePolicyBanner.isNullOrBlank()) {
+                        item(key = "enterprise-policy-banner") {
+                            SpatialGlassSurface(
+                                tier = GlassTier.Subtle,
+                                shape = RoundedCornerShape(SpatialRadii.md),
+                                containerColor = colors.danger.copy(alpha = 0.12f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 10.dp),
+                            ) {
+                                Text(
+                                    text = enterprisePolicyBanner,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.danger,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                )
+                            }
+                        }
+                    }
                     if (pinnedRows.isNotEmpty()) {
                         item(key = "pinned-strip") {
                             val stripModifier = if (pinnedInTopBand && !pinnedFitsTrueCenter) {

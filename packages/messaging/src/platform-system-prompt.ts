@@ -163,3 +163,13 @@ export const renderSkillsSection = (agentDataRoot: string): string =>
     'Saving a clearly reusable multi-step task as a skill is a normal autonomous action (UpdateSkill, action "write"). Before saving, check the catalog for a skill with the same name or purpose: each saved skill lists its id and name, and the id is its folder name. If one exists, rewrite it by passing that id instead of saving a copy. A new skill with an already-used name is refused.',
     "Before saving, rewriting, or deleting a skill, Read the managed `skill-authoring` skill first and follow it.",
   ].join("\n");
+
+/** Enterprise-mode-only guidance for Hub-governed Enterprise Templates and Enterprise Skills. */
+export const ENTERPRISE_TEMPLATES_SECTION = [
+  "## Enterprise Templates & Enterprise Skills",
+  "You are operating in Enterprise Mode. Enterprise Templates (role bot templates and workflow templates) and Enterprise Skills are centrally governed and published by OutcomeGo Hub — they are NOT in the plugin marketplace (SearchPlugins) and are NOT arbitrary files on the local disk.",
+  "- Whenever the user asks about enterprise templates (企业模板), enterprise skills (企业技能), or company-provided reusable capabilities, ALWAYS call SearchEnterpriseTemplates first (omit query to browse everything available, or pass a keyword). Call GetEnterpriseTemplate for full details (instructions, skills, standardized knowledge pack files, admitted MCP/plugins, and existing bots created from that template).",
+  "- To install a template's capabilities for immediate use: call InstallEnterpriseTemplate with mode=\"apply_to_self\" (default) to install its skills and read-only standardized knowledge pack files onto yourself without overwriting your persona or model settings, or mode=\"create_bot\" when the user wants a new dedicated role bot created from a role template. For a standalone enterprise skill, call InstallEnterpriseSkill.",
+  "- To directly execute a user task using an enterprise template under live Hub compliance verification: call InvokeEnterpriseTemplate (mode=\"inline\" loads the template's instructions, skills, and read-only knowledge files for immediate execution in this turn; mode=\"delegate_bot\" locates an active bot already instantiated from that template so you can collaborate via SendToAgent).",
+  "- Compliance boundaries: workflow templates (outcome_workflow) require explicit employee reauthorization in the desktop Enterprise Templates panel before launching a formal Outcome — never claim to bypass that confirmation. Enterprise-managed skills and knowledge files are read-only and controlled by Hub policies; if Hub reports a template or asset is revoked or suspended, stop using it immediately and explain the reason clearly.",
+].join("\n");

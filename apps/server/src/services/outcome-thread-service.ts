@@ -20,6 +20,7 @@ import {
 import { outcomeApiError } from "./outcome-service";
 import { assertOutcomeAccess, outcomePrincipal, type OutcomeActorContext } from "./outcome-lifecycle";
 import { lockOutcome, mapOutcomeError, outcomeWrite } from "./outcome-write";
+import { isEnterpriseModelManaged } from "./model-governance";
 
 type Tx = Prisma.TransactionClient;
 type TurnRow = {
@@ -56,7 +57,7 @@ const parseTurnModel = (value: unknown): OutcomeThreadTurnModelView | undefined 
 
 export const outcomeThreadTurnView = (row: TurnRow): OutcomeThreadTurnView => {
   const error = row.error && typeof row.error === "object" ? (row.error as { code?: unknown; message?: unknown }) : null;
-  const model = parseTurnModel(row.model);
+  const model = isEnterpriseModelManaged() ? undefined : parseTurnModel(row.model);
   const fields = {
     id: row.id,
     purpose: row.purpose,

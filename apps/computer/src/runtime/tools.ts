@@ -46,6 +46,16 @@ import {
 } from "@outcomego/contracts/connector-transfers";
 import { createHash } from "node:crypto";
 import { DESKTOP_CAPABILITY_TOOLS, DESKTOP_MESSAGES_TOOLS } from "@outcomego/contracts/desktop-capabilities";
+import { HOST_SCREEN_TOOL, HOST_SCREEN_TOOL_NAME, parseHostScreenInput, type HostScreenInput, type HostScreenResponse } from "@outcomego/contracts/host-screen";
+import {
+  createInvalidHostScreenArgumentsError,
+  extractHostScreenActions,
+  extractHostScreenReasonCode,
+  logHostScreenCall,
+  sanitizeHostScreenActionList,
+  sanitizeHostScreenError,
+  type HostScreenReasonCode,
+} from "../host-screen-privacy";
 import { GET_USER_LOCATION_TOOL, userLocationEnabled } from "@outcomego/contracts/user-location";
 import { agentFileIO } from "../agent-file-io";
 import { connectorResultParts, spillConnectorText } from "./connector-results";
@@ -122,6 +132,8 @@ import type { ImageGenerationService } from "../image-generation/service";
 import { generateImageTool, imageGenerationAvailable } from "../image-generation/tool";
 import { renderShellAwaitResult } from "@outcomego/shell-jobs";
 import { objectToolSchema } from "../tool-schema";
+import { resolveDirectoryScopeRoot } from "../paths";
+import type { ScreenSessionOptions } from "../screen/types";
 import {
   BitwardenSecretStore,
   isBitwardenSecretReference,
@@ -137,6 +149,64 @@ export const GRAPHICAL_WORKER_SHELL_DESCRIPTION = [
 
 export const GRAPHICAL_WORKER_READ_DESCRIPTION =
   "Reads a file on the box, the same filesystem Shell acts on.\n\nText files include line numbers and support offset/limit paging. Image files (jpeg/jpg, png, gif, webp) are returned inline so you can see them. PDF files are converted to text.";
+
+const HOST_SCREEN_DELEGATION_HINT =
+  "A connected Mac has screen control turned on this turn: to inspect or operate the user's own Mac screen, delegate a computerUse worker (it has the HostScreen tool; include machineId if the user named a specific Mac).";
+
+const taskDescriptionWithHostScreen = (active: ActiveTurn, baseDescription: string): string =>
+  !active.disableHostScreen && active.screenAvailable &&
+  !active.subagentType &&
+  active.requestSource !== "automation" &&
+  active.taskConfiguration?.graphicalAvailable !== false
+    ? `${baseDescription}\n\n${HOST_SCREEN_DELEGATION_HINT}`
+    : baseDescription;
+
+function parseHostScreenResponse(raw: unknown): HostScreenResponse {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid HostScreen response from desktop");
+  }
+  const value = raw as Record<string, unknown>;
+  const frame = value.frame as Record<string, unknown> | undefined;
+  if (
+    value.kind !== "image" ||
+    typeof value.data !== "string" ||
+    !value.data.length ||
+    typeof value.mimeType !== "string" ||
+    !frame ||
+    typeof frame !== "object" ||
+    !Number.isInteger(frame.display) ||
+    !Number.isInteger(frame.displays) ||
+    typeof frame.width !== "number" ||
+    !Number.isFinite(frame.width) ||
+    frame.width < 1 ||
+    typeof frame.height !== "number" ||
+    !Number.isFinite(frame.height) ||
+    frame.height < 1 ||
+    !Array.isArray(value.actions) ||
+    typeof value.machineId !== "string" ||
+    typeof value.label !== "string"
+  ) {
+    throw new Error("Invalid HostScreen response from desktop");
+  }
+  return {
+    kind: "image",
+    data: value.data,
+    mimeType: value.mimeType as HostScreenResponse["mimeType"],
+    frame: {
+      display: frame.display as number,
+      width: frame.width,
+      height: frame.height,
+      displays: frame.displays as number,
+    },
+    actions: sanitizeHostScreenActionList(value.actions),
+    machineId: value.machineId,
+    label: value.label,
+    ...(typeof value.stable === "boolean" ? { stable: value.stable } : {}),
+    ...(typeof value.stabilityNote === "string" && value.stabilityNote.length > 0
+      ? { stabilityNote: value.stabilityNote }
+      : {}),
+  };
+}
 
 /** The reference's per-call guard: its 15-minute tier less a minute of headroom. */
 export const TOOL_CALL_TIMEOUT_MS = 840_000;
@@ -259,6 +329,8 @@ const COMBINED_COMPUTER_GUIDANCE =
 
 /** A readonly agent lists and greps with Shell, since Read opens one file and cannot list a directory. */
 
+const DIGEST_TOOLS = new Set<string>(["RecallMemory", UPDATE_MEMORY_TOOL.name]);
+
 export const SUBAGENT_PRIVATE_NATIVE_TOOLS: ReadonlySet<string> = new Set([
   "RecallMemory",
   "ListSections",
@@ -373,6 +445,49 @@ export class RuntimeTools {
     return runIds === undefined
       ? this.nativeToolExecutor.stopBackgroundShells(botId)
       : this.nativeToolExecutor.stopAutomationShells(runIds);
+  }
+
+  /** Stops all active box shells (optionally scoped to `botIds`) during environment drain/wipe. */
+  stopAllBackgroundShells(botIds?: readonly string[]): number {
+    return this.nativeToolExecutor.stopAllBackgroundShells(botIds);
+  }
+
+  /** Disconnects cached browser-use CDP sessions (all or matching `botIds`) on drain/wipe. */
+  async closeBrowserSessions(botIds?: readonly string[]): Promise<void> {
+    const filter = botIds && botIds.length > 0 ? new Set(botIds) : null;
+    for (const [id, session] of [...this.browserUseSessions.entries()]) {
+      const screenBotId = this.browserSessionScreens.get(id);
+      if (filter && !filter.has(id) && (!screenBotId || !filter.has(screenBotId))) continue;
+      this.browserUseSessions.delete(id);
+      this.browserSessionScreens.delete(id);
+      this.privateBrowserValues.delete(id);
+      if (screenBotId) this.privateBrowserValues.delete(screenBotId);
+      await session.close().catch(() => undefined);
+    }
+  }
+
+  private screenOptions(active: Pick<ActiveTurn, "browserProfileMode" | "targetComputerContext">): ScreenSessionOptions {
+    const mode = active.browserProfileMode ?? active.targetComputerContext?.browserProfileMode;
+    return mode ? { browserProfileMode: mode } : {};
+  }
+
+  private assertDesktopAllowed(active: Pick<ActiveTurn, "desktopRequired">): void {
+    if (active.desktopRequired === false) {
+      throw new Error("Desktop and browser tools are disabled for headless turns (desktopRequired=false)");
+    }
+  }
+
+  private effectiveScopeRoot(active: Pick<ActiveTurn, "directoryScope" | "targetComputerContext">): string | undefined {
+    const scope = active.directoryScope ?? active.targetComputerContext?.directoryScope;
+    if (!scope) return undefined;
+    return resolveDirectoryScopeRoot(scope, this.workspaceRoot);
+  }
+
+  private screenshotDirectory(active: Pick<ActiveTurn, "directoryScope" | "targetComputerContext">): string {
+    const scopeRoot = this.effectiveScopeRoot(active);
+    return scopeRoot
+      ? join(scopeRoot, ".outcomego", "screenshots")
+      : join(this.workspaceRoot, "shared", "screenshots");
   }
 
   private async awaitShellForTurn(
@@ -734,6 +849,11 @@ export class RuntimeTools {
     return this.nativeToolExecutor.messagesAvailable(AbortSignal.timeout(5_000));
   }
 
+  /** Checked once per turn: HostScreen and the parent's delegation hint appear only while a connected Mac has screen control on. */
+  screenAvailable(): Promise<boolean> {
+    return this.nativeToolExecutor.screenAvailable(AbortSignal.timeout(5_000));
+  }
+
   contextCatalog(active: ActiveTurn) {
     return this.dynamicCatalog(active).map((namespace) => ({
       name: namespace.name,
@@ -750,7 +870,7 @@ export class RuntimeTools {
   private readonly browserConnects = new Map<string, Promise<BrowserUseSession>>();
 
   customTools(active: ActiveTurn) {
-    this.prewarmBrowser(active);
+    if (active.requestSource !== "voice-digest-silent") this.prewarmBrowser(active);
     return this.definedTools(active).map((tool) => interruptibleByUser(active, tool));
   }
 
@@ -763,7 +883,7 @@ export class RuntimeTools {
     ) => {
       if (tool.name === "Task") {
         tool = { ...tool, ...taskToolContract(active.taskConfiguration) };
-        description = tool.description;
+        description = taskDescriptionWithHostScreen(active, tool.description);
       }
       // Workers and routine runs cannot start a sign-in; they report a signed-out connector instead.
       if (tool.name === GET_DYNAMIC_TOOLS_TOOL.name && !this.cursorToolNames(active).includes("AuthenticateMcpServer"))
@@ -812,6 +932,9 @@ export class RuntimeTools {
         },
       });
     };
+    if (active.requestSource === "voice-digest-silent") {
+      return NATIVE_TOOLS.filter(tool => DIGEST_TOOLS.has(tool.name)).map(tool => native(tool));
+    }
     const workerNativeTools = NATIVE_TOOLS.filter(
       (tool) => tool.name === SHELL_TOOL.name || tool.name === READ_TOOL.name
     );
@@ -839,6 +962,25 @@ export class RuntimeTools {
               this.callComputerUse(active, args, signal, callId)
             ),
         });
+    const hostScreenTool = () => defineTool({
+          name: HOST_SCREEN_TOOL.name,
+          label: HOST_SCREEN_TOOL.name,
+          description: HOST_SCREEN_TOOL.description,
+          parameters: Type.Unsafe<Record<string, unknown>>(HOST_SCREEN_TOOL.inputSchema),
+          // Aliased actions must be rewritten before the schema check refuses them.
+          prepareArguments: (args: unknown) => {
+            try {
+              return computerArgumentsWithAliases(args) as Record<string, unknown>;
+            } catch (error) {
+              throw sanitizeHostScreenError(error, args);
+            }
+          },
+          executionMode: "sequential",
+          execute: (callId, args, signal) =>
+            this.executeGraphicalAction(active, signal, () =>
+              this.callHostScreen(active, args, signal, callId)
+            ),
+        });
     // UploadFile and DownloadFile exist only while a connection can take or give files.
     const topLevelTools = () => {
       const firstParty = this.fullDynamicCatalog(active).find((namespace) => namespace.name === "cursor")?.tools ?? [];
@@ -862,7 +1004,11 @@ export class RuntimeTools {
       return [defineTool({
         name,
         label: name,
-        description: graphical ? tool.description.replace(MACHINE_ROUTING_AWAIT_SENTENCE, "") : tool.description,
+        description: graphical
+          ? tool.description.replace(MACHINE_ROUTING_AWAIT_SENTENCE, "")
+          : name === "Task"
+            ? taskDescriptionWithHostScreen(active, tool.description)
+            : tool.description,
         parameters: Type.Unsafe<Record<string, unknown>>(parameters),
         // WakeParent ends the run, so nothing runs beside it.
         executionMode: [WAKE_PARENT_TOOL.name, "ReportTaskProgress", "ReportRequestProgress"].includes(name) ? "sequential" : "parallel",
@@ -889,6 +1035,7 @@ export class RuntimeTools {
         ...workerNativeTools.map(workerNative),
         ...topLevelTools(),
         computerTool(),
+        ...(!active.disableHostScreen && active.screenAvailable ? [hostScreenTool()] : []),
         ...browserTools(),
       ].filter(tool => taskToolEnabled(active.taskConfiguration, tool.name) &&
         // AwaitShell only waits on Shell's background commands.
@@ -953,6 +1100,9 @@ export class RuntimeTools {
     signal?: AbortSignal,
     claimResponseCall?: () => boolean
   ): Promise<AgentToolResult<Record<string, unknown>>> {
+    if (active.requestSource === "voice-digest-silent" && !DIGEST_TOOLS.has(tool)) {
+      throw new Error("Only memory tools are available during a silent voice digest.");
+    }
     const name = tool === CALL_DYNAMIC_TOOL_TOOL.name ? (args as { toolName?: unknown } | null)?.toolName : tool;
     // Pi starts a parallel batch in call order, so chaining sends here delivers them in call order.
     const run = tool === SEND_TO_USER_TOOL.name
@@ -1062,6 +1212,7 @@ export class RuntimeTools {
       assertShellWait(active, args, "ms");
       const shellInput = Schema.decodeUnknownSync(ShellToolInput)(args);
       assertGraphicalShellBoundary(shellInput.command, active.subagentType);
+      if (shellInput.machineId && active.disableHostScreen) throw new Error("Voice tasks cannot run local Mac commands");
       if (shellInput.machineId && active.subagentType) throw new Error("Graphical subagents cannot target the user's local computer");
       if (shellInput.machineId) {
         return (async () => {
@@ -1086,21 +1237,32 @@ export class RuntimeTools {
         })();
       }
       return (async () => {
+        const scopeRoot = this.effectiveScopeRoot(active);
         const environment =
           active.subagentType === "computerUse"
-            ? await this.screens.commandEnvironment(active.screenBotId, active.cwd)
+            ? (() => {
+                this.assertDesktopAllowed(active);
+                return this.screens.commandEnvironment(
+                  active.screenBotId,
+                  active.cwd,
+                  this.screenOptions(active)
+                );
+              })()
             : undefined;
+        const resolvedEnvironment = environment ? await environment : undefined;
         const secretEnvironment = active.accessMode === "research_readonly" ? {} : await this.processSecrets(active, signal);
         const result = await this.nativeToolExecutor.shell(
           shellInput,
           active.cwd,
           signal,
-          environment,
+          resolvedEnvironment,
           active.botId,
           {
             channelId: active.channelId,
             secretEnvironment,
+            ...(active.disableHostScreen && { voiceTaskRunId: active.runId }),
             secrets: Object.values(secretEnvironment),
+            ...(scopeRoot ? { allowedRoot: scopeRoot } : {}),
             ...(active.requestSource === "automation" ? { automationRunId: active.runId } : {}),
           }
         );
@@ -1117,9 +1279,10 @@ export class RuntimeTools {
         return (() =>
           this.nativeToolExecutor.externalRead(readInput, signal))();
       }
+      const scopeRoot = this.effectiveScopeRoot(active);
       const earlierWriters = [...(this.stepFileWriters.get(active.runId) ?? [])];
       const secrets = active.accessMode === "research_readonly" ? [] : Object.values(await this.processSecrets(active, signal));
-      const read = () => this.nativeToolExecutor.read(readInput, active.cwd);
+      const read = () => this.nativeToolExecutor.read(readInput, active.cwd, scopeRoot);
       const result = await read().catch(async (error) => {
         // A Read issued beside the Shell call that creates its file waits for that call, then retries once.
         if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !earlierWriters.length) throw error;
@@ -1139,12 +1302,13 @@ export class RuntimeTools {
       };
     }
     if (tool === SCREENSHOT_TOOL.name) {
+      this.assertDesktopAllowed(active);
       const frame = await tracePhases("tool.screenshot", { runId: active.runId, gapMs: graphicalGapMs(active.runId) }, () =>
-        this.screens.screenshot(active.botId, active.cwd, signal)
+        this.screens.screenshot(active.botId, active.cwd, signal, this.screenOptions(active))
       ).catch((error) => {
         throw signal?.aborted ? error : new Error(`Screenshot failed: ${error instanceof Error ? error.message : String(error)}`);
       }).finally(() => markGraphicalCallEnd(active.runId));
-      const directory = join(this.workspaceRoot, "shared", "screenshots");
+      const directory = this.screenshotDirectory(active);
       await mkdir(directory, { recursive: true });
       const path = join(directory, `${active.botId}-${Date.now()}.png`);
       await writeFile(path, frame, { mode: 0o644 });
@@ -1189,6 +1353,7 @@ export class RuntimeTools {
 
   private async executeGraphicalAction<T>(active: ActiveTurn, signal: AbortSignal | undefined, execute: () => Promise<T>): Promise<T> {
     signal?.throwIfAborted();
+    this.assertDesktopAllowed(active);
     if (active.endTurnRequested) throw new Error("The turn has ended");
     return execute();
   }
@@ -1223,10 +1388,10 @@ export class RuntimeTools {
       };
     }
     const timing = { gapMs: graphicalGapMs(active.runId) };
-    const directory = join(this.workspaceRoot, "shared", "screenshots");
+    const directory = this.screenshotDirectory(active);
     const path = join(directory, `${active.botId}-computer-${Date.now()}.png`);
     const frame = await tracePhases("tool.computer", { runId: active.runId, ...timing, observationOnly: needsDesktopObservation }, async (timer) => {
-      const captured = await timer.measure("broker", () => this.screens.actComputerUse(active.screenBotId, active.cwd, actions, signal)).catch((error) => {
+      const captured = await timer.measure("broker", () => this.screens.actComputerUse(active.screenBotId, active.cwd, actions, signal, this.screenOptions(active))).catch((error) => {
         throw signal?.aborted ? error : new Error(`Computer action failed: ${error instanceof Error ? error.message : String(error)}`);
       });
       signal?.throwIfAborted();
@@ -1261,6 +1426,149 @@ export class RuntimeTools {
     };
   }
 
+  private async callHostScreen(
+    active: ActiveTurn,
+    args: unknown,
+    signal?: AbortSignal,
+    callId = "host-screen"
+  ): Promise<AgentToolResult<Record<string, unknown>>> {
+    const startedAt = performance.now();
+    if (active.disableHostScreen) throw new Error("HostScreen disabled for this turn");
+    const rawMachineId =
+      args && typeof args === "object" && !Array.isArray(args)
+        ? (args as Record<string, unknown>).machineId
+        : undefined;
+    const requestedMachineId =
+      typeof rawMachineId === "string" && rawMachineId.length >= 1 && rawMachineId.length <= 128
+        ? rawMachineId
+        : undefined;
+    let resolvedMachineId = requestedMachineId;
+    let actionsForLog = extractHostScreenActions(args);
+    let reasonCode: HostScreenReasonCode | undefined;
+    let succeeded = false;
+
+    try {
+      const response = await tracePhases(
+        "tool.host_screen",
+        {
+          runId: active.runId,
+          ...(requestedMachineId ? { machineId: requestedMachineId } : {}),
+          actions: actionsForLog,
+          gapMs: graphicalGapMs(active.runId),
+        },
+        async (timer) => {
+          try {
+            signal?.throwIfAborted();
+            let input: HostScreenInput;
+            try {
+              input = parseHostScreenInput(computerArgumentsWithAliases(args));
+            } catch {
+              throw createInvalidHostScreenArgumentsError();
+            }
+            const requestedActions = sanitizeHostScreenActionList([
+              input.action,
+              ...(input.then ?? []).map((step) => step.action),
+            ]);
+            actionsForLog = requestedActions;
+            timer.note("actions", requestedActions);
+            const raw = await timer.measure("bridge", () =>
+              this.nativeToolExecutor.desktopCapability(
+                HOST_SCREEN_TOOL_NAME,
+                active.botId,
+                input,
+                signal,
+                callId,
+                active.channelId,
+                active.screenBotId
+              )
+            );
+            signal?.throwIfAborted();
+            const parsed = parseHostScreenResponse(raw);
+            resolvedMachineId = parsed.machineId;
+            if (parsed.actions.length) actionsForLog = parsed.actions;
+            timer.note("machineId", parsed.machineId);
+            timer.note("actions", actionsForLog);
+            timer.note("result", "ok");
+            return parsed;
+          } catch (error) {
+            const sanitizedError = sanitizeHostScreenError(error, args);
+            reasonCode = extractHostScreenReasonCode(sanitizedError);
+            timer.note("result", "error");
+            timer.note("reasonCode", reasonCode);
+            throw sanitizedError;
+          }
+        }
+      ).finally(() => markGraphicalCallEnd(active.runId));
+
+      // Switching back to the cloud box Computer tool must observe the box again before clicking.
+      active.lastGraphicalSurface = undefined;
+      // Keep the frame's exact pixel dimensions so subsequent HostScreen coordinates never shift.
+      const image = await boundToolImage(
+        Buffer.from(response.data, "base64"),
+        response.mimeType,
+        true
+      );
+      const durationMs = Math.max(0, Math.round((performance.now() - startedAt) * 10) / 10);
+      const actionsText = actionsForLog.join(", ");
+      const displayText =
+        response.frame.displays > 1
+          ? `display ${response.frame.display} of ${response.frame.displays}`
+          : `display ${response.frame.display}`;
+      const stabilityLine =
+        response.stable === false
+          ? `Screen was not yet stable when captured.${response.stabilityNote ? ` ${response.stabilityNote}` : ""}`
+          : undefined;
+      const summary = [
+        `HostScreen ran ${actionsText} on ${response.label} (${response.machineId}).`,
+        `Resulting frame: ${response.frame.width}x${response.frame.height} px (${displayText}).`,
+        ...(stabilityLine ? [stabilityLine] : []),
+        `Coordinates for subsequent HostScreen actions use this image's pixel space (0..${response.frame.width - 1} x 0..${response.frame.height - 1}, origin top-left).`,
+      ].join(" ");
+      succeeded = true;
+      logHostScreenCall({
+        runId: active.runId,
+        botId: active.botId,
+        callId,
+        machineId: resolvedMachineId,
+        actions: actionsForLog,
+        durationMs,
+        result: "ok",
+      });
+      return {
+        content: [
+          { type: "text" as const, text: summary },
+          image,
+        ],
+        details: {
+          machineId: response.machineId,
+          label: response.label,
+          actions: actionsForLog,
+          frame: response.frame,
+          coordinateSpace: "host_screen",
+          ...(typeof response.stable === "boolean" ? { stable: response.stable } : {}),
+          durationMs,
+          result: "ok",
+        },
+      };
+    } catch (error) {
+      const sanitizedError = sanitizeHostScreenError(error, args);
+      if (!succeeded) {
+        const durationMs = Math.max(0, Math.round((performance.now() - startedAt) * 10) / 10);
+        logHostScreenCall({
+          runId: active.runId,
+          botId: active.botId,
+          callId,
+          machineId: resolvedMachineId,
+          actions: actionsForLog,
+          durationMs,
+          result: "error",
+          reasonCode: reasonCode ?? extractHostScreenReasonCode(sanitizedError),
+        });
+      }
+      throw sanitizedError;
+    }
+  }
+
   private resolveBitwardenComputerAction<T extends { action: string; text?: string }>(
     active: ActiveTurn,
     action: T,
@@ -1273,10 +1581,15 @@ export class RuntimeTools {
 
   /** Connects the bot's browser on first use, launching Chromium if needed; concurrent callers share one connect. */
   private browserSession(active: ActiveTurn): Promise<BrowserUseSession> {
+    this.assertDesktopAllowed(active);
     const pending = this.browserConnects.get(active.botId);
     if (pending) return pending;
     const connect = (async () => {
-      const endpoint = await this.screens.browserEndpointForAgent(active.screenBotId, active.cwd);
+      const endpoint = await this.screens.browserEndpointForAgent(
+        active.screenBotId,
+        active.cwd,
+        this.screenOptions(active)
+      );
       let browser = this.browserUseSessions.get(active.botId);
       if (!browser?.connected) {
         // Reuse only the trusted parent desktop, never a process-wide endpoint.
@@ -1287,7 +1600,7 @@ export class RuntimeTools {
       if (!browser?.connected) {
         browser = browser ? await browser.reconnect(endpoint) : await BrowserUseSession.connect(
           endpoint,
-          join(this.workspaceRoot, "shared", "screenshots")
+          this.screenshotDirectory(active)
         );
         this.browserUseSessions.set(active.botId, browser);
         this.browserSessionScreens.set(active.botId, active.screenBotId);
@@ -1301,6 +1614,7 @@ export class RuntimeTools {
   /** A computerUse worker almost always starts in the browser, so connect while its first model call runs:
    * the cold launch and attach otherwise sit between that call and the first action's review. */
   prewarmBrowser(active: ActiveTurn): void {
+    if (active.desktopRequired === false) return;
     if (active.subagentType !== "computerUse" || this.browserConnects.has(active.botId)) return;
     const live = [...this.browserUseSessions.entries()].some(([id, session]) =>
       session.connected && (id === active.botId || this.browserSessionScreens.get(id) === active.screenBotId));
@@ -1314,6 +1628,7 @@ export class RuntimeTools {
     signal?: AbortSignal,
     callId = toolName
   ): Promise<AgentToolResult<Record<string, unknown>>> {
+    this.assertDesktopAllowed(active);
     resetNoProgress(active);
     try {
       return await tracePhases("tool.browser", { runId: active.runId, tool: toolName, gapMs: graphicalGapMs(active.runId) }, async (timer) => {
@@ -1326,7 +1641,8 @@ export class RuntimeTools {
           combined?.throwIfAborted();
           this.browserUseSessions.set(active.botId, browser);
           this.browserSessionScreens.set(active.botId, active.screenBotId);
-          browser.configureUploads(this.workspaceRoot, [this.agentDir]);
+          const scopeRoot = this.effectiveScopeRoot(active);
+          browser.configureUploads(scopeRoot ?? this.workspaceRoot, scopeRoot ? [] : [this.agentDir]);
           browser.registerPrivateValues([...(this.privateBrowserValues.get(active.screenBotId) ?? [])]);
           const resolvedArgs = this.resolveBitwardenBrowserArguments(active, toolName, args);
           const result = await timer.measure("execute", () => browser.execute(toolName, resolvedArgs, combined));
@@ -1335,7 +1651,7 @@ export class RuntimeTools {
           combined?.throwIfAborted();
           active.lastGraphicalSurface = "browser";
           return result;
-        });
+        }, this.screenOptions(active));
       }).finally(() => markGraphicalCallEnd(active.runId));
     } catch (error) {
       active.lastGraphicalSurface = undefined;
@@ -1471,7 +1787,12 @@ export class RuntimeTools {
   }
 
   private async privateBrowser(active: ActiveTurn): Promise<BrowserUseSession> {
-    const endpoint = await this.screens.browserEndpointForAgent(active.screenBotId, active.cwd);
+    this.assertDesktopAllowed(active);
+    const endpoint = await this.screens.browserEndpointForAgent(
+      active.screenBotId,
+      active.cwd,
+      this.screenOptions(active)
+    );
     await this.formBrowser(active.screenBotId, endpoint);
     const browser = [...this.browserUseSessions.entries()].find(
       ([id, session]) =>
@@ -1515,7 +1836,8 @@ export class RuntimeTools {
             signal?.throwIfAborted();
             leaseSignal?.throwIfAborted();
             return browser.importPrivateCookies(output.cookies);
-          }
+          },
+          this.screenOptions(active)
         );
         injected = result.injected;
         failed = result.failed;
@@ -2158,6 +2480,7 @@ export class RuntimeTools {
   private dynamicCatalog(
     active: ActiveTurn
   ): Array<DynamicNamespaceDefinition<RuntimeDynamicTool>> {
+    if (active.requestSource === "voice-digest-silent") return [];
     const topLevel = workerTopLevelTools(active);
     return this.fullDynamicCatalog(active).map((namespace) => {
       if (namespace.name !== "cursor" || !topLevel.length) return namespace;
@@ -2469,7 +2792,8 @@ export class RuntimeTools {
                       name === "CopyToBox" ? "toBox" : "fromBox",
                       args as Parameters<NativeToolExecutor["copyFile"]>[1],
                       turn.cwd,
-                      signal
+                      signal,
+                      this.effectiveScopeRoot(turn)
                     ))(),
               };
             })),

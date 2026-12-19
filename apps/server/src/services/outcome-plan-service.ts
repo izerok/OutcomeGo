@@ -1,4 +1,11 @@
-import { ApiError } from "@outcomego/contracts";
+import {
+  ApiError,
+  TEMPLATE_CAPABILITY_HINTS,
+  type ApprovalGateSpec,
+  type OutcomeWorkflowTemplateV1,
+  type RoleSlotSpec,
+  type TemplateCapabilityHint,
+} from "@outcomego/contracts";
 import type { SavePlanInput } from "@outcomego/contracts/outcome-thread";
 import {
   PLAN_LIMITS,
@@ -21,13 +28,16 @@ import {
   type ActorRef,
   type AgentMessaging,
 } from "@outcomego/messaging";
+import { getServerSpaceConfig } from "../space-mode";
 import { outcomeApiError, type OutcomeService } from "./outcome-service";
 import { lockOutcome, outcomeWrite } from "./outcome-write";
-import { toJson } from "./service-utils";
+import { metadataRecord, toJson } from "./service-utils";
 
 type Tx = Prisma.TransactionClient;
 
-const findCycleKeys = (tasks: readonly PlanTask[]): string[] => {
+export const findCycleKeys = (
+  tasks: ReadonlyArray<{ key: string; dependsOn?: readonly string[] }>
+): string[] => {
   const byKey = new Map(tasks.map((task) => [task.key, task]));
   const indegree = new Map<string, number>();
   const dependents = new Map<string, string[]>();
@@ -534,4 +544,366 @@ export class OutcomePlanService {
       data: { plan: toJson(nextPlan) },
     });
   }
+
+  /**
+   * Read-only extraction of a sanitized `OutcomeWorkflowTemplateV1` blueprint from an accepted
+   * enterprise Outcome (`acceptedAt != null`). Personal-space drafts and unaccepted Outcomes are
+   * strictly rejected so they can never be auto-exported to enterprise templates.
+   */
+  async extractAcceptedOutcomeWorkflowBlueprint(
+    outcomeId: string,
+    options?: ExtractAcceptedOutcomeBlueprintOptions
+  ): Promise<ExtractedOutcomeWorkflowBlueprint> {
+    return extractAcceptedOutcomeWorkflowBlueprint(this.prisma, outcomeId, options);
+  }
+}
+
+export interface ExtractAcceptedOutcomeBlueprintOptions {
+  /** Override environment lookup for deterministic tests. */
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface ExtractedOutcomeWorkflowBlueprint {
+  blueprint: OutcomeWorkflowTemplateV1;
+  strippedFields: string[];
+  sourceOutcomeId: string;
+  sourceContractRevisionId: string;
+  acceptedAt: string;
+}
+
+const VALID_CAPABILITY_HINTS = new Set<string>(TEMPLATE_CAPABILITY_HINTS);
+
+const readStringArray = (value: unknown): string[] =>
+  Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string").map((item) => item.trim()).filter(Boolean)
+    : [];
+
+/**
+ * Extracts a read-only sanitized `OutcomeWorkflowTemplateV1` blueprint from an accepted enterprise
+ * Outcome (`acceptedAt != null`). Never mutates the Outcome and strips historical approvals,
+ * outputs, evidence, reviews, budgets, personal model bindings, and concrete user/bot IDs.
+ */
+export async function extractAcceptedOutcomeWorkflowBlueprint(
+  prisma: PrismaClient,
+  outcomeId: string,
+  options: ExtractAcceptedOutcomeBlueprintOptions = {}
+): Promise<ExtractedOutcomeWorkflowBlueprint> {
+  const space = getServerSpaceConfig(options.env);
+  if (space.spaceKind !== "enterprise") {
+    throw new ApiError(
+      403,
+      "personal_space_export_forbidden",
+      "Personal space Outcomes cannot be exported as enterprise workflow templates"
+    );
+  }
+
+  const outcome = await prisma.outcome.findUnique({
+    where: { id: outcomeId },
+    include: {
+      currentRevision: { include: { criteria: { orderBy: { ordinal: "asc" } } } },
+      revisions: {
+        where: { status: "approved" },
+        orderBy: { revision: "desc" },
+        take: 1,
+        include: { criteria: { orderBy: { ordinal: "asc" } } },
+      },
+      workItems: { orderBy: { ordinal: "asc" } },
+      decisions: { orderBy: { createdAt: "asc" } },
+      outputs: { select: { id: true } },
+      evidence: { select: { id: true } },
+      reviews: { select: { id: true } },
+      humanReceipts: { select: { id: true } },
+      enterpriseDelegations: { select: { id: true, workItemId: true, purpose: true } },
+    },
+  });
+
+  if (!outcome) {
+    throw new ApiError(404, "outcome_not_found", "Outcome not found");
+  }
+
+  if (!outcome.enterpriseId || (space.enterpriseId && outcome.enterpriseId !== space.enterpriseId)) {
+    throw new ApiError(
+      403,
+      "personal_space_export_forbidden",
+      "Only enterprise Outcomes belonging to the active enterprise workspace can be exported"
+    );
+  }
+
+  if (outcome.acceptedAt == null) {
+    throw new ApiError(
+      422,
+      "outcome_not_accepted",
+      "Only accepted Outcomes (acceptedAt != null) can be exported as workflow templates",
+      { outcomeId: outcome.id, status: outcome.status }
+    );
+  }
+
+  const revision =
+    outcome.currentRevision?.status === "approved"
+      ? outcome.currentRevision
+      : outcome.revisions[0] ?? outcome.currentRevision;
+
+  if (!revision || revision.status !== "approved") {
+    throw new ApiError(
+      422,
+      "outcome_contract_not_approved",
+      "Accepted Outcome must have an approved contract revision before blueprint extraction",
+      { outcomeId: outcome.id }
+    );
+  }
+
+  const strippedFields: string[] = [];
+  if (outcome.ownerId) strippedFields.push("outcome.ownerId");
+  if (outcome.ownerUserId) strippedFields.push("outcome.ownerUserId");
+  if (outcome.botId) strippedFields.push("outcome.botId");
+  if (Array.isArray(outcome.attachments) && outcome.attachments.length > 0) {
+    strippedFields.push("outcome.attachments");
+  }
+  if (outcome.outputs.length > 0) strippedFields.push("outcome.outputs");
+  if (outcome.evidence.length > 0) strippedFields.push("outcome.evidence");
+  if (outcome.reviews.length > 0) strippedFields.push("outcome.reviews");
+  if (outcome.humanReceipts.length > 0) strippedFields.push("outcome.humanReceipts");
+  if (revision.executionBotId) strippedFields.push("contractRevision.executionBotId");
+  if (revision.approvedBy) strippedFields.push("contractRevision.approvedBy");
+  if (revision.approvedAt) strippedFields.push("contractRevision.approvedAt");
+  if (revision.approvalProof != null) strippedFields.push("contractRevision.approvalProof");
+  if (revision.budget != null) strippedFields.push("contractRevision.budget");
+
+  const goalItems = readStringArray(revision.goal);
+  const boundariesRecord = metadataRecord(revision.boundaries);
+  const includedDeliverables = readStringArray(boundariesRecord.included);
+  const excludedBoundaries = readStringArray(boundariesRecord.excluded);
+
+  const objective =
+    goalItems[0] || outcome.description.trim() || outcome.title.trim();
+  const deliverables =
+    includedDeliverables.length > 0
+      ? includedDeliverables
+      : goalItems.length > 1
+        ? goalItems.slice(1)
+        : [objective];
+
+  const criteriaTemplates: OutcomeWorkflowTemplateV1["criteriaTemplates"] =
+    revision.criteria.length > 0
+      ? revision.criteria.map((criterion) => ({
+          ordinal: criterion.ordinal,
+          statement: criterion.statement,
+          required: criterion.required,
+          verificationMethod: criterion.verificationMethod,
+          evidenceRequired: criterion.evidenceRequired,
+        }))
+      : [
+          {
+            ordinal: 1,
+            statement: "All workflow deliverables satisfy the defined goal boundaries.",
+            required: true,
+            verificationMethod: "human_review",
+            evidenceRequired: true,
+          },
+        ];
+
+  const criterionOrdinalById = new Map<string, number>(
+    revision.criteria.map((criterion) => [criterion.id, criterion.ordinal])
+  );
+
+  // Build abstract role slots without leaking concrete botId or userId.
+  const roleSlots: RoleSlotSpec[] = [];
+  const slotKeyByBotId = new Map<string, string>();
+  const ensureSlotForBot = (
+    botId: string | null | undefined,
+    collaborationMode: "self" | "cross_employee_delegation",
+    fallbackRoleName: string
+  ): string => {
+    if (botId && slotKeyByBotId.has(botId)) {
+      return slotKeyByBotId.get(botId)!;
+    }
+    const isPrimary =
+      collaborationMode === "self" &&
+      (botId === revision.executionBotId || roleSlots.length === 0);
+    const slotKey = isPrimary
+      ? "role_primary"
+      : collaborationMode === "cross_employee_delegation"
+        ? `role_delegation_${roleSlots.length + 1}`
+        : `role_assistant_${roleSlots.length + 1}`;
+    const roleName = isPrimary ? "Primary Owner Assistant" : fallbackRoleName;
+    roleSlots.push({
+      slotKey,
+      roleName,
+      requiredBotTemplateId: null,
+      collaborationMode,
+    });
+    if (botId) slotKeyByBotId.set(botId, slotKey);
+    return slotKey;
+  };
+
+  const primarySlotKey = ensureSlotForBot(revision.executionBotId, "self", "Primary Owner Assistant");
+  const delegatedWorkItemIds = new Set(
+    outcome.enterpriseDelegations
+      .map((item) => item.workItemId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0)
+  );
+
+  const parsedPlan = parseOutcomePlan(revision.plan);
+  const taskTemplates: OutcomeWorkflowTemplateV1["taskTemplates"] = [];
+
+  if (parsedPlan && parsedPlan.tasks.length > 0) {
+    for (const task of parsedPlan.tasks) {
+      const matchingWorkItem = outcome.workItems.find((item) => item.planKey === task.key);
+      const isRemoteDelegation =
+        matchingWorkItem?.executorType === "remote_delegation" ||
+        (matchingWorkItem ? delegatedWorkItemIds.has(matchingWorkItem.id) : false);
+      const isHuman = matchingWorkItem?.executorType === "human";
+      const roleSlotKey = isRemoteDelegation
+        ? ensureSlotForBot(null, "cross_employee_delegation", `Collaborator (${task.title})`)
+        : task.botId === revision.executionBotId
+          ? primarySlotKey
+          : ensureSlotForBot(task.botId, "self", `Specialist (${task.title})`);
+
+      const covers = task.covers
+        .map((id) => criterionOrdinalById.get(id))
+        .filter((ordinal): ordinal is number => typeof ordinal === "number");
+
+      taskTemplates.push({
+        planKey: task.key,
+        title: task.title,
+        instructions: task.instructions,
+        roleSlotKey,
+        executorType: isRemoteDelegation ? "remote_delegation" : isHuman ? "human" : "agent",
+        dependsOn: [...(task.dependsOn ?? [])],
+        covers: covers.length > 0 ? covers : [criteriaTemplates[0]!.ordinal],
+        ...(task.estimateMinutes !== undefined ? { estimateMinutes: task.estimateMinutes } : {}),
+      });
+    }
+  } else if (outcome.workItems.length > 0) {
+    const planKeyByWorkItemId = new Map<string, string>();
+    outcome.workItems.forEach((item, index) => {
+      planKeyByWorkItemId.set(item.id, item.planKey?.trim() || `step_${index + 1}`);
+    });
+    for (const item of outcome.workItems) {
+      const planKey = planKeyByWorkItemId.get(item.id)!;
+      const isRemoteDelegation =
+        item.executorType === "remote_delegation" || delegatedWorkItemIds.has(item.id);
+      const roleSlotKey = isRemoteDelegation
+        ? ensureSlotForBot(null, "cross_employee_delegation", `Collaborator (${item.title})`)
+        : item.botId === revision.executionBotId
+          ? primarySlotKey
+          : ensureSlotForBot(item.botId, "self", `Specialist (${item.title})`);
+      const dependsOn = asStringList(item.dependsOn)
+        .map((depId) => planKeyByWorkItemId.get(depId) ?? depId)
+        .filter((depKey) => depKey !== planKey);
+
+      taskTemplates.push({
+        planKey,
+        title: item.title,
+        instructions: item.instructions || item.title,
+        roleSlotKey,
+        executorType: isRemoteDelegation
+          ? "remote_delegation"
+          : item.executorType === "human"
+            ? "human"
+            : "agent",
+        dependsOn,
+        covers: [criteriaTemplates[0]!.ordinal],
+        ...(item.estimateMinutes != null ? { estimateMinutes: item.estimateMinutes } : {}),
+      });
+    }
+  } else {
+    taskTemplates.push({
+      planKey: "step_1",
+      title: outcome.title,
+      instructions: objective,
+      roleSlotKey: primarySlotKey,
+      executorType: "agent",
+      dependsOn: [],
+      covers: criteriaTemplates.map((criterion) => criterion.ordinal),
+    });
+  }
+
+  const approvalGates: ApprovalGateSpec[] = [
+    {
+      gateKey: "contract_approval",
+      afterPlanKey: null,
+      title: "Contract & Reauthorization Approval",
+      required: true,
+    },
+  ];
+  for (const [index, decision] of outcome.decisions.entries()) {
+    if (decision.resolvedBy) strippedFields.push(`decisions[${index}].resolvedBy`);
+    if (decision.resolvedAt) strippedFields.push(`decisions[${index}].resolvedAt`);
+    const relatedItem = decision.workItemId
+      ? outcome.workItems.find((item) => item.id === decision.workItemId)
+      : undefined;
+    approvalGates.push({
+      gateKey: `gate_${index + 1}`,
+      afterPlanKey: relatedItem?.planKey ?? null,
+      title: decision.problemSummary.trim() || decision.reasonCode || `Approval Gate ${index + 1}`,
+      required: true,
+    });
+  }
+
+  const kindMeta = metadataRecord(outcome.kindMeta);
+  const rawPlugins = Array.isArray(kindMeta.requiredPlugins) ? kindMeta.requiredPlugins : [];
+  const requiredPlugins = rawPlugins
+    .map((entry) => {
+      if (typeof entry === "string" && entry.trim()) {
+        return { pluginId: entry.trim() };
+      }
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const record = entry as Record<string, unknown>;
+        if (typeof record.pluginId === "string" && record.pluginId.trim()) {
+          return {
+            pluginId: record.pluginId.trim(),
+            ...(typeof record.scopeHint === "string" && record.scopeHint.trim()
+              ? { scopeHint: record.scopeHint.trim() }
+              : {}),
+          };
+        }
+      }
+      return null;
+    })
+    .filter((item): item is { pluginId: string; scopeHint?: string } => item !== null);
+
+  const capabilityHints = readStringArray(kindMeta.capabilityHints).filter((hint): hint is TemplateCapabilityHint =>
+    VALID_CAPABILITY_HINTS.has(hint)
+  );
+
+  let recurrenceSuggestion: OutcomeWorkflowTemplateV1["recurrenceSuggestion"] = null;
+  if (kindMeta.recurrenceSuggestion && typeof kindMeta.recurrenceSuggestion === "object" && !Array.isArray(kindMeta.recurrenceSuggestion)) {
+    const rec = kindMeta.recurrenceSuggestion as Record<string, unknown>;
+    if (rec.scheduleKind === "cron" || rec.scheduleKind === "interval") {
+      recurrenceSuggestion = {
+        scheduleKind: rec.scheduleKind,
+        cronExpression: typeof rec.cronExpression === "string" ? rec.cronExpression : null,
+        intervalSeconds: typeof rec.intervalSeconds === "number" ? rec.intervalSeconds : null,
+        timezoneMode: typeof rec.timezoneMode === "string" && rec.timezoneMode.trim() ? rec.timezoneMode.trim() : "installation",
+      };
+    }
+  }
+
+  const blueprint: OutcomeWorkflowTemplateV1 = {
+    schemaVersion: "1",
+    templateKind: "outcome_workflow",
+    title: outcome.title.trim(),
+    summary: outcome.description.trim() || objective,
+    goalTemplate: {
+      objective,
+      deliverables,
+      ...(excludedBoundaries.length > 0 ? { boundaries: excludedBoundaries } : {}),
+    },
+    criteriaTemplates,
+    roleSlots,
+    taskTemplates,
+    approvalGates,
+    ...(requiredPlugins.length > 0 ? { requiredPlugins } : {}),
+    ...(capabilityHints.length > 0 ? { capabilityHints } : {}),
+    recurrenceSuggestion,
+  };
+
+  return {
+    blueprint,
+    strippedFields: [...new Set(strippedFields)],
+    sourceOutcomeId: outcome.id,
+    sourceContractRevisionId: revision.id,
+    acceptedAt: outcome.acceptedAt.toISOString(),
+  };
 }

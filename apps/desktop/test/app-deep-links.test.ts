@@ -14,7 +14,8 @@ describe("OutcomeGo deep-link routing parity", () => {
     }
     expect(settingsViewForAnchor("update-status")).toBe("updates");
     expect(settingsViewForAnchor("server-update")).toBe("updates");
-    expect(settingsViewForAnchor("browser-network")).toBe("server");
+    expect(settingsViewForAnchor("computers")).toBe("cloud-computers");
+    expect(settingsViewForAnchor("browser-network")).toBe("cloud-computers");
     expect(settingsViewForAnchor("plugin-webhook-base-url")).toBe("server");
     expect(settingsViewForAnchor("local-services")).toBe("server");
     expect(parseOutcomeGoDeepLink("outcomego://app/v1/settings?id=local-execution")).toBeNull();

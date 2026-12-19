@@ -25,6 +25,8 @@ import { channelViews, messageViews, roundViews, runViews, workspaceView } from 
 import { subagentActivityView } from "./subagent/view";
 import { hasBotChat, toBotView } from "./view-mappers";
 import { pendingOutcomeEvidenceEventSql } from "./outcome-event-retention";
+import { buildSpaceContextView } from "../space-mode";
+import type { ComputerRegistry } from "./execution-environment";
 
 const DEFAULT_HISTORY_LIMIT = 100;
 
@@ -87,7 +89,8 @@ export class SnapshotService {
     private readonly runtimeProbeTimeoutMs = 10_000,
     private readonly inferenceSettings?: () => Promise<ServerInferenceSettings>,
     transcriptionStatus?: () => Promise<"configured" | "missing" | "invalid">,
-    private readonly authMode: "required" | "disabled" = "required"
+    private readonly authMode: "required" | "disabled" = "required",
+    computerRegistry?: ComputerRegistry
   ) {
     this.runtimeHealth = new RuntimeHealth(
       prisma,
@@ -95,7 +98,8 @@ export class SnapshotService {
       isQueueReady,
       runtimeProbeTimeoutMs,
       inferenceSettings,
-      transcriptionStatus
+      transcriptionStatus,
+      computerRegistry
     );
   }
 
@@ -175,7 +179,7 @@ export class SnapshotService {
           createdAt: message.createdAt.toISOString(),
           updatedAt: message.updatedAt.toISOString(),
         })),
-        runs: runViews(runs, lineage.forkRunIds),
+        runs: runViews(runs, lineage.forkRunIds, lineage.routineRunIds),
         runItems: runItems.map((item) => ({
           ...item,
           createdAt: item.createdAt.toISOString(),
@@ -258,7 +262,7 @@ export class SnapshotService {
       ),
       channelMessages: messageViews(channelMessages),
       channelRounds: roundViews(channelRounds),
-      runs: runViews(runs, lineage.forkRunIds),
+      runs: runViews(runs, lineage.forkRunIds, lineage.routineRunIds),
       runItems: runItems.map((item) => ({
         ...item,
         createdAt: item.createdAt.toISOString(),
@@ -365,13 +369,14 @@ export class SnapshotService {
         )
       ),
       latestMessages: messageViews(latestMessages),
-      activeRuns: runViews(activeRuns, lineage.forkRunIds),
+      activeRuns: runViews(activeRuns, lineage.forkRunIds, lineage.routineRunIds),
       channelRounds: roundViews(channelRounds),
       subagents: subagentAttempts.map((attempt) =>
         subagentActivityView(attempt, lineage.threadRunIds)
       ),
       runtime,
       capabilities: CLIENT_CAPABILITIES,
+      spaceContext: buildSpaceContextView(),
     };
   }
 
@@ -642,7 +647,7 @@ export class SnapshotService {
         channelId,
         revision: revision?.sequence.toString() ?? "0",
         channelRounds: roundViews(rounds.items),
-        runs: runViews(runs.items, lineage.forkRunIds),
+        runs: runViews(runs.items, lineage.forkRunIds, lineage.routineRunIds),
         runItems: runItems.items.map((item) => ({
           ...item,
           createdAt: item.createdAt.toISOString(),
@@ -661,9 +666,15 @@ export class SnapshotService {
     });
 
   private async threadLineage(
-    runs: ReadonlyArray<{ id: string; botId: string; status: string; origin: string }>,
+    runs: ReadonlyArray<{
+      id: string;
+      botId: string;
+      status: string;
+      origin: string;
+      deliveryId?: string | null;
+    }>,
     attempts: ReadonlyArray<{ parentRunId: string; status: string }>
-  ): Promise<{ forkRunIds: Set<string>; threadRunIds: Set<string> }> {
+  ): Promise<{ forkRunIds: Set<string>; threadRunIds: Set<string>; routineRunIds: Set<string> }> {
     const activeRuns = runs.filter((run) => run.status === "queued" || run.status === "running");
     const activeAttempts = attempts.filter((attempt) =>
       ["provisioning", "queued", "running"].includes(attempt.status)
@@ -717,7 +728,42 @@ export class SnapshotService {
         for (const row of forkedParents) threadRunIds.add(row.runId);
       }
     }
-    return { forkRunIds, threadRunIds };
+    // A group routine's member runs carry origin "group", so clients need
+    // the chain marked to keep scheduled work out of stop targets: a run
+    // is routine work when its delivery's round is rooted at a routine's
+    // seed message. Only active runs need the mark.
+    const routineRunIds = new Set<string>();
+    const deliveryFindMany = (this.prisma as Partial<PrismaClient>).channelDelivery?.findMany;
+    const executionFindMany = (this.prisma as Partial<PrismaClient>).routineExecution?.findMany;
+    const groupDeliveryIds = [
+      ...new Set(
+        activeRuns
+          .filter((run) => run.origin === "group" && run.deliveryId)
+          .map((run) => run.deliveryId!)
+      ),
+    ];
+    if (deliveryFindMany && executionFindMany && groupDeliveryIds.length > 0) {
+      const deliveries = await deliveryFindMany({
+        where: { id: { in: groupDeliveryIds } },
+        select: { id: true, round: { select: { rootMessageId: true } } },
+      });
+      const rootMessageIds = [...new Set(deliveries.map((delivery) => delivery.round.rootMessageId))];
+      const executions = rootMessageIds.length
+        ? await executionFindMany({
+            where: { channelMessageId: { in: rootMessageIds } },
+            select: { channelMessageId: true },
+          })
+        : [];
+      const routineRoots = new Set(executions.map((execution) => execution.channelMessageId));
+      const routineDeliveryIds = new Set(
+        deliveries
+          .filter((delivery) => routineRoots.has(delivery.round.rootMessageId))
+          .map((delivery) => delivery.id)
+      );
+      for (const run of activeRuns)
+        if (run.deliveryId && routineDeliveryIds.has(run.deliveryId)) routineRunIds.add(run.id);
+    }
+    return { forkRunIds, threadRunIds, routineRunIds };
   }
 
   clientRuntime = () =>

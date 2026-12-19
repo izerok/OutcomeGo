@@ -1,7 +1,8 @@
 import { startNotificationPresence } from "./lib/notification-presence";
+import { scheduleIdle } from "./lib/idle-callback";
 import { startTimeZoneReporting } from "./lib/time-zone";
 import { useI18n } from "./lib/i18n";
-import { authHeaders, changeServer } from "./client/auth";
+import { authHeaders, changeServer, isEnterpriseSpace } from "./client/auth";
 import { isHostedWebMode } from "./client/runtime-url";
 import { API_BASE } from "./client/http";
 import type { PromptDraft } from "./components/ai-elements/prompt-input";
@@ -25,16 +26,14 @@ import { webNotifications } from "./lib/web-notifications";
 import { preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/outcomego/chat-pane";
 import {
-  ActivityFloatingCard,
   ActivityPanelProvider,
-  type ActivityPanelTab,
 } from "./components/outcomego/activity-panel";
 import { DesktopHeader } from "./components/outcomego/desktop-header";
 import type { SearchAction } from "./components/outcomego/search-dialog";
 import { Sidebar } from "./components/outcomego/sidebar";
 import { ChatBranchNavigation, WorkThreadNavigation } from "./lib/work-thread-navigation";
 import type { OutcomeWorkThreadView } from "@outcomego/contracts/outcomes";
-import { FirstRunShell } from "./components/outcomego/first-run-shell";
+import { FirstRunShell, isFirstRun, markOnboardingFinished } from "./components/outcomego/first-run-shell";
 import {
   clearLandingRow,
   LANDING_HOLD_MS,
@@ -58,6 +57,7 @@ import {
   startA2AExchange,
 } from "./lib/a2a-exchange";
 import {
+  isEnterpriseBlockedSettingsAnchor,
   OUTCOMEGO_DEEP_LINK_EVENT,
   parseOutcomeGoDeepLink,
   type SettingsAnchor,
@@ -96,7 +96,11 @@ import {
   shouldForceCompactSidebar,
 } from "./lib/panel-resize";
 import { measureUntilNextPaint, recordPerformance } from "./lib/performance";
-import { requestErrorMessage, withDeadline } from "./lib/request-errors";
+import {
+  isEmployeeInstanceUnassignedError,
+  requestErrorMessage,
+  withDeadline,
+} from "./lib/request-errors";
 import { enableScreenForSession } from "./lib/screen-session";
 import { useSnapshotIndex } from "./lib/snapshot-index";
 import { SidebarBotOrderContext } from "./lib/sidebar-bot-order";
@@ -111,6 +115,7 @@ import { useOutcomeActionCounts } from "./hooks/use-outcome-action-counts";
 import { useTodayCalendarCount } from "./hooks/use-today-calendar-count";
 import { useOutcomeGo } from "./state/use-outcomego";
 import { MessagesGrantsPrompt } from "./components/outcomego/settings/messages-permissions-dialog";
+import { ScreenGrantsPrompt } from "./components/outcomego/settings/screen-control";
 
 const Onboarding = lazy(() =>
   import("./components/outcomego/onboarding").then((module) => ({ default: module.Onboarding }))
@@ -248,19 +253,18 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const onboardingKey = `outcomego:onboarding-finished:${API_BASE}`;
   const [onboardingFinished, setOnboardingFinished] = useState(
-    () => localStorage.getItem(onboardingKey) === "1"
+    () => !isFirstRun(API_BASE)
   );
   const finishOnboarding = useCallback(() => {
-    localStorage.setItem(onboardingKey, "1");
+    markOnboardingFinished();
     setOnboardingFinished(true);
-  }, [onboardingKey]);
-  // Setup is decided on arrival: a new server, or one with no model yet, gets a short guided
-  // setup that stays open until it's finished. Losing the model later is flagged by the model
-  // status toast instead of sending someone back to setup.
+  }, []);
+  // Setup is decided on arrival: a new server, or one with no model yet (personal space only),
+  // gets a short guided setup that stays open until it's finished.
+  const enterpriseSpace = isEnterpriseSpace();
   const needsSetup = snapshot
-    ? snapshot.bots.length === 0 || snapshot.runtime.inference === "missing"
+    ? snapshot.bots.length === 0 || (!enterpriseSpace && snapshot.runtime.inference === "missing")
     : null;
   const [setupOpen, setSetupOpen] = useState(false);
   const showSetup = !onboardingFinished && (setupOpen || needsSetup === true);
@@ -313,6 +317,8 @@ export default function App() {
   const [newGroupDialog, setNewGroupDialog] = useState(false);
   const [deleteGroupTarget, setDeleteGroupTarget] = useState<ChannelView | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  // Mobile Web starts on the bot list; selecting a channel closes it.
+  const [mobileBotListOpen, setMobileBotListOpen] = useState(true);
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [sidebarLayout, setSidebarLayout] = useState({
     compact: false,
@@ -332,7 +338,7 @@ export default function App() {
   const inspectorPanelRef = useRef<HTMLDivElement | null>(null);
   const inspectorContentRef = useRef<HTMLDivElement | null>(null);
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>("summary");
-  const [activityTab, setActivityTab] = useState<ActivityPanelTab>("activity");
+  const [pendingFocusNonce, setPendingFocusNonce] = useState(0);
   // A routine opened from bot settings returns there, not to the details summary.
   const [routineReturnMode, setRoutineReturnMode] = useState<"summary" | "settings">("summary");
   const [enabledScreenIds, setEnabledScreenIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -378,9 +384,7 @@ export default function App() {
   const detailsOverlay = detailsOpen && !detailsDocked;
   const inspectorMaxWidth = maxInspectorWidthForLayout(viewportWidth, effectiveSidebarWidth);
   const renderedInspectorWidth =
-    viewportWidth <= 760 && inspectorMode === "activity"
-      ? viewportWidth
-      : clampInspectorWidth(inspectorWidth, viewportWidth, effectiveSidebarWidth);
+    clampInspectorWidth(inspectorWidth, viewportWidth, effectiveSidebarWidth);
   const handleSidebarLayoutChange = useCallback((layout: { compact: boolean; width: number }) => {
     setSidebarLayout((current) =>
       current.compact === layout.compact && current.width === layout.width ? current : layout
@@ -610,9 +614,33 @@ export default function App() {
   }, [appReady]);
 
   useEffect(() => {
-    const handleResize = () => setViewportWidth(window.innerWidth);
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
+    // iOS Safari shrinks and offsets the visual viewport when the keyboard
+    // opens, while 100dvh keeps tracking the layout viewport. Mirror the
+    // visual viewport into CSS variables so the mobile shell (header with
+    // the back entry, transcript, composer) stays inside what is visible.
+    const root = document.documentElement;
+    const syncViewport = () => {
+      setViewportWidth(window.innerWidth);
+      const visual = window.visualViewport;
+      if (!visual) return;
+      root.style.setProperty("--app-visual-viewport-width", `${visual.width}px`);
+      root.style.setProperty("--app-visual-viewport-height", `${visual.height}px`);
+      root.style.setProperty("--app-visual-viewport-offset-left", `${visual.offsetLeft}px`);
+      root.style.setProperty("--app-visual-viewport-offset-top", `${visual.offsetTop}px`);
+    };
+    syncViewport();
+    window.addEventListener("resize", syncViewport);
+    window.visualViewport?.addEventListener("resize", syncViewport);
+    window.visualViewport?.addEventListener("scroll", syncViewport);
+    return () => {
+      window.removeEventListener("resize", syncViewport);
+      window.visualViewport?.removeEventListener("resize", syncViewport);
+      window.visualViewport?.removeEventListener("scroll", syncViewport);
+      root.style.removeProperty("--app-visual-viewport-width");
+      root.style.removeProperty("--app-visual-viewport-height");
+      root.style.removeProperty("--app-visual-viewport-offset-left");
+      root.style.removeProperty("--app-visual-viewport-offset-top");
+    };
   }, []);
   useEffect(() => {
     const handleDeepLink = (event: Event) => {
@@ -621,6 +649,7 @@ export default function App() {
       const target = parseOutcomeGoDeepLink(url);
       if (target?.kind === "outcome") setOutcomeTarget(target.target);
       if (target?.kind === "settings") {
+        if (isEnterpriseSpace() && isEnterpriseBlockedSettingsAnchor(target.anchor)) return;
         setSettingsTarget({ anchor: target.anchor, nonce: Date.now() });
         setSettingsOpen(true);
       }
@@ -804,17 +833,17 @@ export default function App() {
     if (!appReady) return;
     // Search is frequent enough that evaluating it on the first click is visible,
     // but it should not compete with the initial shell/bootstrap paint. Warm the
-    // existing lazy boundary only after React has committed and Chromium is idle.
-    const idle = window.requestIdleCallback(preloadSearchDialog, { timeout: 2_000 });
+    // existing lazy boundary only after React has committed and the main thread is idle.
+    const cancelSearch = scheduleIdle(preloadSearchDialog, { timeout: 2_000 });
     // Rich messages otherwise show their raw Markdown until the renderer for
     // code, tables, math or diagrams first loads.
-    const renderers = window.requestIdleCallback(
+    const cancelRenderers = scheduleIdle(
       () => void preloadMessageRenderers().catch(() => undefined),
       { timeout: 4_000 }
     );
     return () => {
-      window.cancelIdleCallback(idle);
-      window.cancelIdleCallback(renderers);
+      cancelSearch();
+      cancelRenderers();
     };
   }, [appReady]);
   const {
@@ -1067,10 +1096,10 @@ export default function App() {
       a2aExchangeTrigger.current = null;
       restoreA2AFocusAfterClose.current = false;
       setNewBotPicker(false);
+      setMobileBotListOpen(false);
       markChannelRead(id);
       setSelectedId(id);
-      setActivityTab("activity");
-      setInspectorMode((mode) => (mode === "activity" ? "activity" : "summary"));
+      setInspectorMode("summary");
     },
     [
       invalidateSearchNavigation,
@@ -1336,16 +1365,21 @@ export default function App() {
     [index.botById, selectSidebarChannel]
   );
   const openBotActivityPanel = useCallback(
-    (botId: string, tab: ActivityPanelTab) => {
+    (botId: string) => {
       const target = index.botById.get(botId);
       if (!target) return;
       selectSidebarChannel(target.dmChannelId);
-      setActivityTab(tab);
-      setInspectorMode("activity");
+      setInspectorMode("summary");
+      setPendingFocusNonce((nonce) => nonce + 1);
       setDetailsOpen(true);
     },
     [index.botById, selectSidebarChannel]
   );
+  const openPendingOverview = useCallback(() => {
+    if (outcomesEnabled) {
+      setOutcomeTarget({ section: "overview" });
+    }
+  }, [outcomesEnabled]);
   const openTranscriptBotProfile = useCallback(
     (botId: string) => {
       const target = index.botById.get(botId);
@@ -1548,14 +1582,22 @@ export default function App() {
   if (!snapshot) {
     // A first run keeps setup's frame on screen between signing in and the server check, and
     // says so in it, with a retry, when the server can't be loaded.
+    const awaitingEnterpriseInstance = Boolean(error && isEmployeeInstanceUnassignedError(error));
     const problem = error
       ? requestErrorMessage(error, t("Couldn't load your server. Try again."))
       : null;
     if (!onboardingFinished) {
-      return <FirstRunShell onRetry={() => void refresh()} problem={problem} serverCheck />;
+      return (
+        <FirstRunShell
+          awaitingEnterpriseInstance={awaitingEnterpriseInstance}
+          onRetry={() => void refresh()}
+          problem={problem}
+          serverCheck
+        />
+      );
     }
     return (
-      <main className="grid h-screen place-items-center bg-background text-foreground">
+      <main className="grid h-dvh place-items-center bg-background text-foreground">
         <div className="text-center">
           <LoadingOrb aria-hidden className="mx-auto" size={28} />
           <p className="mt-3 text-sm">{t("Connecting to OutcomeGo…")}</p>
@@ -1598,8 +1640,15 @@ export default function App() {
       runsByChannel={index.runsByChannel}
     >
       <TooltipProvider>
-        <ActivityPanelProvider onOpenBotPanel={openBotActivityPanel}>
-        <main className="relative flex h-screen overflow-hidden bg-background text-foreground">
+        <ActivityPanelProvider
+          onOpenBotPanel={openBotActivityPanel}
+          onOpenMessage={openChannelMessage}
+          onOpenOverview={outcomesEnabled ? openPendingOverview : undefined}
+        >
+        <main
+          className="relative flex h-dvh overflow-hidden bg-background text-foreground"
+          data-app-shell=""
+        >
           {notificationOpening && (
             <div
               role={notificationOpening.error ? "alert" : "status"}
@@ -1622,7 +1671,16 @@ export default function App() {
             </div>
           )}
           <div aria-hidden="true" className="electron-window-drag-strip" />
-          <div className={viewportWidth <= 760 ? "hidden" : "contents"}>
+          <div
+            className={
+              viewportWidth <= 760
+                ? mobileBotListOpen
+                  ? "absolute inset-0 z-40 flex bg-sidebar pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)] [&>aside]:w-full!"
+                  : "hidden"
+                : "contents"
+            }
+            data-mobile-bot-list={viewportWidth <= 760 ? "" : undefined}
+          >
           <Sidebar
             itemsByRun={index.itemsByRun}
             activeRunByChannel={index.activeRunByChannel}
@@ -1638,17 +1696,40 @@ export default function App() {
             onDeleteChannel={setDeleteGroupTarget}
             onEditChannel={editSidebarChannel}
             onLayoutChange={handleSidebarLayoutChange}
-            onNewBot={openNewBot}
-            onNewGroup={openNewGroup}
-            onOpenPlugins={openPlugins}
-            onOpenSettings={openSettings}
+            onNewBot={() => {
+              setMobileBotListOpen(false);
+              openNewBot();
+            }}
+            onNewGroup={() => {
+              setMobileBotListOpen(false);
+              openNewGroup();
+            }}
+            onOpenPlugins={() => {
+              setMobileBotListOpen(false);
+              openPlugins();
+            }}
+            onOpenSettings={() => {
+              setMobileBotListOpen(false);
+              openSettings();
+            }}
             onPreloadSearch={preloadSearchDialog}
-            onSearch={openSearch}
-            onNewIdea={outcomesEnabled ? openQuickIdea : undefined}
+            onSearch={() => {
+              setMobileBotListOpen(false);
+              openSearch();
+            }}
+            onNewIdea={
+              outcomesEnabled
+                ? () => {
+                    setMobileBotListOpen(false);
+                    openQuickIdea();
+                  }
+                : undefined
+            }
             newIdeaActive={quickIdeaOpen}
             onOpenOutcomes={
               outcomesEnabled
                 ? () => {
+                    setMobileBotListOpen(false);
                     setWorkThread(null);
                     setOutcomeTarget({});
                     setNewBotPicker(false);
@@ -1658,6 +1739,7 @@ export default function App() {
             onOpenCalendar={
               outcomesEnabled
                 ? () => {
+                    setMobileBotListOpen(false);
                     setWorkThread(null);
                     setOutcomeTarget({ section: "calendar" });
                     setNewBotPicker(false);
@@ -1717,7 +1799,11 @@ export default function App() {
               />
             </Suspense>
           )}
-          <section className="relative flex min-w-0 flex-1 flex-col" data-workspace-main="">
+          <section
+            className="relative flex min-w-0 flex-1 flex-col"
+            data-workspace-main=""
+            inert={viewportWidth <= 760 && mobileBotListOpen}
+          >
             {outcomeTarget && (
               <Suspense
                 fallback={
@@ -1776,6 +1862,14 @@ export default function App() {
                   onShowSettings={() => setInspectorMode("settings")}
                   onShowSummary={() =>
                     setInspectorMode(inspectorMode === "routine" ? routineReturnMode : "summary")
+                  }
+                  onBackToBotList={
+                    viewportWidth <= 760
+                      ? () => {
+                          (document.activeElement as HTMLElement | null)?.blur();
+                          setMobileBotListOpen(true);
+                        }
+                      : undefined
                   }
                   exchange={
                     a2aExchange && a2aExchangeChannel
@@ -1978,16 +2072,6 @@ export default function App() {
                         </div>
                       );
                     })}
-                    {selectedBot && selected.kind === "bot_dm" && !a2aExchangeChannel && (
-                      <ActivityFloatingCard
-                        bot={selectedBot}
-                        onOpen={(tab) => {
-                          setActivityTab(tab);
-                          setInspectorMode("activity");
-                          setDetailsOpen(true);
-                        }}
-                      />
-                    )}
                     {a2aExchange && a2aExchangeChannel && (
                       <Suspense fallback={null}>
                         <A2AExchangeSheet
@@ -2161,16 +2245,7 @@ export default function App() {
                               }
                               onUpdateBot={updateInspectorBot}
                               onBotAction={handleStandardBotRowAction}
-                              activityTab={activityTab}
-                              onActivityTabChange={setActivityTab}
-                              onSelectBotActivity={(botId) =>
-                                openBotActivityPanel(botId, "activity")
-                              }
-                              onOpenGoal={(goalId) => {
-                                setDetailsOpen(false);
-                                setOutcomeTarget({ outcomeId: goalId });
-                              }}
-                              onCloseActivity={() => setDetailsOpen(false)}
+                              pendingFocusNonce={pendingFocusNonce}
                             />
                           </Suspense>
                         </div>
@@ -2196,6 +2271,7 @@ export default function App() {
           </section>
 
           <MessagesGrantsPrompt />
+          <ScreenGrantsPrompt />
           {loadedSurfaces.current.dialogs && (
             <Suspense fallback={null}>
               <DesktopDialogs

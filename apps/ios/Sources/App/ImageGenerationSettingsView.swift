@@ -12,6 +12,16 @@ struct ImageGenerationSettingsView: View {
   @State private var feedback: ImageGenerationFeedback?
 
   var body: some View {
+    if store.hidesModelSettings {
+      EnterpriseManagedNoticeView(
+        title: "生图能力",
+        detail: "企业空间的图像生成模型由企业 Hub 统一配置与调度，员工端不提供模型修改或测试入口。")
+    } else {
+      imageGenerationForm
+    }
+  }
+
+  private var imageGenerationForm: some View {
     NativeForm {
       if let saved {
         Section {

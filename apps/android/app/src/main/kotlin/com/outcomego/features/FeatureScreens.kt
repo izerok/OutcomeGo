@@ -46,6 +46,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -196,11 +197,22 @@ internal fun OperationStatus(state: FeatureOperationState) {
 internal fun SettingsSectionTitle(title: String) {
     Text(
         text = title,
-        style = MaterialTheme.typography.labelMedium,
+        style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
         fontWeight = FontWeight.SemiBold,
         color = SpatialTheme.colors.textSecondary,
-        modifier = Modifier.padding(start = 10.dp, top = 12.dp, end = 10.dp, bottom = 2.dp),
+        modifier = Modifier.padding(start = 10.dp, top = 4.dp, end = 10.dp, bottom = 0.dp),
     )
+}
+
+@Composable
+internal fun SettingsSection(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        SettingsSectionTitle(title)
+        SettingsGroup(content = content)
+    }
 }
 
 @Composable
@@ -210,18 +222,28 @@ internal fun SettingsGroup(content: @Composable ColumnScope.() -> Unit) {
 
 @Composable
 internal fun SettingsDivider() {
-    SpatialHairlineDivider(Modifier.padding(start = 18.dp))
+    SpatialHairlineDivider(Modifier.padding(start = 14.dp))
 }
 
 @Composable
 internal fun SettingsRowText(title: String, description: String, modifier: Modifier = Modifier) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(title, style = MaterialTheme.typography.bodyLarge, color = SpatialTheme.colors.textPrimary)
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Text(
+            title,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontSize = 14.5.sp,
+                lineHeight = 19.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = SpatialTheme.colors.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         if (description.isNotBlank()) {
             Text(
                 description,
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
                 color = SpatialTheme.colors.textSecondary,
             )
         }
@@ -230,14 +252,14 @@ internal fun SettingsRowText(title: String, description: String, modifier: Modif
 
 @Composable
 internal fun SettingsRow(title: String, description: String, inline: Boolean = true, content: @Composable () -> Unit) {
-    val rowModifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp)
+    val rowModifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp)
     if (!inline) {
-        Column(rowModifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(rowModifier, verticalArrangement = Arrangement.spacedBy(7.dp)) {
             SettingsRowText(title, description)
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) { content() }
         }
     } else {
-        Row(rowModifier, horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(rowModifier, horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             SettingsRowText(title, description, Modifier.weight(1f))
             content()
         }
@@ -269,8 +291,8 @@ internal fun SettingsActionRow(title: String, description: String, onClick: () -
                 haptic.play(HapticEffect.Light)
                 onClick()
             }
-            .padding(horizontal = 18.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SettingsRowText(title, description, Modifier.weight(1f))
@@ -278,46 +300,54 @@ internal fun SettingsActionRow(title: String, description: String, onClick: () -
             Icons.AutoMirrored.Filled.KeyboardArrowRight,
             contentDescription = null,
             tint = SpatialTheme.colors.textTertiary,
+            modifier = Modifier.size(18.dp),
         )
     }
 }
 
 @Composable
-internal fun <T> SettingsSegmented(choices: List<T>, selected: T, label: (T) -> String, onSelected: (T) -> Unit) {
+internal fun <T> SettingsSegmented(
+    choices: List<T>,
+    selected: T,
+    label: (T) -> String,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+    onSelected: (T) -> Unit,
+) {
     val haptic = LocalAppHaptics.current
-    val trackShape = RoundedCornerShape(14.dp)
+    val trackShape = RoundedCornerShape(10.dp)
     Row(
-        Modifier
-            .fillMaxWidth()
+        modifier
             .clip(trackShape)
             .background(SpatialTheme.colors.glassSubtle)
-            .border(0.75.dp, SpatialTheme.colors.glassBorderStart, trackShape)
-            .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
+            .border(0.65.dp, SpatialTheme.colors.glassBorderStart, trackShape)
+            .padding(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         choices.forEach { choice ->
             val active = choice == selected
             Box(
                 Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(11.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .background(if (active) SpatialTheme.colors.glassFloating else Color.Transparent)
                     .then(
-                        if (active) Modifier.border(0.75.dp, SpatialTheme.colors.glassBorderStart, RoundedCornerShape(11.dp))
+                        if (active) Modifier.border(0.65.dp, SpatialTheme.colors.glassBorderStart, RoundedCornerShape(8.dp))
                         else Modifier,
                     )
                     .clickable {
                         if (!active) haptic.play(HapticEffect.Selection)
                         onSelected(choice)
                     }
-                    .padding(vertical = 9.dp),
+                    .padding(vertical = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     label(choice),
-                    fontSize = 13.sp,
+                    fontSize = 12.5.sp,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (active) SpatialTheme.colors.textPrimary else SpatialTheme.colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

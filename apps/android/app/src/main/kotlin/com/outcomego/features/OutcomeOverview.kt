@@ -417,13 +417,24 @@ private fun listedGoalIds(queue: List<AttentionEntry>): Set<String> = queue.mapN
 
 /**
  * The sections of the overview, in tab order. They are equal in rank: the owner's own list sits beside the bots'
- * work, not above it. The ordinal is the saved position, so a section added later goes last.
+ * work, not above it.
  */
 enum class OverviewSection { NeedsMe, InProgress, Upcoming, Completed }
 
-/** "Completed" comes from the activity call; a server without it keeps the other three sections. */
-fun overviewSections(hasActivity: Boolean): List<OverviewSection> =
-    if (hasActivity) OverviewSection.entries else OverviewSection.entries - OverviewSection.Completed
+/** "Completed" comes from the activity call; "NeedsMe" is hidden when its count is 0. */
+fun overviewSections(hasActivity: Boolean, hasNeedsMe: Boolean = true): List<OverviewSection> =
+    buildList {
+        if (hasNeedsMe) add(OverviewSection.NeedsMe)
+        add(OverviewSection.InProgress)
+        add(OverviewSection.Upcoming)
+        if (hasActivity) add(OverviewSection.Completed)
+    }
+
+/** Keeps the selected section when it is visible, otherwise falls back to the first visible section. */
+fun resolveOverviewSection(
+    selected: OverviewSection,
+    sections: List<OverviewSection>,
+): OverviewSection = if (selected in sections) selected else sections.first()
 
 /**
  * One line of bot work in the in-progress and recently-completed lists, whether it came from an activity item or

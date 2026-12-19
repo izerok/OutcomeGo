@@ -70,6 +70,12 @@ import {
 } from "lucide-react";
 import { ExternalDeliveryStatus, externalDeliveryOf, externalPlatformLabel, externalSourceOf } from "./external-delivery-status";
 import {
+  extractRunSideEffectSummaries,
+  findPausedVerificationRun,
+  PausedVerificationCard,
+  type PausedVerificationRunCandidate,
+} from "./paused-verification-card";
+import {
   Fragment,
   lazy,
   memo,
@@ -107,7 +113,10 @@ import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
 import {
   channelActiveRunIds,
+  channelRunningRunIds,
   groupRoundStoppable,
+  groupStopTargetFor,
+  selectCurrentGroupRun,
   mergeStoppedTraces,
   performStop,
   selectStoppableRun,
@@ -134,7 +143,6 @@ import {
   Conversation,
   ConversationContent,
   ConversationScrollButton,
-  ConversationTopDivider,
   ConversationViewportAnchor,
   glideConversationToBottom,
 } from "../ai-elements/conversation";
@@ -1034,7 +1042,7 @@ const A2AActivityRow = memo(function A2AActivityRow({
   const name = peer?.name ?? peerName;
   const peerContent = (
     <>
-      <BotAvatar bot={peer} size="activity" />
+      <BotAvatar bot={peer} size="xs" />
       <span className="truncate">{name}</span>
     </>
   );
@@ -1717,6 +1725,32 @@ export const ChatPane = memo(function ChatPane({
     [channel.id, messagesById, sendController]
   );
   const botCanQueue = selectedBot && ["provisioning", "active"].includes(selectedBot.status);
+  const pausedVerificationRun = useMemo(
+    () =>
+      findPausedVerificationRun(
+        activeRun as PausedVerificationRunCandidate | undefined,
+        runs as readonly PausedVerificationRunCandidate[],
+        channel.id
+      ),
+    [activeRun, channel.id, runs]
+  );
+  const pausedVerificationSummaries = useMemo(
+    () =>
+      pausedVerificationRun
+        ? extractRunSideEffectSummaries(pausedVerificationRun.pauseSummary)
+        : [],
+    [pausedVerificationRun]
+  );
+  const pausedVerificationClient = useMemo(
+    () => ({
+      resolvePausedRunVerification: (
+        runId: string,
+        decision: Parameters<typeof api.resolvePausedRunVerification>[1],
+        options?: Parameters<typeof api.resolvePausedRunVerification>[2]
+      ) => mutate(() => api.resolvePausedRunVerification(runId, decision, options)),
+    }),
+    [mutate]
+  );
   const onboardingInProgress = Boolean(
     selectedBot && ["pending", "queued", "running"].includes(selectedBot.onboardingStatus)
   );
@@ -1742,8 +1776,9 @@ export const ChatPane = memo(function ChatPane({
     committedGroupRuns.current = retained;
     return groupChatActivity(activeRuns, botById, itemsByRun, retained);
   }, [botById, channel.id, channel.kind, itemsByRun, runs]);
-  // Stop-after-send. A direct chat stops its active run; a group stops the
-  // whole round. The stopping state lasts until the targeted runs leave
+  // Stop-after-send. A direct chat stops its active run; a group offers
+  // stopping the current bot only or the whole round. The stopping state
+  // lasts until the targeted runs leave
   // the snapshot, the request fails, or it takes implausibly long, so the
   // button can never wedge disabled. It is keyed by channel: switching
   // chats mid-stop neither overwrites nor clears another channel's stop.
@@ -1752,6 +1787,12 @@ export const ChatPane = memo(function ChatPane({
     [channel.id, runs]
   );
   const channelActiveIdSet = useMemo(() => new Set(channelActiveIds), [channelActiveIds]);
+  // Only running members settle a whole-round stop: queued work behind the
+  // round is preserved by the server and must not wedge "Stopping…".
+  const channelRunningIds = useMemo(
+    () => channelRunningRunIds(runs, channel.id),
+    [channel.id, runs]
+  );
   const stopTarget = stopTargetFor({
     channelKind: channel.kind,
     channelId: channel.id,
@@ -1762,6 +1803,7 @@ export const ChatPane = memo(function ChatPane({
     // round (for example a waiting routine) offers no stop.
     groupRunning: channel.kind === "group" && groupRoundStoppable(runs, channel.id),
     groupActiveRunIds: channelActiveIds,
+    groupRunningRunIds: channelRunningIds,
   });
   const [stopping, setStopping] = useState<StoppingByChannel>(new Map());
   const stoppingHere = stopping.get(channel.id);
@@ -1801,17 +1843,17 @@ export const ChatPane = memo(function ChatPane({
       ),
     [channel.id, localStoppedTraces, mainMessages, runs]
   );
-  const stopGenerating = useCallback(() => {
-    if (!stopTarget || stoppingHere) return;
-    const runIds =
-      stopTarget.kind === "run" ? [stopTarget.runId] : [...stopTarget.expectedRunIds];
-    setStopping((current) => withStopping(current, channel.id, runIds));
-    void performStop(stopTarget, api)
+  const stopGenerating = useCallback(
+    (target = stopTarget) => {
+      if (!target || stoppingHere) return;
+      const runIds = target.kind === "run" ? [target.runId] : [...target.targetedRunIds];
+      setStopping((current) => withStopping(current, channel.id, runIds));
+      void performStop(target, api)
       .then((outcome) => {
         // Only a stop the server confirms leaves a trace: a stale round,
         // an empty group stop, or a run that finished on its own in the
         // race was not stopped by the user.
-        if (stopLeavesTrace(stopTarget, outcome)) {
+        if (stopLeavesTrace(target, outcome)) {
           const trace: StoppedTrace = {
             id: `stopped:local:${channel.id}:${Date.now()}`,
             createdAt: new Date().toISOString(),
@@ -1830,12 +1872,32 @@ export const ChatPane = memo(function ChatPane({
         if (outcome.backgroundWorkPending)
           toast.warning(t("Background tasks may still be running."));
       })
-      .catch(() => {
-        // Never claim it stopped: re-enable the button and say so.
-        setStopping((current) => withoutStopping(current, channel.id));
-        toast.error(t("Couldn’t stop. Try again."));
+        .catch(() => {
+          // Never claim it stopped: re-enable the button and say so.
+          setStopping((current) => withoutStopping(current, channel.id));
+          toast.error(t("Couldn’t stop. Try again."));
+        });
+    },
+    [channel.id, stopTarget, stoppingHere, t]
+  );
+  // Group stop choices, resolved from the runs visible when the option is
+  // picked: "current" cancels only the member generating now (the queue
+  // behind it relays on), "all" ends the whole round. A current-bot pick
+  // after that member already finished resolves to nothing instead of
+  // escalating to a whole-round stop the user did not choose.
+  const stopGroupChoice = useCallback(
+    (choice: "current" | "all") => {
+      const target = groupStopTargetFor({
+        choice,
+        channelId: channel.id,
+        currentRunId: selectCurrentGroupRun(runs, channel.id)?.id,
+        groupActiveRunIds: channelActiveIds,
+        groupRunningRunIds: channelRunningIds,
       });
-  }, [channel.id, stopTarget, stoppingHere, t]);
+      if (target) stopGenerating(target);
+    },
+    [channel.id, channelActiveIds, channelRunningIds, runs, stopGenerating]
+  );
   const lastImageRun = useRef<string | null>(null);
   const imageActivity = (() => {
     for (const run of runs) {
@@ -2004,13 +2066,12 @@ export const ChatPane = memo(function ChatPane({
     >
       {active && (
         <Conversation contextRef={conversationRef}>
-          {channel.kind !== "bot_dm" && <ConversationTopDivider />}
           <ConversationTimestampPeek />
           <ConversationContent
             initialContentPending={initialHistoryPending}
             warmLayout={conversationLayoutIsWarm(channel.id, historyGeneration)}
             overlayScrollbars
-            className="max-w-none gap-1 px-4 pt-11"
+            className="max-w-none gap-1 px-4 pt-[calc(2.75rem_+_env(safe-area-inset-top))]"
             style={{
               paddingBottom: `calc(${24 + restingThinkingSpace}px + var(--composer-overlap, 0px))`,
             }}
@@ -2289,6 +2350,15 @@ export const ChatPane = memo(function ChatPane({
           />
         </Conversation>
       )}
+      {pausedVerificationRun ? (
+        <div className="mx-auto w-full max-w-[1040px] shrink-0 px-5 pb-3">
+          <PausedVerificationCard
+            client={pausedVerificationClient}
+            runId={pausedVerificationRun.id}
+            summaries={pausedVerificationSummaries}
+          />
+        </div>
+      ) : null}
       {channel.kind === "agent_dm" ? (
         <div className="a2a-exchange-footer mx-auto w-full max-w-[1040px] px-5 pb-4">
           <div className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
@@ -2349,11 +2419,20 @@ export const ChatPane = memo(function ChatPane({
                 ? {
                     label:
                       stopTarget.kind === "channel-round"
-                        ? t("Stop all replies")
+                        ? t("Stop")
                         : t("Stop generating"),
                     stoppingLabel: t("Stopping…"),
                     stopping: Boolean(stoppingHere),
-                    onStop: stopGenerating,
+                    onStop: () => stopGenerating(),
+                    options:
+                      stopTarget.kind === "channel-round"
+                        ? {
+                            currentLabel: t("Stop current bot"),
+                            allLabel: t("Stop all"),
+                            onStopCurrent: () => stopGroupChoice("current"),
+                            onStopAll: () => stopGroupChoice("all"),
+                          }
+                        : undefined,
                   }
                 : null
             }

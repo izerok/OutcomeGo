@@ -54,6 +54,18 @@ requireText(
 );
 requireText(release, "uses: ./.github/workflows/ci.yml", "release CI call");
 requireText(release, "run_docker: false", "release CI Docker suppression");
+requireText(ci, "--force --continue=never --concurrency=1", "serial fail-fast tests within each database");
+requireText(ci, "./scripts/release/release-ci.test.ts", "test partition and release cancellation checks");
+for (const workflow of [ci, release]) {
+  if (/fail-fast:\s*false|--continue=always/.test(workflow)) fail("CI and release matrices must stop on failure");
+}
+const monitor = release.slice(release.indexOf("\n  monitor:\n"), release.indexOf("\n  ci:\n"));
+requireText(monitor, "actions: write", "release cancellation permission");
+requireText(monitor, "$run/attempts/$GITHUB_RUN_ATTEMPT/jobs", "current-attempt job lookup");
+requireText(monitor, 'gh api --method POST "$run/cancel"', "current-run cancellation");
+if (monitor.includes("uses:") || monitor.includes("secrets.") || release.match(/actions: write/g)?.length !== 1) {
+  fail("only the isolated inline release monitor may cancel runs");
+}
 
 const dockerBuildsInCi = ci.match(/docker\/build-push-action@/g)?.length ?? 0;
 const dockerBuildsInRelease = release.match(/docker\/build-push-action@/g)?.length ?? 0;

@@ -60,6 +60,7 @@ enum ChannelKind {
   agent_dm
   group
   external_dm
+  enterprise_channel
   @@map("outcomego_channel_kind")
 }
 
@@ -293,14 +294,95 @@ enum VoiceTurnStatus {
   @@map("outcomego_voice_turn_status")
 }
 
+enum WorkspaceSpaceType {
+  personal
+  enterprise
+  @@map("outcomego_workspace_space_type")
+}
+
+enum EnterpriseBotLifecycleStatus {
+  active
+  frozen
+  handover_pending
+  transferred
+  @@map("outcomego_enterprise_bot_lifecycle_status")
+}
+
+enum MemoryVisibilityClass {
+  personal_private
+  business_approved
+  @@map("outcomego_memory_visibility_class")
+}
+
+enum ComputerRole {
+  default
+  dedicated
+  ephemeral
+  @@map("outcomego_computer_role")
+}
+
+enum ComputerLifecycleState {
+  provisioning
+  ready
+  degraded
+  draining
+  frozen
+  revoked
+  reclaimed
+  @@map("outcomego_computer_lifecycle_state")
+}
+
+enum BrowserProfileMode {
+  shared
+  isolated
+  @@map("outcomego_browser_profile_mode")
+}
+
+enum BotEnvironmentMode {
+  default_shared
+  dedicated_isolated
+  ephemeral_per_task
+  headless_only
+  @@map("outcomego_bot_environment_mode")
+}
+
+enum ExternalSideEffectState {
+  none
+  pending_verify
+  confirmed
+  @@map("outcomego_external_side_effect_state")
+}
+
 model Computer {
   id String         @id @default(uuid()) @db.Uuid
   name String         @default("OutcomeGo computer")
   status ComputerStatus @default(starting)
   capabilities Json           @default("{}")
   lastSeenAt DateTime?
+  hubAllocationId String? @unique
+  endpointUrl String?
+  viewerHost String?
+  role ComputerRole @default(default)
+  isolationTier String @default("standard")
+  isolationRank Int @default(0)
+  lifecycleState ComputerLifecycleState @default(ready)
+  controlTokenEpoch Int @default(1)
+  allocationRevision Int @default(0)
+  policyRevision Int @default(0)
+  browserProfileMode BrowserProfileMode @default(shared)
+  expiresAt DateTime?
+  assignedBots Bot[]
+  runs Run[]
+  workItems OutcomeWorkItem[]
+  routines Routine[]
+  networkPolicies ComputerNetworkPolicy[]
+  displaySettings ComputerDisplaySettings[]
+  browserNetworkSettings BrowserNetworkSettings[]
+  networkPolicyApprovals ComputerNetworkPolicyApproval[]
   createdAt DateTime       @default(now())
   updatedAt DateTime       @updatedAt
+
+  @@index([role, lifecycleState], map: "outcomego_computer_role_lifecycle_state_idx")
   @@map("outcomego_computer")
 }
 
@@ -336,6 +418,21 @@ model Bot {
   onboardingCompletedAt DateTime?
   provisioningError Json?
   runtimeEngine String       @default("pi")
+  runtimeAdapterId String?
+  spaceType WorkspaceSpaceType @default(personal)
+  enterpriseId String?
+  ownerUserId String?
+  ownershipEpoch Int @default(1)
+  enterpriseLifecycleStatus EnterpriseBotLifecycleStatus @default(active)
+  frozenReason String?
+  activeHandoverId String? @db.Uuid
+  transferredAt DateTime?
+  assignedComputerId String? @db.Uuid
+  assignedComputer Computer? @relation(fields: [assignedComputerId], references: [id], onDelete: SetNull)
+  requiredIsolationTier String?
+  requiredIsolationRank Int @default(0)
+  environmentMode BotEnvironmentMode @default(default_shared)
+  directoryScope String?
   inferenceProvider String?
   inferenceModel String?
   inferenceReasoning String?
@@ -375,10 +472,15 @@ model Bot {
   createdGroupTasks GroupTask[] @relation("GroupTaskCreator")
   ownedGroupTasks GroupTask[] @relation("GroupTaskAssignee")
   libraryEntries LibraryEntry[]
+  modelUsageRecords ModelUsageRecord[]
+  sideEffectRecords RunSideEffectRecord[]
   createdAt DateTime     @default(now())
   updatedAt DateTime     @updatedAt
 
   @@index([status, updatedAt], map: "outcomego_bot_status_updated_at_idx")
+  @@index([spaceType, enterpriseId, ownerUserId], map: "outcomego_bot_space_enterprise_owner_idx")
+  @@index([enterpriseLifecycleStatus, updatedAt], map: "outcomego_bot_enterprise_lifecycle_updated_at_idx")
+  @@index([assignedComputerId], map: "outcomego_bot_assigned_computer_id_idx")
   @@map("outcomego_bot")
   outcomes         Outcome[]
 }
@@ -391,9 +493,12 @@ model BotIdentityRevision {
   source String
   runId String? @db.Uuid
   restoredFromId String? @db.Uuid
+  ownershipEpoch Int @default(1)
+  actorUserId String?
   createdAt DateTime @default(now())
 
   @@index([botId, createdAt], map: "outcomego_bot_identity_revision_bot_id_created_at_idx")
+  @@index([botId, ownershipEpoch, createdAt], map: "outcomego_bot_identity_revision_bot_id_epoch_created_at_idx")
   @@map("outcomego_bot_identity_revision")
 }
 
@@ -406,6 +511,8 @@ model BotMemorySnapshot {
   source String
   runId String? @db.Uuid
   restoredFromSeq Int?
+  ownershipEpoch Int @default(1)
+  actorUserId String?
   factCount Int
   facts Json
   changes Json
@@ -414,6 +521,7 @@ model BotMemorySnapshot {
 
   @@unique([botId, seq], map: "outcomego_bot_memory_snapshot_bot_id_seq_key")
   @@index([botId, kind, createdAt], map: "outcomego_bot_memory_snapshot_bot_id_kind_created_at_idx")
+  @@index([botId, ownershipEpoch, seq], map: "outcomego_bot_memory_snapshot_bot_id_epoch_seq_idx")
   @@map("outcomego_bot_memory_snapshot")
 }
 
@@ -561,6 +669,9 @@ model MemoryFact {
   sourceOutcomeId String? @db.Uuid
   writtenByBotId String?      @db.Uuid
   writtenByBot   Bot?         @relation("MemoryFactWriter", fields: [writtenByBotId], references: [id], onDelete: SetNull)
+  visibilityClass MemoryVisibilityClass @default(personal_private)
+  ownershipEpoch Int @default(1)
+  ownerUserId String?
   // Retired facts remain available only through explicit historical recall.
   supersededAt DateTime?
   supersededById String? @db.Uuid
@@ -570,6 +681,7 @@ model MemoryFact {
   @@index([namespace, supersededAt, createdAt], map: "outcomego_memory_fact_namespace_superseded_at_created_at_idx")
   @@index([namespace, logicalId, createdAt], map: "outcomego_memory_fact_namespace_logical_id_created_at_idx")
   @@index([namespace, tier, updatedAt], map: "outcomego_memory_fact_namespace_tier_updated_at_idx")
+  @@index([namespace, ownershipEpoch, visibilityClass], map: "outcomego_memory_fact_namespace_epoch_visibility_idx")
   @@index([writtenByBotId, updatedAt], map: "outcomego_memory_fact_written_by_bot_id_updated_at_idx")
   @@index([sourceOutcomeId], map: "outcomego_memory_fact_source_outcome_id_idx")
   @@map("outcomego_memory_fact")
@@ -601,11 +713,17 @@ model SavedSkill {
   description String
   body String
   frontmatter Json     @default("{}")
+  sourceTemplateId String?
+  sourceTemplateVersion String?
+  enterpriseAssetId String?
+  managedByEnterprise Boolean @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([name], map: "outcomego_saved_skill_name_idx")
   @@index([updatedAt], map: "outcomego_saved_skill_updated_at_idx")
+  @@index([sourceTemplateId, sourceTemplateVersion], map: "outcomego_saved_skill_source_template_idx")
+  @@index([enterpriseAssetId], map: "outcomego_saved_skill_enterprise_asset_idx")
   @@map("outcomego_saved_skill")
 }
 
@@ -639,6 +757,11 @@ model Routine {
   inferenceProvider String?
   inferenceModel String?
   inferenceReasoning String?
+  targetComputerId String? @db.Uuid
+  targetComputer Computer? @relation(fields: [targetComputerId], references: [id], onDelete: SetNull)
+  requiredIsolationRank Int @default(0)
+  desktopRequired Boolean @default(false)
+  externalSideEffectState ExternalSideEffectState @default(none)
   pendingNotices Json                @default("[]")
   raisedNotices Json                @default("[]")
   runLedger Json                @default("[]")
@@ -737,7 +860,7 @@ model Channel {
   workingDirectory String?
   hiddenFromSidebar Boolean    @default(false)
   archivedAt DateTime?
-  /// specs/020-统筹群模式: relay keeps the baton behaviour; coordinated adds a coordinator.
+  /// specs/021-统筹群模式: relay keeps the baton behaviour; coordinated adds a coordinator.
   groupMode GroupMode @default(relay)
   coordinatorBotId String? @db.Uuid
   wakePolicy String @default("chief_first")
@@ -750,6 +873,7 @@ model Channel {
   computerNetworkPolicyApprovals ComputerNetworkPolicyApproval[]
   routines    Routine[]
   externalMapping ExternalChannelMapping?
+  enterpriseBinding EnterpriseChannelBinding?
   readState   ChannelReadState?
   notifications ChannelNotification[]
   groupTasks GroupTask[]
@@ -1000,6 +1124,16 @@ model Run {
   userMessageId String       @unique @db.Uuid
   status RunStatus    @default(queued)
   runtimeTurnId String?
+  runtimeEngine String @default("pi")
+  runtimeAdapterId String?
+  ownershipEpoch Int?
+  targetComputerId String? @db.Uuid
+  targetComputer Computer? @relation(fields: [targetComputerId], references: [id], onDelete: SetNull)
+  requiredIsolationRank Int @default(0)
+  desktopRequired Boolean @default(false)
+  externalSideEffectState ExternalSideEffectState @default(none)
+  pauseReasonCode String?
+  pauseSummary Json?
   inferenceProvider String?
   inferenceModel String?
   inferenceReasoning String?
@@ -1049,6 +1183,8 @@ model Run {
   outcomeWorkItem OutcomeWorkItem? @relation("OutcomeWorkItemRuns", fields: [outcomeWorkItemId], references: [id], onDelete: SetNull)
   outcomeRootOf   OutcomeWorkItem? @relation("OutcomeWorkItemRootRun")
   outcomeOutputs  OutcomeOutput[]
+  modelUsageRecords ModelUsageRecord[]
+  sideEffectRecords RunSideEffectRecord[]
 
   @@index([botId, status], map: "outcomego_run_bot_id_status_idx")
   @@index([memoryReviewPending, completedAt], map: "outcomego_run_memory_review_pending_completed_at_idx")
@@ -1058,6 +1194,8 @@ model Run {
   @@index([requestNextCheckAt], map: "outcomego_run_request_next_check_at_idx")
   @@index([outcomeId], map: "outcomego_run_outcome_id_idx")
   @@index([outcomeWorkItemId, createdAt], map: "outcomego_run_outcome_work_item_id_created_at_idx")
+  @@index([targetComputerId, status], map: "outcomego_run_target_computer_id_status_idx")
+  @@index([externalSideEffectState], map: "outcomego_run_external_side_effect_state_idx")
   outcomeThreadId String?      @db.Uuid
   outcomeThread OutcomeThread? @relation("OutcomeThreadRuns", fields: [outcomeThreadId], references: [id], onDelete: SetNull)
   outcomeThreadTurn OutcomeThreadTurn? @relation("OutcomeThreadTurnRun")
@@ -1092,6 +1230,7 @@ model VoiceSession {
   provider String
   voice String
   participantBotIds String[]          @default([])
+  routeSummary Json?
   status VoiceSessionStatus @default(created)
   expiresAt DateTime
   endedAt DateTime?
@@ -1146,6 +1285,10 @@ model VoiceSettings {
   voice String   @default("")
   language String   @default("")
   narrationModel String   @default("")
+  interaction Json?
+  routing Json?
+  encryptedSttKey String?
+  encryptedTtsKey String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   @@map("outcomego_voice_settings")
@@ -1262,6 +1405,8 @@ model RetiredAgent {
   cleanupPending Boolean @default(true)
   cleanupRunIds String[] @default([]) @db.Uuid
   nextCleanupAt DateTime @default(now())
+  reason String @default("archived")
+  transferredEpoch Int?
   @@index([cleanupPending, nextCleanupAt], map: "outcomego_retired_agent_cleanup_pending_next_cleanup_at_idx")
   @@map("outcomego_retired_agent")
 }
@@ -1563,6 +1708,8 @@ model ComputerNetworkPolicyApproval {
   sourceRunId String @db.Uuid
   sourceCallId String
   sourceRun Run @relation(fields: [sourceRunId], references: [id], onDelete: Cascade)
+  computerId String? @db.Uuid
+  computer Computer? @relation(fields: [computerId], references: [id], onDelete: SetNull)
   widgetMessageId String? @unique @db.Uuid
   expectedRevision Int
   mode String
@@ -1576,6 +1723,7 @@ model ComputerNetworkPolicyApproval {
   @@unique([sourceRunId, sourceCallId], map: "outcomego_computer_network_policy_approval_call_key")
   @@index([botId, channelId, status, createdAt], map: "outcomego_computer_network_policy_approval_lookup_idx")
   @@index([sourceRunId, status], map: "outcomego_computer_network_policy_approval_source_run_idx")
+  @@index([computerId, status], map: "outcomego_computer_network_policy_approval_computer_status_idx")
   @@map("outcomego_computer_network_policy_approval")
 }
 
@@ -1958,10 +2106,14 @@ model AutomationWebhookSettings {
   @@map("outcomego_automation_webhook_settings")
 }
 
-// Single deployment owner's registered physical computers. Offline devices stay listed.
+// Single deployment owner's registered physical devices. Offline devices stay listed until removed.
 model HostMachine {
   machineId String @id
   label String
+  // "desktop" for computers running the desktop bridge, "mobile" for phones sharing browser network.
+  deviceKind String @default("desktop")
+  // Salted/namespaced hash of OS-level hardware ID, used to deduplicate re-enrollments of the same device.
+  hardwareFingerprint String?
   bridgeUrl String? @unique
   transport String @default("direct")
   credentialHash String?
@@ -1975,8 +2127,14 @@ model HostMachine {
   // Skips the approval card for every SendIMessage on this Mac.
   messagesSendWithoutAsking Boolean @default(false)
   messagesAllowedRecipients MessagesAllowedRecipient[]
+  // Screen control as the desktop reports it; null permissions mean no report (not a Mac,
+  // or an older app). Ignored in enterprise spaces.
+  screenEnabled Boolean @default(false)
+  screenPermissions Json?
+  grants HostMachineGrant[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  @@index([hardwareFingerprint], map: "outcomego_host_machine_hardware_fingerprint_idx")
   @@map("outcomego_host_machine")
 }
 
@@ -1994,6 +2152,8 @@ model MessagesAllowedRecipient {
 
 model ComputerDisplaySettings {
   id String @id @default("global")
+  computerId String? @unique @db.Uuid
+  computer Computer? @relation(fields: [computerId], references: [id], onDelete: Cascade)
   width Int @default(1280)
   height Int @default(800)
   updatedAt DateTime @updatedAt
@@ -2003,6 +2163,8 @@ model ComputerDisplaySettings {
 // Desired egress/order survives disconnects. Server fallback requires an explicit ranked entry.
 model BrowserNetworkSettings {
   id String @id @default("global")
+  computerId String? @unique @db.Uuid
+  computer Computer? @relation(fields: [computerId], references: [id], onDelete: Cascade)
   deploymentId String @default(uuid())
   mode String @default("ranked")
   machineId String?
@@ -2014,6 +2176,8 @@ model BrowserNetworkSettings {
 
 model ComputerNetworkPolicy {
   id String @id @default("global")
+  computerId String? @unique @db.Uuid
+  computer Computer? @relation(fields: [computerId], references: [id], onDelete: Cascade)
   mode String @default("lan")
   rules Json @default("[]")
   revision Int @default(1)
@@ -2089,6 +2253,8 @@ model FeatureSettings {
   environmentNote String?
   /// Owner-tunable business numbers (specs/004.10 design §2.6): only the keys the owner changed, stored flat.
   taskPolicy Json?
+  /// When the activity panel first ran on this server: older runs are never listed, so an upgrade starts with a clean log.
+  activityPanelSince DateTime?
   updatedAt DateTime @updatedAt
   @@map("outcomego_feature_settings")
 }
@@ -2172,6 +2338,7 @@ enum OutcomeContractRevisionStatus {
 enum OutcomeWorkItemExecutorType {
   agent
   human
+  remote_delegation
   @@map("outcomego_outcome_work_item_executor_type")
 }
 
@@ -2237,9 +2404,12 @@ enum OutcomeOutputKind {
 model Outcome {
   id String         @id @default(uuid()) @db.Uuid
   ownerId String @default("local")
+  ownerUserId String?
+  enterpriseId String?
+  handoverAuditRef String?
   kind OutcomeKind @default(standard)
   botId String? @db.Uuid
-  bot Bot? @relation(fields: [botId], references: [id], onDelete: Cascade)
+  bot Bot? @relation(fields: [botId], references: [id], onDelete: SetNull)
   parentOutcomeId String? @db.Uuid
   parentOutcome Outcome? @relation("OutcomeParent", fields: [parentOutcomeId], references: [id], onDelete: SetNull)
   childOutcomes Outcome[] @relation("OutcomeParent")
@@ -2275,6 +2445,8 @@ model Outcome {
   libraryEntries    LibraryEntry[]
   libraryLinks      LibraryOutcomeLink[]
   pluginWorkItems   PluginWorkItem[]
+  enterpriseDelegations EnterpriseDelegation[]
+  handoverManifest  OutcomeHandoverManifest?
   createdBy String @default("owner:local")
   createdAt DateTime       @default(now())
   updatedAt DateTime       @updatedAt
@@ -2297,6 +2469,7 @@ model Outcome {
   @@index([parentOutcomeId], map: "outcomego_outcome_parent_outcome_id_idx")
   @@index([followUpAt], map: "outcomego_outcome_follow_up_at_idx")
   @@index([inspectionEnabled, dueAt], map: "outcomego_outcome_inspection_due_idx")
+  @@index([enterpriseId, ownerUserId, updatedAt], map: "outcomego_outcome_enterprise_owner_updated_at_idx")
   @@map("outcomego_outcome")
 }
 
@@ -2509,6 +2682,12 @@ model OutcomeWorkItem {
   /// How many times the agent deferred this task while it was running.
   deferCount Int                         @default(0)
   inspectionEnabled Boolean              @default(true)
+  targetComputerId String? @db.Uuid
+  targetComputer Computer? @relation(fields: [targetComputerId], references: [id], onDelete: SetNull)
+  requiredIsolationRank Int @default(0)
+  desktopRequired Boolean @default(false)
+  externalSideEffectState ExternalSideEffectState @default(none)
+  enterpriseDelegations EnterpriseDelegation[]
   createdAt DateTime                    @default(now())
   updatedAt DateTime                    @updatedAt
 
@@ -2832,9 +3011,9 @@ model GroupTask {
   assignee Bot? @relation("GroupTaskAssignee", fields: [assigneeBotId], references: [id], onDelete: SetNull)
   /// Completion summary, blocked reason or cancel reason.
   note String?
-  /// specs/020: evidence a member attached when reporting delegated work.
+  /// specs/021: evidence a member attached when reporting delegated work.
   evidence String?
-  /// specs/020: set atomically when the delegation fence woke the coordinator once (parent task).
+  /// specs/021: set atomically when the delegation fence woke the coordinator once (parent task).
   summaryWokenAt DateTime?
   /// Monotonic; every successful change adds one.
   revision Int @default(1)
@@ -2860,7 +3039,277 @@ model GroupTaskRequest {
   @@map("outcomego_group_task_request")
 }
 
-/// specs/020-统筹群模式: the one goal a coordinated group works towards. Stages are a JSON list
+// ---------------------------------------------------------------------------
+// Enterprise space governance, metering, handover, execution, collaboration,
+// and template provenance (specs/017.1 - 017.7)
+// ---------------------------------------------------------------------------
+
+model ModelUsageRecord {
+  id String @id @default(uuid()) @db.Uuid
+  invocationId String @unique
+  spaceMode WorkspaceSpaceType @default(personal)
+  spaceId String
+  ownerUserId String
+  botId String? @db.Uuid
+  bot Bot? @relation(fields: [botId], references: [id], onDelete: SetNull)
+  ownershipEpoch Int @default(0)
+  runId String? @db.Uuid
+  run Run? @relation(fields: [runId], references: [id], onDelete: SetNull)
+  capability String
+  runtimeEngine String @default("pi")
+  adapterId String?
+  providerId String?
+  modelId String?
+  taskType String?
+  usageStatus String
+  inputTokens Int?
+  cachedInputTokens Int?
+  outputTokens Int?
+  reasoningTokens Int?
+  mediaUnits Json?
+  costBearer Json?
+  sideEffectPending Boolean @default(false)
+  reportedToHubAt DateTime?
+  occurredAt DateTime @default(now())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([spaceMode, spaceId, ownerUserId, occurredAt], map: "outcomego_model_usage_space_owner_occurred_idx")
+  @@index([spaceMode, spaceId, occurredAt], map: "outcomego_model_usage_space_occurred_idx")
+  @@index([spaceMode, spaceId, taskType, occurredAt], map: "outcomego_model_usage_space_task_occurred_idx")
+  @@index([botId, ownershipEpoch, occurredAt], map: "outcomego_model_usage_bot_epoch_occurred_idx")
+  @@index([spaceMode, reportedToHubAt, occurredAt], map: "outcomego_model_usage_hub_sync_idx")
+  @@index([runId], map: "outcomego_model_usage_run_id_idx")
+  @@map("outcomego_model_usage_record")
+}
+
+model RunSideEffectRecord {
+  id String @id @default(uuid()) @db.Uuid
+  actionId String @unique
+  runId String @db.Uuid
+  run Run @relation(fields: [runId], references: [id], onDelete: Cascade)
+  botId String? @db.Uuid
+  bot Bot? @relation(fields: [botId], references: [id], onDelete: SetNull)
+  computerId String? @db.Uuid
+  actionType String
+  classification String @default("external_side_effect")
+  targetSummary String @default("")
+  externalRef String?
+  status String @default("pending")
+  verificationDecision String?
+  verifiedByUserId String?
+  verifiedAt DateTime?
+  initiatedAt DateTime @default(now())
+  resolvedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([runId, status], map: "outcomego_run_side_effect_run_status_idx")
+  @@index([botId, status], map: "outcomego_run_side_effect_bot_status_idx")
+  @@map("outcomego_run_side_effect_record")
+}
+
+model BotHandoverRecord {
+  handoverId String @id @db.Uuid
+  botId String @db.Uuid
+  enterpriseId String
+  direction String
+  triggerType String @default("scheduled_offboarding")
+  sourceOwnerUserId String
+  targetOwnerUserId String
+  sourceEpoch Int
+  targetEpoch Int
+  status String
+  idempotencyKey String? @unique
+  bundleSha256 String?
+  uncertainSideEffects Json @default("[]")
+  failureReason String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  completedAt DateTime?
+
+  @@index([botId, direction, status], map: "outcomego_bot_handover_bot_dir_status_idx")
+  @@index([enterpriseId, status, createdAt], map: "outcomego_bot_handover_enterprise_status_idx")
+  @@map("outcomego_bot_handover_record")
+}
+
+model HostMachineGrant {
+  id String @id @default(uuid()) @db.Uuid
+  machineId String
+  machine HostMachine @relation(fields: [machineId], references: [machineId], onDelete: Cascade)
+  ownerUserId String
+  scopeType String
+  scopeId String
+  allowedCapabilities String[] @default([])
+  allowBrowserEgress Boolean @default(false)
+  expiresAt DateTime?
+  revokedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([machineId, ownerUserId, revokedAt], map: "outcomego_host_machine_grant_machine_owner_idx")
+  @@index([scopeType, scopeId, revokedAt], map: "outcomego_host_machine_grant_scope_idx")
+  @@map("outcomego_host_machine_grant")
+}
+
+model EnterpriseChannelBinding {
+  id String @id @default(uuid()) @db.Uuid
+  channelId String @unique @db.Uuid
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  enterpriseId String
+  hubChannelId String @unique
+  projectId String?
+  lastSyncedSequence BigInt @default(0)
+  historyVisibleFromSeq BigInt @default(0)
+  memberRole String @default("member")
+  permissions Json @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([enterpriseId, projectId], map: "outcomego_enterprise_channel_binding_ent_proj_idx")
+  @@map("outcomego_enterprise_channel_binding")
+}
+
+model EnterpriseDelegation {
+  id String @id @default(uuid()) @db.Uuid
+  hubDelegationId String
+  direction String
+  enterpriseId String
+  outcomeId String? @db.Uuid
+  outcome Outcome? @relation(fields: [outcomeId], references: [id], onDelete: SetNull)
+  workItemId String? @db.Uuid
+  workItem OutcomeWorkItem? @relation(fields: [workItemId], references: [id], onDelete: SetNull)
+  contractRevisionId String? @db.Uuid
+  originInitiatorUserId String
+  originOutcomeRef String
+  originScopeCeiling Json
+  parentDelegationId String?
+  senderUserId String
+  assigneeUserId String
+  executorBotId String? @db.Uuid
+  costCenterOrProject String
+  purpose String
+  scope Json
+  expectedDeliverable String
+  acceptanceCriteria Json @default("[]")
+  dueAt DateTime?
+  status String @default("pending_acceptance")
+  acceptanceLockVersion Int @default(0)
+  reworkRound Int @default(0)
+  latestDeliveryVersion Int @default(0)
+  needsVerification Boolean @default(false)
+  lateReceiptNotices Json @default("[]")
+  idempotencyKey String @unique
+  revocationReason String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([direction, hubDelegationId], map: "outcomego_enterprise_delegation_dir_hub_id_key")
+  @@index([enterpriseId, direction, status], map: "outcomego_enterprise_delegation_ent_dir_status_idx")
+  @@index([outcomeId], map: "outcomego_enterprise_delegation_outcome_id_idx")
+  @@index([workItemId], map: "outcomego_enterprise_delegation_work_item_id_idx")
+  @@index([assigneeUserId, status], map: "outcomego_enterprise_delegation_assignee_status_idx")
+  @@map("outcomego_enterprise_delegation")
+}
+
+model EnterpriseDelegationAutoAcceptRule {
+  id String @id @default(uuid()) @db.Uuid
+  enterpriseId String
+  ownerUserId String
+  name String
+  hubRuleId String? @unique
+  allowedSenderUserIds String[] @default([])
+  allowedProjectIds String[] @default([])
+  maxRiskLevel String @default("low")
+  executorBotId String? @db.Uuid
+  enabled Boolean @default(true)
+  expiresAt DateTime?
+  matchCount Int @default(0)
+  lastMatchedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([enterpriseId, ownerUserId, enabled], map: "outcomego_ent_delegation_auto_accept_owner_enabled_idx")
+  @@map("outcomego_enterprise_delegation_auto_accept_rule")
+}
+
+model EnterpriseCollabInboxEvent {
+  id String @id @default(uuid()) @db.Uuid
+  hubEventId String @unique
+  enterpriseId String
+  eventType String
+  hubDelegationId String?
+  hubChannelId String?
+  payload Json
+  status String @default("processed")
+  processedAt DateTime @default(now())
+  createdAt DateTime @default(now())
+
+  @@index([enterpriseId, eventType, createdAt], map: "outcomego_ent_collab_inbox_ent_type_idx")
+  @@index([hubDelegationId], map: "outcomego_ent_collab_inbox_delegation_idx")
+  @@map("outcomego_enterprise_collab_inbox_event")
+}
+
+model OutcomeHandoverManifest {
+  id String @id @default(uuid()) @db.Uuid
+  outcomeId String @unique @db.Uuid
+  outcome Outcome @relation(fields: [outcomeId], references: [id], onDelete: Cascade)
+  enterpriseId String
+  outcomeRef String @unique
+  ownerUserId String
+  manifestRevision Int @default(1)
+  payload Json
+  contentHash String
+  syncStatus String @default("pending")
+  lastSyncedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([enterpriseId, syncStatus, updatedAt], map: "outcomego_outcome_handover_manifest_sync_idx")
+  @@map("outcomego_outcome_handover_manifest")
+}
+
+model EnterpriseCollabOutbox {
+  id String @id @default(uuid()) @db.Uuid
+  deliveryKey String @unique
+  enterpriseId String
+  topic String
+  entityId String?
+  payload Json
+  status String @default("pending")
+  attempts Int @default(0)
+  availableAt DateTime @default(now())
+  deliveredAt DateTime?
+  error Json?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, availableAt], map: "outcomego_ent_collab_outbox_status_avail_idx")
+  @@index([enterpriseId, topic, status], map: "outcomego_ent_collab_outbox_ent_topic_status_idx")
+  @@map("outcomego_enterprise_collab_outbox")
+}
+
+model TemplateProvenance {
+  id String @id @default(uuid()) @db.Uuid
+  entityType String
+  entityId String @db.Uuid
+  spaceId String
+  templateId String
+  templateVersion String
+  policyVersion String @default("1")
+  policyStatus String @default("active")
+  reauthSummary Json @default("{}")
+  lastCheckedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([entityType, entityId], map: "outcomego_template_provenance_entity_key")
+  @@index([spaceId, templateId, templateVersion], map: "outcomego_template_provenance_space_template_idx")
+  @@index([spaceId, policyStatus], map: "outcomego_template_provenance_space_policy_status_idx")
+  @@map("outcomego_template_provenance")
+}
+
+/// specs/021-统筹群模式: the one goal a coordinated group works towards. Stages are a JSON list
 /// of { title, status, evidence, reworkReason }; status is drafting/active/paused/complete/stopped.
 model GroupGoal {
   id String @id @default(uuid()) @db.Uuid
@@ -2875,4 +3324,58 @@ model GroupGoal {
   updatedAt DateTime @updatedAt
 
   @@map("outcomego_group_goal")
+}
+
+/// Spec 017.7.1: Independent enterprise skill installations synchronized from Hub 006.1.
+/// Managed skills live in isolated `enterprise-skills/` directories and are physically removed
+/// immediately when Hub publishes a TOOL_SUSPENDED PolicyDirective.
+model EnterpriseSkillInstallation {
+  id String @id @default(uuid()) @db.Uuid
+  enterpriseId String
+  ownerUserId String
+  assetId String
+  assetKey String
+  assetName String
+  assetVersion String
+  scopeType String
+  botId String? @db.Uuid
+  savedSkillSlug String @unique
+  contentSha256 String
+  policyStatus String @default("active")
+  suspendedReason String?
+  lastPolicyVersion String @default("1")
+  installedAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([enterpriseId, policyStatus], map: "outcomego_ent_skill_inst_ent_status_idx")
+  @@index([enterpriseId, assetId], map: "outcomego_ent_skill_inst_ent_asset_idx")
+  @@index([enterpriseId, assetKey], map: "outcomego_ent_skill_inst_ent_key_idx")
+  @@index([botId], map: "outcomego_ent_skill_inst_bot_idx")
+  @@map("outcomego_enterprise_skill_installation")
+}
+
+/// Spec 017.7.1: Read-only normalized enterprise knowledge pack files downloaded from Hub 006.1
+/// and mounted into `<botDir>/enterprise-knowledge/` for Agent retrieval & Read.
+model EnterpriseKnowledgeMount {
+  id String @id @default(uuid()) @db.Uuid
+  enterpriseId String
+  botId String @db.Uuid
+  assetId String?
+  assetKey String?
+  fileId String
+  originalFilename String
+  normalizedFilename String
+  normalizedFormat String @default("md")
+  localRelPath String
+  sha256 String
+  policyStatus String @default("active")
+  suspendedReason String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([enterpriseId, botId, policyStatus], map: "outcomego_ent_knowledge_mount_bot_status_idx")
+  @@index([enterpriseId, assetId], map: "outcomego_ent_knowledge_mount_asset_idx")
+  @@index([enterpriseId, assetKey], map: "outcomego_ent_knowledge_mount_key_idx")
+  @@index([enterpriseId, fileId], map: "outcomego_ent_knowledge_mount_file_idx")
+  @@map("outcomego_enterprise_knowledge_mount")
 }

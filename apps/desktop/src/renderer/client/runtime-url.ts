@@ -1,4 +1,4 @@
-import { normalizeBaseUrl } from "@outcomego/client-core";
+import { normalizeBaseUrl } from "@outcomego/client-core/http";
 
 const LOCAL_API_BASE = "http://127.0.0.1:8787";
 export const CONFIGURED_API_BASE_KEY = "outcomego:server-url";
@@ -39,6 +39,17 @@ export function resolveConfiguredApiBase(
 ): string {
   if (options?.hostedWeb) {
     return resolveApiBase(pageUrl, environmentConfigured);
+  }
+  try {
+    const activeRaw = storage?.getItem("outcomego:active-space:v1");
+    if (activeRaw) {
+      const parsed = JSON.parse(activeRaw) as { serverUrl?: unknown };
+      if (typeof parsed?.serverUrl === "string" && parsed.serverUrl.trim()) {
+        return resolveApiBase(pageUrl, parsed.serverUrl.trim());
+      }
+    }
+  } catch {
+    // Ignore corrupt active-space state and fall back to configured server URL.
   }
   try {
     const persisted = storage?.getItem(CONFIGURED_API_BASE_KEY)?.trim();

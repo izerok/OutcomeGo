@@ -6,6 +6,7 @@ import type { PrismaClient } from "@outcomego/db";
 import { type AgentMessaging, type ToolContext, PRIORITY, continueRequest } from "@outcomego/messaging";
 import { Effect } from "effect";
 import type { BotService } from "./bot-service";
+import { sanitizeEnterpriseTemplatePayload } from "./model-governance";
 import { appendEvent, metadataRecord, serviceEffect, toJson } from "./service-utils";
 import { toChannelMessageView } from "./view-mappers";
 const unavailable = (message: string): never => {
@@ -25,7 +26,11 @@ export class SharedTemplateService {
       (await this.prisma.channel.findUnique({ where: { id: context.channelId } }));
     if (!channel || channel.kind !== "bot_dm")
       return unavailable("Publish a template from the bot’s direct chat");
-    const recipe = parseBotRecipe(raw);
+    const sanitizedRaw =
+      raw && typeof raw === "object" && !Array.isArray(raw)
+        ? sanitizeEnterpriseTemplatePayload(raw as Record<string, unknown>).sanitized
+        : raw;
+    const recipe = parseBotRecipe(sanitizedRaw);
     if (recipe.visibility === "public" && process.env.OUTCOMEGO_PUBLIC_TEMPLATES !== "true")
       return unavailable("Public templates are disabled. Choose team visibility");
     const installations = await this.prisma.pluginInstallation.findMany({
@@ -158,7 +163,12 @@ export class SharedTemplateService {
     });
     if (input.action === "import") {
       if (!this.bots || typeof input.clientId !== "string" || input.clientId.length < 8 || input.clientId.length > 120) return unavailable("An import request ID is required");
-      const recipe = parseBotRecipe(metadataRecord(metadataRecord(message.metadata).template).recipe);
+      const rawRecipe = metadataRecord(metadataRecord(message.metadata).template).recipe;
+      const sanitizedRecipe =
+        rawRecipe && typeof rawRecipe === "object" && !Array.isArray(rawRecipe)
+          ? sanitizeEnterpriseTemplatePayload(rawRecipe as Record<string, unknown>).sanitized
+          : rawRecipe;
+      const recipe = parseBotRecipe(sanitizedRecipe);
       const bot = await Effect.runPromise(this.bots.create({
         clientRequestId: `template:${messageId}:${input.clientId}`, name: recipe.profile.name,
         description: recipe.profile.description,
@@ -181,7 +191,12 @@ export class SharedTemplateService {
           metadataRecord(template.recipe).visibility !== "public"))
     )
       throw new ApiError(404, "template_not_found", "Template not found");
-    return parseBotRecipe(template.recipe);
+    const rawRecipe = template.recipe;
+    const sanitizedRecipe =
+      rawRecipe && typeof rawRecipe === "object" && !Array.isArray(rawRecipe)
+        ? sanitizeEnterpriseTemplatePayload(rawRecipe as Record<string, unknown>).sanitized
+        : rawRecipe;
+    return parseBotRecipe(sanitizedRecipe);
   }
   private async wake(
     tx: import("@outcomego/db").Prisma.TransactionClient,

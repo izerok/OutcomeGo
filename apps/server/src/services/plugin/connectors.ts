@@ -8,6 +8,7 @@ import type { McpHttpClientManager } from "../../plugins/mcp-client-manager";
 import { toJson } from "../service-utils";
 import type { PluginTransport } from "./transport";
 import { assertConnectedPublicationAllowed } from "./connected-publication";
+import type { EnterprisePluginPolicyService } from "../enterprise-plugin-policy-service";
 import {
   channelDeliveryArguments,
   channelDeliveryTool,
@@ -27,7 +28,8 @@ export class PluginConnectors {
       AgentDataStore,
       "syncPluginSkillCache" | "writeConnectorSecret"
     >,
-    private readonly providerToken?: (connectionId: string) => Promise<string>
+    private readonly providerToken?: (connectionId: string) => Promise<string>,
+    private readonly enterprisePluginPolicy?: EnterprisePluginPolicyService
   ) {}
   storeConnectorSecret = async (input: {
     botId: string;
@@ -50,6 +52,9 @@ export class PluginConnectors {
         .map(value => value.toLowerCase().replaceAll("_", "-")).includes(normalized)
     );
     if (!match) return;
+    await this.enterprisePluginPolicy?.assertPluginAllowed(match.installation.pluginKey, {
+      mode: "runtime",
+    });
     const credentials = jsonObject(match.credentials);
     const tokenLike = /^(?:token|bearer[-_.]?token|api[-_.]?key)$/i.test(input.field);
     await this.prisma.pluginConnection.update({
@@ -115,6 +120,9 @@ export class PluginConnectors {
         `No ready ${platform} connection is connected`
       );
     }
+    await this.enterprisePluginPolicy?.assertPluginAllowed(connection.installation.pluginKey, {
+      mode: "runtime",
+    });
     if (input.files?.length) {
       if(input.files.length>10||input.files.reduce((sum,file)=>sum+file.bytes.length,0)>64*1024*1024)throw new Error("External delivery supports at most 10 files totaling 64 MiB");
       if(!this.providerToken)throw new Error("Native file delivery is unavailable");

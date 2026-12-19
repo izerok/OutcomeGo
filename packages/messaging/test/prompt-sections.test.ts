@@ -136,3 +136,44 @@ test("delayed memory preparations cannot replace a newer revision or compaction 
   expect(prepareMemoryContext(snapshots, 0, { revision: 1, facts: "old epoch" }).facts).toBe("Messi after summary");
   expect(snapshots.memory!.compactionEpoch).toBe(1);
 });
+
+test("freezes sibling conversations, disconnected connectors, and filesystem warnings per epoch", () => {
+  const initial = preparePromptSections({}, 2, {
+    other_conversations: "## Other active conversations\n- Ops, session_id: s1 (group chat, last active 2026-12-15)",
+    disconnected_connectors: "",
+    filesystem_warnings: "",
+  });
+  expect(initial.update).toBeNull();
+
+  const changed = preparePromptSections(initial.snapshots, 2, {
+    other_conversations: "## Other active conversations\n- Ops, session_id: s1 (group chat, last active 2026-12-16)",
+    disconnected_connectors: "Disconnected connector platforms: slack",
+    filesystem_warnings: "Agent-data filesystem warnings:\n- bad json",
+  });
+  // System prompt prefix stays byte-for-byte pinned to the epoch snapshot.
+  expect(changed.sections).toEqual(initial.sections);
+  // Changes flow into the user-turn tail update instead of busting the prefix cache.
+  expect(changed.update).toContain("Other active conversations");
+  expect(changed.update).toContain("Disconnected connector platforms");
+  expect(changed.update).toContain("Agent-data filesystem warnings");
+
+  const acked = acknowledgePromptSections(changed.snapshots, changed.receipts);
+  const steady = preparePromptSections(acked, 2, {
+    other_conversations: "## Other active conversations\n- Ops, session_id: s1 (group chat, last active 2026-12-16)",
+    disconnected_connectors: "Disconnected connector platforms: slack",
+    filesystem_warnings: "Agent-data filesystem warnings:\n- bad json",
+  });
+  expect(steady.sections).toEqual(initial.sections);
+  expect(steady.update).toBeNull();
+
+  // Re-pins cleanly on the next compaction epoch.
+  const compacted = preparePromptSections(acked, 3, {
+    other_conversations: "## Other active conversations\n- Ops, session_id: s1 (group chat, last active 2026-12-16)",
+    disconnected_connectors: "Disconnected connector platforms: slack",
+    filesystem_warnings: "",
+  });
+  expect(compacted.sections.other_conversations).toContain("2026-12-16");
+  expect(compacted.sections.disconnected_connectors).toBe("Disconnected connector platforms: slack");
+  expect(compacted.sections.filesystem_warnings).toBe("");
+  expect(compacted.update).toBeNull();
+});

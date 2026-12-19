@@ -7,6 +7,8 @@ import { AdminBroadcastInput, DynamicToolCallRequest, ShellCompletionInput } fro
 import { Effect } from "effect";
 import { timingSafeEqual } from "node:crypto";
 import { AppService } from "./app-service";
+import { assertEnterpriseClientCapabilities } from "./api-auth";
+import { ensureHubProxyShadowSession, verifyHubProxyRequest } from "./hub-proxy-auth";
 import { assetResponse } from "./asset-http";
 import { auth, authPrisma } from "./auth";
 import { parseAuthMode } from "./auth-mode";
@@ -40,9 +42,26 @@ import { routineRoutes } from "./routes/routine";
 import { humanWorkRoutes } from "./routes/human-work";
 import { settingsRoutes } from "./routes/settings";
 import { transcriptionRoutes } from "./routes/transcription";
-import { systemVersion } from "./system-version";
+import { internalWorkspaceModelRoutes, workspaceModelRoutes } from "./routes/workspace-model";
+import { internalHandoverRoutes } from "./routes/internal-handover";
+import {
+  enterpriseCollaborationRoutes,
+  internalEnterpriseCollaborationRoutes,
+} from "./routes/enterprise-collaboration";
+import {
+  enterpriseTemplateRoutes,
+  internalEnterpriseTemplateRoutes,
+} from "./routes/template";
+import {
+  executionEnvironmentRoutes,
+  internalExecutionEnvironmentRoutes,
+} from "./routes/execution-environment";
+import { CONTROL_EPOCH_HEADER } from "./services/execution-environment";
+import { buildAuthConfigResponse, getServerSpaceConfig, resolveEffectiveAuthMode } from "./space-mode";
+import { systemVersion, systemVersionEndpointPayload } from "./system-version";
 import { ScreenVncProxy, type VncConnection } from "./screen-vnc";
 import { BrowserNetworkService, networkStore, type NetworkConnection } from "./services/browser-network-service";
+import { ScreenFrameStreamService, type ScreenStreamConnection } from "./services/screen-frame-stream-service";
 import { isVoiceStreamPath, voiceRoutes } from "./routes/voice";
 import type { VoiceConnectionData } from "./services/voice-session";
 import { PluginWebhookReceiver } from "./services/plugin/work-webhook";
@@ -56,7 +75,7 @@ const proxySecret = process.env.OUTCOMEGO_PROXY_SECRET ?? "";
 
 const trustPrivateForwarder = ["proxy", "tailscale"].includes(process.env.OUTCOMEGO_ACCESS_MODE ?? "");
 
-const authMode = parseAuthMode(process.env.OUTCOMEGO_AUTH_MODE);
+const authMode = resolveEffectiveAuthMode(parseAuthMode(process.env.OUTCOMEGO_AUTH_MODE));
 
 // First-boot owner setup over HTTP exists only while a one-time setup token
 // is provisioned (bare-metal first boot generates it and shows it on the
@@ -107,16 +126,43 @@ prunePluginWebhookReceipts();
 const pluginWebhookPruneTimer = setInterval(prunePluginWebhookReceipts, 60 * 60_000);
 pluginWebhookPruneTimer.unref?.();
 
+let enterpriseUsageFlushTimer: ReturnType<typeof setInterval> | null = null;
+if (app.modelGovernance.isEnterprise()) {
+  const flushEnterpriseUsageReports = () => {
+    void app.modelGovernance.usageMeter
+      .flushPendingReportsToHub(100)
+      .catch(() => console.warn("Enterprise usage report flush failed"));
+  };
+  flushEnterpriseUsageReports();
+  enterpriseUsageFlushTimer = setInterval(flushEnterpriseUsageReports, 30_000);
+  enterpriseUsageFlushTimer.unref?.();
+}
+
 const vnc = new ScreenVncProxy({
   endpoint: (botId) => app.screens.vncEndpoint(botId),
   authorized: async ({ botId, sessionId }) => {
     const [bot, session] = await Promise.all([
-      app.prisma.bot.findUnique({ where: { id: botId }, select: { status: true } }),
-      authMode === "disabled" ? Promise.resolve(true) : sessionId
-        ? authPrisma.session.findFirst({ where: { id: sessionId, expiresAt: { gt: new Date() } }, select: { id: true } })
-        : Promise.resolve(null),
+      app.prisma.bot.findUnique({
+        where: { id: botId },
+        select: { status: true, spaceType: true, ownerUserId: true, enterpriseLifecycleStatus: true },
+      }),
+      authMode === "disabled"
+        ? Promise.resolve({ id: "local", userId: null as string | null })
+        : sessionId
+          ? authPrisma.session.findFirst({
+              where: { id: sessionId, expiresAt: { gt: new Date() } },
+              select: { id: true, userId: true },
+            })
+          : Promise.resolve(null),
     ]);
-    return bot?.status === "active" && Boolean(session);
+    if (!bot || bot.status !== "active" || !session) return false;
+    if (bot.spaceType === "enterprise") {
+      if (bot.enterpriseLifecycleStatus !== "active") return false;
+      if (authMode === "required" && (!session.userId || session.userId !== bot.ownerUserId)) {
+        return false;
+      }
+    }
+    return true;
   },
   // Best effort: a missed report only lets the idle timer run slightly longer.
   onActivity: (botId) => { void run(app.screenActivity(botId)).catch(() => undefined); },
@@ -131,20 +177,42 @@ const authorizedInternal = (request: Request): boolean => {
   );
 };
 
-const browserNetwork = new BrowserNetworkService(networkStore(app.prisma), app.machines, authorizedInternal);
+const browserNetwork = new BrowserNetworkService(
+  networkStore(app.prisma),
+  app.machines,
+  authorizedInternal,
+  {
+    canUseMachineAsEgress: (machineId, computerId) =>
+      app.hostMachineGrants.canUseAsBrowserEgress(machineId, computerId),
+  }
+);
+const screenFrameStream = new ScreenFrameStreamService(app.machines, authorizedInternal, Date.now, {
+  isSessionValid: async (sessionId) => {
+    if (authMode === "disabled") return true;
+    const session = await authPrisma.session.findFirst({
+      where: { id: sessionId, expiresAt: { gt: new Date() } },
+      select: { id: true },
+    });
+    return Boolean(session);
+  },
+});
+app.voice.screenBridge = { machines: app.machines, frames: screenFrameStream };
+app.setVncBotRevoker((botId) => vnc.revokeBot(botId));
 const voiceWebsocket = app.voice.websocket();
-const isNetwork = (data: VncConnection | NetworkConnection | VoiceConnectionData): data is NetworkConnection => "kind" in data && data.kind === "browser-network";
-const isVoice = (data: VncConnection | NetworkConnection | VoiceConnectionData): data is VoiceConnectionData => "connection" in data && "sessionId" in data;
-const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData>({
+type ServerWebSocketData = VncConnection | NetworkConnection | VoiceConnectionData | ScreenStreamConnection;
+const isNetwork = (data: ServerWebSocketData): data is NetworkConnection => "kind" in data && data.kind === "browser-network";
+const isScreenStream = (data: ServerWebSocketData): data is ScreenStreamConnection => "kind" in data && data.kind === "screen-stream";
+const isVoice = (data: ServerWebSocketData): data is VoiceConnectionData => "connection" in data && "sessionId" in data;
+const server = Bun.serve<ServerWebSocketData>({
   hostname: process.env.OUTCOMEGO_SERVER_HOST ?? "0.0.0.0",
   port,
   idleTimeout: 255,
   maxRequestBodySize: Number.MAX_SAFE_INTEGER,
   websocket: {
     maxPayloadLength: 1024 * 1024, backpressureLimit: 4 * 1024 * 1024, closeOnBackpressureLimit: true, idleTimeout: 60, sendPings: true,
-    open: socket => isNetwork(socket.data) ? browserNetwork.websocket.open?.(socket as any) : isVoice(socket.data) ? voiceWebsocket.open?.(socket as any) : vnc.websocket.open?.(socket as any),
-    message: (socket, message) => isNetwork(socket.data) ? browserNetwork.websocket.message(socket as any, message) : isVoice(socket.data) ? voiceWebsocket.message(socket as any, message) : vnc.websocket.message(socket as any, message),
-    close: (socket, code, reason) => isNetwork(socket.data) ? browserNetwork.websocket.close?.(socket as any, code, reason) : isVoice(socket.data) ? voiceWebsocket.close?.(socket as any, code, reason) : vnc.websocket.close?.(socket as any, code, reason),
+    open: socket => isNetwork(socket.data) ? browserNetwork.websocket.open?.(socket as any) : isScreenStream(socket.data) ? screenFrameStream.websocket.open(socket as any) : isVoice(socket.data) ? voiceWebsocket.open?.(socket as any) : vnc.websocket.open?.(socket as any),
+    message: (socket, message) => isNetwork(socket.data) ? browserNetwork.websocket.message(socket as any, message) : isScreenStream(socket.data) ? screenFrameStream.websocket.message(socket as any, message) : isVoice(socket.data) ? voiceWebsocket.message(socket as any, message) : vnc.websocket.message(socket as any, message),
+    close: (socket, code, reason) => isNetwork(socket.data) ? browserNetwork.websocket.close?.(socket as any, code, reason) : isScreenStream(socket.data) ? screenFrameStream.websocket.close(socket as any) : isVoice(socket.data) ? voiceWebsocket.close?.(socket as any, code, reason) : vnc.websocket.close?.(socket as any, code, reason),
   },
   async fetch(request, requestServer) {
     const url = new URL(request.url);
@@ -167,6 +235,8 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       }
       if (request.method === "GET" && path === "/api/machines/channel/browser-network") return await browserNetwork.upgrade(request, requestServer, "device");
       if (request.method === "GET" && path === "/api/internal/browser-network/channel") return await browserNetwork.upgrade(request, requestServer, "computer");
+      if (request.method === "GET" && path === "/api/machines/channel/screen-stream") return await screenFrameStream.upgrade(request, requestServer, "device");
+      if (request.method === "GET" && path === "/api/internal/machines/screen-stream") return await screenFrameStream.upgrade(request, requestServer, "internal-viewer", url.searchParams.get("machineId") ?? undefined);
       if(path==="/api/internal/connector-transfer" && request.method==="POST") {
         if(!authorizedInternal(request))return json({error:{code:"unauthorized",message:"Unauthorized"}},401);
         requestServer.timeout(networkRequest,0);
@@ -179,13 +249,23 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       const machineRelay = path.match(/^\/api\/internal\/machines\/([\da-f-]{36})\/bridge(\/.*)$/i);
       if (machineRelay) {
         if (!authorizedInternal(request)) return json({ error: "Unauthorized" }, 401);
-        await app.machines.assertRoutable(machineRelay[1]!);
+        const scopeTypeHeader = request.headers.get("x-outcomego-grant-scope-type");
+        const scopeType =
+          scopeTypeHeader === "task" || scopeTypeHeader === "bot" ? scopeTypeHeader : undefined;
+        await app.machines.assertRoutable(machineRelay[1]!, {
+          ownerUserId: request.headers.get("x-outcomego-owner-user-id"),
+          scopeType,
+          scopeId: request.headers.get("x-outcomego-grant-scope-id"),
+          capability:
+            request.headers.get("x-outcomego-machine-capability") ??
+            machineRelay[2]!.replace(/^\/v1\//, ""),
+        });
         requestServer.timeout(networkRequest, 0);
         return await app.machines.relay.forward(machineRelay[1]!, machineRelay[2]!, request);
       }
       if (request.method === "GET" && path === "/api/internal/computer-network-policy") {
         if (!authorizedInternal(request)) return json({ error: "Unauthorized" }, 401);
-        return json(await app.computerNetworkPolicySnapshot());
+        return json(await app.computerNetworkPolicySnapshot(url.searchParams.get("computerId")));
       }
       const pluginHook = path.match(/^\/api\/plugin-webhooks\/([^/]+)$/);
       if (pluginHook && request.method === "POST") return await pluginWebhook.receive(pluginHook[1]!, request);
@@ -225,7 +305,7 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
             setupRequired = false;
           }
         }
-        return json({ mode: authMode, setupRequired });
+        return json({ ...buildAuthConfigResponse(authMode), setupRequired });
       }
       if (path === "/api/auth/setup-owner" && setupOwnerHandler) {
         const effectiveOrigin = resolveRequestOrigin(request, requestIpServer, proxySecret, {
@@ -242,7 +322,7 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         );
       }
       if (request.method === "GET" && path === "/api/system/version") {
-        return json({ ...release, updateChannel: serverUpdates.updateChannel });
+        return json(systemVersionEndpointPayload(process.env, serverUpdates.updateChannel));
       }
       if (request.method === "POST" && url.pathname === "/api/auth/login") {
         const effectiveOrigin = resolveRequestOrigin(request, requestIpServer, proxySecret, {
@@ -282,6 +362,7 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         const response = await auth.handler(authRequest);
         if (response.ok && signingOutSession) {
           vnc.revokeSession(signingOutSession.session.id);
+          screenFrameStream.revokeSession(signingOutSession.session.id);
           try {
             await app.userLocations.revokeOwner(signingOutSession.user.id);
           } finally {
@@ -303,7 +384,7 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       }
       if(request.method === "GET" && path === "/api/internal/computer-display") {
         if(!authorizedInternal(request))return json({error:"Unauthorized"},401);
-        return json(await app.machines.display());
+        return json(await app.machines.display(url.searchParams.get("computerId")));
       }
       if (request.method === "POST" && path === "/api/internal/tools/call") {
         if (!authorizedInternal(request)) {
@@ -322,7 +403,49 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
       }
       if (request.method === "POST" && path === "/api/internal/shell-completions") {
         if (!authorizedInternal(request)) return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
+        const computerIdHeader = request.headers.get("x-outcomego-computer-id");
+        const epochHeader = request.headers.get(CONTROL_EPOCH_HEADER);
+        if (computerIdHeader && epochHeader !== null) {
+          await app.computerClientPool.validateCallbackEpoch(computerIdHeader, epochHeader);
+        }
         return json(await app.messaging.completeShell(await parseBody(request, ShellCompletionInput)));
+      }
+      if (path.startsWith("/api/internal/execution-environments")) {
+        const envResponse = await internalExecutionEnvironmentRoutes(request, path, {
+          registry: app.computerRegistry,
+          clientPool: app.computerClientPool,
+          lifecycle: app.environmentLifecycle,
+          hostMachineGrants: app.hostMachineGrants,
+          authorizedInternal,
+        });
+        if (envResponse) return envResponse;
+      }
+      if (path.startsWith("/api/internal/handover/")) {
+        const handoverResponse = await internalHandoverRoutes(request, path, {
+          prisma: app.prisma,
+          revocation: app.botRevocation,
+          exporter: app.handoverExporter,
+          importer: app.handoverImporter,
+          authorizedInternal,
+        });
+        if (handoverResponse) return handoverResponse;
+      }
+      if (path.startsWith("/api/internal/enterprise/collab/")) {
+        const collabResponse = await internalEnterpriseCollaborationRoutes(request, path, {
+          enterprise: app.enterprise,
+          authorizedInternal,
+        });
+        if (collabResponse) return collabResponse;
+      }
+      if (path === "/api/internal/templates/directives") {
+        const templateDirectiveResponse = await internalEnterpriseTemplateRoutes(
+          { request, path },
+          {
+            enterpriseTemplates: app.enterpriseTemplates,
+            authorizedInternal,
+          }
+        );
+        if (templateDirectiveResponse) return templateDirectiveResponse;
       }
       if (request.method === "POST" && path === "/api/internal/broadcast") {
         if (!authorizedInternal(request)) {
@@ -335,6 +458,9 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         if(path === "/api/internal/machines" && request.method === "GET")return json(await app.machines.list());
         if(path === "/api/internal/machines/preferred" && request.method === "GET")return json(await app.machines.preferred(url.searchParams.get("botId") ?? "", url.searchParams.get("channelId") ?? undefined));
         if(path === "/api/internal/machines/messages" && request.method === "GET")return json(await app.machines.messagesMachine(url.searchParams.get("botId") ?? "", url.searchParams.get("channelId") ?? undefined, url.searchParams.get("machineId") ?? undefined));
+        if(path === "/api/internal/machines/screen" && request.method === "GET")return json(await app.machines.screenMachine(url.searchParams.get("botId") ?? "", url.searchParams.get("channelId") ?? undefined, url.searchParams.get("machineId") ?? undefined));
+        const screenFrameMatch = path.match(/^\/api\/internal\/machines\/([\da-f-]{36})\/screen-frame$/i);
+        if(screenFrameMatch && request.method === "GET")return json(screenFrameStream.latestFrameJson(screenFrameMatch[1]!));
         if(path === "/api/internal/machines/register" && request.method === "POST")return json(await app.machines.save(await request.json()));
         if(path === "/api/internal/machines/observe" && request.method === "POST")return json(await app.machines.observe(await request.json()));
         return json({error:{code:"not_found",message:"Not found"}},404);
@@ -349,7 +475,136 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
           return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
         if (request.method !== "GET")
           return json({ error: { code: "method_not_allowed", message: "Method not allowed" } }, 405);
+        const space = getServerSpaceConfig();
+        if (space.spaceKind === "enterprise") {
+          return json({ mode: "hub_proxy", strategy: "failover", providers: [], cursor: 0 });
+        }
         return json(await app.webProviders.credentials(path.includes("/web-fetch/") ? "fetch" : "search"));
+      }
+      if (path === "/api/internal/web-tools/search" || path === "/api/internal/web-tools/fetch") {
+        if (!authorizedInternal(request))
+          return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
+        if (request.method !== "POST")
+          return json({ error: { code: "method_not_allowed", message: "Method not allowed" } }, 405);
+        const space = getServerSpaceConfig();
+        if (space.spaceKind !== "enterprise" || !space.hubUrl || !space.enterpriseId || !space.enterpriseOwnerUserId) {
+          return json(
+            { error: { code: "enterprise_hub_not_configured", message: "Enterprise Hub web gateway is not configured." } },
+            503,
+          );
+        }
+        const hubToken = space.hubInstanceToken || process.env.OUTCOMEGO_HUB_INTERNAL_TOKEN || "";
+        const kind = path.endsWith("/fetch") ? "fetch" : "search";
+        const body = await request.text();
+        try {
+          const upstream = await fetch(`${space.hubUrl}/api/v1/models/gateway/v1/web/${kind}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "X-Hub-Internal-Token": hubToken,
+              "X-OutcomeGo-Enterprise-Id": space.enterpriseId,
+              "X-OutcomeGo-Member-Id": space.enterpriseOwnerUserId,
+            },
+            body,
+            signal: AbortSignal.timeout(kind === "fetch" ? 65_000 : 35_000),
+          });
+          const payload = await upstream.json().catch(() => ({}));
+          return json(payload, upstream.status);
+        } catch (err) {
+          return json(
+            {
+              error: {
+                code: "hub_web_gateway_unreachable",
+                message: err instanceof Error ? err.message : "Failed to reach enterprise Hub web gateway.",
+              },
+            },
+            502,
+          );
+        }
+      }
+      if (path === "/api/internal/models/authorize-step") {
+        if (!authorizedInternal(request))
+          return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
+        if (request.method !== "POST")
+          return json({ error: { code: "method_not_allowed", message: "Method not allowed" } }, 405);
+        const space = getServerSpaceConfig();
+        if (space.spaceKind !== "enterprise" || !space.hubUrl || !space.enterpriseId || !space.enterpriseOwnerUserId) {
+          return json(
+            { error: { code: "enterprise_hub_not_configured", message: "Enterprise Hub model gateway is not configured." } },
+            503,
+          );
+        }
+        const rawBody = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const runId = typeof rawBody.runId === "string" && rawBody.runId.trim() ? rawBody.runId.trim() : "turn";
+        const stepIndex =
+          typeof rawBody.stepIndex === "number" && Number.isFinite(rawBody.stepIndex)
+            ? Math.max(1, Math.trunc(rawBody.stepIndex))
+            : 1;
+        const botId = typeof rawBody.botId === "string" && rawBody.botId.trim() ? rawBody.botId.trim() : null;
+        const capabilitySlot =
+          typeof rawBody.capability === "string" && rawBody.capability.trim()
+            ? rawBody.capability.trim()
+            : "chat";
+        const ownershipEpoch =
+          typeof rawBody.ownershipEpoch === "number" && Number.isFinite(rawBody.ownershipEpoch)
+            ? Math.max(1, Math.trunc(rawBody.ownershipEpoch))
+            : 1;
+        const delegationId =
+          typeof rawBody.delegationId === "string" && rawBody.delegationId.trim()
+            ? rawBody.delegationId.trim()
+            : null;
+        const invocationId = `${runId}:step-${stepIndex}:${crypto.randomUUID().slice(0, 8)}`;
+        const hubToken = space.hubInstanceToken || process.env.OUTCOMEGO_HUB_INTERNAL_TOKEN || "";
+        try {
+          const upstream = await fetch(`${space.hubUrl}/api/v1/models/authorize-invocation`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(hubToken ? { "X-Hub-Internal-Token": hubToken } : {}),
+              "X-OutcomeGo-Enterprise-Id": space.enterpriseId,
+              ...(space.instanceId ? { "X-OutcomeGo-Instance-Id": space.instanceId } : {}),
+              "X-OutcomeGo-Member-Id": space.enterpriseOwnerUserId,
+            },
+            body: JSON.stringify({
+              invocationId,
+              enterpriseId: space.enterpriseId,
+              spaceId: space.enterpriseId,
+              memberId: space.enterpriseOwnerUserId,
+              ownerUserId: space.enterpriseOwnerUserId,
+              botId,
+              ownershipEpoch: botId ? ownershipEpoch : null,
+              taskId: runId,
+              delegationId,
+              capabilitySlot,
+              runtimeType: "pi",
+              acpRuntimeId: null,
+              acpModelSourceMode: null,
+              costBearer: {
+                enterpriseId: space.enterpriseId,
+                departmentId: null,
+                projectId: null,
+                memberId: space.enterpriseOwnerUserId,
+                delegationId,
+                verified: true,
+              },
+              sideEffectPending: false,
+              cancelled: false,
+            }),
+            signal: AbortSignal.timeout(10_000),
+          });
+          const payload = await upstream.json().catch(() => ({}));
+          return json(payload, upstream.status);
+        } catch (err) {
+          return json(
+            {
+              error: {
+                code: "hub_model_authorize_unreachable",
+                message: err instanceof Error ? err.message : "Failed to reach enterprise Hub model authorization.",
+              },
+            },
+            502,
+          );
+        }
       }
       if (path === "/api/internal/server-settings/notifications")
         return internalNotificationsRoute(request, app.apnsSettings, authorizedInternal);
@@ -364,6 +619,13 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
           return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
         }
         return json(await run(app.serverSettings(url.searchParams.get("provider") ?? undefined)));
+      }
+      if (path === "/api/internal/workspace/token-usage") {
+        const usageResponse = await internalWorkspaceModelRoutes(request, url, path, {
+          modelGovernance: app.modelGovernance,
+          authorizedInternal,
+        });
+        if (usageResponse) return usageResponse;
       }
       if (
         path === "/api/internal/server-settings/transcription" ||
@@ -396,15 +658,43 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         return await vnc.upgrade(networkRequest, requestServer, vncMatch[1]!);
       const voiceStreamPath = isVoiceStreamPath(request.method, path);
       let authenticatedSessionId: string | null = null;
+      let authenticatedUserId: string | null = null;
+      let authenticatedUserName: string | null = null;
       if (authMode === "required" && !publicCallback && !voiceStreamPath) {
-        const session = await auth.api.getSession({ headers: request.headers });
-        if (!session) {
+        const hubProxyAuth = await verifyHubProxyRequest(request, getServerSpaceConfig());
+        if (hubProxyAuth.kind === "invalid") {
           return json(
-            { error: { code: "unauthorized", message: "Sign in to OutcomeGo to continue" } },
+            {
+              error: {
+                code: "unauthorized",
+                message: "Enterprise Hub proxy authentication failed",
+                reason: hubProxyAuth.reason,
+              },
+            },
             401
           );
         }
-        authenticatedSessionId = session.session.id;
+        if (hubProxyAuth.kind === "verified") {
+          await ensureHubProxyShadowSession(app.prisma, hubProxyAuth.identity);
+          authenticatedSessionId = hubProxyAuth.identity.sessionId;
+          authenticatedUserId = hubProxyAuth.identity.memberId;
+          authenticatedUserName = hubProxyAuth.identity.memberId;
+        } else {
+          const session = await auth.api.getSession({ headers: request.headers });
+          if (!session) {
+            return json(
+              { error: { code: "unauthorized", message: "Sign in to OutcomeGo to continue" } },
+              401
+            );
+          }
+          authenticatedSessionId = session.session.id;
+          authenticatedUserId = session.user.id;
+          authenticatedUserName =
+            session.user.name ?? (session.user as { username?: string | null }).username ?? session.user.email ?? null;
+        }
+      }
+      if (!publicCallback && !voiceStreamPath && path.startsWith("/api/")) {
+        assertEnterpriseClientCapabilities(request);
       }
       if (path === "/api/system/update")
         return await serverUpdateRoute(request, serverUpdates, authenticatedSessionId);
@@ -415,27 +705,113 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
         response.headers.set("cache-control", "no-store");
         return response;
       }
+      const machineScreenStreamMatch = path.match(/^\/api\/machines\/([\da-f-]{36})\/screen-stream$/i);
+      if (request.method === "GET" && machineScreenStreamMatch) {
+        const expectedOrigin = resolveRequestOrigin(networkRequest, requestIpServer, proxySecret, {
+          trustPrivateForwarder,
+        });
+        return await screenFrameStream.upgrade(
+          networkRequest,
+          requestServer,
+          "viewer",
+          machineScreenStreamMatch[1]!,
+          { expectedOrigin, sessionId: authenticatedSessionId }
+        );
+      }
       // Attachments follow the account's authentication mode just like messages.
       // Knowing a content hash does not grant access to a private conversation.
       const assetMatch = path.match(/^\/api\/assets\/([a-f0-9]{64})$/i);
       if (["GET", "HEAD"].includes(request.method) && assetMatch?.[1]) {
         return await assetResponse(app.assets, app.agentData, request, url, assetMatch[1]);
       }
-      const context: RouteContext = { app, request, url, path, authMode, authenticatedSessionId, server };
+      const context: RouteContext = {
+        app,
+        request,
+        url,
+        path,
+        authMode,
+        authenticatedSessionId,
+        authenticatedUserId,
+        authenticatedUserName,
+        server,
+      };
       if (path === "/api/server-settings/browser-network") {
-        if (request.method === "GET") return json(await browserNetwork.view());
-        if (request.method === "PATCH") return json(await browserNetwork.update(await request.json().catch(() => null)), 202);
+        const computerId = url.searchParams.get("computerId")?.trim() || null;
+        const defaultComputer = computerId
+          ? await app.computerRegistry.getDefaultComputer().catch(() => null)
+          : null;
+        const useScopedStore = Boolean(
+          computerId && (!defaultComputer || computerId !== defaultComputer.id)
+        );
+        if (useScopedStore && computerId) {
+          const scopedStore = networkStore(app.prisma, computerId);
+          if (request.method === "GET") return json(await browserNetwork.viewForStore(scopedStore));
+          if (request.method === "PATCH")
+            return json(
+              await browserNetwork.updateForStore(
+                scopedStore,
+                await request.json().catch(() => null),
+                computerId
+              ),
+              202
+            );
+        } else {
+          if (request.method === "GET") return json(await browserNetwork.view());
+          if (request.method === "PATCH")
+            return json(await browserNetwork.update(await request.json().catch(() => null)), 202);
+        }
       }
-      if (path === "/api/server-settings/browser-network/quality" && request.method === "POST")
-        return json(await browserNetwork.egress(() => app.browserNetworkQuality()));
-      if (path === "/api/server-settings/browser-network/egress" && request.method === "POST")
-        return json(await browserNetwork.egress(() => app.browserNetworkEgress()));
-      if (path === "/api/server-settings/browser-network/retry" && request.method === "POST") return json(await browserNetwork.retry());
+      if (path === "/api/server-settings/browser-network/quality" && request.method === "POST") {
+        const computerId = url.searchParams.get("computerId")?.trim() || null;
+        const defaultComputer = computerId
+          ? await app.computerRegistry.getDefaultComputer().catch(() => null)
+          : null;
+        const useScoped = Boolean(
+          computerId && (!defaultComputer || computerId !== defaultComputer.id)
+        );
+        return json(
+          useScoped
+            ? await app.browserNetworkQuality(computerId)
+            : await browserNetwork.egress(() => app.browserNetworkQuality())
+        );
+      }
+      if (path === "/api/server-settings/browser-network/egress" && request.method === "POST") {
+        const computerId = url.searchParams.get("computerId")?.trim() || null;
+        const defaultComputer = computerId
+          ? await app.computerRegistry.getDefaultComputer().catch(() => null)
+          : null;
+        const useScoped = Boolean(
+          computerId && (!defaultComputer || computerId !== defaultComputer.id)
+        );
+        return json(
+          useScoped
+            ? await app.browserNetworkEgress(computerId)
+            : await browserNetwork.egress(() => app.browserNetworkEgress())
+        );
+      }
+      if (path === "/api/server-settings/browser-network/retry" && request.method === "POST") {
+        const computerId = url.searchParams.get("computerId")?.trim() || null;
+        const defaultComputer = computerId
+          ? await app.computerRegistry.getDefaultComputer().catch(() => null)
+          : null;
+        const useScoped = Boolean(
+          computerId && (!defaultComputer || computerId !== defaultComputer.id)
+        );
+        return json(
+          useScoped && computerId
+            ? await browserNetwork.viewForStore(networkStore(app.prisma, computerId))
+            : await browserNetwork.retry()
+        );
+      }
       for (const route of [
         (context: RouteContext) => humanWorkRoutes(context, app.humanWork, {
           humanReceipts: app.humanReceipts, knowledge: app.knowledge,
         }),
         clientRoutes,
+        workspaceModelRoutes,
+        executionEnvironmentRoutes,
+        enterpriseCollaborationRoutes,
+        enterpriseTemplateRoutes,
         pluginQueryRoutes,
         settingsRoutes,
         voiceRoutes,
@@ -467,8 +843,10 @@ const server = Bun.serve<VncConnection | NetworkConnection | VoiceConnectionData
 
 const shutdown = async () => {
   clearInterval(pluginWebhookPruneTimer);
+  if (enterpriseUsageFlushTimer) clearInterval(enterpriseUsageFlushTimer);
   vnc.stop();
   browserNetwork.close();
+  screenFrameStream.close();
   app.machines.relay.close();
   server.stop();
   await Effect.runPromise(app.close());

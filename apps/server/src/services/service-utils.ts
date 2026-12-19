@@ -25,12 +25,56 @@ export const slugify = (value: string): string => {
   return slug || "bot";
 };
 
+export interface AuditContext {
+  actorUserId?: string | null;
+  ownershipEpoch?: number | null;
+}
+
+const SENSITIVE_AUDIT_KEYS = new Set([
+  "password",
+  "secret",
+  "token",
+  "cookie",
+  "cookies",
+  "messageText",
+  "privateMemory",
+  "rawContent",
+]);
+
+const sanitizeAuditRecord = (value: Record<string, unknown>): Record<string, unknown> => {
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (SENSITIVE_AUDIT_KEYS.has(key)) continue;
+    sanitized[key] = entry;
+  }
+  return sanitized;
+};
+
 export const appendEvent = (
   tx: Prisma.TransactionClient,
   topic: string,
   entityId: string | null,
-  payload: unknown
-) => tx.event.create({ data: { topic, entityId, payload: toJson(payload) } });
+  payload: unknown,
+  audit?: AuditContext
+) => {
+  const enrichedPayload =
+    audit && payload && typeof payload === "object" && !Array.isArray(payload)
+      ? {
+          ...sanitizeAuditRecord(payload as Record<string, unknown>),
+          ...(audit.actorUserId !== undefined ? { actorUserId: audit.actorUserId } : {}),
+          ...(audit.ownershipEpoch !== undefined ? { ownershipEpoch: audit.ownershipEpoch } : {}),
+        }
+      : payload;
+  return tx.event.create({ data: { topic, entityId, payload: toJson(enrichedPayload) } });
+};
+
+export const appendSegmentedAuditEvent = (
+  tx: Prisma.TransactionClient,
+  topic: string,
+  entityId: string | null,
+  payload: Record<string, unknown>,
+  audit: AuditContext
+) => appendEvent(tx, topic, entityId, sanitizeAuditRecord(payload), audit);
 
 export const toError = (error: unknown) =>
   error instanceof Error ? error : new Error(String(error));

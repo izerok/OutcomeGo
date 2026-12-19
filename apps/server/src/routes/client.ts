@@ -15,6 +15,17 @@ import {
   UploadAssetInput,
 } from "@outcomego/contracts";
 import { json, parseBody } from "../http";
+import { assertEnterpriseClientCapabilities } from "../api-auth";
+import {
+  assertBotOwnership,
+  assertChannelBotOwnership,
+  ownershipActorFromRouteContext,
+} from "../services/bot-ownership-guard";
+import { buildSpaceContextView } from "../space-mode";
+import {
+  assertFeatureSettingsWritable,
+  sanitizeFeatureSettingsView,
+} from "../services/model-governance";
 import {
   assetUploadByteLimit,
   decodeFileNameHeader,
@@ -27,6 +38,28 @@ import { searchCategories } from "./input";
 
 export async function clientRoutes(context: RouteContext): Promise<Response | undefined> {
   const { app, request, url, path, authMode, authenticatedSessionId } = context;
+  assertEnterpriseClientCapabilities(request);
+
+  const botMemoryOrIdentityMatch = path.match(/^\/api\/bots\/([^/]+)\/(?:identity\/revisions|memories|memory-snapshots|memory-curation)(?:\/|$)/);
+  if (botMemoryOrIdentityMatch?.[1]) {
+    if (app?.prisma) {
+      await assertBotOwnership(
+        app.prisma,
+        decodeURIComponent(botMemoryOrIdentityMatch[1]),
+        ownershipActorFromRouteContext(context),
+        { operation: `bot.memory_or_identity.${request.method.toLowerCase()}` }
+      );
+    }
+  }
+  const channelReadMatch = path.match(/^\/api\/channels\/([^/]+)\/read$/);
+  if (channelReadMatch?.[1] && app?.prisma) {
+    await assertChannelBotOwnership(
+      app.prisma,
+      decodeURIComponent(channelReadMatch[1]),
+      ownershipActorFromRouteContext(context),
+      "channel.read"
+    );
+  }
 
   const identityMatch = path.match(/^\/api\/bots\/([^/]+)\/identity\/revisions(?:\/([^/]+)(\/restore)?)?$/);
   if (identityMatch?.[1]) {
@@ -90,10 +123,12 @@ export async function clientRoutes(context: RouteContext): Promise<Response | un
     return json(await run(app.notifications.updatePreferences(input)));
   }
   if (path === "/api/feature-settings" && request.method === "GET") {
-    return json(await app.featureSettings(), 200, { "cache-control": "no-store" });
+    return json(sanitizeFeatureSettingsView(await app.featureSettings()), 200, { "cache-control": "no-store" });
   }
   if (path === "/api/feature-settings" && request.method === "PATCH") {
-    return json(await app.updateFeatureSettings(await parseBody(request, UpdateFeatureSettingsInput)));
+    const input = await parseBody(request, UpdateFeatureSettingsInput);
+    assertFeatureSettingsWritable(input);
+    return json(sanitizeFeatureSettingsView(await app.updateFeatureSettings(input)));
   }
   if (path === "/api/time-zone" && request.method === "GET") {
     return json(await app.userTimeZone(), 200, { "cache-control": "no-store" });
@@ -108,7 +143,17 @@ export async function clientRoutes(context: RouteContext): Promise<Response | un
   if (request.method === "GET" && path === "/api/client-bootstrap") {
     const startedAt = performance.now();
     const bootstrap = await run(app.clientBootstrap());
-    return json(bootstrap, 200, {
+    const spaceContext = buildSpaceContextView({
+      serverDisplayUrl: process.env.OUTCOMEGO_PUBLIC_URL?.trim() || url.origin,
+      ...(context.authenticatedUserName ? { userDisplayName: context.authenticatedUserName } : {}),
+      ...(bootstrap.spaceContext
+        ? {
+            policyState: bootstrap.spaceContext.policyState,
+            grantedCapabilities: bootstrap.spaceContext.grantedCapabilities,
+          }
+        : {}),
+    });
+    return json({ ...bootstrap, spaceContext }, 200, {
       "server-timing": `bootstrap;dur=${(performance.now() - startedAt).toFixed(2)}`,
     });
   }
@@ -132,13 +177,17 @@ export async function clientRoutes(context: RouteContext): Promise<Response | un
     );
   }
   if (request.method === "GET" && path === "/api/search") {
+    assertEnterpriseClientCapabilities(request);
     const startedAt = performance.now();
     const categoryValue = url.searchParams.get("category") ?? "all";
     if (!searchCategories.has(categoryValue as SearchCategory)) {
       throw new ApiError(400, "invalid_search_category", "Unknown search category");
     }
+    const actor = ownershipActorFromRouteContext(context);
     const results = await run(
-      app.search(url.searchParams.get("q") ?? "", categoryValue as SearchCategory)
+      app.search(url.searchParams.get("q") ?? "", categoryValue as SearchCategory, {
+        actorUserId: actor.userId,
+      })
     );
     return json(results, 200, {
       "server-timing": `search;dur=${(performance.now() - startedAt).toFixed(2)}`,
@@ -184,7 +233,10 @@ const routes = [
       )
   ),
   effectRoute("GET", "/api/client-runtime", ({ app }) => app.clientRuntime()),
-  effectRoute("GET", "/api/bots", ({ app, url }, id) =>
-    app.listBots(url.searchParams.get("includeHidden") === "1")
+  effectRoute("GET", "/api/bots", (ctx) =>
+    ctx.app.listBots(
+      ctx.url.searchParams.get("includeHidden") === "1",
+      ownershipActorFromRouteContext(ctx)
+    )
   ),
 ];

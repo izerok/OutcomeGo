@@ -33,8 +33,21 @@ import {
   toJson,
 } from "./service-utils";
 import { verifyInferenceModelSelection } from "./inference-validation";
+import {
+  assertModelConfigWritable,
+  isEnterpriseModelManaged,
+  sanitizeEnterpriseTemplatePayload,
+} from "./model-governance";
+import { getServerSpaceConfig } from "../space-mode";
 import { type BotWithConversation, hasBotChat, toBotView } from "./view-mappers";
 import { BotIdentityService } from "./bot-identity";
+import { assertBotOwnership, type BotOwnershipActor } from "./bot-ownership-guard";
+import {
+  ComputerRegistry,
+  ExecutionEnvironmentRouter,
+  type BotEnvironmentMutationInput,
+  type ComputerClientPool,
+} from "./execution-environment";
 
 export class BotService {
   private readonly reportedIncompleteBots = new Set<string>();
@@ -46,16 +59,42 @@ export class BotService {
     private readonly computerFetch: ComputerFetch,
     private readonly agentData: AgentDataStore,
     private readonly messaging?: AgentMessaging,
-    private readonly identity = new BotIdentityService(prisma)
+    private readonly identity = new BotIdentityService(prisma),
+    private readonly executionRouter?: ExecutionEnvironmentRouter,
+    private readonly clientPool?: ComputerClientPool
   ) {}
 
-  list = (_includeHidden = false) =>
+  private fetchForBot(botId: string, path: string, init: RequestInit): Promise<Response> {
+    if (this.clientPool) {
+      return this.clientPool.fetchForBot(botId, path, init);
+    }
+    return this.computerFetch(path, init);
+  }
+
+  list = (_includeHidden = false, actor?: BotOwnershipActor) =>
     serviceEffect(async () => {
+      const space = getServerSpaceConfig();
+      const enterpriseOwnerFilter =
+        space.spaceKind === "enterprise"
+          ? actor?.userId ?? space.enterpriseOwnerUserId ?? undefined
+          : undefined;
       const [bots, globalInference] = await Promise.all([
         this.prisma.bot.findMany({
           where: {
             status: { not: "archived" },
             subagentIdentity: { is: null },
+            NOT: {
+              spaceType: "enterprise",
+              enterpriseLifecycleStatus: { in: ["handover_pending", "transferred"] },
+            },
+            ...(enterpriseOwnerFilter
+              ? {
+                  OR: [
+                    { spaceType: "personal" },
+                    { spaceType: "enterprise", ownerUserId: enterpriseOwnerFilter },
+                  ],
+                }
+              : {}),
           },
           include: {
             conversation: true,
@@ -95,6 +134,29 @@ export class BotService {
         avatarColor: input.color,
       });
       const directory = this.workspaceRoot;
+      const spaceConfig = getServerSpaceConfig();
+      const sanitizedRecipe =
+        recipe && spaceConfig.spaceKind === "enterprise"
+          ? sanitizeEnterpriseTemplatePayload(recipe as unknown as Record<string, unknown>).sanitized
+          : recipe;
+      const requestedComputerId =
+        spaceConfig.spaceKind === "personal" && typeof input.assignedComputerId === "string"
+          ? input.assignedComputerId.trim() || null
+          : null;
+      if (requestedComputerId) {
+        const targetComputer = await this.prisma.computer.findUnique({
+          where: { id: requestedComputerId },
+          select: { id: true, lifecycleState: true },
+        });
+        if (!targetComputer || ["revoked", "reclaimed"].includes(targetComputer.lifecycleState)) {
+          throw new ApiError(
+            422,
+            "assigned_computer_unavailable",
+            `Target cloud computer ${requestedComputerId} does not exist`
+          );
+        }
+      }
+
       let bot: BotWithConversation;
       try {
         bot = await this.prisma.$transaction(async (tx) => {
@@ -113,14 +175,25 @@ export class BotService {
               title: input.title?.trim() ?? "",
               description: input.description?.trim() ?? "",
               voice: input.voice?.trim() ?? "",
-              templateRecipe: recipe ? toJson(recipe) : undefined,
+              templateRecipe: sanitizedRecipe ? toJson(sanitizedRecipe) : undefined,
               icon: avatar.shape,
               color: avatar.color,
               namedBy: input.name?.trim() ? "user" : "app",
               notificationsEnabled: input.notificationsEnabled ?? true,
               defaultDirectory: directory,
+              ...(requestedComputerId ? { assignedComputerId: requestedComputerId } : {}),
               status: "provisioning",
               onboardingStatus: "pending",
+              ...(spaceConfig.spaceKind === "enterprise"
+                ? {
+                    spaceType: "enterprise" as const,
+                    enterpriseId: spaceConfig.enterpriseId,
+                    ownerUserId: spaceConfig.enterpriseOwnerUserId,
+                    inferenceProvider: null,
+                    inferenceModel: null,
+                    inferenceReasoning: null,
+                  }
+                : {}),
               conversation: { create: { id: conversationId } },
             },
           });
@@ -133,11 +206,19 @@ export class BotService {
               members: { create: { botId, ordinal: 0 } },
             },
           });
-          await appendEvent(tx, "bot.created", botId, {
+          await appendEvent(
+            tx,
+            "bot.created",
             botId,
-            conversationId,
-            dmChannelId,
-          });
+            {
+              botId,
+              conversationId,
+              dmChannelId,
+            },
+            spaceConfig.spaceKind === "enterprise"
+              ? { actorUserId: spaceConfig.enterpriseOwnerUserId, ownershipEpoch: 1 }
+              : undefined
+          );
           await this.boss.send(
             "bot-provision",
             { botId },
@@ -172,7 +253,7 @@ export class BotService {
         throw new ApiError(500, "bot_incomplete", "Bot conversation is missing");
       await this.agentData.projectBot(bot.id);
       await this.prisma.$transaction((tx) => ensureMemoryCurationConfig(tx, bot.id));
-      const store = await this.computerFetch(COMPUTER_API_PATHS.agentStore(bot.id), {
+      const store = await this.fetchForBot(bot.id, COMPUTER_API_PATHS.agentStore(bot.id), {
         method: "PUT",
         body: JSON.stringify({ createdAt: bot.createdAt.getTime() }),
         signal: AbortSignal.timeout(15_000),
@@ -180,13 +261,80 @@ export class BotService {
       if (!store.ok) {
         throw new ApiError(503, "agent_store_unavailable", await store.text());
       }
+      if (
+        spaceConfig.spaceKind === "enterprise" &&
+        spaceConfig.hubUrl &&
+        spaceConfig.enterpriseId &&
+        spaceConfig.enterpriseOwnerUserId
+      ) {
+        try {
+          const registerRes = await fetch(
+            `${spaceConfig.hubUrl}/api/v1/internal/handovers/bots/register`,
+            {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                accept: "application/json",
+                ...(spaceConfig.hubInstanceToken
+                  ? {
+                      authorization: `Bearer ${spaceConfig.hubInstanceToken}`,
+                      "x-hub-internal-token": spaceConfig.hubInstanceToken,
+                    }
+                  : {}),
+                "x-outcomego-enterprise-id": spaceConfig.enterpriseId,
+                ...(spaceConfig.instanceId
+                  ? { "x-outcomego-instance-id": spaceConfig.instanceId }
+                  : {}),
+              },
+              body: JSON.stringify({
+                enterpriseId: spaceConfig.enterpriseId,
+                botId: bot.id,
+                spaceType: "enterprise",
+                botName: bot.name,
+                botRoleSummary: bot.title || bot.description || "",
+                ownerUserId: spaceConfig.enterpriseOwnerUserId,
+                boundInstanceId: spaceConfig.instanceId ?? null,
+                boundCloudComputerId: bot.assignedComputerId ?? null,
+              }),
+              signal: AbortSignal.timeout(5_000),
+            }
+          );
+          if (!registerRes.ok) {
+            console.warn(
+              `[bot-service] Hub ownership registration returned HTTP ${registerRes.status} for bot ${bot.id}`
+            );
+          }
+        } catch (err) {
+          console.warn(
+            `[bot-service] Failed to register enterprise bot ${bot.id} with Hub ownership ledger:`,
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+      }
       return toBotView(bot);
     });
 
-  update = (botId: string, input: UpdateBotInput) =>
+  update = (
+    botId: string,
+    input: UpdateBotInput,
+    actor?: BotOwnershipActor,
+    envMutation?: BotEnvironmentMutationInput
+  ) =>
     serviceEffect(async () => {
       const name = input.name?.trim();
       if (name === "") throw new ApiError(400, "invalid_bot_name", "Bot name must not be blank");
+      if (actor) {
+        await assertBotOwnership(this.prisma, botId, actor, { operation: "bot.update" });
+      }
+      if (envMutation) {
+        const router =
+          this.executionRouter ??
+          new ExecutionEnvironmentRouter(this.prisma, new ComputerRegistry(this.prisma));
+        await router.validateBotEnvironmentMutation(botId, envMutation, actor?.userId);
+      }
+      if (input.model !== undefined && isEnterpriseModelManaged()) {
+        assertModelConfigWritable("bot_model_override");
+      }
       const modelUpdate =
         input.model === undefined
           ? undefined
@@ -225,7 +373,11 @@ export class BotService {
           throw new ApiError(404, "bot_not_found", "Bot not found");
         }
         const identity = input.identityRecognition === undefined ? null : await this.identity.setIdentity(
-          tx, botId, input.identityRecognition, { source: "owner", settingsChanged }
+          tx, botId, input.identityRecognition, {
+            source: "owner",
+            settingsChanged,
+            actorUserId: actor?.userId ?? existing.ownerUserId,
+          }
         );
         const updated = await tx.bot.update({
           where: { id: botId },
@@ -244,6 +396,21 @@ export class BotService {
               ? [...new Set(input.draftAllowedRecipients.map((address) => address.trim().toLowerCase()))]
               : undefined,
             ...(modelUpdate ?? {}),
+            ...(envMutation?.assignedComputerId !== undefined
+              ? { assignedComputerId: envMutation.assignedComputerId }
+              : {}),
+            ...(envMutation?.requiredIsolationRank !== undefined
+              ? { requiredIsolationRank: envMutation.requiredIsolationRank }
+              : {}),
+            ...(envMutation?.requiredIsolationTier !== undefined
+              ? { requiredIsolationTier: envMutation.requiredIsolationTier }
+              : {}),
+            ...(envMutation?.environmentMode !== undefined
+              ? { environmentMode: envMutation.environmentMode }
+              : {}),
+            ...(envMutation?.directoryScope !== undefined
+              ? { directoryScope: envMutation.directoryScope }
+              : {}),
           },
           include: {
             conversation: true,
@@ -263,15 +430,23 @@ export class BotService {
             event: { type: "name-changed", from: existing.name, to: name },
           });
         }
-        if (!identity?.updated) await appendEvent(tx, "bot.updated", botId, {
+        if (!identity?.updated) await appendEvent(
+          tx,
+          "bot.updated",
           botId,
-          profileChanged:
-            input.name !== undefined ||
-            input.title !== undefined ||
-            input.description !== undefined ||
-            input.voice !== undefined,
-          settingsChanged,
-        });
+          {
+            botId,
+            profileChanged:
+              input.name !== undefined ||
+              input.title !== undefined ||
+              input.description !== undefined ||
+              input.voice !== undefined,
+            settingsChanged,
+          },
+          existing.spaceType === "enterprise"
+            ? { actorUserId: actor?.userId ?? existing.ownerUserId, ownershipEpoch: existing.ownershipEpoch }
+            : undefined
+        );
         return updated;
       });
       if (!bot.conversation)
@@ -281,13 +456,22 @@ export class BotService {
       return toBotView(bot, globalInference);
     });
 
-  identityRevisions = (botId: string) => serviceEffect(() => this.identity.listRevisions(botId));
+  identityRevisions = (botId: string, actor?: BotOwnershipActor) =>
+    serviceEffect(async () => {
+      if (actor) await assertBotOwnership(this.prisma, botId, actor, { operation: "bot.identity.list" });
+      return this.identity.listRevisions(botId);
+    });
 
-  identityRevision = (botId: string, revisionId: string) => serviceEffect(() => this.identity.getRevision(botId, revisionId));
+  identityRevision = (botId: string, revisionId: string, actor?: BotOwnershipActor) =>
+    serviceEffect(async () => {
+      if (actor) await assertBotOwnership(this.prisma, botId, actor, { operation: "bot.identity.get" });
+      return this.identity.getRevision(botId, revisionId);
+    });
 
-  restoreIdentityRevision = (botId: string, revisionId: string) => serviceEffect(async () => {
+  restoreIdentityRevision = (botId: string, revisionId: string, actor?: BotOwnershipActor) => serviceEffect(async () => {
+    if (actor) await assertBotOwnership(this.prisma, botId, actor, { operation: "bot.identity.restore" });
     const bot = await this.prisma.$transaction(async (tx) => {
-      await this.identity.restoreRevision(tx, botId, revisionId);
+      await this.identity.restoreRevision(tx, botId, revisionId, actor?.userId);
       return tx.bot.findUniqueOrThrow({
         where: { id: botId },
         include: { conversation: true, channelMemberships: { include: { channel: true } } },
@@ -298,8 +482,9 @@ export class BotService {
     return toBotView(bot, globalInference);
   });
 
-  retryProvisioning = (botId: string) =>
+  retryProvisioning = (botId: string, actor?: BotOwnershipActor) =>
     serviceEffect(async () => {
+      if (actor) await assertBotOwnership(this.prisma, botId, actor, { operation: "bot.retry_provisioning" });
       const bot = await this.prisma.$transaction(async (tx) => {
         const existing = await tx.bot.findUnique({
           where: { id: botId },
@@ -342,8 +527,9 @@ export class BotService {
       return toBotView(bot);
     });
 
-  transcript = (botId: string) =>
+  transcript = (botId: string, actor?: BotOwnershipActor) =>
     serviceEffect(async (): Promise<BotTranscriptView> => {
+      if (actor) await assertBotOwnership(this.prisma, botId, actor, { operation: "bot.transcript" });
       const bot = await this.prisma.bot.findUnique({
         where: { id: botId },
         include: { subagentIdentity: { select: { id: true } } },
@@ -352,7 +538,7 @@ export class BotService {
         throw new ApiError(404, "bot_not_found", "Bot not found");
       }
       const projection = await buildSafeTranscript(this.prisma, botId);
-      const projected = await this.computerFetch(`/v1/transcripts/${botId}`, {
+      const projected = await this.fetchForBot(botId, `/v1/transcripts/${botId}`, {
         method: "PUT",
         body: JSON.stringify(projection),
         signal: AbortSignal.timeout(30_000),
@@ -364,7 +550,7 @@ export class BotService {
           `Transcript projection failed: ${await projected.text()}`
         );
       }
-      const response = await this.computerFetch(`/v1/transcripts/${botId}`, {
+      const response = await this.fetchForBot(botId, `/v1/transcripts/${botId}`, {
         method: "GET",
         signal: AbortSignal.timeout(30_000),
       });
@@ -386,8 +572,9 @@ export class BotService {
       return transcript;
     });
 
-  archive = (botId: string) =>
+  archive = (botId: string, actor?: BotOwnershipActor) =>
     serviceEffect(async () => {
+      if (actor) await assertBotOwnership(this.prisma, botId, actor, { operation: "bot.archive" });
       const { ownerIds, summaryRoundIds } = await this.prisma.$transaction(async (tx) => {
         await lockAgentLifecycle(tx, botId);
         const existing = await tx.bot.findUnique({
@@ -413,7 +600,7 @@ export class BotService {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bot-run-claim:${childBotId}`}))`;
         }
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`routine-bot:${botId}`}))`;
-        // specs/020: take every group channel lock (sorted, so concurrent archives
+        // specs/021: take every group channel lock (sorted, so concurrent archives
         // and membership changes cannot deadlock) before releasing group tasks.
         // Delegation and membership changes hold the same lock, so a delegation
         // cannot be created for this bot while it is being archived, and the
@@ -552,7 +739,12 @@ export class BotService {
       if (this.messaging) await advanceGroupRoundsBestEffort(this.messaging, summaryRoundIds);
       await Promise.all(ownerIds.map(async (id) => {
         try {
-          const warnings = await cleanupRetiredAgent(this.prisma, this.computerFetch, this.agentData, id);
+          const warnings = await cleanupRetiredAgent(
+            this.prisma,
+            (path, init) => this.fetchForBot(id, path, init),
+            this.agentData,
+            id
+          );
           for (const warning of warnings) console.warn(`bot archive cleanup: ${warning}`);
         } catch (error) {
           // The retirement transaction already queued the retry, including if this process exits.
@@ -593,7 +785,7 @@ export class BotService {
     }
     await this.agentData.projectBot(bot.id);
     await this.prisma.$transaction((tx) => ensureMemoryCurationConfig(tx, bot.id));
-    const store = await this.computerFetch(COMPUTER_API_PATHS.agentStore(bot.id), { method: "PUT", body: JSON.stringify({ createdAt: bot.createdAt.getTime() }), signal: AbortSignal.timeout(15_000) });
+    const store = await this.fetchForBot(bot.id, COMPUTER_API_PATHS.agentStore(bot.id), { method: "PUT", body: JSON.stringify({ createdAt: bot.createdAt.getTime() }), signal: AbortSignal.timeout(15_000) });
     if (!store.ok) throw new ApiError(503, "agent_store_unavailable", await store.text());
     return toBotView(bot);
   }

@@ -12,12 +12,14 @@ import {
   type OAuthCredential,
 } from "@earendil-works/pi-ai";
 import {
+  ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR,
   formatPiModelRef,
   defaultServerInferenceSettings,
   normalizeInferenceProviderId,
   piModelRef,
   serverInferenceSettings,
 } from "@outcomego/contracts";
+import { isEnterpriseComputerMode } from "./model-execution-gateway";
 import {
   CHAT_PROVIDERS,
   ChatProviderRegistry,
@@ -277,12 +279,31 @@ const removeCustomProvider = async (providerId: string): Promise<void> => {
   console.log(`Removed custom provider ${providerId}.`);
 };
 
+const ENTERPRISE_BLOCKED_CLI_COMMANDS = new Set([
+  "login",
+  "import",
+  "logout",
+  "add-custom",
+  "remove-custom",
+  "verify",
+]);
+
 const main = async (): Promise<void> => {
   const [command, rawProvider, rawArgument, rawReasoning] = process.argv.slice(2);
   if (!command) {
     usage();
     process.exitCode = 2;
     return;
+  }
+  if (isEnterpriseComputerMode() && ENTERPRISE_BLOCKED_CLI_COMMANDS.has(command)) {
+    throw new Error(
+      `${ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR}: Enterprise space models and credentials are managed by OutcomeGo Hub; personal credential ${command} is disabled.`
+    );
+  }
+  if (isEnterpriseComputerMode() && ["providers", "models", "catalog", "selection"].includes(command)) {
+    throw new Error(
+      `${ENTERPRISE_MODEL_MANAGED_BY_HUB_ERROR}: Enterprise space models are managed by OutcomeGo Hub; local personal provider registry access is disabled.`
+    );
   }
   if (command === "add-custom") return addCustomProvider();
   if (command === "selection") {

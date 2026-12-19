@@ -348,6 +348,7 @@ jobs:
           tag="outcomego-baremetal-v$VERSION"
           gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$tag" outcomego-baremetal-* SHA256SUMS SHA256SUMS.parts \
+            --target "$GITHUB_SHA" \
             --prerelease \
             --title "OutcomeGo $VERSION bare-metal qcow2 (PVE)" \
             --notes-file release-notes.md

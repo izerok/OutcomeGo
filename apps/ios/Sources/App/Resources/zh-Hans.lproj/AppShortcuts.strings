@@ -2,7 +2,7 @@
 "Ask ${bot} in ${applicationName}" = "在${applicationName}中询问${bot}";
 "Open a conversation in ${applicationName}" = "在${applicationName}中打开对话";
 "Open ${target} in ${applicationName}" = "在${applicationName}中打开${target}";
-"Run a routine in ${applicationName}" = "在${applicationName}中运行例程";
+"Run a routine in ${applicationName}" = "在${applicationName}中运行定时任务";
 "Run ${routine} in ${applicationName}" = "在${applicationName}中运行${routine}";
 "Find messages in ${applicationName}" = "在${applicationName}中查找消息";
 "Open a bot in ${applicationName}" = "在${applicationName}中打开机器人";

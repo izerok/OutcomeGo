@@ -17,6 +17,12 @@ import {
 } from "@outcomego/contracts";
 import { GroupTaskUserAction } from "@outcomego/contracts/group-tasks";
 import { corsHeaders, json, parseBody } from "../http";
+import { assertEnterpriseClientCapabilities } from "../api-auth";
+import {
+  assertChannelBotOwnership,
+  assertChannelMessageBotOwnership,
+  ownershipActorFromRouteContext,
+} from "../services/bot-ownership-guard";
 import { messageContextExtents } from "../message-context-query";
 import { type RouteContext, run } from "./context";
 import { bodyRoute, dispatchRoutes, effectRoute, optionalBodyRoute } from "./dispatch";
@@ -24,6 +30,27 @@ import { historyCursor } from "./input";
 
 export async function channelRoutes(context: RouteContext): Promise<Response | undefined> {
   const { app, request, url, path } = context;
+
+  const channelIdPrefix = path.match(/^\/api\/channels\/([^/]+)(?:\/|$)/);
+  if (channelIdPrefix?.[1] && app?.prisma) {
+    assertEnterpriseClientCapabilities(request);
+    await assertChannelBotOwnership(
+      app.prisma,
+      decodeURIComponent(channelIdPrefix[1]),
+      ownershipActorFromRouteContext(context),
+      `channel.${request.method.toLowerCase()}`
+    );
+  }
+  const channelMessageIdPrefix = path.match(/^\/api\/channel-messages\/([^/]+)(?:\/|$)/);
+  if (channelMessageIdPrefix?.[1] && app?.prisma) {
+    assertEnterpriseClientCapabilities(request);
+    await assertChannelMessageBotOwnership(
+      app.prisma,
+      decodeURIComponent(channelMessageIdPrefix[1]),
+      ownershipActorFromRouteContext(context),
+      `channel_message.${request.method.toLowerCase()}`
+    );
+  }
 
   const replyPreviewMatch = path.match(/^\/api\/channels\/([\da-f-]{36})\/reply-preview$/i);
   if (request.method === "GET" && replyPreviewMatch?.[1]) {

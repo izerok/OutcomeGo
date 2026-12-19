@@ -501,12 +501,18 @@ export function PluginDialog({
                       <DropdownMenuItem onSelect={() => openManagement("private")}>
                         {t("Private skills")}
                       </DropdownMenuItem>
-                      <DropdownMenuItem onSelect={() => openManagement("develop")}>
-                        {t("Develop plugins")}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem onSelect={() => setPage("custom")}>
-                        {t("Add custom MCP")}
-                      </DropdownMenuItem>
+                      {(!data?.enterprisePluginGovernance?.managed ||
+                        data.enterprisePluginGovernance.allowCustomPluginSources) ? (
+                        <DropdownMenuItem onSelect={() => openManagement("develop")}>
+                          {t("Develop plugins")}
+                        </DropdownMenuItem>
+                      ) : null}
+                      {(!data?.enterprisePluginGovernance?.managed ||
+                        data.enterprisePluginGovernance.allowCustomMcp) ? (
+                        <DropdownMenuItem onSelect={() => setPage("custom")}>
+                          {t("Add custom MCP")}
+                        </DropdownMenuItem>
+                      ) : null}
                     </DropdownMenuContent>
                   </DropdownMenu>
                 </div>

@@ -43,6 +43,7 @@ private val DecisionDraftSaver = Saver<OutcomeDecisionDraft, List<String>>(
 fun OutcomeInboxScreen(
     gateway: FeatureGateway,
     initialTarget: OutcomeLinkTarget? = null,
+    isEnterpriseSpace: Boolean = false,
     onBack: () -> Unit,
     onUnsupported: () -> Unit,
     onAuthenticationRequired: (OutcomeLinkTarget) -> Unit,
@@ -89,6 +90,12 @@ fun OutcomeInboxScreen(
             "outcome" -> OutcomeDetailScreen(gateway, selected.id, { destination = null },
                 onHumanWorkItem = { destination = OutcomeDestination("human", it) },
                 onAuthenticationRequired = onAuthenticationRequired)
+            "enterprise_collab" -> EnterpriseCollabTemplateRouteScreen(
+                gateway = gateway,
+                isEnterpriseSpace = isEnterpriseSpace,
+                currentUserId = "",
+                onBack = { destination = null },
+            )
             else -> OutcomesScreen(gateway, { destination = null }, onUnsupported,
                 onHumanWorkItem = { destination = OutcomeDestination("human", it) },
                 onAuthenticationRequired = onAuthenticationRequired)
@@ -98,6 +105,13 @@ fun OutcomeInboxScreen(
     FeaturePage(localizedText("Outcome Inbox", "成果收件箱"), onBack = onBack) {
         LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item { TextButton(onClick = { destination = OutcomeDestination("list") }) { Text(localizedText("All outcomes", "全部成果")) } }
+            if (visibleEnterpriseWorkspaceEntries(isEnterpriseSpace).isNotEmpty()) {
+                item {
+                    TextButton(onClick = { destination = OutcomeDestination("enterprise_collab") }) {
+                        Text(localizedText("Enterprise Collaboration & Templates", "企业协作与模板"))
+                    }
+                }
+            }
             item {
                 Column {
                     listOf(null, "decision_pending", "acceptance_pending", "human_action_pending", "completed").forEach { value ->

@@ -13,7 +13,7 @@ import {
 import { requiresGroupTaskClaim } from "../src/group-tasks";
 import { firstPartyNamespaceDescription } from "../src/tool-contracts";
 
-describe("group coordination tools (specs/020)", () => {
+describe("group coordination tools (specs/021)", () => {
   test("the five tools are registered with bilingual descriptions and object schemas", () => {
     expect(GROUP_COORDINATION_TOOL_NAMES).toEqual([
       "DelegateGroupWork",

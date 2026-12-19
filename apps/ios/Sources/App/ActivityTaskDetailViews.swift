@@ -55,7 +55,7 @@ struct ActivityTaskDetailView: View {
         Text(botName)
         Text("·").accessibilityHidden(true)
         ActivityStatusIcon(status: task.status, size: 13)
-        Text(activityLocalized(task.status.labelKey))
+        Text(activityLocalized(task.statusLabelKey))
           .foregroundStyle(
             task.status.isException
               ? ActivityPalette.tone(task.status) : NativePalette.muted)

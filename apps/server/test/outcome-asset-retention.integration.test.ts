@@ -72,6 +72,7 @@ describe.skipIf(!url)("durable Outcome asset retention", () => {
         await expect(assets.metadata(refs[name].assetId)).rejects.toMatchObject({ code: "asset_not_found" });
       }
     } finally {
+      await prisma.outcome.deleteMany({ where: { botId: f.bot.id } });
       await prisma.bot.delete({ where: { id: f.bot.id } });
       await prisma.channel.delete({ where: { id: channel.id } });
       await rm(root, { recursive: true, force: true });
@@ -137,6 +138,7 @@ describe.skipIf(!url)("durable Outcome asset retention", () => {
     } finally {
       await prisma.libraryEntry.deleteMany({ where: { id: { in: [uploadEntryId, messageEntryId] } } });
       await prisma.channel.deleteMany({ where: { id: channelId } });
+      await prisma.outcome.deleteMany({ where: { botId: fixture.bot.id } });
       await prisma.bot.delete({ where: { id: fixture.bot.id } });
       await rm(root, { recursive: true, force: true });
     }

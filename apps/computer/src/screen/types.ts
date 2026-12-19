@@ -1,12 +1,18 @@
+import type { BrowserProfileMode } from "@outcomego/contracts/execution-environment";
 import type { ChildProcess } from "node:child_process";
 
 export type ScreenState = "starting" | "ready" | "failed";
+
+export interface ScreenSessionOptions {
+  browserProfileMode?: BrowserProfileMode;
+}
 
 export interface ScreenSession {
   width?:number;
   height?:number;
   botId: string;
   cwd: string;
+  browserProfileMode?: BrowserProfileMode;
   slot: number;
   display: number;
   rfbPort: number;
@@ -45,9 +51,10 @@ export interface ScreenStatus {
   humanTakeover: boolean;
   agentInputPaused: boolean;
   apps: Array<"chromium" | "thunar" | "terminal">;
-  browserProfileScope: "computer";
-  browserSessionScope: "computer";
-  browserSessionMechanism: "shared-profiles";
+  browserProfileMode?: BrowserProfileMode;
+  browserProfileScope: "computer" | "bot";
+  browserSessionScope: "computer" | "bot";
+  browserSessionMechanism: "shared-profiles" | "isolated-profile";
   browserStateCoverage: Array<
     | "cookies"
     | "local-storage"

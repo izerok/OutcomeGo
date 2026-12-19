@@ -4,8 +4,8 @@ import java.io.File
 import java.net.URLDecoder
 
 /**
- * Downloaded attachments live at `attachments/<key>/<original file name>`. The key keeps same-named
- * attachments apart; the file name is what Android shows when the file is shared or opened elsewhere.
+ * Downloaded attachments live at `attachments/<partitionHash>/<key>/<original file name>` when
+ * partitioned by space, or `attachments/<key>/<original file name>` for legacy callers.
  */
 internal object AttachmentCache {
     private const val MAX_NAME_BYTES = 255
@@ -13,7 +13,7 @@ internal object AttachmentCache {
     private val plainName = Regex("filename=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
 
     fun write(cacheDir: File, key: String, contentDisposition: String?, bytes: ByteArray): File {
-        val directory = directory(cacheDir, key)
+        val directory = legacyDirectory(cacheDir, key)
         // Earlier versions stored the bytes directly at `attachments/<key>`.
         if (directory.isFile) directory.delete()
         directory.mkdirs()
@@ -22,9 +22,46 @@ internal object AttachmentCache {
     }
 
     fun find(cacheDir: File, key: String): File? =
-        directory(cacheDir, key).listFiles()?.firstOrNull { it.isFile && it.length() > 0L }
+        legacyDirectory(cacheDir, key).listFiles()?.firstOrNull { it.isFile && it.length() > 0L }
 
-    private fun directory(cacheDir: File, key: String) = File(File(cacheDir, "attachments"), key)
+    fun write(
+        cacheDir: File,
+        partitionHash: String,
+        key: String,
+        contentDisposition: String?,
+        bytes: ByteArray,
+    ): File {
+        val directory = partitionKeyDirectory(cacheDir, partitionHash, key)
+        if (directory.isFile) directory.delete()
+        directory.mkdirs()
+        directory.listFiles()?.forEach { it.delete() }
+        return File(directory, fileName(contentDisposition) ?: sanitizeSegment(key)).apply { writeBytes(bytes) }
+    }
+
+    fun find(cacheDir: File, partitionHash: String, key: String): File? =
+        partitionKeyDirectory(cacheDir, partitionHash, key)
+            .listFiles()
+            ?.firstOrNull { it.isFile && it.length() > 0L }
+
+    fun clearPartition(cacheDir: File, partitionHash: String) {
+        val dir = partitionDirectory(cacheDir, partitionHash)
+        if (dir.exists()) dir.deleteRecursively()
+    }
+
+    private fun legacyDirectory(cacheDir: File, key: String) =
+        File(File(cacheDir, "attachments"), sanitizeSegment(key))
+
+    private fun partitionDirectory(cacheDir: File, partitionHash: String) =
+        File(File(cacheDir, "attachments"), sanitizeSegment(partitionHash))
+
+    private fun partitionKeyDirectory(cacheDir: File, partitionHash: String, key: String) =
+        File(partitionDirectory(cacheDir, partitionHash), sanitizeSegment(key))
+
+    private fun sanitizeSegment(segment: String): String {
+        val cleaned = segment.trim().replace('/', '_').replace('\\', '_').replace("\u0000", "")
+        require(cleaned.isNotEmpty() && cleaned != "." && cleaned != "..") { "Invalid cache path segment." }
+        return cleaned
+    }
 
     private fun fileName(contentDisposition: String?): String? {
         val header = contentDisposition ?: return null

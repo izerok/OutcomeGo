@@ -72,7 +72,8 @@ COPY packages/product-core ./packages/product-core
 COPY packages/shell-jobs ./packages/shell-jobs
 RUN bun packages/plugins/scripts/generate.ts \
   && bun --filter @outcomego/desktop build:web \
-  && rm -f apps/desktop/dist/manifest.json apps/desktop/dist/screenbot.html apps/desktop/dist/botdock.html
+  && rm -f apps/desktop/dist/manifest.json apps/desktop/dist/screenbot.html apps/desktop/dist/botdock.html \
+    apps/desktop/dist/screen-control-overlay.html apps/desktop/dist/screen-control-confirm.html
 
 # The schema sync only needs packages/db and its dependencies (Prisma CLI, its schema
 # engine, and pg), so it gets its own slim stage instead of inheriting the full build stage.
@@ -122,7 +123,7 @@ RUN --mount=type=cache,id=apt-${TARGETARCH},target=/var/cache/apt,sharing=locked
   --mount=type=cache,id=apt-lists-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
   rm -f /etc/apt/apt.conf.d/docker-clean \
   && apt-get update \
-  && apt-get install -y --no-install-recommends libopus0
+  && apt-get install -y --no-install-recommends libopus0 ffmpeg
 
 ENV NODE_ENV=production
 ENV HOME=/tmp

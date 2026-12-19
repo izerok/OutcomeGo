@@ -17,7 +17,13 @@ import { useWindowVisible } from "../../../hooks/use-window-active";
 import { useI18n } from "../../../lib/i18n";
 import { NetworkProtocols } from "./network-protocols";
 
-export function BrowserNetworkSettings() {
+export function BrowserNetworkSettings({
+  computerId,
+  className = "my-7",
+}: {
+  computerId?: string | null;
+  className?: string;
+} = {}) {
   const { t } = useI18n();
   const visible = useWindowVisible();
   const [view, setView] = useState<BrowserNetworkView | null>(null);
@@ -31,11 +37,15 @@ export function BrowserNetworkSettings() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
+    setView(null);
+    setEgress(null);
+    setQuality(null);
+    setError(null);
     if (!visible) return;
     let active = true;
     const refresh = async () => {
       const results = await Promise.allSettled([
-        api.browserNetwork(),
+        api.browserNetwork(computerId),
         window.outcomego?.computer.network() ?? Promise.resolve(null),
         window.outcomego?.auth?.machineStatus?.() ?? Promise.resolve(null),
       ]);
@@ -55,7 +65,7 @@ export function BrowserNetworkSettings() {
       active = false;
       clearInterval(timer);
     };
-  }, [visible]);
+  }, [computerId, visible]);
   const routeKey =
     view?.runtime.routeEpoch ??
     `${view?.settings.revision}:${view?.runtime.state}:${view?.runtime.activeMachineId}`;
@@ -71,8 +81,8 @@ export function BrowserNetworkSettings() {
     setTesting(true);
     setQualityFailed(false);
     try {
-      const result = await api.browserNetworkQuality();
-      if (routeRef.current === epoch && result.epoch === view?.runtime.routeEpoch)
+      const result = await api.browserNetworkQuality(computerId);
+      if (routeRef.current === epoch && (!result.epoch || result.epoch === view?.runtime.routeEpoch))
         setQuality(result);
     } catch {
       if (routeRef.current === epoch) {
@@ -90,7 +100,7 @@ export function BrowserNetworkSettings() {
     setEgressFailed(false);
     const check = async () => {
       try {
-        const value = await api.browserNetworkEgress();
+        const value = await api.browserNetworkEgress(computerId);
         if (active) {
           setEgress(value);
           setEgressFailed(false);
@@ -108,7 +118,7 @@ export function BrowserNetworkSettings() {
       active = false;
       clearInterval(timer);
     };
-  }, [routeKey, view?.runtime.state, visible]);
+  }, [computerId, routeKey, view?.runtime.state, visible]);
   const ranked = view?.settings.sourceOrder?.length ? view.settings.sourceOrder : ["server"];
   const activeId = view?.runtime.state === "server" ? "server" : view?.runtime.activeMachineId;
   const ready = view && ["ready", "server"].includes(view.runtime.state);
@@ -123,20 +133,23 @@ export function BrowserNetworkSettings() {
     setError(null);
     try {
       setView(
-        await api.updateBrowserNetwork({
-          expectedRevision: view.settings.revision,
-          mode: "ranked",
-          machineId: null,
-          sourceOrder: [
-            sourceId,
-            ...view.settings.sourceOrder.filter((candidate) => candidate !== sourceId),
-          ],
-        })
+        await api.updateBrowserNetwork(
+          {
+            expectedRevision: view.settings.revision,
+            mode: "ranked",
+            machineId: null,
+            sourceOrder: [
+              sourceId,
+              ...view.settings.sourceOrder.filter((candidate) => candidate !== sourceId),
+            ],
+          },
+          computerId
+        )
       );
     } catch (e) {
       setError(clientErrorMessage(e, t("Could not change computer connection")));
       try {
-        setView(await api.browserNetwork());
+        setView(await api.browserNetwork(computerId));
       } catch {
         /* Keep the original error visible while offline. */
       }
@@ -160,7 +173,7 @@ export function BrowserNetworkSettings() {
     try {
       const result = await window.outcomego?.computer.shareNetwork(allowed);
       if (result) setSharing(result);
-      setView(await api.browserNetwork());
+      setView(await api.browserNetwork(computerId));
     } catch (e) {
       setError(clientErrorMessage(e, t("Could not change network sharing")));
     } finally {
@@ -168,7 +181,7 @@ export function BrowserNetworkSettings() {
     }
   };
   return (
-    <section className="bn-network" data-settings-anchor="browser-network">
+    <section className={`bn-network ${className}`} data-settings-anchor="browser-network">
       <SectionLabel>{t("Computer network")}</SectionLabel>
       <SettingsGroup>
         <p role="status" className="bn-status">

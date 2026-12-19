@@ -15,9 +15,136 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
+import com.outcomego.mobile.core.VOICE_INPUT_MODE_HOLD
 import java.util.ArrayDeque
 
 data class LiveVoiceAudioCapabilities(val echoCancellation: Boolean, val sampleRate: Int = 48_000, val channels: Int = 1, val frameMs: Int = 20)
+
+/**
+ * Pure state machine governing output playback hold/resume, generation boundaries,
+ * deferred packet buffering during candidate hold, and PTT uplink gating.
+ */
+internal class LiveVoicePlaybackGate {
+    data class PlaybackAck(
+        val targetFrame: Long,
+        val generation: UInt,
+        val sequence: UInt,
+        val callback: (UInt, UInt) -> Unit,
+    )
+
+    data class DeferredPacket(
+        val packet: ByteArray,
+        val generation: UInt,
+        val sequence: UInt,
+        val callback: (UInt, UInt) -> Unit,
+    )
+
+    enum class PacketAction { Play, Defer, Drop }
+
+    private val pendingAcks = ArrayDeque<PlaybackAck>()
+    private val deferredPackets = ArrayDeque<DeferredPacket>()
+    private var writtenFrames = 0L
+    private var playbackEpoch = 0
+    private var heldGeneration: UInt? = null
+    private var stoppedGeneration: UInt? = null
+
+    val isHeld: Boolean get() = heldGeneration != null
+    val currentHeldGeneration: UInt? get() = heldGeneration
+    val currentStoppedGeneration: UInt? get() = stoppedGeneration
+    val currentEpoch: Int get() = playbackEpoch
+    val pendingAckCount: Int get() = pendingAcks.size
+    val deferredCount: Int get() = deferredPackets.size
+
+    fun reset() {
+        pendingAcks.clear()
+        deferredPackets.clear()
+        writtenFrames = 0L
+        playbackEpoch += 1
+        heldGeneration = null
+        stoppedGeneration = null
+    }
+
+    fun classifyPacket(generation: UInt): PacketAction {
+        if (stoppedGeneration?.let { generation <= it } == true) return PacketAction.Drop
+        val held = heldGeneration ?: return PacketAction.Play
+        return when {
+            generation < held -> PacketAction.Drop
+            generation == held -> PacketAction.Defer
+            else -> {
+                // Newer generation supersedes an older hold cleanly.
+                heldGeneration = null
+                deferredPackets.clear()
+                PacketAction.Play
+            }
+        }
+    }
+
+    fun enqueueDeferred(packet: ByteArray, generation: UInt, sequence: UInt, callback: (UInt, UInt) -> Unit) {
+        deferredPackets.addLast(DeferredPacket(packet, generation, sequence, callback))
+    }
+
+    fun recordWritten(frameCount: Int, generation: UInt, sequence: UInt, callback: (UInt, UInt) -> Unit): Int {
+        writtenFrames += frameCount
+        pendingAcks.addLast(PlaybackAck(writtenFrames, generation, sequence, callback))
+        return playbackEpoch
+    }
+
+    fun hold(generation: UInt): Boolean {
+        if (stoppedGeneration?.let { generation <= it } == true) return false
+        if (heldGeneration == generation) return true
+        heldGeneration = generation
+        return true
+    }
+
+    fun resume(generation: UInt): Pair<Int, List<DeferredPacket>>? {
+        if (stoppedGeneration?.let { generation <= it } == true) return null
+        if (heldGeneration != generation) return null
+        heldGeneration = null
+        val ready = mutableListOf<DeferredPacket>()
+        while (deferredPackets.isNotEmpty()) {
+            val item = deferredPackets.removeFirst()
+            if (item.generation == generation) ready += item
+        }
+        return playbackEpoch to ready
+    }
+
+    fun stop(generation: UInt? = null) {
+        if (generation != null) {
+            stoppedGeneration = maxOf(stoppedGeneration ?: 0u, generation)
+        }
+        val stopped = stoppedGeneration
+        if (generation == null || (stopped != null && heldGeneration?.let { it <= stopped } == true)) {
+            heldGeneration = null
+        }
+        deferredPackets.clear()
+        playbackEpoch += 1
+        pendingAcks.clear()
+        writtenFrames = 0L
+    }
+
+    fun drainPlayed(epoch: Int, playedHead: Long): Pair<List<PlaybackAck>, Boolean> {
+        if (epoch != playbackEpoch || heldGeneration != null) {
+            return emptyList<PlaybackAck>() to false
+        }
+        val completed = mutableListOf<PlaybackAck>()
+        while (pendingAcks.isNotEmpty() && pendingAcks.first().targetFrame <= playedHead) {
+            completed += pendingAcks.removeFirst()
+        }
+        return completed to pendingAcks.isNotEmpty()
+    }
+
+    companion object {
+        fun shouldTransmitInput(
+            microphoneMuted: Boolean,
+            inputMode: String,
+            activePttPressId: String?,
+        ): Boolean {
+            if (microphoneMuted) return false
+            if (inputMode == VOICE_INPUT_MODE_HOLD) return !activePttPressId.isNullOrBlank()
+            return true
+        }
+    }
+}
 
 class LiveVoiceAudio(private val context: Context? = null) {
     private var record: AudioRecord? = null
@@ -25,10 +152,10 @@ class LiveVoiceAudio(private val context: Context? = null) {
     private var echo: AcousticEchoCanceler? = null
     private var inputCodec: AndroidOpus? = null
     private var outputCodec: AndroidOpus? = null
-    private val playbackHandler = Handler(Looper.getMainLooper())
-    private val pendingAcks = ArrayDeque<PlaybackAck>()
-    private var writtenFrames = 0L
-    private var playbackEpoch = 0
+    private var playbackHandler: Handler? = null
+    private val playbackTrackLock = Any()
+    private val gateLock = Any()
+    private val playbackGate = LiveVoicePlaybackGate()
     private var audioManager: AudioManager? = null
     private var previousAudioMode: Int? = null
     private var communicationDeviceSet = false
@@ -46,13 +173,6 @@ class LiveVoiceAudio(private val context: Context? = null) {
             AudioDeviceInfo.TYPE_USB_HEADSET,
         )
     }
-
-    private data class PlaybackAck(
-        val targetFrame: Long,
-        val generation: UInt,
-        val sequence: UInt,
-        val callback: (UInt, UInt) -> Unit,
-    )
 
     fun capabilities(): LiveVoiceAudioCapabilities = LiveVoiceAudioCapabilities(AcousticEchoCanceler.isAvailable())
 
@@ -85,10 +205,8 @@ class LiveVoiceAudio(private val context: Context? = null) {
         inputCodec = AndroidOpus(48_000)
         outputCodec = AndroidOpus(24_000)
         record = recorder; track = audioTrack
-        synchronized(pendingAcks) {
-            pendingAcks.clear()
-            writtenFrames = 0
-            playbackEpoch += 1
+        synchronized(gateLock) {
+            playbackGate.reset()
         }
         try {
             recorder.startRecording()
@@ -99,10 +217,18 @@ class LiveVoiceAudio(private val context: Context? = null) {
         } catch (error: Throwable) {
             runCatching { recorder.release() }
             runCatching { audioTrack.release() }
+            runCatching { echo?.release() }
+            echo = null
+            record = null
+            track = null
             inputCodec?.close()
             outputCodec?.close()
             inputCodec = null
             outputCodec = null
+            releaseHeadsetRoute()
+            previousAudioMode?.let { audioManager?.mode = it }
+            previousAudioMode = null
+            audioManager = null
             throw IllegalStateException(error.message ?: "Microphone could not start.", error)
         }
         return capabilities()
@@ -169,53 +295,111 @@ class LiveVoiceAudio(private val context: Context? = null) {
         applyInputGain(pcm)
         return codec.encode(pcm)
     }
+
     fun playOutputPacket(packet: ByteArray, generation: UInt, sequence: UInt, onPlayed: (UInt, UInt) -> Unit) {
+        val precheck = synchronized(gateLock) { playbackGate.classifyPacket(generation) }
+        if (precheck == LiveVoicePlaybackGate.PacketAction.Drop) return
         val pcm = outputCodec?.decode(packet) ?: error("Live voice audio is not started")
-        val audioTrack = track ?: return
-        val written = audioTrack.write(pcm, 0, pcm.size)
-        if (written <= 0) return
-        val epoch = synchronized(pendingAcks) {
-            writtenFrames += written
-            pendingAcks.addLast(PlaybackAck(writtenFrames, generation, sequence, onPlayed))
-            playbackEpoch
+        writeDecodedPcm(packet, pcm, generation, sequence, onPlayed)
+    }
+
+    private fun writeDecodedPcm(
+        packet: ByteArray,
+        pcm: ShortArray,
+        generation: UInt,
+        sequence: UInt,
+        onPlayed: (UInt, UInt) -> Unit,
+    ) {
+        val epoch = synchronized(playbackTrackLock) {
+            val decision = synchronized(gateLock) {
+                when (val action = playbackGate.classifyPacket(generation)) {
+                    LiveVoicePlaybackGate.PacketAction.Defer -> {
+                        playbackGate.enqueueDeferred(packet, generation, sequence, onPlayed)
+                        action
+                    }
+                    else -> action
+                }
+            }
+            if (decision != LiveVoicePlaybackGate.PacketAction.Play) return
+            val audioTrack = track ?: return
+            val written = audioTrack.write(pcm, 0, pcm.size)
+            if (written <= 0) return
+            // Holding playbackTrackLock guarantees hold/stop cannot interleave between write() and recordWritten().
+            synchronized(gateLock) {
+                playbackGate.recordWritten(written, generation, sequence, onPlayed)
+            }
         }
         pollPlayback(epoch)
     }
 
+    /**
+     * Pauses playback cleanly without flushing buffered frames or advancing playback.ack.
+     */
+    fun holdPlayback(generation: UInt): Boolean = synchronized(playbackTrackLock) {
+        val accepted = synchronized(gateLock) { playbackGate.hold(generation) }
+        if (!accepted) return@synchronized false
+        runCatching { track?.pause() }
+        true
+    }
+
+    /**
+     * Resumes playback from the exact buffered AudioTrack cursor if [generation] matches the active hold.
+     */
+    fun resumePlayback(generation: UInt): Boolean {
+        val (epoch, deferred) = synchronized(playbackTrackLock) {
+            val resumed = synchronized(gateLock) { playbackGate.resume(generation) } ?: return false
+            runCatching { track?.play() }
+            resumed
+        }
+        deferred.forEach { item ->
+            val pcm = outputCodec?.decode(item.packet) ?: return@forEach
+            writeDecodedPcm(item.packet, pcm, item.generation, item.sequence, item.callback)
+        }
+        val shouldPoll = synchronized(gateLock) {
+            epoch == playbackGate.currentEpoch && !playbackGate.isHeld && playbackGate.pendingAckCount > 0
+        }
+        if (shouldPoll) pollPlayback(epoch)
+        return true
+    }
+
     private fun pollPlayback(epoch: Int) {
-        playbackHandler.post {
-            val callbacks = mutableListOf<PlaybackAck>()
-            synchronized(pendingAcks) {
-                if (epoch != playbackEpoch) return@post
+        val handler = playbackHandler ?: runCatching { Handler(Looper.getMainLooper()) }.getOrNull()?.also {
+            playbackHandler = it
+        } ?: return
+        handler.post {
+            val (callbacks, hasMore) = synchronized(gateLock) {
                 val played = (track?.playbackHeadPosition?.toLong() ?: 0L) and 0xffffffffL
-                while (pendingAcks.isNotEmpty() && pendingAcks.first().targetFrame <= played) {
-                    callbacks += pendingAcks.removeFirst()
-                }
+                playbackGate.drainPlayed(epoch, played)
             }
             callbacks.forEach { it.callback(it.generation, it.sequence) }
-            synchronized(pendingAcks) {
-                if (epoch == playbackEpoch && pendingAcks.isNotEmpty()) {
-                    playbackHandler.postDelayed({ pollPlayback(epoch) }, 10)
-                }
+            if (hasMore) {
+                handler.postDelayed({ pollPlayback(epoch) }, 10)
             }
         }
     }
 
-    fun closePlayback() {
-        runCatching { track?.pause() }
-        runCatching { track?.flush() }
-        synchronized(pendingAcks) {
-            playbackEpoch += 1
-            pendingAcks.clear()
-            writtenFrames = 0
+    /**
+     * Flushes all buffered audio and drops frames at or below [generation].
+     */
+    fun stopPlayback(generation: UInt? = null) {
+        synchronized(playbackTrackLock) {
+            runCatching { track?.pause() }
+            runCatching { track?.flush() }
+            synchronized(gateLock) {
+                playbackGate.stop(generation)
+            }
+            runCatching { track?.play() }
         }
-        runCatching { track?.play() }
     }
+
+    fun closePlayback() {
+        stopPlayback(null)
+    }
+
     fun close() {
-        playbackHandler.removeCallbacksAndMessages(null)
-        synchronized(pendingAcks) {
-            playbackEpoch += 1
-            pendingAcks.clear()
+        playbackHandler?.removeCallbacksAndMessages(null)
+        synchronized(gateLock) {
+            playbackGate.reset()
         }
         runCatching { record?.stop() }; runCatching { track?.stop() }
         record?.release(); track?.release(); echo?.release()

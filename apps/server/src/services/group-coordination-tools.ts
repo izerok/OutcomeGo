@@ -21,7 +21,7 @@ export interface GroupCoordinationAccess {
 }
 
 /**
- * The tool-layer permission gate (specs/020), checked before dispatch so a refused call
+ * The tool-layer permission gate (specs/021), checked before dispatch so a refused call
  * gets a clear reason without touching the board. The service re-checks everything,
  * including that a reporter is an active member and owns the subtask it reports.
  */
@@ -55,7 +55,7 @@ type CoordinationService = Pick<
 >;
 
 /**
- * Adapts the five coordinated-group tools to GroupCoordinationService (specs/020-统筹群模式).
+ * Adapts the five coordinated-group tools to GroupCoordinationService (specs/021-统筹群模式).
  * The group is always the run's own channel; no argument can name another one. Tool inputs
  * are snake_case (assignments[].bot_id); the service API is camelCase and takes bot ids only.
  */

@@ -147,3 +147,283 @@ export const outcomeGoCompatibility = (
   }
   return client.normalized === server.normalized ? "compatible" : "update-recommended";
 };
+
+/** Enterprise capability identifiers negotiated across client, employee instance, and Hub. */
+export const ENTERPRISE_CAPABILITIES = [
+  "space_isolation_v1",
+  "hide_model_settings_v1",
+  "enterprise_disconnect_fail_closed_v1",
+  "bot_ownership_guard_v1",
+  "enterprise_model_lock_v1",
+  "enterprise_exit_notice_v1",
+  "enterprise_bot_handover",
+  "collab.delegation_origin_chain",
+  "collab.minimal_outbound_sanitizer",
+  "collab.revocation_abort",
+  "collab.handover_manifest_sync",
+  "multi_computer_routing",
+  "isolation_tier_enforcement",
+  "reclaim_preservation_gate",
+  "acp_enterprise_admission",
+  "enterprise_template_reauth_v1",
+] as const;
+
+export type EnterpriseCapability = (typeof ENTERPRISE_CAPABILITIES)[number];
+
+export const isEnterpriseCapability = (value: unknown): value is EnterpriseCapability =>
+  typeof value === "string" && (ENTERPRISE_CAPABILITIES as readonly string[]).includes(value);
+
+export const MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES: readonly EnterpriseCapability[] = [
+  "space_isolation_v1",
+  "hide_model_settings_v1",
+  "enterprise_disconnect_fail_closed_v1",
+  "bot_ownership_guard_v1",
+] as const;
+
+export const MANDATORY_ENTERPRISE_EXIT_CLIENT_CAPABILITIES: readonly EnterpriseCapability[] = [
+  ...MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES,
+  "enterprise_exit_notice_v1",
+] as const;
+
+export const MANDATORY_ENTERPRISE_INSTANCE_CAPABILITIES: readonly EnterpriseCapability[] = [
+  "enterprise_model_lock_v1",
+  "enterprise_disconnect_fail_closed_v1",
+  "bot_ownership_guard_v1",
+] as const;
+
+export const MANDATORY_ENTERPRISE_COLLAB_CAPABILITIES: readonly EnterpriseCapability[] = [
+  "collab.delegation_origin_chain",
+  "collab.minimal_outbound_sanitizer",
+  "collab.revocation_abort",
+  "collab.handover_manifest_sync",
+] as const;
+
+export const ENTERPRISE_POLICY_STATES = [
+  "active",
+  "paused_unverified",
+  "revoked",
+  "restricted_expired",
+  "exiting",
+] as const;
+
+export type EnterprisePolicyState = (typeof ENTERPRISE_POLICY_STATES)[number];
+
+export type EnterpriseCompatibilityVerdict =
+  | "compatible"
+  | "update-recommended"
+  | "compatible-degraded"
+  | "enterprise-blocked-client-upgrade-required"
+  | "enterprise-blocked-instance-upgrade-required";
+
+export interface EnterpriseClientCompatibilitySubject {
+  version: string;
+  apiProtocolVersion?: number | null;
+  capabilities: readonly string[];
+}
+
+export interface EnterpriseInstanceCompatibilitySubject {
+  version: string | null;
+  apiProtocolVersion?: number | null;
+  capabilities?: readonly string[];
+}
+
+export interface EnterpriseHubCompatibilityPolicy {
+  version?: string | null;
+  apiProtocolVersion?: number | null;
+  minimumClientVersion?: string | null;
+  maximumClientVersionExclusive?: string | null;
+  recommendedClientVersion?: string | null;
+  minimumInstanceVersion?: string | null;
+  mandatoryClientCapabilities?: readonly string[];
+  mandatoryInstanceCapabilities?: readonly string[];
+  optionalCapabilities?: readonly string[];
+  policyState?: EnterprisePolicyState;
+}
+
+export interface EnterpriseCompatibilityResult {
+  verdict: EnterpriseCompatibilityVerdict;
+  allowed: boolean;
+  missingClientCapabilities: string[];
+  missingInstanceCapabilities: string[];
+  effectiveCapabilities: string[];
+  errorCode:
+    | "enterprise_capability_missing"
+    | "enterprise_client_upgrade_required"
+    | "enterprise_instance_capability_missing"
+    | "enterprise_instance_upgrade_required"
+    | null;
+  recommendedClientVersion: string | null;
+}
+
+const uniqueStrings = (values: readonly string[]): string[] => [...new Set(values)];
+
+/**
+ * Evaluates three-party enterprise compatibility across client, employee instance, and Hub.
+ * Enforces mandatory enterprise capabilities fail-closed while keeping personal mode untouched.
+ */
+export const evaluateEnterpriseCompatibility = (
+  client: EnterpriseClientCompatibilitySubject,
+  employeeInstance: EnterpriseInstanceCompatibilitySubject | null,
+  hub: EnterpriseHubCompatibilityPolicy
+): EnterpriseCompatibilityResult => {
+  const clientCaps = new Set(client.capabilities);
+  const requiredClientCaps = uniqueStrings([
+    ...MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES,
+    ...(hub.policyState === "restricted_expired" || hub.policyState === "exiting"
+      ? (["enterprise_exit_notice_v1"] as const)
+      : []),
+    ...(hub.mandatoryClientCapabilities ?? []),
+  ]);
+
+  const missingClientCapabilities = requiredClientCaps.filter((cap) => !clientCaps.has(cap));
+  if (missingClientCapabilities.length > 0) {
+    return {
+      verdict: "enterprise-blocked-client-upgrade-required",
+      allowed: false,
+      missingClientCapabilities,
+      missingInstanceCapabilities: [],
+      effectiveCapabilities: [],
+      errorCode: "enterprise_capability_missing",
+      recommendedClientVersion: hub.recommendedClientVersion ?? null,
+    };
+  }
+
+  const parsedClient = parseOutcomeGoVersion(client.version);
+  const clientProtocol = client.apiProtocolVersion ?? OUTCOMEGO_API_PROTOCOL_VERSION;
+  if (
+    !parsedClient ||
+    (hub.apiProtocolVersion != null && clientProtocol < hub.apiProtocolVersion)
+  ) {
+    return {
+      verdict: "enterprise-blocked-client-upgrade-required",
+      allowed: false,
+      missingClientCapabilities: [],
+      missingInstanceCapabilities: [],
+      effectiveCapabilities: [],
+      errorCode: "enterprise_client_upgrade_required",
+      recommendedClientVersion: hub.recommendedClientVersion ?? null,
+    };
+  }
+
+  if (hub.minimumClientVersion) {
+    const minClient = parseOutcomeGoVersion(hub.minimumClientVersion);
+    if (!minClient || compareParsedVersions(parsedClient, minClient) < 0) {
+      return {
+        verdict: "enterprise-blocked-client-upgrade-required",
+        allowed: false,
+        missingClientCapabilities: [],
+        missingInstanceCapabilities: [],
+        effectiveCapabilities: [],
+        errorCode: "enterprise_client_upgrade_required",
+        recommendedClientVersion: hub.recommendedClientVersion ?? null,
+      };
+    }
+  }
+
+  if (hub.maximumClientVersionExclusive) {
+    const maxClient = parseOutcomeGoVersion(hub.maximumClientVersionExclusive);
+    if (maxClient && compareParsedVersions(parsedClient, maxClient) >= 0) {
+      return {
+        verdict: "enterprise-blocked-instance-upgrade-required",
+        allowed: false,
+        missingClientCapabilities: [],
+        missingInstanceCapabilities: [],
+        effectiveCapabilities: [],
+        errorCode: "enterprise_instance_upgrade_required",
+        recommendedClientVersion: hub.recommendedClientVersion ?? null,
+      };
+    }
+  }
+
+  const requiredInstanceCaps = uniqueStrings([
+    ...MANDATORY_ENTERPRISE_INSTANCE_CAPABILITIES,
+    ...(hub.mandatoryInstanceCapabilities ?? []),
+  ]);
+
+  let instanceCaps: Set<string> | null = null;
+  if (employeeInstance !== null) {
+    instanceCaps = new Set(employeeInstance.capabilities ?? []);
+    const missingInstanceCapabilities = requiredInstanceCaps.filter((cap) => !instanceCaps!.has(cap));
+    if (missingInstanceCapabilities.length > 0) {
+      return {
+        verdict: "enterprise-blocked-instance-upgrade-required",
+        allowed: false,
+        missingClientCapabilities: [],
+        missingInstanceCapabilities,
+        effectiveCapabilities: [],
+        errorCode: "enterprise_instance_capability_missing",
+        recommendedClientVersion: hub.recommendedClientVersion ?? null,
+      };
+    }
+
+    if (hub.minimumInstanceVersion) {
+      const parsedInstance = parseOutcomeGoVersion(employeeInstance.version);
+      const minInstance = parseOutcomeGoVersion(hub.minimumInstanceVersion);
+      if (!parsedInstance || !minInstance || compareParsedVersions(parsedInstance, minInstance) < 0) {
+        return {
+          verdict: "enterprise-blocked-instance-upgrade-required",
+          allowed: false,
+          missingClientCapabilities: [],
+          missingInstanceCapabilities: [],
+          effectiveCapabilities: [],
+          errorCode: "enterprise_instance_upgrade_required",
+          recommendedClientVersion: hub.recommendedClientVersion ?? null,
+        };
+      }
+    }
+  }
+
+  const hubAdvertised =
+    hub.optionalCapabilities !== undefined
+      ? new Set([
+          ...requiredClientCaps,
+          ...requiredInstanceCaps,
+          ...hub.optionalCapabilities,
+        ])
+      : null;
+
+  const effectiveCapabilities = uniqueStrings(
+    client.capabilities.filter((cap) => {
+      if (instanceCaps && !instanceCaps.has(cap) && !requiredClientCaps.includes(cap)) {
+        return false;
+      }
+      if (hubAdvertised && !hubAdvertised.has(cap)) {
+        return false;
+      }
+      return true;
+    })
+  );
+
+  const degraded =
+    (hubAdvertised !== null &&
+      client.capabilities.some((cap) => !hubAdvertised.has(cap))) ||
+    (hub.optionalCapabilities !== undefined &&
+      hub.optionalCapabilities.some(
+        (cap) => !clientCaps.has(cap) || (instanceCaps !== null && !instanceCaps.has(cap))
+      ));
+
+  const recommended = hub.recommendedClientVersion
+    ? parseOutcomeGoVersion(hub.recommendedClientVersion)
+    : null;
+  if (recommended && compareParsedVersions(parsedClient, recommended) < 0) {
+    return {
+      verdict: "update-recommended",
+      allowed: true,
+      missingClientCapabilities: [],
+      missingInstanceCapabilities: [],
+      effectiveCapabilities,
+      errorCode: null,
+      recommendedClientVersion: recommended.normalized,
+    };
+  }
+
+  return {
+    verdict: degraded ? "compatible-degraded" : "compatible",
+    allowed: true,
+    missingClientCapabilities: [],
+    missingInstanceCapabilities: [],
+    effectiveCapabilities,
+    errorCode: null,
+    recommendedClientVersion: recommended?.normalized ?? null,
+  };
+};

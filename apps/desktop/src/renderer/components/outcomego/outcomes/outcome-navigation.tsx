@@ -115,6 +115,7 @@ export function OutcomeNavigation({
   onNewIdea,
   ideaActive = false,
   badges = NO_BADGES,
+  className,
 }: {
   active: boolean;
   compact?: boolean;
@@ -125,6 +126,7 @@ export function OutcomeNavigation({
   onNewIdea?: () => void;
   /** True while the quick-capture window is open, so its button shows the same selected state as the entry. */
   ideaActive?: boolean;
+  className?: string;
 }) {
   const { t } = useI18n();
   const showIdea = !compact && Boolean(onNewIdea);
@@ -172,7 +174,7 @@ export function OutcomeNavigation({
     );
 
   return (
-    <div className="@container mb-2 flex items-center gap-0.5">
+    <div className={cn("@container mb-2 flex items-center gap-0.5", className)}>
       <Tooltip>
         <TooltipTrigger asChild>{outcomeButton}</TooltipTrigger>
         <TooltipContent side="bottom">{t("Outcomes")}</TooltipContent>

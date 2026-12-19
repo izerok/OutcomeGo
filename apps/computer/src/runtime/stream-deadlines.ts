@@ -1,5 +1,6 @@
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { RetryBudget } from "@outcomego/contracts";
 
 type StreamFunction = AgentSession["agent"]["streamFunction"];
 
@@ -36,33 +37,74 @@ const systemTimers: StreamTimers = {
   clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
+export interface StreamDeadlineOptions {
+  retryBudget?: RetryBudget | null;
+  enterpriseMode?: boolean;
+}
+
+export const isStallRetryDisallowed = (options: StreamDeadlineOptions = {}): boolean => {
+  if (options.enterpriseMode) return true;
+  const budget = options.retryBudget;
+  if (!budget) return false;
+  if (budget.retryOwner === "hub") return true;
+  if (!budget.allowPiInternalRetries) return true;
+  if (budget.maxAttempts <= 1) return true;
+  if (typeof budget.maxTransientRetries === "number" && budget.maxTransientRetries <= 0) return true;
+  return false;
+};
+
 /**
  * One turn's model stream deadlines, as in the reference:
  * - An attempt (each Pi agent run, including a retry) must produce its first output within
  *   150 s, doubled per retry so far. The deadline clears at the first output and is armed
  *   again only for a later call of the attempt that still has none (after a compaction).
- *   On expiry the call fails with a stall error Pi retries.
+ *   On expiry the call fails with a stall error Pi retries (subject to `RetryBudget`).
  * - Each model call may run 15 minutes, counted again from its first output. The turn's
  *   first cut ends the call as an output-limit stop; the second fails the turn.
  */
-export function streamDeadlines(timers: StreamTimers = systemTimers) {
+export function streamDeadlines(
+  timers: StreamTimers = systemTimers,
+  options: StreamDeadlineOptions = {}
+) {
   let outputProduced = false;
   let retries = 0;
   let cuts = 0;
+  const disallowed = isStallRetryDisallowed(options);
+  const maxRetries = disallowed
+    ? 0
+    : options.retryBudget
+      ? Math.max(
+          0,
+          Math.min(
+            options.retryBudget.maxTransientRetries ?? Math.max(0, options.retryBudget.maxAttempts - 1),
+            Math.max(0, options.retryBudget.maxAttempts - 1)
+          )
+        )
+      : Number.POSITIVE_INFINITY;
+
   return {
+    canRetryStall(): boolean {
+      return !disallowed && retries < maxRetries;
+    },
+    retriesUsed(): number {
+      return retries;
+    },
     observe(event: { type: string }) {
       if (event.type === "agent_start") outputProduced = false;
-      else if (event.type === "auto_retry_start") retries += 1;
+      else if (event.type === "auto_retry_start") {
+        if (!disallowed) retries += 1;
+      }
     },
     wrap(stream: StreamFunction): StreamFunction {
-      return (model, context, options) => {
+      return (model, context, streamOptions) => {
         const output = createAssistantMessageEventStream();
         const local = new AbortController();
-        const signal = options?.signal ? AbortSignal.any([options.signal, local.signal]) : local.signal;
+        const signal = streamOptions?.signal ? AbortSignal.any([streamOptions.signal, local.signal]) : local.signal;
         let partial: AssistantMessage | undefined;
         let settled = false;
         let streaming = false;
-        const deadlineMs = FIRST_OUTPUT_DEADLINE_MS * 2 ** retries;
+        const effectiveRetries = disallowed ? 0 : Math.min(retries, maxRetries);
+        const deadlineMs = FIRST_OUTPUT_DEADLINE_MS * 2 ** effectiveRetries;
         let stall: unknown;
         let wall: unknown;
         const clear = () => {
@@ -70,7 +112,7 @@ export function streamDeadlines(timers: StreamTimers = systemTimers) {
           if (wall !== undefined) timers.clear(wall);
           stall = wall = undefined;
           // The run's signal outlives this call; don't keep the call alive through it.
-          options?.signal?.removeEventListener("abort", clear);
+          streamOptions?.signal?.removeEventListener("abort", clear);
         };
         const fail = (errorMessage: string) => {
           if (settled) return;
@@ -89,12 +131,12 @@ export function streamDeadlines(timers: StreamTimers = systemTimers) {
           fail(cuts === 1 ? wallClockCutMessage() : wallClockLimitMessage());
         };
         // A stop ends the call through the provider's own abort; its deadlines go with it.
-        options?.signal?.addEventListener("abort", clear, { once: true });
+        streamOptions?.signal?.addEventListener("abort", clear, { once: true });
         if (!outputProduced) stall = timers.set(() => fail(firstOutputStallMessage(deadlineMs)), deadlineMs);
         wall = timers.set(cut, MODEL_STREAM_WALL_CLOCK_LIMIT_MS);
         void (async () => {
           try {
-            const inner = await stream(model, context, { ...options, signal });
+            const inner = await stream(model, context, { ...streamOptions, signal });
             for await (const event of inner as AsyncIterable<AssistantMessageEvent>) {
               if (settled) return;
               if ("partial" in event) partial = event.partial;
@@ -129,10 +171,25 @@ export function streamDeadlines(timers: StreamTimers = systemTimers) {
   };
 }
 
-/** Pi retries by error text; a first-output stall is retryable too, as in the reference. */
-export function retryFirstOutputStalls(session: AgentSession): void {
+/**
+ * Pi retries by error text; a first-output stall is retryable in personal mode,
+ * while enterprise mode / Hub-owned `RetryBudget` disables Pi internal retries completely.
+ */
+export function retryFirstOutputStalls(
+  session: AgentSession,
+  options: StreamDeadlineOptions & { canRetryStall?: () => boolean } = {}
+): void {
   const target = session as unknown as { _isRetryableError?: (message: AssistantMessage) => boolean };
   const retryable = target._isRetryableError?.bind(session);
   if (!retryable) throw new Error("Pi no longer exposes its retry classifier");
-  target._isRetryableError = (message) => isFirstOutputStall(message) || retryable(message);
+  if (isStallRetryDisallowed(options)) {
+    target._isRetryableError = () => false;
+    return;
+  }
+  target._isRetryableError = (message) => {
+    if (isFirstOutputStall(message)) {
+      return options.canRetryStall ? options.canRetryStall() : true;
+    }
+    return retryable(message);
+  };
 }

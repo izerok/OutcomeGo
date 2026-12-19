@@ -17,6 +17,7 @@ describe.skipIf(!url)("human work service (004.4 wave 1)", () => {
   };
   beforeAll(() => prisma.$connect());
   afterAll(async () => {
+    await prisma.outcome.deleteMany({ where: { botId: { in: bots } } });
     await prisma.bot.deleteMany({ where: { id: { in: bots } } });
     await prisma.$disconnect();
   });
@@ -154,6 +155,7 @@ describe.skipIf(!url)("human task dates (specs/004.10 task 2.7)", () => {
   const bots: string[] = [];
   beforeAll(() => prisma.$connect());
   afterAll(async () => {
+    await prisma.outcome.deleteMany({ where: { botId: { in: bots } } });
     await prisma.bot.deleteMany({ where: { id: { in: bots } } });
     await prisma.$disconnect();
   });
@@ -222,6 +224,7 @@ describe.skipIf(!url)("human task view dates and overdue (specs/004.10 task 2.7)
   const bots: string[] = [];
   beforeAll(() => prisma.$connect());
   afterAll(async () => {
+    await prisma.outcome.deleteMany({ where: { botId: { in: bots } } });
     await prisma.bot.deleteMany({ where: { id: { in: bots } } });
     await prisma.$disconnect();
   });

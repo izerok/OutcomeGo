@@ -108,6 +108,7 @@ export async function recoveryFixture() {
       { scope: { startsWith: "outcome-event:" }, key: { in: eventIds } },
     ] } });
     await db.outboxDelivery.deleteMany({ where: { payload: { path: ["outcomeId"], equals: outcome.id } } });
+    await db.outcome.deleteMany({ where: { id: outcome.id } });
     await db.bot.delete({ where: { id: bot.id } });
     await db.channel.delete({ where: { id: channel.id } });
     await db.$disconnect();

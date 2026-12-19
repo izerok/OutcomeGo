@@ -19,14 +19,18 @@ import {
   type SidebarSectionPreference,
 } from "@outcomego/contracts/client-preferences";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getActivePartitionHash, isEnterpriseSpace } from "../client/auth";
 import { API_BASE } from "../client/http";
 import { api } from "../client/outcomego-api";
+import {
+  readPartitionedStorageItem,
+  writePartitionedStorageItem,
+} from "../lib/space-partition";
 
-// The local copy is a cache of one server's layout, so it is keyed by that server. A shared key
-// would show the previous server's sections after switching and, worse, get pushed to a new
-// server that has no layout yet (see resolveSidebarSync).
+// The local copy is a cache of one space partition's layout. A shared key would leak
+// sections across personal and enterprise spaces after switching.
 const LEGACY_STORAGE_KEY = "outcomego:sidebar-preferences";
-const STORAGE_KEY = `${LEGACY_STORAGE_KEY}:${API_BASE}`;
+const LEGACY_SERVER_STORAGE_KEY = `${LEGACY_STORAGE_KEY}:${API_BASE}`;
 const REMOTE_SAVE_DELAY_MS = 250;
 const REMOTE_PULL_INTERVAL_MS = 30_000;
 
@@ -46,15 +50,31 @@ function readPreferences(input?: unknown): SidebarPreferences {
     // Storage cleanup is best effort.
   }
   try {
-    const value =
+    const raw =
       input === undefined
-        ? (JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null") as unknown)
-        : input;
+        ? readPartitionedStorageItem(
+            globalThis.localStorage,
+            getActivePartitionHash(),
+            "sidebar-preferences",
+            LEGACY_SERVER_STORAGE_KEY,
+            !isEnterpriseSpace()
+          )
+        : null;
+    const value = input === undefined ? (JSON.parse(raw ?? "null") as unknown) : input;
     return normalizeSidebarPreferences(value, EMPTY_PREFERENCES);
   } catch {
     return EMPTY_PREFERENCES;
   }
 }
+
+const persistPreferences = (next: SidebarPreferences): void => {
+  writePartitionedStorageItem(
+    globalThis.localStorage,
+    getActivePartitionHash(),
+    "sidebar-preferences",
+    JSON.stringify(next)
+  );
+};
 
 const withoutChannel = (orders: Record<string, string[]>, channelId: string) =>
   Object.fromEntries(
@@ -76,7 +96,7 @@ export function useSidebarPreferences() {
   const pullRef = useRef<() => void>(() => undefined);
 
   const adopt = useCallback((next: SidebarPreferences) => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    persistPreferences(next);
     setPreferences(next);
   }, []);
 
@@ -202,7 +222,7 @@ export function useSidebarPreferences() {
         const next = change(current);
         if (next === current) return current;
         localRevision.current += 1;
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+        persistPreferences(next);
         // Only the persisted layout goes to the server. Pushing the whole document on an unread
         // toggle would overwrite sections another client created while this one held a stale copy.
         if (sidebarLayoutChanged(current, next)) scheduleRemote(next);

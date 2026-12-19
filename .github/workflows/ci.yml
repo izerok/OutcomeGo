@@ -25,9 +25,77 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  checks:
+  # Only the tag caller can borrow validation. Branch and PR runs always validate locally.
+  source:
+    if: github.ref_type == 'tag' && toJSON(inputs.run_docker) == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reused: ${{ steps.lookup.outputs.reused }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/reuse-ci.sh
+
+  static:
+    needs: source
+    if: >-
+      ${{ !cancelled() && (needs.source.result == 'skipped' ||
+      (needs.source.result == 'success' && needs.source.outputs.reused != 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Release versions agree
+        run: bun scripts/release/version.ts check
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Validate release workflow graph and artifact names
+        run: bun run check:workflows
+      - name: Validate release image reuse and local build policy
+        run: bun test ./scripts/release/image-inputs.test.ts ./scripts/release/build-images.test.ts ./scripts/release/release-ci.test.ts
+      - name: Architecture boundaries
+        run: bun run check:architecture
+      - run: bun run typecheck
+      - run: bun run build
+
+  tests:
+    needs: source
+    if: >-
+      ${{ !cancelled() && (needs.source.result == 'skipped' ||
+      (needs.source.result == 'success' && needs.source.outputs.reused != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - group: server
+            filters: --filter=@outcomego/server
+          - group: worker
+            filters: --filter=@outcomego/worker --filter=@outcomego/db
+          - group: clients
+            filters: --filter=@outcomego/computer --filter=@outcomego/cli --filter=@outcomego/desktop
+          # Exclusions include future test workspaces automatically.
+          - group: remaining
+            filters: >-
+              --filter=!@outcomego/server --filter=!@outcomego/worker --filter=!@outcomego/db
+              --filter=!@outcomego/computer --filter=!@outcomego/cli --filter=!@outcomego/desktop
+    name: tests (${{ matrix.group }})
     services:
       postgres:
         image: postgres:17-alpine
@@ -54,31 +122,41 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
-      - name: Release versions agree
-        run: bun scripts/release/version.ts check
       - run: bun install --frozen-lockfile --ignore-scripts
-      - name: Validate release workflow graph and artifact names
-        run: bun run check:workflows
-      - name: Validate release image reuse and local build policy
-        run: bun test ./scripts/release/image-inputs.test.ts ./scripts/release/build-images.test.ts
-      - name: Architecture boundaries
-        run: bun run check:architecture
-      - run: bun run typecheck
+      - run: bun run db:generate
       - name: Install native voice test dependency
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y libopus0
+          sudo apt-get install --no-install-recommends -y libopus0 ffmpeg
       - name: Deploy disposable test database schema
         env:
           DATABASE_URL: postgresql://outcomego:outcomego@127.0.0.1:5432/outcomego
         run: bun run db:deploy
       - name: Validate replay and backup scripts outside package workspaces
+        if: matrix.group == 'remaining'
         run: |
+          bun run prepare:plugins
           bun --no-env-file scripts/check/outcome-regression-types.ts
           bun --no-env-file test ./scripts/backup.test.ts ./scripts/outcome-recovery/populated-backup.test.ts ./scripts/migration/validate-outcomego-backup.test.ts
-      - name: Run all tests with database integration
-        run: bun run test --force --continue=always --concurrency=1
-      - run: bun run build
+      - name: Run workspace tests with an isolated database
+        env:
+          FILTERS: ${{ matrix.filters }}
+        run: |
+          read -ra filters <<< "$FILTERS"
+          bun run test --force --continue=never --concurrency=1 "${filters[@]}"
+
+  # Keep the original required check name, including when a prerequisite fails.
+  checks:
+    needs: [source, static, tests]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require complete validation
+        env:
+          REUSED: ${{ needs.source.result == 'success' && needs.source.outputs.reused == 'true' }}
+          VALIDATED: ${{ needs.static.result == 'success' && needs.tests.result == 'success' }}
+        run: '[[ "$REUSED" == true || "$VALIDATED" == true ]]'
 
   docker:
     # Reusable workflows retain the caller's event; distinguish explicit false
@@ -89,7 +167,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         target: [server, worker, migrate]
     steps:
@@ -106,6 +184,10 @@ jobs:
           cache-to: type=gha,mode=max,scope=app-${{ matrix.target }}-amd64
 
   database-fresh-schema:
+    needs: source
+    if: >-
+      ${{ !cancelled() && (needs.source.result == 'skipped' ||
+      (needs.source.result == 'success' && needs.source.outputs.reused != 'true')) }}
     # Initialize the current schema in a disposable empty database; old database layouts are
     # intentionally outside the installation and data-import contract.
     runs-on: ubuntu-latest

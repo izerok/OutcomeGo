@@ -10,6 +10,7 @@ import {
   Settings,
   Target,
 } from "lucide-react";
+import type { ReactNode } from "react";
 import { lazy, Suspense, useRef } from "react";
 import type { A2AExchangePhase } from "../../lib/a2a-exchange";
 import { cn } from "../../lib/cn";
@@ -19,7 +20,6 @@ import { Button } from "../ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
 import { CoordinatedBadge } from "./group-coordination";
-import type { ReactNode } from "react";
 
 const BotMemoryButton = lazy(() =>
   import("./bot-memory").then((module) => ({ default: module.BotMemoryButton }))
@@ -41,6 +41,7 @@ export function DesktopHeader({
   onOpenChatGoals,
   onShowSettings,
   onShowSummary,
+  onBackToBotList,
 }: {
   agentNameById: ReadonlyMap<string, string>;
   botById: ReadonlyMap<string, BotView>;
@@ -61,6 +62,7 @@ export function DesktopHeader({
   onOpenChatGoals?: () => void;
   onShowSettings: () => void;
   onShowSummary: () => void;
+  onBackToBotList?: () => void;
 }) {
   const { t } = useI18n();
   const computerRef = useRef<HTMLButtonElement>(null);
@@ -112,14 +114,18 @@ export function DesktopHeader({
     </>
   );
 
+  const showChatGoals = Boolean(selected?.kind === "bot_dm" && onOpenChatGoals);
+  const showGroupTasks = Boolean(selected?.kind === "group" && onOpenGroupTasks);
+  const showDetailsToggle = Boolean(!detailsOpen && selected && (selectedBot || selected.kind === "group"));
+  const hasChatActions = showChatGoals || Boolean(liveVoice) || showGroupTasks || showDetailsToggle;
+
   return (
     // The whole bar moves the window; buttons opt out via the global no-drag rule.
     <header
       className={cn(
-        "electron-drag pointer-events-none absolute inset-x-0 top-0 z-30 flex h-11 items-center",
-        // Bot chats have no title bar: the floating card is the only bot
-        // identity, and a transparent header lets messages fade under its
-        // blur mask with no hard bottom edge.
+        "electron-drag pointer-events-none absolute inset-x-0 top-0 z-30 flex h-[calc(2.75rem_+_env(safe-area-inset-top))] items-center pt-[env(safe-area-inset-top)]",
+        // Bot chats have no title bar: the floating glass action pill sits
+        // cleanly above scrolling messages with no hard top divider line.
         selected?.kind === "bot_dm" ? "bg-transparent" : "bg-background"
       )}
     >
@@ -131,6 +137,17 @@ export function DesktopHeader({
               selected.kind === "group" ? "px-3" : "px-4"
             )}
           >
+            {onBackToBotList ? (
+              <button
+                aria-label={t("Back to bot list")}
+                className="electron-no-drag pointer-events-auto -ml-1 mr-1 inline-flex size-8 shrink-0 items-center justify-center rounded-full text-foreground-secondary outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                data-back-to-bot-list=""
+                onClick={onBackToBotList}
+                type="button"
+              >
+                <ChevronLeft className="size-5" />
+              </button>
+            ) : null}
             <h2
               aria-label={selected.name}
               className="pointer-events-auto inline-flex h-6 max-w-full items-center gap-1.5 overflow-hidden"
@@ -181,47 +198,84 @@ export function DesktopHeader({
             </h2>
           </div>
 
-          {selected.kind === "bot_dm" && onOpenChatGoals && (
-            <div className="pointer-events-auto flex h-full shrink-0 items-center px-1">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    aria-label={t("Goals with {name}", { name: selected.name })}
-                    className="rounded-full text-foreground-tertiary"
-                    onClick={onOpenChatGoals}
-                    size="icon-sm"
-                    variant="ghost"
-                  >
-                    <Target className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{t("Goals with {name}", { name: selected.name })}</TooltipContent>
-              </Tooltip>
-            </div>
-          )}
+          {hasChatActions ? (
+            <div
+              className={cn(
+                "pointer-events-auto flex h-full shrink-0 items-center",
+                detailsOpen ? "pr-2.5" : "pr-3"
+              )}
+            >
+              <div
+                className="electron-no-drag desktop-header-glass-pill"
+                data-chat-header-actions=""
+              >
+                {showChatGoals && onOpenChatGoals ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        aria-label={t("Goals with {name}", { name: selected.name })}
+                        className="rounded-full text-foreground-tertiary"
+                        onClick={onOpenChatGoals}
+                        size="icon-sm"
+                        variant="ghost"
+                      >
+                        <Target className="size-4" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>{t("Goals with {name}", { name: selected.name })}</TooltipContent>
+                  </Tooltip>
+                ) : null}
 
-          {liveVoice ? (
-            <div className="pointer-events-auto mr-[2.5px] flex h-full shrink-0 items-center">
-              {liveVoice}
-            </div>
-          ) : null}
+                {liveVoice}
 
-          {selected.kind === "group" && onOpenGroupTasks ? (
-            <div className="pointer-events-auto mr-[2.5px] flex h-full shrink-0 items-center px-1">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    aria-label={t("Tasks")}
-                    className="rounded-full text-foreground-tertiary"
-                    onClick={onOpenGroupTasks}
-                    size="icon-sm"
-                    variant="ghost"
-                  >
-                    <ClipboardList className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{t("Tasks")}</TooltipContent>
-              </Tooltip>
+                {showGroupTasks && onOpenGroupTasks ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        aria-label={t("Tasks")}
+                        className="rounded-full text-foreground-tertiary"
+                        onClick={onOpenGroupTasks}
+                        size="icon-sm"
+                        variant="ghost"
+                      >
+                        <ClipboardList className="size-4" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>{t("Tasks")}</TooltipContent>
+                  </Tooltip>
+                ) : null}
+
+                {showDetailsToggle ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        aria-label={
+                          selected.kind === "group"
+                            ? t("View conversation details")
+                            : t("OutcomeGo's Computer")
+                        }
+                        aria-pressed={detailsOpen}
+                        className="rounded-full text-foreground-tertiary"
+                        ref={computerRef}
+                        onClick={() => changeDetails(true)}
+                        size="icon-sm"
+                        variant="ghost"
+                      >
+                        {selected.kind === "group" ? (
+                          <Info className="size-4" />
+                        ) : (
+                          <Monitor className="size-4" />
+                        )}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {selected.kind === "group"
+                        ? t("Conversation details")
+                        : t("OutcomeGo's Computer")}
+                    </TooltipContent>
+                  </Tooltip>
+                ) : null}
+              </div>
             </div>
           ) : null}
 
@@ -231,14 +285,10 @@ export function DesktopHeader({
               // is viewport-wide, and it must give way instead of pushing
               // its close button off the right edge.
               "pointer-events-auto relative h-full min-w-0 max-w-full shrink overflow-hidden",
-              !detailsOpen && !selectedBot && selected.kind !== "group" && "w-0"
+              !detailsOpen && "w-0"
             )}
             style={{
-              width: detailsOpen
-                ? inspectorWidth
-                : selectedBot || selected.kind === "group"
-                  ? 40
-                  : 0,
+              width: detailsOpen ? inspectorWidth : 0,
             }}
           >
             <div
@@ -289,8 +339,7 @@ export function DesktopHeader({
                 </>
               )}
               <div className="flex items-center justify-end">
-                {(inspectorMode === "summary" || inspectorMode === "activity") &&
-                (selectedBot || selected.kind === "group") ? (
+                {inspectorMode === "summary" && (selectedBot || selected.kind === "group") ? (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
@@ -340,45 +389,6 @@ export function DesktopHeader({
                 </Tooltip>
               </div>
             </div>
-            {selectedBot || selected.kind === "group" ? (
-              <div
-                aria-hidden={detailsOpen}
-                className={cn(
-                  "absolute inset-y-0 right-3 flex items-center transition-opacity duration-[var(--motion-reveal)] ease-[var(--ease-pane)]",
-                  detailsOpen ? "pointer-events-none opacity-0" : "opacity-100"
-                )}
-                inert={detailsOpen}
-              >
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      aria-label={
-                        selected.kind === "group"
-                          ? t("View conversation details")
-                          : t("OutcomeGo's Computer")
-                      }
-                      aria-pressed={detailsOpen}
-                      className="rounded-full text-foreground-tertiary"
-                      ref={computerRef}
-                      onClick={() => changeDetails(true)}
-                      size="icon-sm"
-                      variant="ghost"
-                    >
-                      {selected.kind === "group" ? (
-                        <Info className="size-4" />
-                      ) : (
-                        <Monitor className="size-4" />
-                      )}
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {selected.kind === "group"
-                      ? t("Conversation details")
-                      : t("OutcomeGo's Computer")}
-                  </TooltipContent>
-                </Tooltip>
-              </div>
-            ) : null}
           </div>
         </>
       ) : null}

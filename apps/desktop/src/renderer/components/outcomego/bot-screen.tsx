@@ -29,7 +29,17 @@ import { BrowserNetworkIndicator } from "./browser-network-indicator";
 import { ComputerConnectionStatus } from "./computer-connection-status";
 import { Skeleton } from "../ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
-const VncComputer = lazy(() => import("./vnc-computer"));
+const loadVncComputer = () => import("./vnc-computer");
+const VncComputer = lazy(loadVncComputer);
+let vncPreloadStarted = false;
+function preloadVncViewer() {
+  if (vncPreloadStarted) return;
+  vncPreloadStarted = true;
+  void loadVncComputer().catch(() => {
+    vncPreloadStarted = false;
+  });
+  void import("@novnc/novnc").catch(() => undefined);
+}
 
 const statusRequests = createKeyedRequestCoordinator();
 
@@ -301,6 +311,11 @@ export function BotScreen({
     };
   }, [bot.id, handoff, open]);
   const viewerReady = screen?.state === "ready";
+  useEffect(() => {
+    if (viewerReady && active && visible) {
+      preloadVncViewer();
+    }
+  }, [active, viewerReady, visible]);
   const frameSource = useAuthenticatedResource(
     enabled && active && screen?.state === "ready" && !open
       ? api.screenFrameUrl(bot.id, frameRevision)
@@ -459,6 +474,7 @@ export function BotScreen({
                       serverUrl={API_BASE}
                       createSession={api.screenVncSession}
                       clipboard={(input, signal) => api.screenClipboard(bot.id, input, signal)}
+                      initialFrame={frameSource}
                       viewOnly={!controlling || controlPending}
                       onReady={recordViewerReady}
                       onClose={closeViewer}

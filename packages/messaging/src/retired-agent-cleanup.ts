@@ -46,6 +46,28 @@ export async function cleanupRetiredAgent(
   await attempt(`screen ${id}`, () => request(`/v1/screens/${id}`, "DELETE"));
   // Close store handles and remove the directory from roster discovery before deleting shared files.
   await attempt(`agent store ${id}`, () => request(COMPUTER_API_PATHS.agentStore(id), "DELETE"));
+  if (retired.reason === "transferred") {
+    const optionalDelete = async (path: string) => {
+      const response = await computerFetch(path, {
+        method: "DELETE",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (response.ok || response.status === 404) return;
+      throw new Error(`${response.status} ${await response.text()}`);
+    };
+    await attempt(`transcript mirror ${id}`, () => optionalDelete(`/v1/transcripts/${id}`));
+    await attempt(`box-store prefix ${id}`, () => optionalDelete(`/v1/box-store/agents/${id}`));
+    await attempt(`browser state ${id}`, () => optionalDelete(`/v1/browser/state/${id}`));
+    await attempt(`search documents ${id}`, async () => {
+      await prisma.$executeRaw`
+        DELETE FROM "outcomego_search_document"
+        WHERE "botId" = ${id}::uuid
+          OR "channelId" IN (
+            SELECT "id" FROM "outcomego_channel" WHERE "directKey" = ${`bot:${id}`}
+          )
+      `;
+    });
+  }
   if (agentData) {
     await attempt(`agent files ${id}`, () => agentData.deleteAgentFiles(id));
     await attempt(`active agent repair ${id}`, () => agentData.repairActiveAgentAfterDeletion(id).then(() => {}));

@@ -16,7 +16,7 @@ import {
 import type { Prisma, PrismaClient } from "@outcomego/db";
 
 /**
- * specs/020-统筹群模式: the coordinated-group layer. The coordinator delegates parallel work
+ * specs/021-统筹群模式: the coordinated-group layer. The coordinator delegates parallel work
  * (parent task + one subtask and one round per member), members report with evidence, and a
  * persisted fence (GroupTask.summaryWokenAt, claimed by conditional update) wakes the
  * coordinator exactly once when every subtask has settled. Goal stages and the shared
@@ -41,6 +41,7 @@ export const LEFT_MEMBER_NOTE =
 /** Note written when the user stops a coordinated round chain mid-delegation. */
 export const STOPPED_DELEGATION_NOTE =
   "用户停止：用户停止了本轮统筹工作，按 cancelled 结清，不再唤醒管理员汇总";
+
 
 const taskInclude = {
   creator: { select: { id: true, name: true } },
@@ -245,7 +246,7 @@ export const nextGoalStatus = (input: {
   input.explicitStatus ??
   (input.stagesReplaced ? "drafting" : (input.existingStatus ?? "drafting"));
 
-/** The ambient block every coordinated-group turn carries (specs/020). Bounded by the caps. */
+/** The ambient block every coordinated-group turn carries (specs/021). Bounded by the caps. */
 export function renderGroupCoordinationAmbient(input: {
   groupName: string;
   coordinatorName: string | null;
@@ -709,7 +710,7 @@ export async function resendSettledDelegationSummaries(
 export type DelegationTriggerKind = "group-delegation" | "group-delegation-summary";
 
 /**
- * The delegation a round trigger binds to (specs/020): a member's delegation
+ * The delegation a round trigger binds to (specs/021): a member's delegation
  * round carries the subtask id, the coordinator's summary round the parent id.
  * Null for every other trigger (user messages, routines, bot replies).
  */

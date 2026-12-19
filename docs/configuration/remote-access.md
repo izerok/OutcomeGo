@@ -86,7 +86,7 @@ OutcomeGo offers two ways to see your schedule in another calendar app. Both use
 | Changes made in the calendar app | Never come back | Come back when you turn on **Allow changes from the calendar app** |
 | Works with | Apple Calendar, Google Calendar, Outlook, and others | Apple Calendar, Thunderbird, DAVx5 on Android |
 
-Create either one in **Settings → Calendar** (desktop calendar page, Android and iOS). The address and password are shown once.
+Create either one in **Settings → Calendar** (desktop calendar page, Android and iOS): there is one form and one list, and you choose **Subscription link (ICS)** or **Sync account (CalDAV)** when you create. The address and password are shown once.
 
 - **Google Calendar cannot add a third-party CalDAV account.** Use a read-only subscription there.
 - **Use HTTPS for a sync account.** A CalDAV password is sent with every request. OutcomeGo warns you when the address is plain `http` on a public network.

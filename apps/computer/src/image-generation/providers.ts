@@ -23,8 +23,19 @@ export function adapterFor(providerId: string, custom: CustomProviders): Adapter
   if (!CHAT_PROVIDERS.has(providerId) && custom[providerId]?.api?.startsWith("openai-")) return "openai";
 }
 
+export interface ImageProviderCredentialOverride {
+  apiKey?: string;
+  headers?: Record<string, string>;
+  baseUrl?: string;
+  authType?: "api_key" | "oauth";
+}
+
 export async function prepareProvider(
-  runtime: ModelRuntime, provider: Provider, custom: CustomProviders, signal: AbortSignal
+  runtime: ModelRuntime,
+  provider: Provider,
+  custom: CustomProviders,
+  signal: AbortSignal,
+  credentialOverride?: ImageProviderCredentialOverride | null
 ): Promise<PreparedImageProvider> {
   const kind = adapterFor(provider.id, custom);
   if (!kind) throw new Error("This provider does not support image generation.");
@@ -32,12 +43,31 @@ export async function prepareProvider(
   const compatibleGateway = kind === "openai" && provider.id !== "openai";
   const keyless = compatibleGateway && config?.apiKey === KEYLESS_API_KEY;
   try {
-    const connection = await runtime.checkAuth(provider.id, { signal });
-    if (!connection || (kind === "codex" ? connection.type !== "oauth"
-      : connection.type !== "api_key" && kind !== "openrouter")) throw new Error();
-    const resolved = await runtime.getAuth(provider.id, { signal });
-    if (!resolved || (!keyless && !resolved.auth.apiKey)) throw new Error();
-    const { auth } = resolved;
+    let auth: {
+      apiKey?: string;
+      headers?: Record<string, string | null | undefined>;
+      baseUrl?: string;
+    };
+    if (credentialOverride && (credentialOverride.apiKey || credentialOverride.headers)) {
+      auth = {
+        apiKey: credentialOverride.apiKey,
+        headers: credentialOverride.headers,
+        baseUrl: credentialOverride.baseUrl,
+      };
+    } else {
+      const connection = await runtime.checkAuth(provider.id, { signal });
+      if (
+        !connection ||
+        (kind === "codex"
+          ? connection.type !== "oauth"
+          : connection.type !== "api_key" && kind !== "openrouter")
+      ) {
+        throw new Error();
+      }
+      const resolved = await runtime.getAuth(provider.id, { signal });
+      if (!resolved || (!keyless && !resolved.auth.apiKey)) throw new Error();
+      auth = resolved.auth;
+    }
     if (kind === "codex") {
       const token = auth.apiKey!;
       const payload = record(JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString()));
@@ -56,7 +86,7 @@ export async function prepareProvider(
         secrets: [token, accountId],
       };
     }
-    const base = config?.baseUrl ?? auth.baseUrl ?? provider.baseUrl;
+    const base = credentialOverride?.baseUrl ?? config?.baseUrl ?? auth.baseUrl ?? provider.baseUrl;
     if (!base) throw new Error();
     const baseUrl = modelsEndpoint(base).href.slice(0, -"/models".length);
     const headers = new Headers({ accept: "application/json" });

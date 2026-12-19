@@ -13,12 +13,19 @@ import {
   writeFileAtomic,
   writeManifest,
 } from "./config";
-import { API_PORT, CLI_VERSION, PROJECT_NAME } from "./constants";
+import { CLI_VERSION, API_PORT, PROJECT_NAME } from "./constants";
+import {
+  detectReusableLogins,
+  type DetectedLogin,
+  type LoginDetectionOptions,
+} from "./detected-logins";
 import { requireComposeProject } from "./docker";
 import { dockerMissing, renderDockerRequired, startDockerDesktop } from "./docker-preflight";
 import { printDoctor, runDoctor, suggestApiPort } from "./doctor";
+import { detectCliSpaceMode, detectInstallationSpaceMode } from "./enterprise-guard";
 import { CliError } from "./errors";
 import { checkHealth } from "./health";
+import { cliTranslate } from "./localization";
 import type { CommandRunner } from "./process";
 import { inspectPublicReadiness } from "./public-readiness";
 import { printSetupCancelled, waitForAutomaticSetup } from "./setup-countdown";
@@ -140,6 +147,20 @@ export interface SetupCommandOptions {
 export const supportsInteractiveSelection = (
   environment: NodeJS.ProcessEnv = process.env
 ): boolean => environment.TERM?.toLowerCase() !== "dumb";
+
+/**
+ * Inspect reusable host logins for personal setups only.
+ * In enterprise employee instances, never scan or import host Codex/Claude/Google logins or API keys.
+ */
+export const detectSetupHostCredentials = (
+  paths: InstallationPaths,
+  options: LoginDetectionOptions = {}
+): DetectedLogin[] => {
+  if (detectInstallationSpaceMode(paths, options.env ?? process.env) === "enterprise") {
+    return [];
+  }
+  return detectReusableLogins({ ...options, paths });
+};
 
 /** Ctrl-C reaches Docker Compose too, which stops and exits 130. */
 const interrupted = (error: unknown): boolean =>
@@ -663,6 +684,10 @@ const setupCommandUnlocked = async (
   const project = requireComposeProject(paths, runner, manifest.projectName || PROJECT_NAME);
   const previousEnvironment = readFileSync(paths.environment, "utf8");
   const current = new Map(parseEnvironment(previousEnvironment));
+  const spaceMode =
+    detectCliSpaceMode(current) === "enterprise" || detectCliSpaceMode(process.env) === "enterprise"
+      ? "enterprise"
+      : "personal";
   const initialHealth = await checkHealth(paths);
   const running = runningServices(project);
   const fresh = options.fresh ?? !manifest.ownerUsername;
@@ -680,6 +705,14 @@ const setupCommandUnlocked = async (
       : options.detectedPrivateHost;
   const previousApiPort = current.get("OUTCOMEGO_API_PORT");
   const notes: Array<{ text: string; tone: MessageTone }> = [];
+  if (spaceMode === "enterprise") {
+    notes.push({
+      text: cliTranslate(
+        "Enterprise employee instance detected. Models are managed centrally by OutcomeGo Hub; host logins and personal API keys are never scanned or imported."
+      ),
+      tone: "info",
+    });
+  }
   if (manifest.version !== CLI_VERSION) {
     notes.push({ text: `Installed server release: v${manifest.version}.`, tone: "muted" });
   }
@@ -1014,11 +1047,23 @@ const setupCommandUnlocked = async (
     { label: "Server", value: configuration.publicUrl },
     { label: "Username", value: configuration.ownerUsername },
   ]);
-  presentation.next(
-    "Next: open the OutcomeGo app and sign in with this server and username.",
-    APP_DOWNLOADS,
-    "The app will help you connect a model and create your first bot."
-  );
+  if (spaceMode === "enterprise") {
+    presentation.next(
+      cliTranslate(
+        'Next: open the OutcomeGo app, enable "Connect to Enterprise", and sign in with your enterprise account.'
+      ),
+      APP_DOWNLOADS,
+      cliTranslate(
+        "Models are managed centrally by OutcomeGo Hub; no local model setup is required."
+      )
+    );
+  } else {
+    presentation.next(
+      "Next: open the OutcomeGo app and sign in with this server and username.",
+      APP_DOWNLOADS,
+      "The app will help you connect a model and create your first bot."
+    );
+  }
 };
 
 export const setupCommand = async (

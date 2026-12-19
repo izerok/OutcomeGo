@@ -83,7 +83,7 @@ final class InferenceSettingsTests: XCTestCase {
     XCTAssertEqual(ModelSetupCatalog.others(settings.providers).map(\.id), ["groq"])
     XCTAssertEqual(
       ModelSetupCatalog.featured.map(\.id),
-      ["openai-codex", "claude-code", "openai", "anthropic", "openrouter"])
+      ["openai-codex", "claude-code", "google-ai-ultra", "openai", "anthropic", "openrouter"])
   }
   func testProviderFailuresReadAsSentences() {
     XCTAssertEqual(

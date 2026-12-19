@@ -2,6 +2,7 @@ import { outcomeGoCompatibility } from "@outcomego/contracts/version-compatibili
 import { clientErrorMessage } from "@outcomego/product-core/redaction";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { isEnterpriseSpace, refreshAuthSession } from "../../client/auth";
 import { isHostedWebMode } from "../../client/runtime-url";
 import { useServerUpdateStatus } from "../../hooks/use-server-update-status";
 import { OUTCOMEGO_DEEP_LINK_EVENT } from "../../lib/app-deep-links";
@@ -11,7 +12,9 @@ import { requestDesktopUpdateRestart } from "../../lib/desktop-update";
 export const VERSION_MISMATCH_TOAST_ID = "outcomego-version-mismatch";
 
 export function VersionMismatchBanner(props: { showReview?: boolean }) {
-  if (isHostedWebMode()) return null;
+  // Enterprise spaces enforce tripartite compatibility authoritatively via Hub + AuthGate;
+  // never poll the employee instance's personal updater or trigger refreshAuthSession() loops.
+  if (isHostedWebMode() || isEnterpriseSpace()) return null;
   return <DesktopVersionMismatchBanner {...props} />;
 }
 
@@ -120,6 +123,15 @@ function DesktopVersionMismatchBanner({ showReview = true }: { showReview?: bool
 
   useEffect(() => {
     if (loading || !status || !compatibility) return;
+    // Enterprise spaces enforce hard blocking via AuthGate instead of a dismissible toast.
+    if (
+      isEnterpriseSpace() &&
+      (compatibility === "client-update-required" || compatibility === "server-update-required")
+    ) {
+      toast.dismiss(VERSION_MISMATCH_TOAST_ID);
+      void refreshAuthSession();
+      return;
+    }
     // A local installation version without a live protocol response cannot
     // establish incompatibility. Keep unknown status in Update settings only.
     if (

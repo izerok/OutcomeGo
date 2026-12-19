@@ -1,4 +1,8 @@
-import { pluginManagementRoutes } from "./plugin-management";
+import {
+  assertEnterpriseConnectionAllowed,
+  assertEnterprisePluginActionAllowed,
+  pluginManagementRoutes,
+} from "./plugin-management";
 import { PluginOAuthStartInput, PluginOAuthCallbackInput, PluginOAuthManualInput } from "@outcomego/contracts/plugin-management";
 import { pluginOAuthPage } from "./plugin-oauth-page";
 import {
@@ -14,6 +18,10 @@ import {
   SetMcpInstructionsInput,
 } from "@outcomego/contracts";
 import { json, parseBody } from "../http";
+import {
+  assertEnterpriseCustomMcpAllowed,
+  assertEnterprisePluginAllowed,
+} from "../services/model-governance";
 import { type RouteContext, run } from "./context";
 import { bodyRoute, dispatchRoutes, effectRoute } from "./dispatch";
 
@@ -45,6 +53,7 @@ export async function pluginMutationRoutes(context: RouteContext): Promise<Respo
   );
   if (request.method === "POST" && connectionActionMatch?.[1]) {
     if (connectionActionMatch[2] === "connect") {
+      await assertEnterpriseConnectionAllowed(app, connectionActionMatch[1]);
       return json(await run(app.plugins.connect(connectionActionMatch[1], context.authenticatedSessionId)));
     }
     return json(await run(app.disconnectPlugin(connectionActionMatch[1])));
@@ -67,6 +76,7 @@ export async function pluginMutationRoutes(context: RouteContext): Promise<Respo
     return json(await run(app.plugins.pollDeviceLink(deviceLinkPollMatch[1])));
   const connectionAccountMatch = path.match(/^\/api\/plugin-connections\/([^/]+)\/accounts$/);
   if (request.method === "POST" && connectionAccountMatch?.[1]) {
+    await assertEnterpriseConnectionAllowed(app, connectionAccountMatch[1]);
     const input = await parseBody(request, ConnectPluginInput);
     return json(await run(app.addPluginAccount(connectionAccountMatch[1], input.alias ?? "")), 201);
   }
@@ -77,6 +87,7 @@ export async function pluginMutationRoutes(context: RouteContext): Promise<Respo
   const cancelAuthenticationMatch = path.match(/^\/api\/plugin-connections\/([^/]+)\/authenticate\/cancel$/);
   const manualCallbackMatch = path.match(/^\/api\/plugin-connections\/([^/]+)\/authenticate\/manual$/);
   if (request.method === "POST" && manualCallbackMatch?.[1]) {
+    await assertEnterpriseConnectionAllowed(app, manualCallbackMatch[1]);
     // Schema diagnostics can echo rejected values. Never return a pasted authorization code.
     const input = await parseBody(request, PluginOAuthManualInput).catch(() => {
       throw new ApiError(400, "plugin_oauth_callback_invalid", "Paste the complete callback URL from your browser address bar.");
@@ -85,6 +96,7 @@ export async function pluginMutationRoutes(context: RouteContext): Promise<Respo
   }
   const desktopCallbackMatch = path.match(/^\/api\/plugin-connections\/([^/]+)\/authenticate\/callback$/);
   if (request.method === "POST" && desktopCallbackMatch?.[1]) {
+    await assertEnterpriseConnectionAllowed(app, desktopCallbackMatch[1]);
     const input = await parseBody(request, PluginOAuthCallbackInput);
     return json(await run(app.plugins.finishDesktopAuthentication(
       desktopCallbackMatch[1], input, context.authenticatedSessionId
@@ -99,11 +111,21 @@ export async function pluginMutationRoutes(context: RouteContext): Promise<Respo
       context.authenticatedSessionId, typeof input.redirectUrl === "string" ? input.redirectUrl : undefined)));
   }
   if (request.method === "POST" && connectionAuthenticateMatch?.[1]) {
+    await assertEnterpriseConnectionAllowed(app, connectionAuthenticateMatch[1]);
     const input = await parseBody(request, PluginOAuthStartInput);
     return json(
       await run(app.plugins.authenticate(connectionAuthenticateMatch[1], input.force === true,
         input.redirectUrl ? { redirectUrl: input.redirectUrl, sessionId: context.authenticatedSessionId } : undefined, context.authenticatedSessionId))
     );
+  }
+
+  const pluginEnvironmentMatch = path.match(/^\/api\/plugins\/([^/]+)\/environment$/);
+  if (request.method === "PUT" && pluginEnvironmentMatch?.[1]) {
+    await assertEnterprisePluginActionAllowed(app, decodeURIComponent(pluginEnvironmentMatch[1]));
+  }
+  const connectionWriteMatch = path.match(/^\/api\/plugin-connections\/([^/]+)\/(configure|restart)$/);
+  if (request.method === "POST" && connectionWriteMatch?.[1]) {
+    await assertEnterpriseConnectionAllowed(app, connectionWriteMatch[1]);
   }
 
   return dispatchRoutes(context, routes);
@@ -123,14 +145,24 @@ const routes = [
     "POST",
     "/api/plugins/install",
     InstallPluginInput,
-    ({ app }, id, input) => app.installPlugin(input.pluginKey, input.values),
+    ({ app }, id, input) => {
+      if (!app.plugins?.enterprisePluginPolicy?.isEnterpriseManaged()) {
+        assertEnterprisePluginAllowed(input.pluginKey);
+      }
+      return app.installPlugin(input.pluginKey, input.values);
+    },
     201
   ),
   bodyRoute(
     "POST",
     "/api/plugins/custom-mcp",
     AddCustomMcpInput,
-    ({ app }, id, input) => app.addCustomMcp(input),
+    ({ app }, id, input) => {
+      if (!app.plugins?.enterprisePluginPolicy?.isEnterpriseManaged()) {
+        assertEnterpriseCustomMcpAllowed();
+      }
+      return app.addCustomMcp(input);
+    },
     201
   ),
   effectRoute("DELETE", /^\/api\/plugins\/([^/]+)$/, ({ app }, id) =>

@@ -81,9 +81,10 @@ try {
   }, backend.url.origin);
   const open = async () => {
     await page.goto(`${vite.resolvedUrls!.local[0]}test/browser/transcription-settings.html`);
+    await page.getByRole("button", { name: "Transcription service" }).click();
     await page.getByPlaceholder("••••A7z9").waitFor();
   };
-  const save = page.getByRole("button", { name: "Save", exact: true });
+  const save = page.getByRole("button", { name: "Save transcription settings", exact: true });
   const key = page.getByLabel("Transcription API key");
   const language = page.getByLabel("Transcription language");
   const deleteKey = page.getByRole("button", { name: "Delete key", exact: true });
@@ -147,6 +148,7 @@ try {
   await page.getByPlaceholder("••••B8x2").waitFor();
   assert((await key.inputValue()) === "", "Saving a replacement clears plaintext from the input");
   await page.reload();
+  await page.getByRole("button", { name: "Transcription service" }).click();
   await page.getByPlaceholder("••••B8x2").waitFor();
   assert(
     (await store.credentials()).apiKey === "synthetic-key-B8x2",
@@ -195,6 +197,7 @@ try {
     await save.click();
     await page.getByPlaceholder("••••B8x2").waitFor();
     await page.reload();
+    await page.getByRole("button", { name: "Transcription service" }).click();
     await page.getByPlaceholder("••••B8x2").waitFor();
     assert(
       (await store.credentials()).apiKey === "synthetic-key-B8x2" && await language.inputValue() === "de",
@@ -219,15 +222,17 @@ try {
       (window as any).transcriptionFixture = { baseUrl };
     }, backend.url.origin);
     const pause = (ms = 1800) => demo.waitForTimeout(ms);
+    const notes = demo.locator(".transcription-settings");
     const demoKey = demo.getByLabel("Transcription API key");
-    const demoSave = demo.getByRole("button", { name: "Save", exact: true });
+    const demoSave = demo.getByRole("button", { name: "Save transcription settings", exact: true });
     const provider = demo.getByRole("combobox", { name: "Transcription provider" });
     const remove = demo.getByRole("button", { name: "Delete key", exact: true });
     await demo.goto(`${vite.resolvedUrls!.local[0]}test/browser/transcription-settings.html?full`);
     await demo
       .getByRole("navigation", { name: "Settings sections" })
-      .getByRole("button", { name: "Voice notes", exact: true })
+      .getByRole("button", { name: "Voice", exact: true })
       .click();
+    await demo.getByRole("button", { name: "Transcription service" }).click();
     await demo.getByPlaceholder("••••A7z9").waitFor();
     await demoKey.scrollIntoViewIfNeeded();
     await pause(2500);
@@ -235,8 +240,8 @@ try {
     await demo.getByRole("option", { name: "Deepgram", exact: true }).click();
     await pause();
     await demoSave.click();
-    await demo.getByRole("alert").filter({ hasText: "replacement key" }).waitFor();
-    await demo.getByRole("alert").scrollIntoViewIfNeeded();
+    await notes.getByRole("alert").filter({ hasText: "replacement key" }).waitFor();
+    await notes.getByRole("alert").scrollIntoViewIfNeeded();
     await pause(3000);
     await provider.click();
     await demo.getByRole("option", { name: "OpenAI", exact: true }).click();
@@ -246,19 +251,20 @@ try {
     await demoKey.fill("");
     await demo.getByLabel("Transcription language").fill("fr");
     await demoSave.click();
-    await demo.getByRole("status").filter({ hasText: "Saved." }).waitFor();
-    await demo.getByRole("status").scrollIntoViewIfNeeded();
+    await notes.getByRole("status").filter({ hasText: "Saved." }).waitFor();
+    await notes.getByRole("status").scrollIntoViewIfNeeded();
     await pause();
     await demoKey.pressSequentially("synthetic-key-B8x2", { delay: 90 });
     await demoSave.click();
     await demo.getByPlaceholder("••••B8x2").waitFor();
-    await demo.getByRole("status").scrollIntoViewIfNeeded();
+    await notes.getByRole("status").scrollIntoViewIfNeeded();
     await pause(2500);
     await demo.reload();
     await demo
       .getByRole("navigation", { name: "Settings sections" })
-      .getByRole("button", { name: "Voice notes", exact: true })
+      .getByRole("button", { name: "Voice", exact: true })
       .click();
+    await demo.getByRole("button", { name: "Transcription service" }).click();
     await demo.getByPlaceholder("••••B8x2").waitFor();
     await demoKey.scrollIntoViewIfNeeded();
     await pause();
@@ -269,14 +275,14 @@ try {
     await demo.getByRole("switch", { name: "Enable voice notes" }).click();
     await remove.click();
     await demoSave.click();
-    await demo.getByRole("status").filter({ hasText: "Saved." }).waitFor();
-    await demo.getByRole("status").scrollIntoViewIfNeeded();
+    await notes.getByRole("status").filter({ hasText: "Saved." }).waitFor();
+    await notes.getByRole("status").scrollIntoViewIfNeeded();
     await pause(2500);
     await demoKey.pressSequentially("synthetic-key-C9w3", { delay: 90 });
     await demo.getByRole("switch", { name: "Enable voice notes" }).click();
     await demoSave.click();
     await demo.getByPlaceholder("••••C9w3").waitFor();
-    await demo.getByRole("status").scrollIntoViewIfNeeded();
+    await notes.getByRole("status").scrollIntoViewIfNeeded();
     await pause(2500);
     await demo.screenshot({ path: join(output, "desktop-full-final.png") });
     const video = demo.video()!;

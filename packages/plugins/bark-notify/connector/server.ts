@@ -78,16 +78,10 @@ export const createBarkWebhook = (options: BarkOptions) => {
           );
         }
         if (code === 400) {
-          return notificationFailure(
-            String(code),
-            "Bark 服务器拒绝了推送参数，请检查分组、铃声和级别设置。"
-          );
+          return notificationFailure(String(code), "Bark 服务器拒绝了推送参数，请检查分组、铃声和级别设置。");
         }
         if (code === 404) {
-          return notificationFailure(
-            String(code),
-            "Bark 服务器地址不对（找不到 /push 接口），请检查服务器地址。"
-          );
+          return notificationFailure(String(code), "Bark 服务器地址不对（找不到 /push 接口），请检查服务器地址。");
         }
       },
       isRateLimited: (code) => code === 429,

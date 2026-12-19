@@ -66,12 +66,12 @@ final class CalendarSettingsTests: XCTestCase {
 
   func testRequestBodiesCarryTheChosenSettings() throws {
     let account = try JSON.encode(
-      NewCalendarSyncAccount(name: "Mac", kinds: ["todo"], includeTasks: false, writable: true))
+      NewCalendarSyncAccount(name: "Mac", kinds: ["todo"], includeTasks: false, writable: true, includeLinks: true))
     XCTAssertEqual(
       account,
       .object([
         "name": .string("Mac"), "kinds": .array([.string("todo")]), "includeTasks": .bool(false),
-        "writable": .bool(true),
+        "writable": .bool(true), "includeLinks": .bool(true),
       ]))
     let feed = try JSON.encode(NewCalendarSubscription(name: "Phone", kinds: ["todo"], includeLinks: true))
     XCTAssertEqual(feed["includeLinks"], .bool(true))
@@ -108,7 +108,34 @@ final class CalendarSettingsTests: XCTestCase {
     let text = CalendarSettings.shareText(name: "Mac", address: "https://calendar.example.test/caldav/", username: "user-1")
     XCTAssertTrue(text.contains("user-1"))
     XCTAssertFalse(text.contains("secret"))
-    XCTAssertFalse(CalendarSettings.syncKinds.contains("follow_up"))
+  }
+
+  func testOneItemListServesBothConnectionTypes() {
+    // A sync account reads the same items as a subscription; what it may change is decided by the server.
+    XCTAssertTrue(CalendarSettings.itemKinds.contains("follow_up"))
+    XCTAssertTrue(CalendarSettings.itemKinds.contains("routine_run"))
+    XCTAssertEqual(Set(CalendarSettings.itemKinds).count, CalendarSettings.itemKinds.count)
+  }
+
+  func testConnectionsListSubscriptionLinksThenSyncAccounts() async throws {
+    let feeds = try json(feeds)
+    let accounts = try json(accounts)
+    let capabilities = try json(#"{"feeds":true,"syncAccounts":true,"writeBackKinds":["todo"]}"#)
+    let state = try await CalendarSettings.load { path in
+      switch path {
+      case "/api/calendar/capabilities": return capabilities
+      case "/api/calendar/feeds": return feeds
+      case "/api/calendar/sync-accounts": return accounts
+      default: throw APIError("Not found", status: 404)
+      }
+    }
+    let connections = try XCTUnwrap(state?.connections)
+    XCTAssertEqual(connections.map(\.id), ["subscription-f1", "account-a1"])
+    XCTAssertEqual(connections.map(\.name), ["Phone", "Mac"])
+    XCTAssertEqual(connections.map(\.kinds), [["todo", "goal_due"], ["todo"]])
+    // An older server has no sync accounts: the list is only its subscription links.
+    let older = CalendarSettingsState(subscriptions: state?.subscriptions ?? [], syncAccounts: nil)
+    XCTAssertEqual(older.connections.map(\.id), ["subscription-f1"])
   }
 }
 

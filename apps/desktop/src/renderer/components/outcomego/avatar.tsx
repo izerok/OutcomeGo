@@ -13,6 +13,21 @@ import { BotAvatarGlyph } from "./avatar-picker-icons";
 
 import { AvatarChannelContext, useBotAvatarMode } from "./bot-avatar-activity";
 
+/** The only sizes a Bot avatar renders at; add a tier here instead of overriding with `!size-*`. */
+export const BOT_AVATAR_SIZE_CLASS = {
+  xs: "size-4",
+  chip: "size-[18px]",
+  compact: "size-5",
+  sm: "size-[22px]",
+  row: "size-6",
+  md: "size-9",
+  profile: "size-[50px]",
+  lg: "size-16",
+  hero: "size-[118px]",
+  fill: "size-full",
+} as const;
+export type BotAvatarSize = keyof typeof BOT_AVATAR_SIZE_CLASS;
+
 export const BotAvatar = memo(function BotAvatar({
   bot,
   size = "md",
@@ -22,7 +37,7 @@ export const BotAvatar = memo(function BotAvatar({
   className,
 }: {
   bot?: Pick<BotView, "color" | "icon"> & Partial<Pick<BotView, "id" | "hasAvatar" | "updatedAt">>;
-  size?: "xs" | "activity" | "sm" | "md" | "lg";
+  size?: BotAvatarSize;
   mode?: BotAvatarMode;
   channelId?: string;
   /** Compensate for the robot artwork's inset in the expanded conversation list. */
@@ -46,11 +61,7 @@ export const BotAvatar = memo(function BotAvatar({
       className={cn(
         "grid shrink-0 place-items-center overflow-hidden",
         roster && !avatarSource && "overflow-visible",
-        size === "xs" && "size-4",
-        size === "activity" && "size-4",
-        size === "sm" && "size-[22px]",
-        size === "md" && "size-9",
-        size === "lg" && "size-16",
+        BOT_AVATAR_SIZE_CLASS[size],
         className
       )}
     >
@@ -96,7 +107,7 @@ function GroupAvatar({
     const participants = [
       <span className="grid size-full place-items-center rounded-full border-[0.5px] border-border bg-subtle text-[7px] leading-none text-foreground-secondary">{account.initials}</span>,
       ...(imageUrl ? [<img alt="" className="size-full rounded-full object-cover" src={imageUrl} />]
-        : members.map(bot => <BotAvatar bot={bot} className="!size-5" mode="still" />)),
+        : members.map(bot => <BotAvatar bot={bot} size="compact" mode="still" />)),
     ];
     const visible = participants.length > 4 ? [...participants.slice(0, 3), <span className="grid size-full place-items-center text-[10px] text-foreground-secondary">+{participants.length - 3}</span>] : participants;
     return <span className="inline-flex h-5 shrink-0" data-group-avatar="" data-group-avatar-compact="">

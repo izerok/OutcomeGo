@@ -1,14 +1,134 @@
 import AVFAudio
 import Foundation
 
+/// Pure playback cursor & hold state shared between the real iOS AVAudioEngine path
+/// and macOS unit tests. Ensures `playback.ack` never advances while output is held
+/// or after a generation has been stopped.
+public struct LiveVoicePlaybackState: Equatable, Sendable {
+  public private(set) var heldGeneration: UInt32?
+  public private(set) var stoppedGeneration: UInt32?
+  public private(set) var epoch: UInt64 = 0
+  private var pendingHeldAcks: [(generation: UInt32, sequence: UInt32)] = []
+
+  public init() {}
+
+  public var isHeld: Bool { heldGeneration != nil }
+  public var pendingHeldAckCount: Int { pendingHeldAcks.count }
+
+  public func shouldDrop(generation: UInt32) -> Bool {
+    if let stoppedGeneration, generation <= stoppedGeneration { return true }
+    return false
+  }
+
+  /// Prepares to schedule a packet for `generation`. Returns `nil` if the generation
+  /// was already stopped; auto-clears `heldGeneration` when a strictly newer generation arrives.
+  public mutating func prepareSchedule(generation: UInt32) -> (epoch: UInt64, isHeld: Bool)? {
+    guard !shouldDrop(generation: generation) else { return nil }
+    if let held = heldGeneration, generation > held {
+      heldGeneration = nil
+      pendingHeldAcks.removeAll(keepingCapacity: false)
+    }
+    return (epoch, isHeld)
+  }
+
+  public mutating func hold(generation: UInt32) -> Bool {
+    guard !shouldDrop(generation: generation) else { return false }
+    if heldGeneration == generation { return false }
+    heldGeneration = generation
+    return true
+  }
+
+  public mutating func resume(generation: UInt32) -> (resumed: Bool, flushedAcks: [(UInt32, UInt32)]) {
+    guard !shouldDrop(generation: generation), heldGeneration == generation else {
+      return (false, [])
+    }
+    heldGeneration = nil
+    let flushed = pendingHeldAcks.filter { $0.generation == generation }
+    pendingHeldAcks.removeAll(keepingCapacity: false)
+    return (true, flushed)
+  }
+
+  public mutating func stop(through generation: UInt32? = nil) {
+    if let generation {
+      stoppedGeneration = max(stoppedGeneration ?? 0, generation)
+    }
+    if let held = heldGeneration, generation == nil || held <= generation! {
+      heldGeneration = nil
+    }
+    pendingHeldAcks.removeAll(keepingCapacity: false)
+    epoch &+= 1
+  }
+
+  public mutating func reset() {
+    heldGeneration = nil
+    stoppedGeneration = nil
+    pendingHeldAcks.removeAll(keepingCapacity: false)
+    epoch &+= 1
+  }
+
+  /// Evaluates a buffer completion callback from `AVAudioPlayerNode`.
+  /// Returns `true` when `playback.ack` should be emitted immediately; returns `false`
+  /// when the callback belongs to a stopped/stale epoch or is deferred while held.
+  public mutating func onBufferPlayed(epoch callbackEpoch: UInt64, generation: UInt32, sequence: UInt32) -> Bool {
+    guard callbackEpoch == epoch, !shouldDrop(generation: generation) else { return false }
+    if let heldGeneration, heldGeneration == generation {
+      pendingHeldAcks.append((generation, sequence))
+      return false
+    }
+    return true
+  }
+
+  public static func == (lhs: LiveVoicePlaybackState, rhs: LiveVoicePlaybackState) -> Bool {
+    lhs.heldGeneration == rhs.heldGeneration
+      && lhs.stoppedGeneration == rhs.stoppedGeneration
+      && lhs.epoch == rhs.epoch
+      && lhs.pendingHeldAcks.count == rhs.pendingHeldAcks.count
+  }
+}
+
+public protocol LiveVoiceAudioControlling: AnyObject {
+  var isConfigured: Bool { get }
+  var echoCancellationEnabled: Bool { get }
+  func start(
+    onInput: (@Sendable (Data) -> Void)?,
+    onPlaybackAck: (@Sendable (UInt32, UInt32) -> Void)?,
+    onInterruption: (@Sendable () -> Void)?
+  ) throws
+  func holdPlayback(generation: UInt32)
+  func resumePlayback(generation: UInt32)
+  func stopPlayback(through generation: UInt32?)
+  func playOutputPacket(_ packet: Data, generation: UInt32, sequence: UInt32)
+  func stop()
+}
+
+public extension LiveVoiceAudioControlling {
+  func stopPlayback() {
+    stopPlayback(through: nil)
+  }
+}
+
+final class LockedPlaybackState: @unchecked Sendable {
+  private let lock = NSLock()
+  private var state = LiveVoicePlaybackState()
+
+  func withLock<T>(_ body: (inout LiveVoicePlaybackState) -> T) -> T {
+    lock.lock()
+    defer { lock.unlock() }
+    return body(&state)
+  }
+}
+
 #if os(iOS)
-public final class LiveVoiceAudio: NSObject {
+public final class LiveVoiceAudio: NSObject, LiveVoiceAudioControlling {
   private let session = AVAudioSession.sharedInstance()
   private let engine = AVAudioEngine()
   private let player = AVAudioPlayerNode()
+  private let playbackState = LockedPlaybackState()
   private var configured = false
+  private var voiceProcessingEnabled = false
   private var inputHandler: (@Sendable (Data) -> Void)?
   private var playbackAckHandler: (@Sendable (UInt32, UInt32) -> Void)?
+  private var interruptionHandler: (@Sendable () -> Void)?
   private var inputPCM = [Int16]()
   private var inputEncoder: AVAudioConverter?
   private var inputResampler: AVAudioConverter?
@@ -29,8 +149,18 @@ public final class LiveVoiceAudio: NSObject {
     onInput: (@Sendable (Data) -> Void)? = nil,
     onPlaybackAck: (@Sendable (UInt32, UInt32) -> Void)? = nil
   ) throws {
+    try start(onInput: onInput, onPlaybackAck: onPlaybackAck, onInterruption: nil)
+  }
+
+  public func start(
+    onInput: (@Sendable (Data) -> Void)? = nil,
+    onPlaybackAck: (@Sendable (UInt32, UInt32) -> Void)? = nil,
+    onInterruption: (@Sendable () -> Void)? = nil
+  ) throws {
+    playbackState.withLock { $0.reset() }
     inputHandler = onInput
     playbackAckHandler = onPlaybackAck
+    interruptionHandler = onInterruption
     previousCategory = session.category
     previousMode = session.mode
     previousOptions = session.categoryOptions
@@ -41,7 +171,13 @@ public final class LiveVoiceAudio: NSObject {
       options: [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers]
     )
     try session.setActive(true)
-    try engine.inputNode.setVoiceProcessingEnabled(true)
+    do {
+      try engine.inputNode.setVoiceProcessingEnabled(true)
+    } catch {
+      // Continue without hardware AEC; hello reports the real voice-processing state
+      // so the server disables automatic barge-in and the UI shows explicit Stop.
+    }
+    voiceProcessingEnabled = engine.inputNode.isVoiceProcessingEnabled
 
     let inputFormat = engine.inputNode.outputFormat(forBus: 0)
     guard let pcmFormat = AVAudioFormat(
@@ -75,21 +211,57 @@ public final class LiveVoiceAudio: NSObject {
     configured = true
   }
 
+  /// Pauses playback cleanly without discarding queued unplayed buffers or advancing `playback.ack`.
+  public func holdPlayback(generation: UInt32) {
+    let didHold = playbackState.withLock { $0.hold(generation: generation) }
+    guard didHold, configured else { return }
+    player.pause()
+  }
+
+  /// Resumes playback from the exact held cursor when the generation matches and was not stopped.
+  public func resumePlayback(generation: UInt32) {
+    let result = playbackState.withLock { $0.resume(generation: generation) }
+    guard result.resumed else { return }
+    for (ackGen, ackSeq) in result.flushedAcks {
+      playbackAckHandler?(ackGen, ackSeq)
+    }
+    if configured, !player.isPlaying {
+      player.play()
+    }
+  }
+
   public func stopPlayback() {
+    stopPlayback(through: nil)
+  }
+
+  public func stopPlayback(through generation: UInt32?) {
+    playbackState.withLock { $0.stop(through: generation) }
     player.stop()
     player.reset()
   }
 
   public func playOutputPacket(_ packet: Data, generation: UInt32, sequence: UInt32) {
-    guard configured, let decoded = decode(packet) else { return }
-    player.scheduleBuffer(decoded, completionCallbackType: .dataPlayedBack) { @Sendable [playbackAckHandler] _ in
-      playbackAckHandler?(generation, sequence)
+    let scheduleInfo = playbackState.withLock { $0.prepareSchedule(generation: generation) }
+    guard configured, let scheduleInfo, let decoded = decode(packet) else { return }
+    let callbackEpoch = scheduleInfo.epoch
+    let playbackStateRef = playbackState
+    let ackHandler = playbackAckHandler
+    player.scheduleBuffer(decoded, completionCallbackType: .dataPlayedBack) { @Sendable _ in
+      let emitNow = playbackStateRef.withLock {
+        $0.onBufferPlayed(epoch: callbackEpoch, generation: generation, sequence: sequence)
+      }
+      if emitNow {
+        ackHandler?(generation, sequence)
+      }
     }
-    if !player.isPlaying { player.play() }
+    if !scheduleInfo.isHeld, !player.isPlaying {
+      player.play()
+    }
   }
 
   public func stop() {
     NotificationCenter.default.removeObserver(self)
+    playbackState.withLock { $0.reset() }
     engine.inputNode.removeTap(onBus: 0)
     player.stop()
     player.reset()
@@ -102,6 +274,7 @@ public final class LiveVoiceAudio: NSObject {
     outputOpusFormat = nil
     inputHandler = nil
     playbackAckHandler = nil
+    interruptionHandler = nil
     if let previousCategory, let previousMode, let previousOptions {
       try? session.setCategory(previousCategory, mode: previousMode, options: previousOptions)
     }
@@ -109,10 +282,12 @@ public final class LiveVoiceAudio: NSObject {
     self.previousCategory = nil
     self.previousMode = nil
     self.previousOptions = nil
+    voiceProcessingEnabled = false
     configured = false
   }
 
   public var isConfigured: Bool { configured }
+  public var echoCancellationEnabled: Bool { voiceProcessingEnabled }
 
   private func installInputTap(inputFormat: AVAudioFormat) {
     engine.inputNode.installTap(onBus: 0, bufferSize: AVAudioFrameCount(frameSize), format: inputFormat) {
@@ -240,11 +415,13 @@ public final class LiveVoiceAudio: NSObject {
       let interruption = AVAudioSession.InterruptionType(rawValue: type)
     else { return }
     if interruption == .began {
-      stopPlayback()
+      stopPlayback(through: nil)
+      interruptionHandler?()
     } else if interruption == .ended {
       try? session.setActive(true)
       if configured, !engine.isRunning { try? engine.start() }
-      if configured, !player.isPlaying { player.play() }
+      let isHeld = playbackState.withLock { $0.isHeld }
+      if configured, !isHeld, !player.isPlaying { player.play() }
     }
   }
 
@@ -252,7 +429,10 @@ public final class LiveVoiceAudio: NSObject {
     guard let reasonValue = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
       let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue)
     else { return }
-    if reason == .oldDeviceUnavailable { stopPlayback() }
+    if reason == .oldDeviceUnavailable {
+      stopPlayback(through: nil)
+      interruptionHandler?()
+    }
   }
 
   @objc private func handleMediaServicesReset(_ notification: Notification) {
@@ -283,20 +463,44 @@ public final class LiveVoiceAudio: NSObject {
   }
 }
 #else
-public final class LiveVoiceAudio {
+public final class LiveVoiceAudio: LiveVoiceAudioControlling {
+  private let playbackState = LockedPlaybackState()
   public init() {}
   public func start(
     onInput: (@Sendable (Data) -> Void)? = nil,
     onPlaybackAck: (@Sendable (UInt32, UInt32) -> Void)? = nil
+  ) throws {
+    try start(onInput: onInput, onPlaybackAck: onPlaybackAck, onInterruption: nil)
+  }
+  public func start(
+    onInput: (@Sendable (Data) -> Void)? = nil,
+    onPlaybackAck: (@Sendable (UInt32, UInt32) -> Void)? = nil,
+    onInterruption: (@Sendable () -> Void)? = nil
   ) throws {
     throw NSError(
       domain: "OutcomeGo.LiveVoice", code: 1,
       userInfo: [NSLocalizedDescriptionKey: "Live voice audio is only available on iOS."]
     )
   }
-  public func stopPlayback() {}
-  public func playOutputPacket(_ packet: Data, generation: UInt32, sequence: UInt32) {}
-  public func stop() {}
+  public func holdPlayback(generation: UInt32) {
+    _ = playbackState.withLock { $0.hold(generation: generation) }
+  }
+  public func resumePlayback(generation: UInt32) {
+    _ = playbackState.withLock { $0.resume(generation: generation) }
+  }
+  public func stopPlayback() {
+    stopPlayback(through: nil)
+  }
+  public func stopPlayback(through generation: UInt32?) {
+    playbackState.withLock { $0.stop(through: generation) }
+  }
+  public func playOutputPacket(_ packet: Data, generation: UInt32, sequence: UInt32) {
+    _ = playbackState.withLock { $0.prepareSchedule(generation: generation) }
+  }
+  public func stop() {
+    playbackState.withLock { $0.reset() }
+  }
   public var isConfigured: Bool { false }
+  public var echoCancellationEnabled: Bool { false }
 }
 #endif

@@ -3,15 +3,26 @@ import type { ChannelKind, RunView } from "@outcomego/contracts";
 /**
  * Stop-after-send wiring for the composer.
  *
- * A direct chat stops its one active run; a group chat stops the whole
- * round, because stopping a single member would let the round advance to
- * the next member. Everything here is pure so the state machine can be
- * unit-tested without rendering the composer.
+ * A direct chat stops its one active run. A group chat offers a choice:
+ * stop the current bot only (its turn ends, the queued members behind it
+ * are untouched and the round relays on), or stop all (the whole round
+ * ends and nobody relays). Everything here is pure so the state machine
+ * can be unit-tested without rendering the composer.
  */
 
 export type StopTarget =
   | { kind: "run"; runId: string }
-  | { kind: "channel-round"; channelId: string; expectedRunIds: readonly string[] };
+  | {
+      kind: "channel-round";
+      channelId: string;
+      expectedRunIds: readonly string[];
+      /**
+       * Running members at click time. Only these settle the stopping
+       * state: queued work behind the round is preserved by the server,
+       * so waiting for it would wedge the button in "Stopping…".
+       */
+      targetedRunIds: readonly string[];
+    };
 
 export interface StopApi {
   cancelRun: (runId: string) => Promise<unknown>;
@@ -41,42 +52,71 @@ export interface StopOutcome {
 const isActiveRun = (run: RunView): boolean =>
   run.status === "queued" || run.status === "running";
 
-/** Ids of the channel's queued/running runs, as seen at click time. */
+/**
+ * Scheduled work, never a stop target. A direct routine carries origin
+ * "routine"; a group routine's member runs carry origin "group" and are
+ * marked by the server instead.
+ */
+export const isRoutineRun = (run: RunView): boolean =>
+  run.origin === "routine" || run.routine === true;
+
+/**
+ * Ids of the channel's queued/running non-routine runs, as seen at click
+ * time: the expected set a whole-round stop names, so the server can tell
+ * this round from a newer one. Routine runs are not named — they are not
+ * the stop's business.
+ */
 export const channelActiveRunIds = (
   runs: readonly RunView[],
   channelId: string
 ): string[] =>
-  runs.filter((run) => run.channelId === channelId && isActiveRun(run)).map((run) => run.id);
+  runs
+    .filter((run) => run.channelId === channelId && isActiveRun(run) && !isRoutineRun(run))
+    .map((run) => run.id);
+
+/**
+ * Ids of the channel's running non-routine runs: the members a whole-round
+ * stop actually ends. Queued runs are preserved by the server, so they
+ * must not hold the stopping state open.
+ */
+export const channelRunningRunIds = (
+  runs: readonly RunView[],
+  channelId: string
+): string[] =>
+  runs
+    .filter((run) => run.channelId === channelId && run.status === "running" && !isRoutineRun(run))
+    .map((run) => run.id);
 
 /**
  * Whether a group round can be stopped right now. A queued-only round (for
- * example a routine waiting its turn) has no running chain to stop, so it
- * must not light the stop button.
+ * example a routine waiting its turn) has no running chain to stop, and a
+ * round where only a routine is generating is scheduled work — neither
+ * must light the stop button.
  */
 export const groupRoundStoppable = (runs: readonly RunView[], channelId: string): boolean =>
-  runs.some((run) => run.channelId === channelId && run.status === "running");
+  runs.some(
+    (run) => run.channelId === channelId && run.status === "running" && !isRoutineRun(run)
+  );
 
 /**
- * The direct-chat run a stop should target: the channel's active run,
- * preferring a running one over a queued one. Routine runs are excluded —
- * they are scheduled work, not the reply the user is watching — so a
- * routine running alongside the user's queued reply never becomes the
- * stop target.
+ * The direct-chat run a stop should target: the newest running one.
+ * Queued runs are messages that have not started generating, so they are
+ * never the target and survive the stop — the same rule the mobile
+ * clients apply. Routine runs are excluded too: they are scheduled work,
+ * not the reply the user is watching.
  */
 export const selectStoppableRun = (
   runs: readonly RunView[],
   channelId: string
 ): RunView | undefined =>
   runs
-    .filter((run) => run.channelId === channelId && isActiveRun(run) && run.origin !== "routine")
-    .sort((left, right) => {
-      const rank = (run: RunView) => (run.status === "running" ? 0 : 1);
-      return (
-        rank(left) - rank(right) ||
-        right.createdAt.localeCompare(left.createdAt) ||
-        right.id.localeCompare(left.id)
-      );
-    })[0];
+    .filter(
+      (run) => run.channelId === channelId && run.status === "running" && !isRoutineRun(run)
+    )
+    .sort(
+      (left, right) =>
+        right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id)
+    )[0];
 
 /** Which stop, if any, the composer should offer for this channel right now. */
 export const stopTargetFor = (input: {
@@ -85,6 +125,7 @@ export const stopTargetFor = (input: {
   activeRunId?: string | null;
   groupRunning: boolean;
   groupActiveRunIds?: readonly string[];
+  groupRunningRunIds?: readonly string[];
 }): StopTarget | null => {
   if (input.channelKind === "group")
     return input.groupRunning
@@ -92,11 +133,63 @@ export const stopTargetFor = (input: {
           kind: "channel-round",
           channelId: input.channelId,
           expectedRunIds: input.groupActiveRunIds ?? [],
+          targetedRunIds: input.groupRunningRunIds ?? [],
         }
       : null;
   if (input.channelKind === "bot_dm" && input.activeRunId)
     return { kind: "run", runId: input.activeRunId };
   return null;
+};
+
+/**
+ * The two stops a group composer offers. `current` cancels only the member
+ * generating right now; the queue behind it survives and the round relays
+ * to the next member. `all` ends the whole round with no relay.
+ */
+export type GroupStopChoice = "current" | "all";
+
+/**
+ * The group member a "stop current bot" should cancel: the newest running
+ * run in the channel. Queued members have not started generating and are
+ * never the target — stopping the current bot must not discard them — and
+ * a routine running alongside is scheduled work, not the reply being
+ * watched. With concurrent rounds the newest running member is the one
+ * most recently seen generating.
+ */
+export const selectCurrentGroupRun = (
+  runs: readonly RunView[],
+  channelId: string
+): RunView | undefined =>
+  runs
+    .filter(
+      (run) => run.channelId === channelId && run.status === "running" && !isRoutineRun(run)
+    )
+    .sort(
+      (left, right) =>
+        right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id)
+    )[0];
+
+/**
+ * Resolves a group stop choice to its target at click time. `current`
+ * needs a running member to cancel; without one (the round ended while
+ * the menu was open) it resolves to null rather than falling back to
+ * stopping everything the user did not choose.
+ */
+export const groupStopTargetFor = (input: {
+  choice: GroupStopChoice;
+  channelId: string;
+  currentRunId?: string | null;
+  groupActiveRunIds?: readonly string[];
+  groupRunningRunIds?: readonly string[];
+}): StopTarget | null => {
+  if (input.choice === "current")
+    return input.currentRunId ? { kind: "run", runId: input.currentRunId } : null;
+  return {
+    kind: "channel-round",
+    channelId: input.channelId,
+    expectedRunIds: input.groupActiveRunIds ?? [],
+    targetedRunIds: input.groupRunningRunIds ?? [],
+  };
 };
 
 export type ComposerTrailingAction = "send" | "stop" | "stopping" | "voice";

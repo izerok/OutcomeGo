@@ -10,7 +10,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -77,9 +76,11 @@ class CalendarSettingsTest {
             json("""{"id":"a2","name":"Tablet","kinds":["todo","scheduled_once"],"includeTasks":false,"writable":true,"includeLinks":false,"createdAt":"x","lastUsedAt":null,
                 "serverUrl":"https://calendar.example.test/caldav/","username":"user-1","password":"secret-1","insecureTransport":false}""")
         }
-        val created = LiveFeatureGateway(api).createCalendarSyncAccount(NewCalendarSyncAccount("Tablet", listOf("todo", "scheduled_once"), includeTasks = false, writable = true)).getOrThrow()
+        val created = LiveFeatureGateway(api).createCalendarSyncAccount(NewCalendarSyncAccount("Tablet", listOf("todo", "scheduled_once"), includeTasks = false, writable = true, includeLinks = true)).getOrThrow()
         assertEquals(Triple(HttpMethod.POST, "/api/calendar/sync-accounts", true), Triple(api.calls[0].first, api.calls[0].second, api.calls[0].third!!["writable"].toString().toBoolean()))
         assertEquals("Tablet", api.calls[0].third!!["name"]!!.toString().trim('"'))
+        // The link setting a subscription already had is now offered for a sync account too.
+        assertEquals("true", api.calls[0].third!!["includeLinks"].toString())
         assertEquals(listOf("user-1", "secret-1"), listOf(created.username, created.password))
         val secret = created.secret()
         assertEquals("https://calendar.example.test/caldav/", secret.serverUrl)
@@ -120,10 +121,37 @@ class CalendarSettingsTest {
         val text = calendarShareText("Mac", "https://calendar.example.test/caldav/", "user-1")
         assertTrue(text.contains("user-1"))
         assertFalse(text.contains("secret"))
-        assertNotNull(CALENDAR_SYNC_KINDS.firstOrNull { it == "todo" })
-        // A sync account cannot carry kinds the writer does not know.
-        assertFalse(CALENDAR_SYNC_KINDS.contains("follow_up"))
         assertEquals("To-dos", calendarKindLabel("todo", chinese = false))
         assertEquals("待办", calendarKindLabel("todo", chinese = true))
+    }
+
+    @Test
+    fun oneItemListServesBothConnectionTypes() {
+        // A sync account reads the same items as a subscription; what it may change is decided by the server.
+        assertTrue(CALENDAR_ITEM_KINDS.contains("follow_up"))
+        assertTrue(CALENDAR_ITEM_KINDS.contains("routine_run"))
+        assertEquals(CALENDAR_ITEM_KINDS.size, CALENDAR_ITEM_KINDS.toSet().size)
+        assertTrue(CALENDAR_ITEM_KINDS.none { calendarKindLabel(it, chinese = false) == it })
+    }
+
+    @Test
+    fun connectionsListSubscriptionLinksThenSyncAccounts() = runBlocking {
+        val api = FakeApi { _, path, _ ->
+            when (path) {
+                "/api/calendar/capabilities" -> json("""{"feeds":true,"syncAccounts":true,"writeBackKinds":["todo"]}""")
+                "/api/calendar/feeds" -> json(feeds)
+                "/api/calendar/sync-accounts" -> json(accounts)
+                else -> throw notFound()
+            }
+        }
+        val state = LiveFeatureGateway(api).loadCalendarSettings().getOrThrow()!!
+        val connections = state.connections()
+        assertEquals(listOf("f1", "a1"), connections.map { it.id })
+        assertEquals(listOf("Phone", "Mac"), connections.map { it.name })
+        assertEquals(listOf(listOf("todo", "goal_due"), listOf("todo")), connections.map { it.kinds })
+        assertTrue(connections[0] is CalendarConnection.Subscription)
+        assertTrue(connections[1] is CalendarConnection.Account)
+        // An older server has no sync accounts: the list is only its subscription links.
+        assertEquals(listOf("f1"), state.copy(syncAccounts = null).connections().map { it.id })
     }
 }

@@ -9,6 +9,7 @@ import {
   type UserLocationState,
 } from "@outcomego/contracts/user-location";
 import type { Prisma, PrismaClient } from "@outcomego/db";
+import { getServerSpaceConfig } from "../space-mode";
 
 const clearedFix = {
   latitude: null,
@@ -163,10 +164,15 @@ export class UserLocationService {
     this.requireEnabled();
     let ownerKey = "local";
     if (this.authMode === "required") {
-      const users = await this.prisma.user.findMany({ select: { id: true }, take: 2 });
-      if (users.length !== 1)
-        return unavailableUserLocation("A single deployment owner could not be identified.");
-      ownerKey = `user:${users[0]!.id}`;
+      const space = getServerSpaceConfig();
+      if (space.spaceKind === "enterprise" && space.enterpriseOwnerUserId) {
+        ownerKey = `user:${space.enterpriseOwnerUserId}`;
+      } else {
+        const users = await this.prisma.user.findMany({ select: { id: true }, take: 2 });
+        if (users.length !== 1)
+          return unavailableUserLocation("A single deployment owner could not be identified.");
+        ownerKey = `user:${users[0]!.id}`;
+      }
     }
     const row = await this.prisma.userLocation.findUnique({ where: { ownerKey } });
     return userLocationToolResult(row?.sharingEnabled ? row : null);

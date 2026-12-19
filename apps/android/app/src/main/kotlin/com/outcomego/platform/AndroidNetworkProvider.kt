@@ -39,10 +39,14 @@ object AndroidNetworkProvider {
     }
 
     fun stop(context: Context) {
-        context.startService(
-            android.content.Intent(context, AndroidNetworkProviderForegroundService::class.java)
-                .setAction(ACTION_STOP),
-        )
+        val stopped = runCatching {
+            context.stopService(
+                android.content.Intent(context, AndroidNetworkProviderForegroundService::class.java),
+            )
+        }.getOrDefault(false)
+        if (!stopped) {
+            publish(ProviderSnapshot())
+        }
     }
 
     internal fun publish(snapshot: ProviderSnapshot) {
@@ -108,14 +112,29 @@ class AndroidNetworkProviderController(
             ),
         )
         val enrollmentClient = MobileEnrollmentClient(AndroidProviderHttpClient())
+        val hardwareFingerprint = providerStore.hardwareFingerprint
         val storedCredential = providerStore.read(server, machineId)
         val enrollment = if (storedCredential.isNullOrBlank()) {
-            enrollmentClient.enroll(server, saved.token, machineId, savedLabel)
+            enrollmentClient.enroll(
+                serverUrl = server,
+                sessionToken = saved.token,
+                machineId = machineId,
+                label = savedLabel,
+                deviceKind = "mobile",
+                hardwareFingerprint = hardwareFingerprint,
+            )
         } else {
             runCatching { enrollmentClient.resume(server, machineId, storedCredential) }
                 .getOrElse {
                     providerStore.clear(server, machineId)
-                    enrollmentClient.enroll(server, saved.token, machineId, savedLabel)
+                    enrollmentClient.enroll(
+                        serverUrl = server,
+                        sessionToken = saved.token,
+                        machineId = machineId,
+                        label = savedLabel,
+                        deviceKind = "mobile",
+                        hardwareFingerprint = hardwareFingerprint,
+                    )
                 }
         }
         providerStore.write(server, machineId, enrollment.credential)
@@ -189,20 +208,40 @@ class AndroidNetworkProviderForegroundService : android.app.Service() {
         )
         networkMonitor.start()
         NotificationChannels(this).create()
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification("Connecting"),
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+    }
+
+    private var foregroundStarted = false
+
+    private fun ensureForeground(): Boolean {
+        if (foregroundStarted) return true
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification("Connecting"),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification("Connecting"))
+            }
+            foregroundStarted = true
+            true
+        }.getOrElse {
+            AndroidNetworkProvider.publish(
+                ProviderSnapshot(
+                    state = ProviderState.FAILED,
+                    lastErrorCode = "foreground_unavailable",
+                ),
             )
-        } else {
-            startForeground(NOTIFICATION_ID, notification("Connecting"))
+            stopSelf()
+            false
         }
     }
 
     override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             AndroidNetworkProvider.ACTION_START -> {
+                if (!ensureForeground()) return START_NOT_STICKY
                 val allowSharing = intent.getBooleanExtra(AndroidNetworkProvider.EXTRA_ALLOW_SHARING, false)
                 scope.launch {
                     val saved = AndroidSecureSessionStore(applicationContext).readActive()

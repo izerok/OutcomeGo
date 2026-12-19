@@ -3,8 +3,9 @@ import { removeDesktopMemory } from "./desktop-memory";
 import { type ChildProcess } from "node:child_process";
 import { managedBrowserNetworkArguments } from "./browser-network";
 import { randomBytes } from "node:crypto";
-import { chmod, chown, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, chown, cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import type { BrowserProfileMode } from "@outcomego/contracts/execution-environment";
 import type { ComputerUseActionInput, ScreenActionInput, ScreenClipboardInput, ScreenClipboardView } from "@outcomego/contracts";
 import { performClipboardOperation } from "./screen/clipboard";
 import { spawnAgentProcess as spawn, agentProcessIdentity, AGENT_SEARCH_PATHS, assignAgentOwnership } from "./agent-process";
@@ -27,7 +28,7 @@ import {
   viewerHttpResponds,
   waitForProcessExit,
 } from "./screen/processes";
-import type { ScreenSession, ScreenStatus } from "./screen/types";
+import type { ScreenSession, ScreenSessionOptions, ScreenStatus } from "./screen/types";
 import { streamScreenFrames } from "./screen/frame-stream";
 import { captureDesktop } from "./screen/capture";
 import { startPhaseTimer, tracePhases } from "./graphical-timing";
@@ -68,13 +69,22 @@ const DESKTOP_CONFIG_ROOT = "/usr/share/outcomego-desktop/config";
 // Six random bytes encode to eight base64url characters, preserving all 48 bits.
 export const createViewerPassword = (): string => randomBytes(6).toString("base64url");
 
+const safeBotProfileId = (botId: string): string => {
+  if (!botId || botId === "." || botId === ".." || /[\\/\0]/.test(botId)) {
+    throw new Error(`Invalid bot id for isolated browser profile: ${botId}`);
+  }
+  return botId;
+};
+
 export class ScreenBroker {
   private readonly sessions = new Map<string, ScreenSession>();
   // Persisted IDs select durable profile directories, not live display capacity.
   private readonly slotByBot = new Map<string, number>();
   private readonly liveSlotByBot = new Map<string, number>();
+  private readonly browserProfileModeByBot = new Map<string, BrowserProfileMode>();
   private readonly destroyedBotIds = new Set<string>();
   private readonly stateRoot: string;
+  private readonly isolatedProfilesRoot: string;
   private readonly mappingPath: string;
   private readonly browserBroker: BrowserBroker;
   private readonly profileAuthority: BrowserProfileAuthority;
@@ -100,33 +110,64 @@ export class ScreenBroker {
     }> = async () => ({ width: WIDTH, height: HEIGHT })
   ) {
     this.stateRoot = join(home, ".outcomego");
+    this.isolatedProfilesRoot = join(this.stateRoot, "isolated-browser-profiles");
     this.controls = new ComputerControlStore(join(this.stateRoot, "computer-control.json"));
     this.mappingPath = join(home, ".sand-window-assignments.json");
     this.browserBroker = new BrowserBroker(home);
     this.profileAuthority = new BrowserProfileAuthority(home);
   }
 
-  async ensure(botId: string, cwd: string): Promise<ScreenStatus> {
+  isolatedProfileDirectory(botId: string): string {
+    return join(this.isolatedProfilesRoot, safeBotProfileId(botId));
+  }
+
+  activeSessionBotIds(): string[] {
+    return [...this.sessions.keys()];
+  }
+
+  async ensure(
+    botId: string,
+    cwd: string,
+    options: ScreenSessionOptions = {}
+  ): Promise<ScreenStatus> {
     if (this.destroyedBotIds.has(botId)) throw new Error("Graphical screen was destroyed");
     await this.loadMappings();
     if (this.destroyedBotIds.has(botId)) throw new Error("Graphical screen was destroyed");
+    const requestedMode: BrowserProfileMode =
+      options.browserProfileMode ?? this.browserProfileModeByBot.get(botId) ?? "shared";
     const controlSession = await this.controls.get(botId);
     const dimensions = await this.displayDimensions();
     let session = this.sessions.get(botId);
-    if (!session) {
-      const slot = await this.allocateSlot(botId);
+    if (session) {
+      const existingMode = session.browserProfileMode ?? "shared";
+      if (options.browserProfileMode && options.browserProfileMode !== existingMode) {
+        throw new Error(
+          `Browser profile mode mismatch for bot ${botId}: active=${existingMode}, requested=${options.browserProfileMode}`
+        );
+      }
+      session.cwd = cwd;
+    } else {
+      const isolated = requestedMode === "isolated";
+      const slot = await this.allocateSlot(botId, { isolated });
       if (this.destroyedBotIds.has(botId)) {
         this.liveSlotByBot.delete(botId);
-        if (this.slotByBot.delete(botId)) await this.persistMappings();
+        if (!isolated && this.slotByBot.delete(botId)) await this.persistMappings();
         throw new Error("Graphical screen was destroyed");
       }
       // Another request may have created this session while slot allocation waited.
       session = this.sessions.get(botId);
       if (!session) {
-        const profileSlot = this.slotByBot.get(botId)!;
+        const profileSlot = isolated ? undefined : this.slotByBot.get(botId)!;
+        const profileDirectory = isolated
+          ? this.isolatedProfileDirectory(botId)
+          : profileSlot === 0
+            ? join(this.home, "chrome-profile")
+            : join(this.home, `chrome-profile-${profileSlot! + 1}`);
+        this.browserProfileModeByBot.set(botId, requestedMode);
         session = {
           botId,
           cwd,
+          browserProfileMode: requestedMode,
           width: dimensions.width,
           height: dimensions.height,
           slot,
@@ -135,10 +176,7 @@ export class ScreenBroker {
           viewerPort: VIEWER_PORT_BASE + slot,
           viewerPassword: createViewerPassword(),
           browserDebugPort: BROWSER_DEBUG_PORT_BASE + slot,
-          profileDirectory:
-            profileSlot === 0
-              ? join(this.home, "chrome-profile")
-              : join(this.home, `chrome-profile-${profileSlot + 1}`),
+          profileDirectory,
           runtimeDirectory: join("/tmp", `outcomego-screen-${slot}`),
           state: "starting",
           error: null,
@@ -155,9 +193,15 @@ export class ScreenBroker {
           healthCheckPromise: null,
         };
         this.sessions.set(botId, session);
+      } else {
+        const existingMode = session.browserProfileMode ?? "shared";
+        if (options.browserProfileMode && options.browserProfileMode !== existingMode) {
+          throw new Error(
+            `Browser profile mode mismatch for bot ${botId}: active=${existingMode}, requested=${options.browserProfileMode}`
+          );
+        }
+        session.cwd = cwd;
       }
-    } else {
-      session.cwd = cwd;
     }
     if (session.state === "ready") await refreshSessionHealth(session);
     if (!session.startPromise && session.state !== "ready") {
@@ -169,14 +213,23 @@ export class ScreenBroker {
     return this.statusFor(session);
   }
 
-  async status(botId: string, cwd: string): Promise<ScreenStatus> {
-    return this.ensure(botId, cwd);
+  async status(
+    botId: string,
+    cwd: string,
+    options?: ScreenSessionOptions
+  ): Promise<ScreenStatus> {
+    return this.ensure(botId, cwd, options);
   }
 
-  async screenshot(botId: string, cwd: string, signal?: AbortSignal): Promise<Buffer> {
+  async screenshot(
+    botId: string,
+    cwd: string,
+    signal?: AbortSignal,
+    options?: ScreenSessionOptions
+  ): Promise<Buffer> {
     signal?.throwIfAborted();
     return tracePhases("screen.screenshot", { botId }, async (timer) => {
-      const session = await timer.measure("ready", () => this.readySession(botId, cwd));
+      const session = await timer.measure("ready", () => this.readySession(botId, cwd, options));
       const frame = await timer.measure("capture", () => captureDesktop(session.display, environment(this.home, session), signal));
       timer.note("pngBytes", frame.length);
       return frame;
@@ -184,8 +237,12 @@ export class ScreenBroker {
   }
 
   /** Bind a pending native review to the current human-control generation. */
-  async guardAgentReview(botId: string, cwd: string): Promise<() => void> {
-    const session = await this.readySession(botId, cwd);
+  async guardAgentReview(
+    botId: string,
+    cwd: string,
+    options?: ScreenSessionOptions
+  ): Promise<() => void> {
+    const session = await this.readySession(botId, cwd, options);
     this.assertAgentControl(session);
     const revision = this.inputRevisions.get(session) ?? 0;
     return () => {
@@ -200,9 +257,10 @@ export class ScreenBroker {
   async stream(
     botId: string,
     cwd: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    options?: ScreenSessionOptions
   ): Promise<ReadableStream<Uint8Array>> {
-    return streamScreenFrames(this.home, await this.readySession(botId, cwd), signal);
+    return streamScreenFrames(this.home, await this.readySession(botId, cwd, options), signal);
   }
 
   async act(
@@ -210,9 +268,10 @@ export class ScreenBroker {
     cwd: string,
     input: ScreenActionInput,
     actor: "agent" | "human",
-    control?: Partial<ComputerControl>
+    control?: Partial<ComputerControl>,
+    options?: ScreenSessionOptions
   ): Promise<ScreenStatus> {
-    const session = await this.readySession(botId, cwd);
+    const session = await this.readySession(botId, cwd, options);
     this.noteBrowserUse(botId);
     return this.withInput(session, actor, async (signal) => {
       if (actor === "human") this.assertViewerControl(session, control);
@@ -246,7 +305,7 @@ export class ScreenBroker {
           break;
         case "open_app":
           this.openApp(session, input.app);
-          if (input.app === "chromium") {
+          if (input.app === "chromium" && session.browserProfileMode !== "isolated") {
             await this.browserBroker.attach(
               session.botId,
               session.browserDebugPort,
@@ -266,9 +325,16 @@ export class ScreenBroker {
     });
   }
 
-  async clipboard(botId: string, cwd: string, input: ScreenClipboardInput, externalSignal?: AbortSignal, control?: Partial<ComputerControl>): Promise<ScreenClipboardView> {
+  async clipboard(
+    botId: string,
+    cwd: string,
+    input: ScreenClipboardInput,
+    externalSignal?: AbortSignal,
+    control?: Partial<ComputerControl>,
+    options?: ScreenSessionOptions
+  ): Promise<ScreenClipboardView> {
     externalSignal?.throwIfAborted();
-    const session = await this.readySession(botId, cwd);
+    const session = await this.readySession(botId, cwd, options);
     return this.withInput(session, "human", async () => {
       this.assertViewerControl(session, control);
       if (!humanHoldsLease(session)) throw new Error("Take control before using the computer clipboard");
@@ -286,13 +352,14 @@ export class ScreenBroker {
     botId: string,
     cwd: string,
     actions: readonly ComputerUseActionInput[],
-    externalSignal?: AbortSignal
+    externalSignal?: AbortSignal,
+    options?: ScreenSessionOptions
   ): Promise<Buffer> {
     externalSignal?.throwIfAborted();
     const timer = startPhaseTimer("screen.computer", { botId, actions: actions.map((action) => action.action) });
     const actionMs: number[] = [];
     try {
-      const session = await timer.measure("ready", () => this.readySession(botId, cwd));
+      const session = await timer.measure("ready", () => this.readySession(botId, cwd, options));
       this.noteBrowserUse(botId);
       const queuedAt = performance.now();
       return await this.withInput(session, "agent", async (controlSignal) => {
@@ -333,23 +400,32 @@ export class ScreenBroker {
     }
   }
 
-  async commandEnvironment(botId: string, cwd: string): Promise<NodeJS.ProcessEnv> {
-    const session = await this.readySession(botId, cwd);
+  async commandEnvironment(
+    botId: string,
+    cwd: string,
+    options?: ScreenSessionOptions
+  ): Promise<NodeJS.ProcessEnv> {
+    const session = await this.readySession(botId, cwd, options);
     return { ...environment(this.home, session), ...AGENT_SEARCH_PATHS };
   }
 
   async withAgentBrowserInput<T>(
     botId: string,
     cwd: string,
-    operation: (signal?: AbortSignal) => Promise<T>
+    operation: (signal?: AbortSignal) => Promise<T>,
+    options?: ScreenSessionOptions
   ): Promise<T> {
-    const session = await this.readySession(botId, cwd);
+    const session = await this.readySession(botId, cwd, options);
     this.noteBrowserUse(botId);
     return this.withInput(session, "agent", operation);
   }
 
-  async browserEndpointForAgent(botId: string, cwd: string): Promise<string> {
-    const session = await this.readySession(botId, cwd);
+  async browserEndpointForAgent(
+    botId: string,
+    cwd: string,
+    options?: ScreenSessionOptions
+  ): Promise<string> {
+    const session = await this.readySession(botId, cwd, options);
     this.assertAgentControl(session);
     this.noteBrowserUse(botId);
     const endpoint = `http://127.0.0.1:${session.browserDebugPort}`;
@@ -360,12 +436,14 @@ export class ScreenBroker {
       this.assertAgentControl(session);
       if (await this.browserIsReady(endpoint)) {
         this.assertAgentControl(session);
-        await this.browserBroker.attach(
-          session.botId,
-          session.browserDebugPort,
-          session.profileDirectory,
-          60
-        );
+        if (session.browserProfileMode !== "isolated") {
+          await this.browserBroker.attach(
+            session.botId,
+            session.browserDebugPort,
+            session.profileDirectory,
+            60
+          );
+        }
         return endpoint;
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -385,6 +463,7 @@ export class ScreenBroker {
   takeBrowserUse(botId: string): string | null {
     const session = this.sessions.get(botId);
     if (!this.browserUse.delete(botId) || !session) return null;
+    if (session.browserProfileMode === "isolated") return null;
     return basename(session.profileDirectory);
   }
 
@@ -392,9 +471,20 @@ export class ScreenBroker {
     botId: string,
     cwd: string,
     active: boolean,
-    options: { renew?: boolean; activity?: boolean; controlId?: string; generation?: number; force?: boolean } = {}
+    options: {
+      renew?: boolean;
+      activity?: boolean;
+      controlId?: string;
+      generation?: number;
+      force?: boolean;
+      browserProfileMode?: BrowserProfileMode;
+    } = {}
   ): Promise<ScreenStatus> {
-    const session = await this.readySession(botId, cwd);
+    const session = await this.readySession(
+      botId,
+      cwd,
+      options.browserProfileMode ? { browserProfileMode: options.browserProfileMode } : undefined
+    );
     if (options.controlId || options.force || session.controlSession) {
       await this.controls.change(botId, active, options.controlId, options.generation, options.force === true,
         async (control, committed) => {
@@ -438,8 +528,13 @@ export class ScreenBroker {
     return !control?.controlId && humanHoldsLease(session);
   }
 
-  async pauseAgent(botId: string, cwd: string, paused: boolean): Promise<ScreenStatus> {
-    const session = await this.readySession(botId, cwd);
+  async pauseAgent(
+    botId: string,
+    cwd: string,
+    paused: boolean,
+    options?: ScreenSessionOptions
+  ): Promise<ScreenStatus> {
+    const session = await this.readySession(botId, cwd, options);
     session.agentInputPaused = paused;
     if (paused) await this.interruptAgentInput(session);
     return this.statusFor(session);
@@ -451,11 +546,18 @@ export class ScreenBroker {
    * profile, so its next launch would restore an older copy.
    */
   async shutdown(): Promise<void> {
-    const browsers = [...this.sessions.values()].flatMap(({ botId, browserProcess }) =>
-      browserProcess && !processHasExited(browserProcess) ? [{ botId, browserProcess }] : []
+    const browsers = [...this.sessions.values()].flatMap(
+      ({ botId, browserProcess, browserProfileMode }) =>
+        browserProcess && !processHasExited(browserProcess)
+          ? [{ botId, browserProcess, isolated: browserProfileMode === "isolated" }]
+          : []
     );
-    // Share the latest sign-in state while the browsers can still answer.
-    await Promise.all(browsers.map(({ botId }) => this.browserBroker.detach(botId)));
+    // Share the latest sign-in state only for shared-mode browsers while they can still answer.
+    await Promise.all(
+      browsers
+        .filter(({ isolated }) => !isolated)
+        .map(({ botId }) => this.browserBroker.detach(botId))
+    );
     const processes = browsers.map(({ browserProcess }) => browserProcess);
     for (const browser of processes) browser.kill("SIGTERM");
     await waitForProcessExit(processes, 5_000);
@@ -470,31 +572,149 @@ export class ScreenBroker {
     await this.loadMappings();
     const session = this.sessions.get(botId);
     if (session) {
+      const isolated = session.browserProfileMode === "isolated";
       session.destroyed = true;
       session.state = "failed";
       await this.interruptAgentInput(session);
       await this.inputQueues.get(session);
-      await this.browserBroker.detach(botId);
+      if (!isolated) await this.browserBroker.detach(botId);
       const browser = session.browserProcess ?? this.exitedBrowsers.get(session);
       await stopProcesses(session);
       clearStoppedBrowserCaches(session.profileDirectory, browser);
       await removeDesktopMemory(botId);
-      await this.profileAuthority.publish(session.profileDirectory);
+      if (!isolated) await this.profileAuthority.publish(session.profileDirectory);
       await session.startPromise?.catch(() => undefined);
       this.sessions.delete(botId);
       await rm(session.runtimeDirectory, { recursive: true, force: true });
     }
     await this.controls.change(botId, false, undefined, undefined, true, async () => {});
     this.liveSlotByBot.delete(botId);
+    this.browserProfileModeByBot.delete(botId);
+    this.browserUse.delete(botId);
     if (this.slotByBot.delete(botId)) await this.persistMappings();
   }
 
-  private readySession(botId: string, cwd: string): Promise<ScreenSession> {
+  /**
+   * Releases active desktop/VNC sessions and browser processes during environment drain or wipe.
+   * When `skipPublish` is true (e.g. during wipe), stopped profiles are never published back to
+   * the shared `BrowserProfileAuthority`.
+   */
+  async releaseSessions(
+    options: { botIds?: readonly string[]; skipPublish?: boolean } = {}
+  ): Promise<{ releasedBotIds: string[]; releasedCount: number }> {
+    const filter = options.botIds && options.botIds.length > 0 ? new Set(options.botIds) : null;
+    const targetBotIds = filter
+      ? [...this.sessions.keys()].filter((botId) => filter.has(botId))
+      : [...this.sessions.keys()];
+
+    const releasedBotIds: string[] = [];
+    for (const botId of targetBotIds) {
+      const session = this.sessions.get(botId);
+      if (!session) continue;
+      const isolated = session.browserProfileMode === "isolated";
+      session.destroyed = true;
+      session.state = "failed";
+      session.humanTakeoverUntil = 0;
+      session.controlSession = null;
+      session.controlPending = false;
+      await this.interruptAgentInput(session);
+      await this.inputQueues.get(session);
+      if (!isolated) await this.browserBroker.detach(botId).catch(() => undefined);
+      const browser = session.browserProcess ?? this.exitedBrowsers.get(session);
+      await stopProcesses(session);
+      clearStoppedBrowserCaches(session.profileDirectory, browser);
+      await removeDesktopMemory(botId).catch(() => undefined);
+      if (!options.skipPublish && !isolated) {
+        await this.profileAuthority.publish(session.profileDirectory).catch(() => undefined);
+      }
+      await session.startPromise?.catch(() => undefined);
+      this.sessions.delete(botId);
+      this.liveSlotByBot.delete(botId);
+      this.browserUse.delete(botId);
+      await rm(session.runtimeDirectory, { recursive: true, force: true }).catch(() => undefined);
+      await this.controls
+        .change(botId, false, undefined, undefined, true, async () => {})
+        .catch(() => undefined);
+      releasedBotIds.push(botId);
+    }
+
+    if (filter) {
+      for (const botId of filter) {
+        if (!releasedBotIds.includes(botId)) {
+          await this.controls
+            .change(botId, false, undefined, undefined, true, async () => {})
+            .catch(() => undefined);
+        }
+      }
+    }
+
+    return { releasedBotIds, releasedCount: releasedBotIds.length };
+  }
+
+  /** Deletes only one bot's isolated Chromium profile directory. Never swallows I/O errors. */
+  async wipeIsolatedProfile(botId: string): Promise<boolean> {
+    const directory = this.isolatedProfileDirectory(botId);
+    const present = await stat(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    this.browserProfileModeByBot.delete(botId);
+    if (!present) return false;
+    await rm(directory, { recursive: true, force: true });
+    return true;
+  }
+
+  /**
+   * Wipes all shared (`chrome-profile*`) and isolated browser profiles, window mappings,
+   * and persisted human-control leases on this computer. Never swallows I/O errors.
+   */
+  async wipeAllBrowserProfiles(): Promise<void> {
+    await Promise.allSettled(this.profilePublishes);
+    const homeEntries = await readdir(this.home, { withFileTypes: true }).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      }
+    );
+    for (const entry of homeEntries) {
+      if (/^chrome-profile(?:-\d+)?$/.test(entry.name)) {
+        await rm(join(this.home, entry.name), { recursive: true, force: true });
+      }
+    }
+    await rm(this.isolatedProfilesRoot, { recursive: true, force: true });
+    await rm(this.mappingPath, { force: true });
+    await rm(join(this.stateRoot, "computer-control.json"), { force: true });
+    this.slotByBot.clear();
+    this.liveSlotByBot.clear();
+    this.destroyedBotIds.clear();
+    this.browserProfileModeByBot.clear();
+    this.browserUse.clear();
+    this.loaded = false;
+  }
+
+  private readySession(
+    botId: string,
+    cwd: string,
+    options?: ScreenSessionOptions
+  ): Promise<ScreenSession> {
     // Concurrent inputs must cross the same readiness barrier in arrival order.
     // Separate health probes can finish out of order before withInput queues them.
     const existing = this.readySessions.get(botId);
-    if (existing) return existing;
-    const pending = this.ensure(botId, cwd).then(() => {
+    if (existing) {
+      if (options?.browserProfileMode) {
+        const current = this.sessions.get(botId);
+        const currentMode = current?.browserProfileMode ?? this.browserProfileModeByBot.get(botId);
+        if (currentMode && currentMode !== options.browserProfileMode) {
+          return Promise.reject(
+            new Error(
+              `Browser profile mode mismatch for bot ${botId}: active=${currentMode}, requested=${options.browserProfileMode}`
+            )
+          );
+        }
+      }
+      return existing;
+    }
+    const pending = this.ensure(botId, cwd, options).then(() => {
       const session = this.sessions.get(botId);
       if (!session || session.state !== "ready") {
         throw new Error(session?.error ?? "Graphical screen is unavailable");
@@ -585,19 +805,22 @@ export class ScreenBroker {
     session.state = "starting";
     session.error = null;
     this.assertNotDestroyed(session);
+    const isolated = session.browserProfileMode === "isolated";
     const browser = session.browserProcess ?? this.exitedBrowsers.get(session);
     const stoppedOwnedBrowser = Boolean(
       session.browserProcess && session.browserProcess.exitCode === null
     );
-    await this.browserBroker.detach(session.botId);
+    if (!isolated) await this.browserBroker.detach(session.botId);
     await stopProcesses(session);
     clearStoppedBrowserCaches(session.profileDirectory, browser);
     await removeDesktopMemory(session.botId);
     try {
       await this.prepareAgentDirectory(session.profileDirectory, 0o770);
-      if (stoppedOwnedBrowser) await this.profileAuthority.publish(session.profileDirectory);
-      else await this.profileAuthority.seedIfEmpty(session.profileDirectory);
-      await this.profileAuthority.prepare(session.profileDirectory);
+      if (!isolated) {
+        if (stoppedOwnedBrowser) await this.profileAuthority.publish(session.profileDirectory);
+        else await this.profileAuthority.seedIfEmpty(session.profileDirectory);
+        await this.profileAuthority.prepare(session.profileDirectory);
+      }
       await prepareDownloadPreferences(session.profileDirectory, this.home);
       // The supervisor writes copied profile files, and the home volume's init
       // container re-owns everything, so hand the profile back to the runner.
@@ -713,6 +936,11 @@ export class ScreenBroker {
           "-passwdfile",
           `rm:${viewerPasswordPath}`,
           "-noxdamage",
+          "-nonap",
+          "-wait",
+          "10",
+          "-defer",
+          "10",
           "-repeat",
           "-quiet",
         ],
@@ -803,23 +1031,27 @@ export class ScreenBroker {
         env
       );
       session.browserProcess = child;
+      const isolated = session.browserProfileMode === "isolated";
       child.once("exit", () => {
         if (session.browserProcess === child) {
           this.exitedBrowsers.set(session, child);
           session.browserProcess = null;
         }
+        if (isolated) return;
         const published = this.browserBroker
           .detach(session.botId)
           .then(() => this.profileAuthority.publish(session.profileDirectory));
         this.profilePublishes.add(published);
         void published.finally(() => this.profilePublishes.delete(published));
       });
-      void this.browserBroker.attach(
-        session.botId,
-        session.browserDebugPort,
-        session.profileDirectory,
-        60
-      );
+      if (!isolated) {
+        void this.browserBroker.attach(
+          session.botId,
+          session.browserDebugPort,
+          session.profileDirectory,
+          60
+        );
+      }
       return child;
     }
     if (app === "thunar") {
@@ -882,6 +1114,7 @@ export class ScreenBroker {
   }
 
   private statusFor(session: ScreenSession): ScreenStatus {
+    const isolated = session.browserProfileMode === "isolated";
     return {
       botId: session.botId,
       state: session.state,
@@ -895,9 +1128,10 @@ export class ScreenBroker {
       controlPending: session.controlPending ?? false,
       agentInputPaused: session.agentInputPaused,
       apps: ["chromium", "thunar", "terminal"],
-      browserProfileScope: "computer",
-      browserSessionScope: "computer",
-      browserSessionMechanism: "shared-profiles",
+      browserProfileMode: isolated ? "isolated" : "shared",
+      browserProfileScope: isolated ? "bot" : "computer",
+      browserSessionScope: isolated ? "bot" : "computer",
+      browserSessionMechanism: isolated ? "isolated-profile" : "shared-profiles",
       browserStateCoverage: [
         "cookies",
         "local-storage",
@@ -941,7 +1175,10 @@ export class ScreenBroker {
     this.loaded = true;
   }
 
-  private async allocateSlot(botId: string): Promise<number> {
+  private async allocateSlot(
+    botId: string,
+    options: { isolated?: boolean } = {}
+  ): Promise<number> {
     const existing = this.liveSlotByBot.get(botId);
     if (existing !== undefined) return existing;
     let allocated = -1;
@@ -960,7 +1197,7 @@ export class ScreenBroker {
       }
       if (allocated < 0) throw new Error(`OutcomeGo supports at most ${MAX_SCREENS} live screens`);
       this.liveSlotByBot.set(botId, allocated);
-      if (profileSlot === undefined) {
+      if (!options.isolated && profileSlot === undefined) {
         const profiles = new Set(this.slotByBot.values());
         let nextProfile = 0;
         while (profiles.has(nextProfile)) nextProfile += 1;

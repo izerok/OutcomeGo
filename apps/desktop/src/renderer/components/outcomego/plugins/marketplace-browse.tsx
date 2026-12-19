@@ -216,7 +216,25 @@ export function MarketplaceView({
             </div>
           </section>
         ))}
-        {!filtered.length && !grouped && (
+        {data.enterprisePluginGovernance?.managed && data.catalog.length === 0 ? (
+          <div
+            data-testid="enterprise-marketplace-empty"
+            className="mx-auto my-10 max-w-md rounded-2xl border border-black/[0.08] bg-black/[0.025] px-6 py-8 text-center dark:border-white/[0.1] dark:bg-white/[0.03]"
+          >
+            <p className="text-[14px] font-medium text-foreground">
+              {data.enterprisePluginGovernance.policyStatus === "unavailable"
+                ? "暂时无法连接企业 Hub"
+                : "当前部门暂无已开放的应用插件"}
+            </p>
+            <p className="mt-2 text-[12.5px] leading-5 text-foreground-secondary">
+              {data.enterprisePluginGovernance.policyStatus === "unavailable"
+                ? data.enterprisePluginGovernance.message ||
+                  "暂时无法连接企业 Hub 获取应用插件权限策略，请稍后重试或联系企业管理员。"
+                : "企业版应用插件中心受 Hub 管控，请联系企业管理员在 Hub「应用插件中心」为当前部门配置可见与安装权限。"}
+            </p>
+          </div>
+        ) : null}
+        {!filtered.length && !grouped && !(data.enterprisePluginGovernance?.managed && data.catalog.length === 0) && (
           <p className="py-12 text-center text-[13px] text-foreground-secondary">
             {t("No plugins found.")}
           </p>
@@ -303,14 +321,29 @@ export function InstalledPluginsView({
               ]
                 .filter(Boolean)
                 .join(" · ");
+              const enterpriseBlocked =
+                install.enterpriseGovernance?.state === "revoked" ||
+                install.enterpriseGovernance?.state === "policy_unavailable";
               return (
                 <PluginRow
                   key={install.id}
                   plugin={plugin}
-                  subtitle={subtitle}
+                  subtitle={
+                    enterpriseBlocked
+                      ? install.enterpriseGovernance?.state === "policy_unavailable"
+                        ? "无法连接企业 Hub 校验权限（可点击进入详情卸载或解绑）"
+                        : "企业权限已收回，已停止连接与工具调用（可点击卸载或解绑）"
+                      : subtitle
+                  }
                   onOpen={onOpen}
                   action={
-                    retry ? (
+                    enterpriseBlocked ? (
+                      <span className="inline-flex items-center rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11.5px] font-medium text-amber-700 dark:text-amber-300">
+                        {install.enterpriseGovernance?.state === "policy_unavailable"
+                          ? "策略不可用"
+                          : "权限已收回"}
+                      </span>
+                    ) : retry ? (
                       <button
                         className={pill}
                         disabled={busy === retry.id}

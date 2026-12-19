@@ -54,9 +54,13 @@ const runtimeLabel = (
 export function ComputerNetworkPolicyDialog({
   open,
   onOpenChange,
+  computerId,
+  computerName,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  computerId?: string | null;
+  computerName?: string | null;
 }) {
   const { t } = useI18n();
   const [view, setView] = useState<ComputerNetworkPolicyView | null>(null);
@@ -86,7 +90,7 @@ export function ComputerNetworkPolicyDialog({
   const refresh = async (forceSync = false) => {
     if (busyRef.current && !forceSync) return;
     const generation = ++refreshGenerationRef.current;
-    const next = await api.computerNetworkPolicy();
+    const next = await api.computerNetworkPolicy(computerId);
     if (generation !== refreshGenerationRef.current) return;
 
     const current = viewRef.current;
@@ -104,20 +108,23 @@ export function ComputerNetworkPolicyDialog({
   useEffect(() => {
     if (!open) return;
     let active = true;
+    viewRef.current = null;
+    setView(null);
     setError(null);
+    draftDirtyRef.current = false;
     void refresh(true)
       .catch((cause) => active && setError(cause instanceof Error ? cause.message : t("Could not load the network policy")));
     return () => {
       active = false;
       refreshGenerationRef.current++;
     };
-  }, [open, t]);
+  }, [computerId, open, t]);
 
   useEffect(() => {
     if (!open || !view) return;
     const timer = setInterval(() => void refresh().catch(() => undefined), 2_000);
     return () => clearInterval(timer);
-  }, [open, view?.policy.revision]);
+  }, [computerId, open, view?.policy.revision]);
 
   const editing = useMemo(
     () => (editingId ? rules.find((rule) => rule.id === editingId) ?? null : null),
@@ -172,11 +179,14 @@ export function ComputerNetworkPolicyDialog({
     setBusy(true);
     setError(null);
     try {
-      const next = await api.updateComputerNetworkPolicy({
-        expectedRevision: view.policy.revision,
-        mode,
-        rules,
-      });
+      const next = await api.updateComputerNetworkPolicy(
+        {
+          expectedRevision: view.policy.revision,
+          mode,
+          rules,
+        },
+        computerId
+      );
       applyView(next, true);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("Could not save the network policy"));
@@ -191,7 +201,11 @@ export function ComputerNetworkPolicyDialog({
     <Dialog onOpenChange={(next) => !busy && onOpenChange(next)} open={open}>
       <DialogContent className="max-h-[82vh] max-w-[620px] gap-4 overflow-y-auto p-5">
         <DialogHeader>
-          <DialogTitle className="text-[15px]">{t("Computer network policy")}</DialogTitle>
+          <DialogTitle className="text-[15px]">
+            {computerName
+              ? `${computerName} · ${t("Computer network policy")}`
+              : t("Computer network policy")}
+          </DialogTitle>
           <DialogDescription className="text-[12px] leading-4">
             {t("Manage the cloud computer’s private LAN firewall policy. Public traffic continues to use the managed exit.")}
           </DialogDescription>

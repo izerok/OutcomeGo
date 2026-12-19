@@ -12,6 +12,17 @@ import com.outcomego.features.RichMessage
 import com.outcomego.features.RichMessageAction
 import com.outcomego.features.RichMessageBlock
 import com.outcomego.features.RichWidgetOption
+import com.outcomego.mobile.core.EndpointSpaceIntentDecision
+import com.outcomego.mobile.core.EnterpriseClientCompatibilitySubject
+import com.outcomego.mobile.core.EnterpriseCompatibilityRequirement
+import com.outcomego.mobile.core.EnterpriseCompatibilityResult
+import com.outcomego.mobile.core.EnterpriseConnectionState
+import com.outcomego.mobile.core.EnterpriseHubCompatibilityPolicy
+import com.outcomego.mobile.core.EnterprisePolicyState
+import com.outcomego.mobile.core.HEADER_CLIENT_CAPABILITIES
+import com.outcomego.mobile.core.HEADER_CLIENT_TYPE
+import com.outcomego.mobile.core.HEADER_CLIENT_VERSION
+import com.outcomego.mobile.core.HEADER_SPACE_INTENT
 import com.outcomego.mobile.core.HttpMethod
 import com.outcomego.mobile.core.DeliveryLookup
 import com.outcomego.mobile.core.EventPollRequest
@@ -20,12 +31,20 @@ import com.outcomego.mobile.core.EventSynchronizer
 import com.outcomego.mobile.core.MobileClock
 import com.outcomego.mobile.core.MobileMessage
 import com.outcomego.mobile.core.MobileRequest
+import com.outcomego.mobile.core.OUTCOMEGO_SHARED_API_PROTOCOL_VERSION
 import com.outcomego.mobile.core.OutcomeGoError
 import com.outcomego.mobile.core.OutcomeGoRequestException
+import com.outcomego.mobile.core.OutcomeGoTransport
 import com.outcomego.mobile.core.ProductEvent
+import com.outcomego.mobile.core.ServerKind
 import com.outcomego.mobile.core.Session
+import com.outcomego.mobile.core.SpaceDescriptor
+import com.outcomego.mobile.core.SpaceKind
 import com.outcomego.mobile.core.TransportMobileSyncApi
+import com.outcomego.mobile.core.evaluateEndpointSpaceIntent
+import com.outcomego.mobile.core.evaluateEnterpriseCompatibility
 import com.outcomego.mobile.core.mobileJson
+import com.outcomego.mobile.core.normalizeEnterpriseErrorCode
 import com.outcomego.mobile.core.requireSuccess
 import com.outcomego.mobile.core.toProjection
 import kotlinx.serialization.encodeToString
@@ -49,6 +68,12 @@ import java.net.URLEncoder
 import java.time.Instant
 import java.util.TimeZone
 
+data class MobileBinaryResponse(
+    val status: Int,
+    val contentType: String?,
+    val bodyBytes: ByteArray,
+)
+
 /** Live auth and messaging adapter over the shared request/error contracts. */
 interface MobileFeatureApi {
     val serverAddress: String? get() = null
@@ -65,6 +90,13 @@ interface MobileFeatureApi {
         body: JsonObject? = null,
         headers: Map<String, String> = emptyMap(),
     ): JsonObject = request(method, path, body)
+
+    suspend fun requestBinary(
+        method: HttpMethod,
+        path: String,
+        body: JsonObject? = null,
+        headers: Map<String, String> = emptyMap(),
+    ): MobileBinaryResponse = throw UnsupportedOperationException("Binary requests are not available for this session.")
 
     suspend fun upload(path: String, uri: String): JsonObject
 
@@ -103,55 +135,461 @@ interface LiveMessagingApi {
     ): JsonObject
 }
 
-class HttpMobileGateway(context: Context) :
-    MobileGateway,
+class HttpMobileGateway internal constructor(
+    private val appContext: Context?,
+    private val transport: OutcomeGoTransport,
+    private val sessions: AndroidSecureSessionStore,
+    private val syncState: AndroidMobileStateStore,
+    private val clientVersionProvider: () -> String,
+    private val clientCapabilitiesProvider: () -> List<String> = { ANDROID_ENTERPRISE_CLIENT_CAPABILITIES },
+    private val binaryTransport: AndroidOutcomeGoTransport? = transport as? AndroidOutcomeGoTransport,
+) : MobileGateway,
     ServerValidationApi,
     MobileFeatureApi,
     VoiceTranscriptionApi,
     LiveMessagingApi {
-    private val appContext = context.applicationContext
-    private val transport = AndroidOutcomeGoTransport()
+
+    constructor(context: Context) : this(
+        appContext = context.applicationContext,
+        transport = AndroidOutcomeGoTransport(
+            clientVersionProvider = { resolveAndroidClientVersion(context.applicationContext) },
+        ),
+        sessions = AndroidSecureSessionStore(context),
+        syncState = AndroidMobileStateStore(context),
+        clientVersionProvider = { resolveAndroidClientVersion(context.applicationContext) },
+    )
+
     private val syncApi = TransportMobileSyncApi(transport)
-    private val sessions = AndroidSecureSessionStore(context)
-    private val syncState = AndroidMobileStateStore(context)
     private var server: String? = null
     private var token: String? = null
     private var accountName: String? = null
     private var username: String = ""
     private var session: Session? = null
+    private var activePartitionHash: String? = null
+
+    /**
+     * Bumped whenever the active session identity changes (switch, sign-in/out, expiry).
+     * In-flight work captures it so a late response or 401 from the previous space can
+     * neither apply to nor expire the new space's session.
+     */
+    @Volatile
+    private var sessionGeneration: Long = 0
+    private var enterprisePausedOffline: Boolean = false
     private var directory: List<Conversation> = emptyList()
     private var channels: Map<String, JsonObject> = emptyMap()
     private var bots: Map<String, JsonObject> = emptyMap()
 
     override val serverAddress: String? get() = server
 
-    override suspend fun restoreSession(): MobileSession? {
-        val saved = sessions.readActive() ?: return null
-        // An entry kept after sign-out or a 401 has no token: stay signed out
-        // and let the saved list offer sign-in again instead of resurrecting it.
-        if (saved.token.isBlank()) return null
-        val canonicalServer = canonicalServerUrl(saved.server)
-        session = saved
-        server = canonicalServer
-        token = saved.token
-        val storedUsername = sessions.username(accountScopeKey(saved.server, saved.userId))
-            .ifBlank { sessions.activeAccountKey()?.let(sessions::username).orEmpty() }
-        val restoredUser = runCatching {
-            jsonRequest(canonicalServer, "/api/auth/get-session", token = saved.token).body.objectAt("user")
-        }.getOrNull()
-        val restoredUsername = restoredUser?.string("username").orEmpty()
-        username = restoredUsername.ifBlank { storedUsername }
-        if (username.isNotBlank()) {
-            sessions.writeUsername(accountScopeKey(saved.server, saved.userId), username)
-            sessions.activeAccountKey()?.let { sessions.writeUsername(it, username) }
+    override suspend fun restoreSession(): MobileSession? =
+        (restoreSessionState() as? SessionRestoreResult.Restored)?.session
+
+    override suspend fun restoreSessionState(): SessionRestoreResult {
+        val saved = sessions.readActive() ?: return SessionRestoreResult.NoSession
+        val partitionHash = computeSessionPartitionHash(
+            spaceKind = saved.spaceKind,
+            server = saved.server,
+            enterpriseId = saved.enterpriseId,
+            userId = saved.userId,
+        )
+        if (saved.token.isBlank()) {
+            // Retained entry whose sign-in already expired: prefill re-login for this space.
+            clearInMemorySession()
+            return SessionRestoreResult.SessionExpired(
+                server = saved.server,
+                userId = saved.userId,
+                spaceKind = saved.spaceKind,
+                enterpriseName = saved.enterpriseName,
+                message = "Your saved sign-in expired. Sign in again to continue.",
+            )
         }
-        accountName = restoredUser
-            ?.let { user ->
-                listOf(user.string("username"), user.string("name"), user.string("email"))
-                    .firstOrNull(String::isNotBlank)
+        if (!saved.isEnterprise) {
+            session = saved
+            server = saved.server
+            token = saved.token
+            accountName = saved.userId
+            activePartitionHash = partitionHash
+            enterprisePausedOffline = false
+            syncState.migrateLegacyPersonalCursor(
+                legacyKeys = listOf(legacyAccountKey(saved.server, saved.userId)),
+                targetPartitionHash = partitionHash,
+            )
+            // Personal space remains offline-tolerant during session restore: only a
+            // definitive rejection (401/403 or an empty session) expires the entry;
+            // unreachable/5xx keeps the saved sign-in usable offline.
+            val sessionCheck = runCatching {
+                jsonRequest(
+                    saved.server,
+                    "/api/auth/get-session",
+                    token = saved.token,
+                    headers = spaceHeaders(SpaceKind.PERSONAL.wireValue),
+                ).body
             }
-            ?: username.ifBlank { serverHostLabel(canonicalServer) }
-        return MobileSession(canonicalServer, accountName.orEmpty(), userId = saved.userId, username = username)
+            val definitiveRejection = sessionCheck.fold(
+                onSuccess = { body ->
+                    val user = body.objectAt("user")
+                    listOf(user.string("id"), user.string("username"), user.string("name"))
+                        .none(String::isNotBlank)
+                },
+                onFailure = { error ->
+                    error is OutcomeGoRequestException && error.error.status in listOf(401, 403)
+                },
+            )
+            if (definitiveRejection) {
+                sessions.expire(partitionHash)
+                clearInMemorySession()
+                return SessionRestoreResult.SessionExpired(
+                    server = saved.server,
+                    userId = saved.userId,
+                    spaceKind = saved.spaceKind,
+                    enterpriseName = null,
+                    message = "Your saved sign-in expired. Sign in again to continue.",
+                )
+            }
+            val storedUsername = sessions.username(partitionHash)
+                .ifBlank { sessions.username(accountKey(saved.server, saved.userId)) }
+            username = sessionCheck.getOrNull()?.objectAt("user")?.string("username")
+                .orEmpty().ifBlank { storedUsername }
+            if (username.isNotBlank()) sessions.writeUsername(partitionHash, username)
+            val restoredDisplayName = sessionCheck.getOrNull()
+                ?.objectAt("user")
+                ?.let { user ->
+                    listOf(user.string("username"), user.string("name"), user.string("email"))
+                        .firstOrNull(String::isNotBlank)
+                }
+            accountName = restoredDisplayName
+                ?: username.ifBlank { serverHostLabel(saved.server) }
+            return SessionRestoreResult.Restored(
+                MobileSession(
+                    server = saved.server,
+                    accountName = accountName.orEmpty(),
+                    userId = saved.userId,
+                    username = username,
+                    spaceKind = SpaceKind.PERSONAL.wireValue,
+                    enterpriseId = null,
+                    enterpriseName = null,
+                    ownershipId = saved.ownershipId,
+                    policyState = EnterprisePolicyState.ACTIVE.wireValue,
+                    grantedCapabilities = saved.grantedCapabilities,
+                    partitionHash = partitionHash,
+                    connectionState = EnterpriseConnectionState.SIGNED_OUT,
+                ),
+            )
+        }
+
+        // Enterprise space MUST fail closed: verify Hub config, capabilities, and session authority.
+        val enterpriseHeaders = spaceHeaders(SpaceKind.ENTERPRISE.wireValue)
+        val probe = runCatching {
+            jsonRequest(saved.server, "/api/auth/config", headers = enterpriseHeaders)
+        }
+        val configResult = probe.getOrElse { error ->
+            return handleEnterpriseRestoreError(saved, partitionHash, error)
+        }
+        val serverKind = ServerKind.fromWire(configResult.body.string("serverKind")) ?: ServerKind.PERSONAL
+        val descriptor = configResult.body.parseSpaceDescriptor()
+        val requirement = configResult.body.parseCompatibilityRequirement()
+        val effectiveEnterpriseName = descriptor?.enterpriseName?.takeIf(String::isNotBlank) ?: saved.enterpriseName
+        val effectiveEnterpriseId = descriptor?.enterpriseId?.takeIf(String::isNotBlank) ?: saved.enterpriseId
+
+        if (serverKind != ServerKind.ENTERPRISE_HUB) {
+            return enterEnterprisePausedOffline(
+                saved = saved,
+                partitionHash = partitionHash,
+                enterpriseName = effectiveEnterpriseName,
+                message = "Could not verify the Enterprise Hub endpoint. Enterprise operations are paused.",
+                errorCode = "enterprise_policy_unverified",
+            )
+        }
+
+        val compat = evaluateEnterpriseCompatibility(
+            client = EnterpriseClientCompatibilitySubject(
+                version = clientVersionProvider(),
+                apiProtocolVersion = OUTCOMEGO_SHARED_API_PROTOCOL_VERSION,
+                capabilities = clientCapabilitiesProvider(),
+            ),
+            employeeInstance = null,
+            hub = requirement.toHubPolicy(),
+        )
+        if (!compat.allowed) {
+            clearInMemorySession()
+            return SessionRestoreResult.EnterpriseBlockedUpgrade(
+                server = saved.server,
+                enterpriseName = effectiveEnterpriseName,
+                compatibility = compat,
+                message = upgradeBlockedMessage(compat),
+            )
+        }
+
+        val sessionCheck = runCatching {
+            jsonRequest(
+                saved.server,
+                "/api/auth/get-session",
+                token = saved.token,
+                headers = enterpriseHeaders,
+            )
+        }
+        val sessionResponse = sessionCheck.getOrElse { error ->
+            return handleEnterpriseRestoreError(saved, partitionHash, error, effectiveEnterpriseName)
+        }
+
+        val user = sessionResponse.body.objectAt("user")
+        username = user.string("username").ifBlank { sessions.username(partitionHash) }
+        if (username.isNotBlank()) sessions.writeUsername(partitionHash, username)
+        val displayName = listOf(user.string("username"), user.string("name"), user.string("email"))
+            .firstOrNull(String::isNotBlank) ?: saved.userId
+        val remoteSpace = sessionResponse.body["spaceContext"]?.jsonObjectOrNull()
+        val policyState = remoteSpace?.string("policyState")?.takeIf(String::isNotBlank)
+            ?: requirement?.policyState?.takeIf(String::isNotBlank)
+            ?: saved.policyState
+
+        if (policyState == EnterprisePolicyState.REVOKED.wireValue) {
+            expireEnterprisePartition(partitionHash)
+            return SessionRestoreResult.EnterpriseRevoked(
+                server = saved.server,
+                enterpriseName = effectiveEnterpriseName,
+                message = "Your enterprise session has been revoked. Sign in again to continue.",
+                errorCode = "enterprise_session_revoked",
+                userId = saved.userId,
+            )
+        }
+        if (policyState == EnterprisePolicyState.PAUSED_UNVERIFIED.wireValue) {
+            return enterEnterprisePausedOffline(
+                saved = saved,
+                partitionHash = partitionHash,
+                enterpriseName = effectiveEnterpriseName,
+                message = "Enterprise policy could not be verified. Enterprise operations are paused.",
+                errorCode = "enterprise_policy_unverified",
+            )
+        }
+
+        val resolvedOwnershipId = remoteSpace?.string("ownershipId")?.takeIf(String::isNotBlank)
+            ?: sessionResponse.body.string("ownershipId").takeIf(String::isNotBlank)
+            ?: saved.ownershipId
+        val grantedCapabilities = remoteSpace?.arrayAt("grantedCapabilities")
+            ?.mapNotNull { it.asString() }
+            ?.takeIf { it.isNotEmpty() }
+            ?: compat.effectiveCapabilities.ifEmpty { saved.grantedCapabilities }
+
+        val updatedSession = saved.copy(
+            enterpriseId = effectiveEnterpriseId,
+            enterpriseName = effectiveEnterpriseName,
+            ownershipId = resolvedOwnershipId,
+            policyState = policyState,
+            grantedCapabilities = grantedCapabilities,
+        )
+        sessions.write(partitionHash, updatedSession)
+        session = updatedSession
+        server = updatedSession.server
+        token = updatedSession.token
+        accountName = displayName
+        activePartitionHash = partitionHash
+        enterprisePausedOffline = false
+
+        return SessionRestoreResult.Restored(
+            MobileSession(
+                server = updatedSession.server,
+                accountName = displayName,
+                userId = updatedSession.userId,
+                username = username,
+                spaceKind = SpaceKind.ENTERPRISE.wireValue,
+                enterpriseId = updatedSession.enterpriseId,
+                enterpriseName = updatedSession.enterpriseName,
+                ownershipId = updatedSession.ownershipId,
+                policyState = updatedSession.policyState,
+                grantedCapabilities = updatedSession.grantedCapabilities,
+                partitionHash = partitionHash,
+                connectionState = EnterpriseConnectionState.ENTERPRISE_ONLINE,
+            ),
+        )
+    }
+
+    override suspend fun retryEnterpriseSession(): SessionRestoreResult = restoreSessionState()
+
+    override suspend fun switchSpaceToSignIn() {
+        sessions.setActivePartition(null)
+        clearInMemorySession()
+    }
+
+    override suspend fun listSavedSpaces(): List<SavedSpacePartition> =
+        sessions.listSavedPartitions()
+            .entries
+            .map { (key, saved) ->
+                SavedSpacePartition(
+                    partitionHash = key,
+                    server = saved.server,
+                    userId = saved.userId,
+                    spaceKind = saved.spaceKind,
+                    enterpriseId = saved.enterpriseId,
+                    enterpriseName = saved.enterpriseName,
+                    needsSignIn = saved.token.isBlank(),
+                )
+            }
+            .sortedWith(
+                compareBy<SavedSpacePartition>(
+                    { it.partitionHash != activePartitionHash },
+                    { it.isEnterprise },
+                    { it.enterpriseName.orEmpty().lowercase() },
+                    { it.server.lowercase() },
+                ),
+            )
+
+    /**
+     * Verifies the target space's saved sign-in before any switch state changes, so a
+     * dead or unreachable enterprise target leaves the current session untouched.
+     * Personal spaces keep restore's offline tolerance: only a definitive rejection
+     * (401/403 or an empty session) blocks the switch and expires the target entry.
+     */
+    override suspend fun validatePartition(partitionHash: String): SpaceSwitchValidation {
+        val target = sessions.read(partitionHash)
+            ?: return SpaceSwitchValidation.Rejected("That saved space is no longer available.")
+        if (target.token.isBlank()) {
+            return SpaceSwitchValidation.Rejected(
+                message = "Your saved sign-in for that space expired. Sign in again to continue.",
+                needsSignIn = true,
+            )
+        }
+        if (!target.isEnterprise) {
+            val check = runCatching {
+                jsonRequest(
+                    target.server,
+                    "/api/auth/get-session",
+                    token = target.token,
+                    headers = spaceHeaders(SpaceKind.PERSONAL.wireValue),
+                ).body
+            }
+            val rejected = check.fold(
+                onSuccess = { body ->
+                    val user = body.objectAt("user")
+                    listOf(user.string("id"), user.string("username"), user.string("name"))
+                        .none(String::isNotBlank)
+                },
+                onFailure = { error ->
+                    error is OutcomeGoRequestException && error.error.status in listOf(401, 403)
+                },
+            )
+            if (rejected) {
+                sessions.expire(partitionHash)
+                return SpaceSwitchValidation.Rejected(
+                    message = "Your saved sign-in for that space expired. Sign in again to continue.",
+                    needsSignIn = true,
+                )
+            }
+            return SpaceSwitchValidation.Allowed
+        }
+
+        // Enterprise targets fail closed, mirroring restore: config, compatibility,
+        // and session authority must all verify before the current session is dropped.
+        val enterpriseHeaders = spaceHeaders(SpaceKind.ENTERPRISE.wireValue)
+        val config = runCatching {
+            jsonRequest(target.server, "/api/auth/config", headers = enterpriseHeaders)
+        }.getOrElse { error ->
+            return enterpriseValidationRejection(partitionHash, target, error)
+        }
+        val serverKind = ServerKind.fromWire(config.body.string("serverKind")) ?: ServerKind.PERSONAL
+        if (serverKind != ServerKind.ENTERPRISE_HUB) {
+            return SpaceSwitchValidation.Rejected(
+                "Could not verify the Enterprise Hub endpoint. Enterprise operations are paused.",
+            )
+        }
+        val requirement = config.body.parseCompatibilityRequirement()
+        val compat = evaluateEnterpriseCompatibility(
+            client = EnterpriseClientCompatibilitySubject(
+                version = clientVersionProvider(),
+                apiProtocolVersion = OUTCOMEGO_SHARED_API_PROTOCOL_VERSION,
+                capabilities = clientCapabilitiesProvider(),
+            ),
+            employeeInstance = null,
+            hub = requirement.toHubPolicy(),
+        )
+        if (!compat.allowed) {
+            return SpaceSwitchValidation.Rejected(upgradeBlockedMessage(compat))
+        }
+        val sessionResponse = runCatching {
+            jsonRequest(
+                target.server,
+                "/api/auth/get-session",
+                token = target.token,
+                headers = enterpriseHeaders,
+            )
+        }.getOrElse { error ->
+            return enterpriseValidationRejection(partitionHash, target, error)
+        }
+        val sessionUser = sessionResponse.body.objectAt("user")
+        val hasUserIdentity = listOf(
+            sessionUser.string("id"),
+            sessionUser.string("username"),
+            sessionUser.string("name"),
+        ).any(String::isNotBlank)
+        if (!hasUserIdentity) {
+            sessions.expire(partitionHash)
+            return SpaceSwitchValidation.Rejected(
+                message = "Your saved sign-in for that space expired. Sign in again to continue.",
+                needsSignIn = true,
+            )
+        }
+        val policyState = sessionResponse.body["spaceContext"]?.jsonObjectOrNull()
+            ?.string("policyState")?.takeIf(String::isNotBlank)
+            ?: requirement?.policyState?.takeIf(String::isNotBlank)
+            ?: target.policyState
+        return when (policyState) {
+            EnterprisePolicyState.REVOKED.wireValue -> {
+                sessions.expire(partitionHash)
+                SpaceSwitchValidation.Rejected(
+                    message = "Your enterprise session has been revoked. Sign in again to continue.",
+                    needsSignIn = true,
+                )
+            }
+            EnterprisePolicyState.PAUSED_UNVERIFIED.wireValue -> SpaceSwitchValidation.Rejected(
+                "Enterprise policy could not be verified. Enterprise operations are paused.",
+            )
+            else -> SpaceSwitchValidation.Allowed
+        }
+    }
+
+    private suspend fun enterpriseValidationRejection(
+        partitionHash: String,
+        target: Session,
+        error: Throwable,
+    ): SpaceSwitchValidation {
+        if (error is OutcomeGoRequestException) {
+            val normalizedCode = extractNormalizedErrorCode(error.error)
+            if (isEnterpriseCapabilityUpgradeError(error.error.status, normalizedCode)) {
+                return SpaceSwitchValidation.Rejected(
+                    upgradeBlockedMessage(buildCapabilityUpgradeResult(error.error, normalizedCode)),
+                )
+            }
+            if (error.error.status == 401 || isEnterpriseRevocationCode(normalizedCode)) {
+                sessions.expire(partitionHash)
+                return SpaceSwitchValidation.Rejected(
+                    message = error.error.message.ifBlank {
+                        "Your enterprise session is no longer valid. Sign in again."
+                    },
+                    needsSignIn = true,
+                )
+            }
+        }
+        return SpaceSwitchValidation.Rejected(
+            error.message?.takeIf(String::isNotBlank)
+                ?: "Unable to reach the Enterprise Hub. Enterprise operations are paused.",
+        )
+    }
+
+    override suspend fun switchToPartition(partitionHash: String): SessionRestoreResult {
+        val target = sessions.read(partitionHash) ?: return SessionRestoreResult.NoSession
+        when (val validation = validatePartition(partitionHash)) {
+            is SpaceSwitchValidation.Rejected -> return SessionRestoreResult.SwitchRejected(
+                server = target.server,
+                userId = target.userId,
+                spaceKind = target.spaceKind,
+                enterpriseName = target.enterpriseName,
+                message = validation.message,
+                needsSignIn = validation.needsSignIn,
+            )
+            SpaceSwitchValidation.Allowed -> Unit
+        }
+        clearInMemorySession()
+        sessions.setActivePartition(partitionHash)
+        return restoreSessionState()
     }
 
     /**
@@ -161,29 +599,42 @@ class HttpMobileGateway(context: Context) :
      */
     override suspend fun signOut() {
         val current = session
+        val partitionHash = activePartitionHash ?: current?.let {
+            computeSessionPartitionHash(it.spaceKind, it.server, it.enterpriseId, it.userId)
+        }
         if (current != null) {
             if (current.token.isNotBlank()) {
                 runCatching {
-                    jsonRequest(current.server, "/api/auth/sign-out", HttpMethod.POST, token = current.token, body = JsonObject(emptyMap()))
+                    jsonRequest(
+                        current.server,
+                        "/api/auth/sign-out",
+                        HttpMethod.POST,
+                        token = current.token,
+                        body = JsonObject(emptyMap()),
+                        headers = spaceHeaders(current.spaceKind),
+                    )
                 }
             }
-            sessions.clearToken(accountKey(current.server, current.userId))
-            sessions.activeAccountKey()?.let { sessions.clearToken(it) }
+            if (current.isEnterprise) {
+                // Enterprise sign-out removes the partition outright.
+                if (partitionHash != null) {
+                    sessions.clear(partitionHash)
+                    clearPartitionCacheFiles(partitionHash)
+                }
+            } else {
+                // Keep the saved entry (token cleared) for one-tap re-login.
+                if (partitionHash != null) sessions.clearToken(partitionHash)
+                sessions.clearToken(accountKey(current.server, current.userId))
+            }
         }
         sessions.clearActive()
-        session = null
-        token = null
-        server = null
-        accountName = null
-        username = ""
-        directory = emptyList()
-        channels = emptyMap()
-        bots = emptyMap()
+        clearInMemorySession()
     }
 
     override suspend fun savedServers(): List<SavedServer> {
         val liveScope = session?.let { accountScopeKey(it.server, it.userId) }
         return sessions.listSessions()
+            .filter { (_, saved) -> !saved.isEnterprise }
             .map { (key, saved) ->
                 val savedUsername = sessions.username(key)
                 SavedServer(
@@ -220,7 +671,7 @@ class HttpMobileGateway(context: Context) :
             }
             val canonicalServer = canonicalServerUrl(saved.server)
             val bootstrap = try {
-                jsonRequest(canonicalServer, "/api/v0/client-bootstrap", token = saved.token).body
+                jsonRequest(canonicalServer, "/api/v0/client-bootstrap", token = saved.token, headers = spaceHeaders(saved.spaceKind)).body
             } catch (error: OutcomeGoRequestException) {
                 when (error.error.status) {
                     401 -> {
@@ -236,13 +687,33 @@ class HttpMobileGateway(context: Context) :
                 }
             }
             applyBootstrap(canonicalServer, saved.token, bootstrap)
+            // Identity changes here: in-flight work from the previous server
+            // must neither apply to nor expire this session.
+            sessionGeneration += 1
             sessions.setActive(accountKey)
+            activePartitionHash = computeSessionPartitionHash(
+                saved.spaceKind, canonicalServer, saved.enterpriseId, saved.userId,
+            )
+            enterprisePausedOffline = false
             session = saved
             server = canonicalServer
             token = saved.token
             username = sessions.username(accountKey)
             accountName = username.ifBlank { serverHostLabel(canonicalServer) }
-            MobileSession(canonicalServer, accountName.orEmpty(), userId = saved.userId, username = username)
+            MobileSession(
+                server = canonicalServer,
+                accountName = accountName.orEmpty(),
+                userId = saved.userId,
+                username = username,
+                spaceKind = saved.spaceKind,
+                enterpriseId = saved.enterpriseId,
+                enterpriseName = saved.enterpriseName,
+                ownershipId = saved.ownershipId,
+                policyState = saved.policyState,
+                grantedCapabilities = saved.grantedCapabilities,
+                partitionHash = activePartitionHash
+                    ?: computeSessionPartitionHash(saved.spaceKind, canonicalServer, saved.enterpriseId, saved.userId),
+            )
         }
 
     override suspend fun removeSavedServer(accountKey: String) {
@@ -253,23 +724,46 @@ class HttpMobileGateway(context: Context) :
     }
 
     override suspend fun signIn(server: String, username: String, credential: String): Result<MobileSession> =
+        signIn(server, username, credential, connectToEnterprise = false, inviteToken = null)
+
+    override suspend fun signIn(
+        server: String,
+        username: String,
+        credential: String,
+        connectToEnterprise: Boolean,
+        inviteToken: String?,
+    ): Result<MobileSession> =
         runCatching {
             val normalizedServer = normalizeServer(server)
-            val validation = validateServer(normalizedServer).getOrThrow()
+            val validation = validateServer(normalizedServer, connectToEnterprise).getOrThrow()
             val mode = if (validation.authenticationRequired) "required" else "disabled"
+            val spaceIntent = if (connectToEnterprise) SpaceKind.ENTERPRISE.wireValue else SpaceKind.PERSONAL.wireValue
+            val headers = spaceHeaders(spaceIntent)
 
             var nextToken: String? = null
             var userId = "auth-disabled"
             var loginUsername = username.trim()
             var displayName = username.trim().ifEmpty { "Local owner" }
+            var loginSpaceContext: JsonObject? = null
             if (mode == "required") {
                 require(username.isNotBlank() && credential.isNotBlank()) { "Enter your username and credential." }
                 val loginBody = buildJsonObject {
                     put("username", username.trim())
                     put(PASSWORD_FIELD, credential)
                     put("rememberMe", true)
+                    inviteToken?.trim()?.takeIf(String::isNotEmpty)?.let { put("inviteToken", it) }
                 }
-                val login = jsonRequest(normalizedServer, "/api/auth/login", HttpMethod.POST, body = loginBody)
+                val login = try {
+                    jsonRequest(
+                        normalizedServer,
+                        "/api/auth/login",
+                        HttpMethod.POST,
+                        body = loginBody,
+                        headers = headers,
+                    )
+                } catch (error: OutcomeGoRequestException) {
+                    throw mapEnterpriseAuthException(normalizedServer, validation.space?.enterpriseName, error)
+                }
                 nextToken = login.responseHeader("set-auth-token")
                     ?.trim()?.takeIf(String::isNotEmpty)
                     ?: throw IllegalStateException("The server did not complete sign-in. Try again or contact your administrator.")
@@ -278,47 +772,211 @@ class HttpMobileGateway(context: Context) :
                 loginUsername = user.string("username").ifBlank { username.trim() }
                 displayName = listOf(user.string("username"), user.string("name"), user.string("email"))
                     .firstOrNull(String::isNotBlank) ?: username.trim()
+                loginSpaceContext = login.body["spaceContext"]?.jsonObjectOrNull()
             }
 
-            val bootstrap = jsonRequest(normalizedServer, "/api/v0/client-bootstrap", token = nextToken).body
+            val bootstrap = try {
+                jsonRequest(
+                    normalizedServer,
+                    "/api/v0/client-bootstrap",
+                    token = nextToken,
+                    headers = headers,
+                ).body
+            } catch (error: OutcomeGoRequestException) {
+                throw mapEnterpriseAuthException(normalizedServer, validation.space?.enterpriseName, error)
+            }
+
+            val bootstrapSpace = bootstrap["spaceContext"]?.jsonObjectOrNull() ?: loginSpaceContext
+            val resolvedSpaceKind = if (connectToEnterprise) {
+                SpaceKind.ENTERPRISE.wireValue
+            } else {
+                SpaceKind.PERSONAL.wireValue
+            }
+            if (connectToEnterprise) {
+                val reportedKind = bootstrapSpace?.string("spaceKind")?.takeIf(String::isNotBlank)
+                if (reportedKind != null && reportedKind != SpaceKind.ENTERPRISE.wireValue) {
+                    throw EnterpriseSpaceMismatchException(
+                        errorCode = "space_kind_mismatch",
+                        message = "This server did not confirm an enterprise workspace session.",
+                    )
+                }
+                val reportedPolicy = bootstrapSpace?.string("policyState")?.takeIf(String::isNotBlank)
+                if (reportedPolicy == EnterprisePolicyState.REVOKED.wireValue) {
+                    throw EnterpriseSessionRevokedException(
+                        server = normalizedServer,
+                        enterpriseName = validation.space?.enterpriseName,
+                        message = "Your enterprise account access has been revoked.",
+                    )
+                }
+            }
+
+            val enterpriseId = if (connectToEnterprise) {
+                bootstrapSpace?.string("enterpriseId")?.takeIf(String::isNotBlank)
+                    ?: validation.space?.enterpriseId
+            } else null
+            val enterpriseName = if (connectToEnterprise) {
+                bootstrapSpace?.string("enterpriseName")?.takeIf(String::isNotBlank)
+                    ?: validation.space?.enterpriseName
+            } else null
+            val ownershipId = bootstrapSpace?.string("ownershipId")?.takeIf(String::isNotBlank)
+                ?: bootstrap.string("ownershipId").takeIf(String::isNotBlank)
+            val policyState = bootstrapSpace?.string("policyState")?.takeIf(String::isNotBlank)
+                ?: validation.compatibility?.policyState?.takeIf(String::isNotBlank)
+                ?: EnterprisePolicyState.ACTIVE.wireValue
+            val grantedCapabilities = bootstrapSpace?.arrayAt("grantedCapabilities")
+                ?.mapNotNull { it.asString() }
+                ?.takeIf { it.isNotEmpty() }
+                ?: validation.compatibilityResult?.effectiveCapabilities
+                ?: if (connectToEnterprise) clientCapabilitiesProvider() else emptyList()
+            val resolvedDisplayName = bootstrapSpace?.string("userDisplayName")?.takeIf(String::isNotBlank)
+                ?: displayName
+
+            val partitionHash = computeSessionPartitionHash(
+                spaceKind = resolvedSpaceKind,
+                server = normalizedServer,
+                enterpriseId = enterpriseId,
+                userId = userId,
+            )
+            this.activePartitionHash = partitionHash
             applyBootstrap(normalizedServer, nextToken, bootstrap)
+
             val activeSession = nextToken?.let {
-                Session(normalizedServer, it, userId, Instant.now().toString())
+                Session(
+                    server = normalizedServer,
+                    token = it,
+                    userId = userId,
+                    createdAt = Instant.now().toString(),
+                    spaceKind = resolvedSpaceKind,
+                    enterpriseId = enterpriseId,
+                    enterpriseName = enterpriseName,
+                    ownershipId = ownershipId,
+                    policyState = policyState,
+                    grantedCapabilities = grantedCapabilities,
+                )
             }
             if (activeSession != null) {
-                val key = accountKey(normalizedServer, userId)
                 // Entries saved before URL canonicalization may sit under a
                 // differently-spelled key for this same account; fold them in.
+                val scopeKey = accountKey(normalizedServer, userId)
                 sessions.listSessions()
                     .filter { (existingKey, saved) ->
-                        existingKey != key && accountScopeKey(saved.server, saved.userId) == key
+                        existingKey != partitionHash &&
+                            accountScopeKey(saved.server, saved.userId) == scopeKey
                     }
                     .forEach { (existingKey, _) -> sessions.clear(existingKey) }
-                sessions.write(key, activeSession)
-                sessions.writeUsername(key, loginUsername)
+                sessions.write(partitionHash, activeSession)
+                sessions.writeUsername(partitionHash, loginUsername)
             } else {
                 // Auth-disabled servers have no token to save; the entry list
                 // stays, but nothing is restorable on the next launch.
                 sessions.clearActive()
             }
+            if (!connectToEnterprise) {
+                syncState.migrateLegacyPersonalCursor(
+                    legacyKeys = listOf(legacyAccountKey(normalizedServer, userId)),
+                    targetPartitionHash = partitionHash,
+                )
+            }
             this.server = normalizedServer
             token = nextToken
-            accountName = displayName
+            accountName = resolvedDisplayName
             this.username = loginUsername
+            sessionGeneration += 1
             session = activeSession
-            MobileSession(normalizedServer, displayName, userId = userId, username = loginUsername)
+            enterprisePausedOffline = false
+            MobileSession(
+                server = normalizedServer,
+                accountName = resolvedDisplayName,
+                userId = userId,
+                username = loginUsername,
+                spaceKind = resolvedSpaceKind,
+                enterpriseId = enterpriseId,
+                enterpriseName = enterpriseName,
+                ownershipId = ownershipId,
+                policyState = policyState,
+                grantedCapabilities = grantedCapabilities,
+                partitionHash = partitionHash,
+                connectionState = if (connectToEnterprise) {
+                    EnterpriseConnectionState.ENTERPRISE_ONLINE
+                } else {
+                    EnterpriseConnectionState.SIGNED_OUT
+                },
+            )
         }
 
     override suspend fun validateServer(server: String): Result<ServerValidation> =
+        validateServer(server, connectToEnterprise = false)
+
+    override suspend fun validateServer(server: String, connectToEnterprise: Boolean): Result<ServerValidation> =
         runCatching {
             val normalizedServer = normalizeServer(server)
             require(normalizedServer.isNotBlank()) { "Enter your server address." }
-            val config = jsonRequest(normalizedServer, "/api/auth/config")
+            val spaceIntent = if (connectToEnterprise) SpaceKind.ENTERPRISE.wireValue else SpaceKind.PERSONAL.wireValue
+            val config = try {
+                jsonRequest(normalizedServer, "/api/auth/config", headers = spaceHeaders(spaceIntent))
+            } catch (error: OutcomeGoRequestException) {
+                throw mapEnterpriseAuthException(normalizedServer, null, error)
+            }
             val mode = config.body.string("mode")
             require(mode == "required" || mode == "disabled") {
                 "This address is reachable, but it is not a compatible OutcomeGo server."
             }
-            ServerValidation(normalizedServer, mode == "required")
+            val rawServerKind = config.body.string("serverKind").takeIf(String::isNotBlank)
+            val parsedServerKind = if (rawServerKind == null) {
+                ServerKind.PERSONAL
+            } else {
+                ServerKind.fromWire(rawServerKind)
+                    ?: throw EnterpriseSpaceMismatchException(
+                        errorCode = "hosted_space_unknown",
+                        message = "Unrecognized server kind: $rawServerKind",
+                    )
+            }
+            val descriptor = config.body.parseSpaceDescriptor()
+            val requirement = config.body.parseCompatibilityRequirement()
+
+            when (val decision = evaluateEndpointSpaceIntent(connectToEnterprise, parsedServerKind, descriptor?.enterpriseId)) {
+                EndpointSpaceIntentDecision.Allowed -> Unit
+                is EndpointSpaceIntentDecision.Blocked -> {
+                    val isChinese = java.util.Locale.getDefault().language == "zh"
+                    throw EnterpriseSpaceMismatchException(
+                        errorCode = decision.code,
+                        message = if (isChinese) decision.chineseMessage else decision.englishMessage,
+                    )
+                }
+            }
+
+            val compatResult = if (connectToEnterprise) {
+                val result = evaluateEnterpriseCompatibility(
+                    client = EnterpriseClientCompatibilitySubject(
+                        version = clientVersionProvider(),
+                        apiProtocolVersion = OUTCOMEGO_SHARED_API_PROTOCOL_VERSION,
+                        capabilities = clientCapabilitiesProvider(),
+                    ),
+                    employeeInstance = null,
+                    hub = requirement.toHubPolicy(),
+                )
+                if (!result.allowed) {
+                    throw EnterpriseUpgradeBlockedException(
+                        server = normalizedServer,
+                        enterpriseName = descriptor?.enterpriseName,
+                        compatibility = result,
+                        message = upgradeBlockedMessage(result),
+                    )
+                }
+                result
+            } else {
+                null
+            }
+
+            ServerValidation(
+                server = normalizedServer,
+                authenticationRequired = mode == "required",
+                serverKind = parsedServerKind,
+                space = descriptor,
+                compatibility = requirement,
+                compatibilityResult = compatResult,
+                connectToEnterprise = connectToEnterprise,
+            )
         }
 
     override suspend fun conversations(): List<Conversation> {
@@ -407,36 +1065,75 @@ class HttpMobileGateway(context: Context) :
         body: JsonObject?,
         headers: Map<String, String>,
     ): JsonObject {
+        if (method != HttpMethod.GET) ensureWriteAllowed()
         val activeServer = ensureConnected()
-        val response = transport.execute(
+        val mergedHeaders = spaceHeaders(session?.spaceKind ?: SpaceKind.PERSONAL.wireValue) + headers
+        val response = try {
+            transport.execute(
+                activeServer,
+                token,
+                MobileRequest(
+                    method = method,
+                    path = path,
+                    headers = mergedHeaders,
+                    body = body?.let { mobileJson.encodeToString(it) },
+                ),
+            ).requireSuccess()
+        } catch (error: OutcomeGoRequestException) {
+            handleEnterpriseRuntimeError(error)
+            throw error
+        }
+        return parseFeatureResponse(response.body)
+    }
+
+    override suspend fun requestBinary(
+        method: HttpMethod,
+        path: String,
+        body: JsonObject?,
+        headers: Map<String, String>,
+    ): MobileBinaryResponse {
+        if (method != HttpMethod.GET) ensureWriteAllowed()
+        val activeServer = ensureConnected()
+        val bin = binaryTransport ?: throw UnsupportedOperationException("Binary transport is not available.")
+        val response = bin.executeBinary(
             activeServer,
             token,
             MobileRequest(
                 method = method,
                 path = path,
-                headers = headers,
+                headers = spaceHeaders(session?.spaceKind ?: SpaceKind.PERSONAL.wireValue) + headers,
                 body = body?.let { mobileJson.encodeToString(it) },
             ),
-        ).requireSuccess()
-        return parseFeatureResponse(response.body)
+        )
+        return MobileBinaryResponse(
+            status = response.status,
+            contentType = response.headers["content-type"],
+            bodyBytes = response.bodyBytes,
+        )
     }
 
     override suspend fun upload(path: String, uri: String): JsonObject {
+        ensureWriteAllowed()
         val activeServer = ensureConnected()
+        val ctx = appContext ?: error("Android context is required for uploads.")
+        val bin = binaryTransport ?: error("Binary transport is required for uploads.")
         val parsedUri = Uri.parse(uri)
-        val contentType = appContext.contentResolver.getType(parsedUri) ?: "application/octet-stream"
-        val bytes = appContext.contentResolver.openInputStream(parsedUri)?.use { it.readBytes() }
+        val contentType = ctx.contentResolver.getType(parsedUri) ?: "application/octet-stream"
+        val bytes = ctx.contentResolver.openInputStream(parsedUri)?.use { it.readBytes() }
             ?: throw IllegalArgumentException("The selected file could not be opened.")
-        val response = transport.upload(activeServer, token, path, contentType, displayName(parsedUri), bytes).requireSuccess()
+        val response = bin.upload(activeServer, token, path, contentType, displayName(parsedUri), bytes).requireSuccess()
         return parseFeatureResponse(response.body)
     }
 
     override suspend fun uploadPluginArchive(uri: String): JsonObject {
+        ensureWriteAllowed()
         val server = ensureConnected()
+        val ctx = appContext ?: error("Android context is required for uploads.")
+        val bin = binaryTransport ?: error("Binary transport is required for uploads.")
         val bearer = token
         val limit = 20 * 1024 * 1024
         val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            appContext.contentResolver.openInputStream(Uri.parse(uri))?.use { input ->
+            ctx.contentResolver.openInputStream(Uri.parse(uri))?.use { input ->
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
                 while (true) {
@@ -448,13 +1145,15 @@ class HttpMobileGateway(context: Context) :
                 output.toByteArray()
             } ?: error("The selected file could not be opened.")
         }
-        val response = transport.upload(server, bearer, "/api/v0/plugin-drafts/archive", "application/zip", body = bytes)
+        val response = bin.upload(server, bearer, "/api/v0/plugin-drafts/archive", "application/zip", body = bytes)
         return parseFeatureResponse(response.requireSuccess().body)
     }
 
     override suspend fun download(path: String): String {
         val activeServer = ensureConnected()
-        val response = transport.download(activeServer, token, path).requireSuccess()
+        val ctx = appContext ?: error("Android context is required for downloads.")
+        val bin = binaryTransport ?: error("Binary transport is required for downloads.")
+        val response = bin.download(activeServer, token, path).requireSuccess()
         val cleanPath = path.substringBefore('?')
         val lastSegment = cleanPath.substringAfterLast('/').ifBlank { "attachment" }
         val name = if (lastSegment == "file") {
@@ -463,21 +1162,35 @@ class HttpMobileGateway(context: Context) :
         } else {
             lastSegment
         }
-        return AttachmentCache.write(
-            appContext.cacheDir,
-            name,
-            response.headers["content-disposition"],
-            response.bodyBytes,
-        ).absolutePath
+        val partitionHash = activePartitionHash
+        return if (partitionHash != null) {
+            AttachmentCache.write(
+                ctx.cacheDir,
+                partitionHash,
+                name,
+                response.headers["content-disposition"],
+                response.bodyBytes,
+            ).absolutePath
+        } else {
+            AttachmentCache.write(
+                ctx.cacheDir,
+                name,
+                response.headers["content-disposition"],
+                response.bodyBytes,
+            ).absolutePath
+        }
     }
 
     override suspend fun transcribe(uri: String): String {
+        ensureWriteAllowed()
         val activeServer = ensureConnected()
+        val ctx = appContext ?: error("Android context is required for voice transcription.")
+        val bin = binaryTransport ?: error("Binary transport is required for voice transcription.")
         val parsedUri = Uri.parse(uri)
-        val contentType = appContext.contentResolver.getType(parsedUri) ?: "audio/mp4"
-        val bytes = appContext.contentResolver.openInputStream(parsedUri)?.use { it.readBytes() }
+        val contentType = ctx.contentResolver.getType(parsedUri) ?: "audio/mp4"
+        val bytes = ctx.contentResolver.openInputStream(parsedUri)?.use { it.readBytes() }
             ?: throw IllegalArgumentException("The voice recording could not be opened.")
-        val response = transport.upload(activeServer, token, "/api/v0/transcriptions", contentType, displayName(parsedUri), bytes).requireSuccess()
+        val response = bin.upload(activeServer, token, "/api/v0/transcriptions", contentType, displayName(parsedUri), bytes).requireSuccess()
         return parseFeatureResponse(response.body).string("text").trim().also {
             require(it.isNotEmpty()) { "The server returned an empty transcript." }
         }
@@ -510,8 +1223,15 @@ class HttpMobileGateway(context: Context) :
     }
 
     override suspend fun pollEvents(waitMs: Int): EventBatch {
+        ensureWriteAllowed()
+        val generation = sessionGeneration
         val activeSession = session ?: throw IllegalStateException("Sign in to a server first.")
-        val key = accountKey(activeSession.server, activeSession.userId)
+        val key = activePartitionHash ?: computeSessionPartitionHash(
+            activeSession.spaceKind,
+            activeSession.server,
+            activeSession.enterpriseId,
+            activeSession.userId,
+        )
         val cursor = syncState.readCursor(key)?.sequence ?: "0"
         return try {
             syncApi.pollEvents(
@@ -523,8 +1243,7 @@ class HttpMobileGateway(context: Context) :
                 ),
             )
         } catch (error: com.outcomego.mobile.core.OutcomeGoRequestException) {
-            if (error.error.status == 401) signOut()
-            throw error
+            handleEnterpriseSyncError(activeSession, error, generation)
         }
     }
 
@@ -552,6 +1271,8 @@ class HttpMobileGateway(context: Context) :
     }
 
     override suspend fun deliveryStatus(channelId: String, clientId: String): DeliveryLookup {
+        ensureWriteAllowed()
+        val generation = sessionGeneration
         val activeSession = session ?: throw IllegalStateException("Sign in to a server first.")
         return try {
             syncApi.lookupDelivery(
@@ -561,14 +1282,20 @@ class HttpMobileGateway(context: Context) :
                 clientId,
             )
         } catch (error: com.outcomego.mobile.core.OutcomeGoRequestException) {
-            if (error.error.status == 401) signOut()
-            throw error
+            handleEnterpriseSyncError(activeSession, error, generation)
         }
     }
 
     override suspend fun syncEvents(applyEvent: suspend (ProductEvent) -> Unit): Int {
+        ensureWriteAllowed()
+        val generation = sessionGeneration
         val activeSession = session ?: throw IllegalStateException("Sign in to a server first.")
-        val key = accountKey(activeSession.server, activeSession.userId)
+        val key = activePartitionHash ?: computeSessionPartitionHash(
+            activeSession.spaceKind,
+            activeSession.server,
+            activeSession.enterpriseId,
+            activeSession.userId,
+        )
         val synchronizer = EventSynchronizer(
             accountKey = key,
             server = activeSession.server,
@@ -578,10 +1305,19 @@ class HttpMobileGateway(context: Context) :
             clock = object : MobileClock {
                 override fun nowUtc(): String = Instant.now().toString()
             },
-            applyEvent = applyEvent,
-            onUnauthorized = { signOut() },
+            applyEvent = { event ->
+                // Drop events that arrive after a space switch superseded this session.
+                if (generation == sessionGeneration) applyEvent(event)
+            },
+            // pollOnce rethrows the 401; handleEnterpriseSyncError expires the entry
+            // under the generation guard so the typed error reaches the UI.
+            onUnauthorized = {},
         )
-        return synchronizer.pollOnce()
+        return try {
+            synchronizer.pollOnce()
+        } catch (error: com.outcomego.mobile.core.OutcomeGoRequestException) {
+            handleEnterpriseSyncError(activeSession, error, generation)
+        }
     }
 
     override suspend fun markRead(
@@ -589,6 +1325,7 @@ class HttpMobileGateway(context: Context) :
         throughSequence: String?,
         throughNotificationSequence: String?,
     ): JsonObject {
+        ensureWriteAllowed()
         val activeServer = ensureConnected()
         val body = buildJsonObject {
             throughSequence?.let { put("throughSequence", it) }
@@ -620,6 +1357,7 @@ class HttpMobileGateway(context: Context) :
         attachments: List<MessageAttachment>,
         replyToMessageId: String?,
     ): Result<ChatMessage> = runCatching {
+        ensureWriteAllowed()
         val server = ensureConnected()
         val channel = channels[conversationId] ?: throw IllegalArgumentException("Conversation is no longer available.")
         val botId = channel.botIdFromDirectKey()
@@ -725,16 +1463,19 @@ class HttpMobileGateway(context: Context) :
     }
 
     private suspend fun cacheBotAvatar(activeServer: String, activeToken: String?, bot: JsonObject): String? {
+        val ctx = appContext ?: return null
+        val bin = binaryTransport ?: return null
         if (!bot.boolean("hasAvatar") || bot.string("id").isBlank()) return null
         val botId = bot.string("id")
         val revision = bot.string("updatedAt").ifBlank { "current" }
         val key = java.security.MessageDigest.getInstance("SHA-256")
             .digest("$botId:$revision".toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
-        val file = java.io.File(appContext.cacheDir, "avatars/$key.avatar")
+        val partitionPrefix = activePartitionHash?.let { "avatars/$it" } ?: "avatars"
+        val file = java.io.File(ctx.cacheDir, "$partitionPrefix/$key.avatar")
         if (file.isFile && file.length() > 0) return file.absolutePath
         return runCatching {
-            val response = transport.download(
+            val response = bin.download(
                 activeServer,
                 activeToken,
                 "/api/v0/bots/${pathSegment(botId)}/avatar",
@@ -752,16 +1493,19 @@ class HttpMobileGateway(context: Context) :
         activeToken: String?,
         channel: JsonObject,
     ): String? {
+        val ctx = appContext ?: return null
+        val bin = binaryTransport ?: return null
         if (!channel.boolean("hasAvatar") || channel.string("id").isBlank()) return null
         val channelId = channel.string("id")
         val revision = channel.string("updatedAt").ifBlank { "current" }
         val key = java.security.MessageDigest.getInstance("SHA-256")
             .digest("channel:$channelId:$revision".toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
-        val file = java.io.File(appContext.cacheDir, "avatars/$key.channel")
+        val partitionPrefix = activePartitionHash?.let { "avatars/$it" } ?: "avatars"
+        val file = java.io.File(ctx.cacheDir, "$partitionPrefix/$key.channel")
         if (file.isFile && file.length() > 0) return file.absolutePath
         return runCatching {
-            val response = transport.download(
+            val response = bin.download(
                 activeServer,
                 activeToken,
                 "/api/v0/channels/${pathSegment(channelId)}/avatar",
@@ -781,6 +1525,7 @@ class HttpMobileGateway(context: Context) :
     }
 
     override suspend fun saveSidebarPreferences(preferences: SidebarPreferences): SidebarPreferences {
+        ensureWriteAllowed()
         val activeServer = ensureConnected()
         val body = buildJsonObject {
             put("version", 2)
@@ -907,17 +1652,307 @@ class HttpMobileGateway(context: Context) :
 
     private suspend fun ensureConnected(): String = server ?: throw IllegalStateException("Sign in to a server first.")
 
+    private fun ensureWriteAllowed() {
+        if (enterprisePausedOffline) {
+            throw EnterprisePausedOfflineException(
+                errorCode = "enterprise_policy_unverified",
+                message = "Enterprise workspace is paused offline. Reconnect to the Enterprise Hub before making changes.",
+            )
+        }
+    }
+
+    private fun spaceHeaders(spaceIntent: String): Map<String, String> = mapOf(
+        HEADER_SPACE_INTENT to spaceIntent,
+        HEADER_CLIENT_CAPABILITIES to clientCapabilitiesProvider().joinToString(","),
+        HEADER_CLIENT_TYPE to "android",
+        HEADER_CLIENT_VERSION to clientVersionProvider(),
+        HEADER_CLIENT_PROTOCOL to OUTCOMEGO_SHARED_API_PROTOCOL_VERSION.toString(),
+    )
+
+    private fun clearInMemorySession() {
+        sessionGeneration += 1
+        session = null
+        token = null
+        server = null
+        accountName = null
+        username = ""
+        activePartitionHash = null
+        enterprisePausedOffline = false
+        directory = emptyList()
+        channels = emptyMap()
+        bots = emptyMap()
+    }
+
+    private fun clearPartitionCacheFiles(partitionHash: String) {
+        val cacheDir = appContext?.cacheDir ?: return
+        AttachmentCache.clearPartition(cacheDir, partitionHash)
+        val avatarDir = java.io.File(cacheDir, "avatars/$partitionHash")
+        if (avatarDir.exists()) avatarDir.deleteRecursively()
+    }
+
+    /**
+     * Enterprise revocation: drop the token, sync cursor, and partition caches, but keep
+     * the saved entry (without credentials) so re-login can be prefilled for this space.
+     */
+    private suspend fun expireEnterprisePartition(partitionHash: String) {
+        sessions.expire(partitionHash)
+        syncState.clearPartition(partitionHash)
+        clearPartitionCacheFiles(partitionHash)
+        clearInMemorySession()
+    }
+
+    /**
+     * A runtime 401 for the active space: expire the saved entry instead of deleting it,
+     * and surface a typed error so the UI routes to prefilled re-login.
+     */
+    private suspend fun expireActiveSession(message: String): SessionExpiredException {
+        val current = session
+        val partitionHash = activePartitionHash ?: current?.let {
+            computeSessionPartitionHash(it.spaceKind, it.server, it.enterpriseId, it.userId)
+        }
+        if (partitionHash != null) {
+            if (current?.isEnterprise == true) {
+                syncState.clearPartition(partitionHash)
+                clearPartitionCacheFiles(partitionHash)
+            }
+            sessions.expire(partitionHash)
+        }
+        val expired = SessionExpiredException(
+            server = current?.server ?: server.orEmpty(),
+            userId = current?.userId.orEmpty(),
+            spaceKind = current?.spaceKind ?: SpaceKind.PERSONAL.wireValue,
+            enterpriseName = current?.enterpriseName,
+            message = message,
+        )
+        clearInMemorySession()
+        return expired
+    }
+
+    private fun enterEnterprisePausedOffline(
+        saved: Session,
+        partitionHash: String,
+        enterpriseName: String?,
+        message: String,
+        errorCode: String,
+    ): SessionRestoreResult.EnterprisePausedOffline {
+        session = saved
+        server = saved.server
+        token = saved.token
+        accountName = saved.userId
+        activePartitionHash = partitionHash
+        enterprisePausedOffline = true
+        directory = emptyList()
+        channels = emptyMap()
+        bots = emptyMap()
+        return SessionRestoreResult.EnterprisePausedOffline(
+            session = MobileSession(
+                server = saved.server,
+                accountName = saved.userId,
+                userId = saved.userId,
+                spaceKind = SpaceKind.ENTERPRISE.wireValue,
+                enterpriseId = saved.enterpriseId,
+                enterpriseName = enterpriseName ?: saved.enterpriseName,
+                ownershipId = saved.ownershipId,
+                policyState = EnterprisePolicyState.PAUSED_UNVERIFIED.wireValue,
+                grantedCapabilities = saved.grantedCapabilities,
+                partitionHash = partitionHash,
+                connectionState = EnterpriseConnectionState.ENTERPRISE_PAUSED_OFFLINE,
+            ),
+            message = message,
+            errorCode = errorCode,
+        )
+    }
+
+    private fun isEnterpriseRevocationCode(normalizedCode: String?): Boolean =
+        normalizedCode == "enterprise_session_revoked" ||
+            normalizedCode == "enterprise_member_blocked"
+
+    private fun isEnterpriseCapabilityUpgradeError(status: Int, normalizedCode: String?): Boolean =
+        status == 426 ||
+            normalizedCode == "enterprise_capability_missing" ||
+            normalizedCode == "enterprise_client_upgrade_required" ||
+            normalizedCode == "enterprise_instance_capability_missing" ||
+            normalizedCode == "enterprise_instance_upgrade_required"
+
+    private fun buildCapabilityUpgradeResult(
+        error: OutcomeGoError,
+        normalizedCode: String?,
+    ): EnterpriseCompatibilityResult {
+        val missing = error.details?.jsonObjectOrNull()
+            ?.arrayAt("missingCapabilities")
+            ?.mapNotNull { it.asString() }
+            .orEmpty()
+        val isInstance = normalizedCode == "enterprise_instance_capability_missing" ||
+            normalizedCode == "enterprise_instance_upgrade_required"
+        return EnterpriseCompatibilityResult(
+            verdict = if (isInstance) {
+                com.outcomego.mobile.core.EnterpriseCompatibilityVerdict.ENTERPRISE_BLOCKED_INSTANCE_UPGRADE_REQUIRED
+            } else {
+                com.outcomego.mobile.core.EnterpriseCompatibilityVerdict.ENTERPRISE_BLOCKED_CLIENT_UPGRADE_REQUIRED
+            },
+            allowed = false,
+            missingClientCapabilities = if (isInstance) emptyList() else missing,
+            missingInstanceCapabilities = if (isInstance) missing else emptyList(),
+            effectiveCapabilities = emptyList(),
+            errorCode = normalizedCode ?: "enterprise_client_upgrade_required",
+            recommendedClientVersion = null,
+        )
+    }
+
+    private suspend fun handleEnterpriseSyncError(
+        activeSession: Session,
+        error: OutcomeGoRequestException,
+        generation: Long,
+    ): Nothing {
+        // A late failure from a superseded space must not touch the new session.
+        if (generation != sessionGeneration) throw error
+        val normalizedCode = extractNormalizedErrorCode(error.error)
+        if (activeSession.isEnterprise && isEnterpriseCapabilityUpgradeError(error.error.status, normalizedCode)) {
+            val compat = buildCapabilityUpgradeResult(error.error, normalizedCode)
+            clearInMemorySession()
+            throw EnterpriseUpgradeBlockedException(
+                server = activeSession.server,
+                enterpriseName = activeSession.enterpriseName,
+                compatibility = compat,
+                message = error.error.message.ifBlank { upgradeBlockedMessage(compat) },
+            )
+        }
+        if (error.error.status == 401 || (activeSession.isEnterprise && isEnterpriseRevocationCode(normalizedCode))) {
+            throw expireActiveSession(
+                error.error.message.ifBlank { "Your saved sign-in expired. Sign in again to continue." },
+            )
+        }
+        throw error
+    }
+
+    private suspend fun handleEnterpriseRestoreError(
+        saved: Session,
+        partitionHash: String,
+        error: Throwable,
+        enterpriseName: String? = saved.enterpriseName,
+    ): SessionRestoreResult {
+        if (error is OutcomeGoRequestException) {
+            val normalizedCode = extractNormalizedErrorCode(error.error)
+            if (isEnterpriseCapabilityUpgradeError(error.error.status, normalizedCode)) {
+                clearInMemorySession()
+                val compat = buildCapabilityUpgradeResult(error.error, normalizedCode)
+                return SessionRestoreResult.EnterpriseBlockedUpgrade(
+                    server = saved.server,
+                    enterpriseName = enterpriseName,
+                    compatibility = compat,
+                    message = error.error.message.ifBlank { upgradeBlockedMessage(compat) },
+                )
+            }
+            if (error.error.status == 401 || isEnterpriseRevocationCode(normalizedCode)) {
+                expireEnterprisePartition(partitionHash)
+                return SessionRestoreResult.EnterpriseRevoked(
+                    server = saved.server,
+                    enterpriseName = enterpriseName,
+                    message = error.error.message.ifBlank {
+                        "Your enterprise session is no longer valid. Sign in again."
+                    },
+                    errorCode = normalizedCode ?: "enterprise_session_revoked",
+                    userId = saved.userId,
+                )
+            }
+        }
+        return enterEnterprisePausedOffline(
+            saved = saved,
+            partitionHash = partitionHash,
+            enterpriseName = enterpriseName,
+            message = error.message?.takeIf(String::isNotBlank)
+                ?: "Unable to reach the Enterprise Hub. Enterprise operations are paused.",
+            errorCode = "enterprise_policy_unverified",
+        )
+    }
+
+    private suspend fun handleEnterpriseRuntimeError(error: OutcomeGoRequestException) {
+        val current = session ?: return
+        if (!current.isEnterprise) return
+        val normalizedCode = extractNormalizedErrorCode(error.error)
+        if (isEnterpriseCapabilityUpgradeError(error.error.status, normalizedCode)) {
+            val compat = buildCapabilityUpgradeResult(error.error, normalizedCode)
+            clearInMemorySession()
+            throw EnterpriseUpgradeBlockedException(
+                server = current.server,
+                enterpriseName = current.enterpriseName,
+                compatibility = compat,
+                message = error.error.message.ifBlank { upgradeBlockedMessage(compat) },
+            )
+        }
+        if (error.error.status == 401 || isEnterpriseRevocationCode(normalizedCode)) {
+            val partitionHash = activePartitionHash
+                ?: computeSessionPartitionHash(current.spaceKind, current.server, current.enterpriseId, current.userId)
+            expireEnterprisePartition(partitionHash)
+        }
+    }
+
+    private fun mapEnterpriseAuthException(
+        server: String,
+        enterpriseName: String?,
+        error: OutcomeGoRequestException,
+    ): Exception {
+        val normalizedCode = extractNormalizedErrorCode(error.error)
+        return when (normalizedCode) {
+            "space_kind_mismatch" -> EnterpriseSpaceMismatchException(
+                errorCode = normalizedCode,
+                message = error.error.message,
+            )
+            "enterprise_capability_missing", "enterprise_client_upgrade_required" -> {
+                val missing = error.error.details?.jsonObjectOrNull()
+                    ?.arrayAt("missingCapabilities")
+                    ?.mapNotNull { it.asString() }
+                    .orEmpty()
+                val compat = EnterpriseCompatibilityResult(
+                    verdict = com.outcomego.mobile.core.EnterpriseCompatibilityVerdict.ENTERPRISE_BLOCKED_CLIENT_UPGRADE_REQUIRED,
+                    allowed = false,
+                    missingClientCapabilities = missing,
+                    missingInstanceCapabilities = emptyList(),
+                    effectiveCapabilities = emptyList(),
+                    errorCode = normalizedCode,
+                    recommendedClientVersion = null,
+                )
+                EnterpriseUpgradeBlockedException(
+                    server = server,
+                    enterpriseName = enterpriseName,
+                    compatibility = compat,
+                    message = error.error.message.ifBlank { upgradeBlockedMessage(compat) },
+                )
+            }
+            "enterprise_session_revoked", "enterprise_member_blocked" -> EnterpriseSessionRevokedException(
+                server = server,
+                enterpriseName = enterpriseName,
+                errorCode = normalizedCode,
+                message = error.error.message,
+            )
+            else -> error
+        }
+    }
+
+    private fun extractNormalizedErrorCode(error: OutcomeGoError): String? {
+        val hubCode = error.details?.jsonObjectOrNull()?.string("hubErrorCode")?.takeIf(String::isNotBlank)
+        return normalizeEnterpriseErrorCode(error.code) ?: normalizeEnterpriseErrorCode(hubCode)
+    }
+
+    private fun upgradeBlockedMessage(compat: EnterpriseCompatibilityResult): String =
+        if (compat.missingClientCapabilities.isNotEmpty()) {
+            "This app version is missing required enterprise capabilities (${compat.missingClientCapabilities.joinToString(", ")}). Please upgrade OutcomeGo to enter this enterprise workspace."
+        } else {
+            "Please upgrade OutcomeGo to meet this enterprise workspace's minimum version requirements."
+        }
+
     private suspend fun jsonRequest(
         server: String,
         path: String,
         method: HttpMethod = HttpMethod.GET,
         token: String? = null,
         body: JsonObject? = null,
+        headers: Map<String, String> = emptyMap(),
     ): JsonResult {
         val response = transport.execute(
             server,
             token,
-            MobileRequest(method, path, body = body?.let { mobileJson.encodeToString(it) }),
+            MobileRequest(method, path, headers = headers, body = body?.let { mobileJson.encodeToString(it) }),
         ).requireSuccess()
         val parsed = if (response.body.isBlank()) JsonObject(emptyMap())
         else mobileJson.parseToJsonElement(response.body).jsonObject
@@ -925,8 +1960,9 @@ class HttpMobileGateway(context: Context) :
     }
 
     private fun accountKey(server: String, userId: String) = accountScopeKey(server, userId)
+    private fun legacyAccountKey(server: String, userId: String) = "${server.trimEnd('/')}|$userId"
 
-    private fun displayName(uri: Uri): String? = appContext.contentResolver.query(
+    private fun displayName(uri: Uri): String? = appContext?.contentResolver?.query(
         uri,
         arrayOf(OpenableColumns.DISPLAY_NAME),
         null,
@@ -1237,6 +2273,7 @@ internal fun channelRunsFrom(
                 status = it.text("status"),
                 origin = it.text("origin"),
                 createdAt = it.text("createdAt"),
+                routine = it["routine"]?.jsonPrimitive?.booleanOrNull == true,
             )
         }
         .filter { it.id.isNotBlank() }
@@ -1303,3 +2340,48 @@ internal fun JsonObject.botIdFromDirectKey(): String {
         this["members"]?.jsonArray?.firstOrNull()?.jsonObject?.get("botId")?.jsonPrimitive?.contentOrNull.orEmpty()
     }.getOrDefault("")
 }
+
+private fun JsonObject.parseSpaceDescriptor(): SpaceDescriptor? {
+    val space = this["space"]?.jsonObjectOrNull() ?: return null
+    val spaceKind = space.string("spaceKind").ifBlank { SpaceKind.PERSONAL.wireValue }
+    val enterpriseId = space.string("enterpriseId").ifBlank { null }
+    val enterpriseName = space.string("enterpriseName").ifBlank { null }
+    val authMethods = space.arrayAt("authMethods").mapNotNull { it.asString() }
+    return SpaceDescriptor(
+        spaceKind = spaceKind,
+        enterpriseId = enterpriseId,
+        enterpriseName = enterpriseName,
+        authMethods = authMethods,
+    )
+}
+
+private fun JsonObject.parseCompatibilityRequirement(): EnterpriseCompatibilityRequirement? {
+    val compat = this["compatibility"]?.jsonObjectOrNull() ?: return null
+    return EnterpriseCompatibilityRequirement(
+        minimumClientVersion = compat.string("minimumClientVersion").ifBlank { null },
+        maximumClientVersionExclusive = compat.string("maximumClientVersionExclusive").ifBlank { null },
+        recommendedClientVersion = compat.string("recommendedClientVersion").ifBlank { null },
+        minimumInstanceVersion = compat.string("minimumInstanceVersion").ifBlank { null },
+        mandatoryClientCapabilities = compat.arrayAt("mandatoryClientCapabilities").mapNotNull { it.asString() },
+        mandatoryInstanceCapabilities = compat.arrayAt("mandatoryInstanceCapabilities").mapNotNull { it.asString() },
+        optionalCapabilities = compat["optionalCapabilities"]?.jsonArrayOrEmpty()?.mapNotNull { it.asString() },
+        policyState = compat.string("policyState").ifBlank { null },
+    )
+}
+
+private fun EnterpriseCompatibilityRequirement?.toHubPolicy(): EnterpriseHubCompatibilityPolicy =
+    EnterpriseHubCompatibilityPolicy(
+        minimumClientVersion = this?.minimumClientVersion,
+        maximumClientVersionExclusive = this?.maximumClientVersionExclusive,
+        recommendedClientVersion = this?.recommendedClientVersion,
+        minimumInstanceVersion = this?.minimumInstanceVersion,
+        mandatoryClientCapabilities = this?.mandatoryClientCapabilities.orEmpty(),
+        mandatoryInstanceCapabilities = this?.mandatoryInstanceCapabilities.orEmpty(),
+        optionalCapabilities = this?.optionalCapabilities,
+        policyState = EnterprisePolicyState.fromWire(this?.policyState),
+    )
+
+private fun resolveAndroidClientVersion(context: Context): String = runCatching {
+    val pkgInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+    pkgInfo.versionName?.takeIf(String::isNotBlank) ?: "0.0.0"
+}.getOrDefault("0.0.0")

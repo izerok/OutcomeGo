@@ -1,26 +1,31 @@
 import { describe, expect, test } from "bun:test";
 import {
-  approvalErrorGuidanceKey,
-  approvalLandingTab,
-  approveActionLabelKey,
-  approvedToastKey,
   type ActivityStatus,
   type ActivityTaskLike,
+  approvalErrorGuidanceKey,
+  approvalKindLabelKey,
+  approvalTitleParts,
+  approveActionLabelKey,
+  approvedToastKey,
   defaultOpIndex,
   elapsedSeconds,
   formatElapsedClock,
   formatElapsedCoarse,
   goalStatusLabelKey,
   headlineRest,
+  isChatCardActionKind,
+  isExternalApprovalKind,
   lastResultLabelKey,
   normalizeActivityStatus,
   opKindLabelKey,
   opListSubtitle,
   panelTemplateLabelKey,
+  pendingCountFor,
   resolveWaitingTasks,
   shouldRefreshActivityForTopic,
   sortActivityTasks,
   statusPriority,
+  taskStatusLabelKey,
 } from "../src/renderer/lib/activity-panel";
 
 const task = (id: string, status: ActivityStatus, updatedAt: string): ActivityTaskLike => ({
@@ -127,13 +132,23 @@ describe("approval kind copy", () => {
   });
 });
 
+describe("task status label", () => {
+  test("a wait with no approval object is not called an approval", () => {
+    expect(taskStatusLabelKey({ status: "waiting_approval" })).toBe("Waiting for you");
+    expect(taskStatusLabelKey({ status: "waiting_approval", approvalId: "a" })).toBe(
+      "Waiting for your approval"
+    );
+    expect(taskStatusLabelKey({ status: "running" })).toBe("Running");
+  });
+});
+
 describe("enum labels never leak raw English", () => {
   test("op kinds, goal statuses and last results map or hide", () => {
     expect(opKindLabelKey("command")).toBe("Command");
     expect(opKindLabelKey("file_change")).toBe("File change");
     expect(opKindLabelKey("something_new")).toBe("Step");
-    expect(goalStatusLabelKey("pending_approval")).toBe("Waiting for your approval");
-    expect(goalStatusLabelKey("human_action_pending")).toBe("Waiting for your action");
+    expect(goalStatusLabelKey("pending_approval")).toBe("Awaiting approval");
+    expect(goalStatusLabelKey("human_action_pending")).toBe("Awaiting human action");
     expect(goalStatusLabelKey("mystery")).toBeNull();
     expect(goalStatusLabelKey(undefined)).toBeNull();
     expect(lastResultLabelKey("done")).toBe("Done");
@@ -180,11 +195,6 @@ describe("waiting tasks without an approval object", () => {
       resolveWaitingTasks({ pendingApprovals: 1, approvalCount: 1, waitingTaskCount: 2 })
     ).toBe(2);
     expect(resolveWaitingTasks({})).toBe(0);
-  });
-
-  test("landing never opens an empty approvals queue", () => {
-    expect(approvalLandingTab(1)).toBe("approvals");
-    expect(approvalLandingTab(0)).toBe("activity");
   });
 });
 
@@ -256,5 +266,54 @@ describe("op list subtitle", () => {
         durationSeconds: 3,
       })
     ).toEqual({ kindKey: null, repeatCount: null, durationSeconds: 3 });
+  });
+});
+
+describe("header pending entry count", () => {
+  test("header pending entry count", () => {
+    expect(pendingCountFor({ pendingApprovals: 2, waitingTasks: 3 })).toBe(5);
+    expect(pendingCountFor({ pendingApprovals: 0, waitingTasks: 0 })).toBe(0);
+    expect(pendingCountFor(undefined)).toBe(0);
+  });
+});
+
+describe("interactive cards and expanded approval kinds", () => {
+  test("imessage_send is treated as an external send; chat cards route to chat", () => {
+    expect(isExternalApprovalKind("imessage_send")).toBe(true);
+    expect(approveActionLabelKey("imessage_send")).toBe("Approve and send");
+    expect(approvedToastKey("imessage_send")).toBe("Approved and sent");
+    expect(approvalKindLabelKey("imessage_send")).toBe("External send");
+
+    for (const kind of ["user_question", "secret_request", "user_form", "computer_handoff"]) {
+      expect(isChatCardActionKind(kind)).toBe(true);
+    }
+    expect(isChatCardActionKind("external_draft")).toBe(false);
+    expect(isChatCardActionKind("imessage_send")).toBe(false);
+
+    expect(approvalKindLabelKey("outcome_review")).toBe("Goal review");
+    expect(approvalKindLabelKey("user_question")).toBe("Needs your choice");
+    expect(approvalKindLabelKey("secret_request")).toBe("Secret needed");
+    expect(approvalKindLabelKey("user_form")).toBe("Form to fill");
+    expect(approvalKindLabelKey("computer_handoff")).toBe("Computer handoff");
+
+    expect(approvalTitleParts("Choose an option · 这份清单要现在删掉吗？")).toEqual({
+      key: "Choose an option",
+      rest: "这份清单要现在删掉吗？",
+    });
+    expect(approvalTitleParts("Review text message · 张三")).toEqual({
+      key: "Review text message",
+      rest: "张三",
+    });
+    expect(approvalTitleParts("Goal needs your review · Q4 Report")).toEqual({
+      key: "Goal needs your review",
+      rest: "Q4 Report",
+    });
+    expect(approvalErrorGuidanceKey({ code: "approval_needs_chat_choice" })).toContain(
+      "card in chat"
+    );
+    expect(approvalErrorGuidanceKey({ code: "approval_needs_chat_action" })).toContain(
+      "card in chat"
+    );
+    expect(approvalErrorGuidanceKey({ code: "approval_needs_review" })).toContain("goal page");
   });
 });

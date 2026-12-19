@@ -1,5 +1,11 @@
+import {
+  DEFAULT_COMPACTION_THRESHOLD_PERCENT,
+  MAX_COMPACTION_THRESHOLD_PERCENT,
+  MIN_COMPACTION_THRESHOLD_PERCENT,
+  MIN_CONTEXT_WINDOW_LIMIT,
+} from "@outcomego/contracts/inference";
 import { Plus, X } from "lucide-react";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -11,7 +17,10 @@ import {
   AlertDialogTitle,
 } from "../../ui/alert-dialog";
 import { SettingsSelectContent } from "./select-content";
+import { isEnterpriseSpace } from "../../../client/auth";
 import { useModelSetup } from "../../../hooks/use-model-setup";
+import EnterpriseTokenUsageSettings from "./enterprise-token-usage";
+import PersonalTokenUsageCard from "./personal-token-usage";
 import { useFeatureSettings } from "../../../hooks/use-feature-settings";
 import { providerName } from "../../../lib/provider-names";
 import { LoadingOrb } from "../../ui/loading-orb";
@@ -55,6 +64,19 @@ const ImageGenerationSettings = lazy(() =>
 
 const selectTrigger = settingsSelect;
 
+const CONTEXT_WINDOW_MODEL_MAX = "__model_max__";
+const CONTEXT_WINDOW_CUSTOM = "__custom__";
+const CONTEXT_WINDOW_PRESETS = [64_000, 128_000, 200_000, 256_000, 512_000] as const;
+const COMPACTION_PERCENT_CUSTOM = "__custom__";
+const COMPACTION_PERCENT_PRESETS = [60, 70, 75, 80, 85, 90, 95] as const;
+
+const formatTokenCount = (tokens: number): string => tokens.toLocaleString("en-US");
+
+const formatContextPresetLabel = (tokens: number): string =>
+  tokens % 1_000 === 0
+    ? `${tokens / 1_000}K (${formatTokenCount(tokens)})`
+    : formatTokenCount(tokens);
+
 const reasoningLabel = (value: string): string =>
   value === "off"
     ? "Off"
@@ -63,6 +85,13 @@ const reasoningLabel = (value: string): string =>
       : `${value[0]?.toUpperCase()}${value.slice(1)}`;
 
 export default function ModelSettings() {
+  if (isEnterpriseSpace()) {
+    return <EnterpriseTokenUsageSettings />;
+  }
+  return <PersonalModelSettings />;
+}
+
+function PersonalModelSettings() {
   const { t } = useI18n();
   const setup = useModelSetup();
   const features = useFeatureSettings();
@@ -71,10 +100,62 @@ export default function ModelSettings() {
   const signingIn = Boolean(setup.authSession);
   const [adding, setAdding] = useState(false);
   const [confirmingOpenCodeTerms, setConfirmingOpenCodeTerms] = useState(false);
+  const [customContextMode, setCustomContextMode] = useState(false);
+  const [customContextInput, setCustomContextInput] = useState("");
+  const [customCompactionMode, setCustomCompactionMode] = useState(false);
+  const [customCompactionInput, setCustomCompactionInput] = useState("");
   const [removing, setRemoving] = useState<{ id: string; name: string } | null>(null);
   const [listOpen, setListOpen] = useState(false);
   const [savingOverride, setSavingOverride] = useState(false);
   const [overrideError, setOverrideError] = useState<string | null>(null);
+
+  const availableContextPresets = CONTEXT_WINDOW_PRESETS.filter(
+    (tokens) => setup.modelContextWindow <= 0 || tokens < setup.modelContextWindow
+  );
+  const isPresetContextValue =
+    setup.contextWindowLimit !== undefined &&
+    availableContextPresets.includes(
+      setup.contextWindowLimit as (typeof CONTEXT_WINDOW_PRESETS)[number]
+    );
+  const showCustomContextInput =
+    customContextMode || (setup.contextWindowLimit !== undefined && !isPresetContextValue);
+  const contextSelectValue = showCustomContextInput
+    ? CONTEXT_WINDOW_CUSTOM
+    : setup.contextWindowLimit === undefined
+      ? CONTEXT_WINDOW_MODEL_MAX
+      : String(setup.contextWindowLimit);
+
+  const isPresetCompactionValue = COMPACTION_PERCENT_PRESETS.includes(
+    setup.compactionThresholdPercent as (typeof COMPACTION_PERCENT_PRESETS)[number]
+  );
+  const showCustomCompactionInput = customCompactionMode || !isPresetCompactionValue;
+  const compactionSelectValue = showCustomCompactionInput
+    ? COMPACTION_PERCENT_CUSTOM
+    : String(setup.compactionThresholdPercent);
+
+  useEffect(() => {
+    if (setup.contextWindowLimit === undefined) {
+      setCustomContextMode(false);
+      setCustomContextInput("");
+    } else if (!isPresetContextValue) {
+      setCustomContextInput(String(setup.contextWindowLimit));
+    }
+  }, [setup.contextWindowLimit, isPresetContextValue]);
+
+  useEffect(() => {
+    if (!isPresetCompactionValue) {
+      setCustomCompactionInput(String(setup.compactionThresholdPercent));
+    }
+  }, [setup.compactionThresholdPercent, isPresetCompactionValue]);
+
+  const effectiveContextWindow = setup.effectiveContextWindow;
+  const compactionTriggerTokens =
+    effectiveContextWindow > 0 && setup.compactionPercentValid
+      ? Math.min(
+          effectiveContextWindow - 1,
+          Math.ceil((effectiveContextWindow * setup.compactionThresholdPercent) / 100)
+        )
+      : 0;
   // A finished sign-in stays on screen as "Connected"; only a running one blocks adding.
   const signInRunning =
     signingIn && !["connected", "failed", "cancelled"].includes(setup.authSession?.status ?? "");
@@ -103,6 +184,7 @@ export default function ModelSettings() {
       <SettingsIntro>
         {t("Choose the AI provider and model for all bots on this server.")}
       </SettingsIntro>
+      <PersonalTokenUsageCard providers={data?.providers} models={data?.models} />
       <SettingsGroup>
         <SettingsRow
           stackControl
@@ -313,6 +395,193 @@ export default function ModelSettings() {
           }
           title={t("Reasoning effort")}
         />
+        <SettingsRow
+          stackControl
+          control={
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Select
+                disabled={working || !setup.selectedModel}
+                onValueChange={(value) => {
+                  if (value === CONTEXT_WINDOW_MODEL_MAX) {
+                    setCustomContextMode(false);
+                    setCustomContextInput("");
+                    setup.setContextWindowLimit(undefined);
+                  } else if (value === CONTEXT_WINDOW_CUSTOM) {
+                    const fallback =
+                      setup.contextWindowLimit ??
+                      (setup.modelContextWindow > 0
+                        ? Math.min(256_000, setup.modelContextWindow)
+                        : 128_000);
+                    setCustomContextMode(true);
+                    setCustomContextInput(String(fallback));
+                    setup.setContextWindowLimit(fallback);
+                  } else {
+                    setCustomContextMode(false);
+                    const nextTokens = Number(value);
+                    setCustomContextInput("");
+                    setup.setContextWindowLimit(nextTokens);
+                  }
+                }}
+                value={contextSelectValue}
+              >
+                <SelectTrigger
+                  aria-label={t("Context window limit")}
+                  className={`${selectTrigger} min-w-[175px]`}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SettingsSelectContent>
+                  <SelectItem value={CONTEXT_WINDOW_MODEL_MAX}>
+                    {setup.modelContextWindow > 0
+                      ? t("Model max ({tokens})", {
+                          tokens: formatTokenCount(setup.modelContextWindow),
+                        })
+                      : t("Model default")}
+                  </SelectItem>
+                  {availableContextPresets.map((tokens) => (
+                    <SelectItem key={tokens} value={String(tokens)}>
+                      {formatContextPresetLabel(tokens)}
+                    </SelectItem>
+                  ))}
+                  <SelectItem value={CONTEXT_WINDOW_CUSTOM}>{t("Custom")}</SelectItem>
+                </SettingsSelectContent>
+              </Select>
+              {showCustomContextInput ? (
+                <input
+                  aria-label={t("Custom context window limit")}
+                  className={`${settingsInput} w-[132px] text-right tabular-nums`}
+                  disabled={working || !setup.selectedModel}
+                  inputMode="numeric"
+                  max={setup.modelContextWindow > 0 ? setup.modelContextWindow : undefined}
+                  min={MIN_CONTEXT_WINDOW_LIMIT}
+                  onChange={(event) => {
+                    const raw = event.target.value;
+                    setCustomContextInput(raw);
+                    const parsed = Number(raw.trim());
+                    if (raw.trim() === "") {
+                      setup.setContextWindowLimit(0);
+                    } else if (Number.isFinite(parsed)) {
+                      setup.setContextWindowLimit(parsed);
+                    }
+                  }}
+                  placeholder={String(
+                    setup.modelContextWindow > 0
+                      ? Math.min(256_000, setup.modelContextWindow)
+                      : 128_000
+                  )}
+                  step={1_000}
+                  type="number"
+                  value={customContextInput}
+                />
+              ) : null}
+            </div>
+          }
+          description={
+            !setup.contextWindowValid ? (
+              <span className="text-destructive">
+                {setup.modelContextWindow > 0
+                  ? t("Enter an integer between {min} and {max} tokens.", {
+                      min: formatTokenCount(MIN_CONTEXT_WINDOW_LIMIT),
+                      max: formatTokenCount(setup.modelContextWindow),
+                    })
+                  : t("Enter an integer of at least {min} tokens.", {
+                      min: formatTokenCount(MIN_CONTEXT_WINDOW_LIMIT),
+                    })}
+              </span>
+            ) : setup.modelContextWindow > 0 ? (
+              t("Model supports up to {max} tokens. Lowering this caps context size and cold-start cost.", {
+                max: formatTokenCount(setup.modelContextWindow),
+              })
+            ) : (
+              t("Explicit maximum context length used before automatic compaction.")
+            )
+          }
+          title={t("Context window limit")}
+        />
+        <SettingsRow
+          stackControl
+          control={
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Select
+                disabled={working || !setup.selectedModel}
+                onValueChange={(value) => {
+                  if (value === COMPACTION_PERCENT_CUSTOM) {
+                    setCustomCompactionMode(true);
+                    setCustomCompactionInput(String(setup.compactionThresholdPercent));
+                  } else {
+                    setCustomCompactionMode(false);
+                    const nextPercent = Number(value);
+                    setCustomCompactionInput("");
+                    setup.setCompactionThresholdPercent(nextPercent);
+                  }
+                }}
+                value={compactionSelectValue}
+              >
+                <SelectTrigger
+                  aria-label={t("Auto-compaction threshold")}
+                  className={`${selectTrigger} w-[130px]`}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SettingsSelectContent>
+                  {COMPACTION_PERCENT_PRESETS.map((percent) => (
+                    <SelectItem key={percent} value={String(percent)}>
+                      {percent === DEFAULT_COMPACTION_THRESHOLD_PERCENT
+                        ? t("{percent}% (default)", { percent })
+                        : `${percent}%`}
+                    </SelectItem>
+                  ))}
+                  <SelectItem value={COMPACTION_PERCENT_CUSTOM}>{t("Custom")}</SelectItem>
+                </SettingsSelectContent>
+              </Select>
+              {showCustomCompactionInput ? (
+                <div className="flex items-center gap-1">
+                  <input
+                    aria-label={t("Custom auto-compaction percentage")}
+                    className={`${settingsInput} w-[76px] text-right tabular-nums`}
+                    disabled={working || !setup.selectedModel}
+                    inputMode="numeric"
+                    max={MAX_COMPACTION_THRESHOLD_PERCENT}
+                    min={MIN_COMPACTION_THRESHOLD_PERCENT}
+                    onChange={(event) => {
+                      const raw = event.target.value;
+                      setCustomCompactionInput(raw);
+                      const parsed = Number(raw.trim());
+                      if (raw.trim() === "") {
+                        setup.setCompactionThresholdPercent(0);
+                      } else if (Number.isFinite(parsed)) {
+                        setup.setCompactionThresholdPercent(parsed);
+                      }
+                    }}
+                    step={1}
+                    type="number"
+                    value={customCompactionInput}
+                  />
+                  <span className="text-[12px] text-foreground-secondary">%</span>
+                </div>
+              ) : null}
+            </div>
+          }
+          description={
+            !setup.compactionPercentValid ? (
+              <span className="text-destructive">
+                {t("Enter an integer percentage between {min}% and {max}%.", {
+                  min: MIN_COMPACTION_THRESHOLD_PERCENT,
+                  max: MAX_COMPACTION_THRESHOLD_PERCENT,
+                })}
+              </span>
+            ) : compactionTriggerTokens > 0 ? (
+              t("Automatically compacts at {percent}% of the active context limit ({trigger} / {limit} tokens).", {
+                percent: setup.compactionThresholdPercent,
+                trigger: formatTokenCount(compactionTriggerTokens),
+                limit: formatTokenCount(effectiveContextWindow),
+              })
+            ) : (
+              t("Percentage of the active context window limit that triggers automatic compaction.")
+            )
+          }
+          title={t("Auto-compaction threshold")}
+        />
         <div className={`${settingsRow} flex-wrap justify-between`}>
           <div className="min-w-0 text-[12px] text-foreground-secondary">
             {setup.test.status !== "idle" ? (
@@ -363,7 +632,14 @@ export default function ModelSettings() {
             </button>
             <button
               className={settingsPrimaryButton}
-              disabled={!setup.changed || !provider?.connected || !setup.selectedModel || working}
+              disabled={
+                !setup.changed ||
+                !provider?.connected ||
+                !setup.selectedModel ||
+                !setup.contextWindowValid ||
+                !setup.compactionPercentValid ||
+                working
+              }
               onClick={() => void setup.apply()}
               type="button"
             >

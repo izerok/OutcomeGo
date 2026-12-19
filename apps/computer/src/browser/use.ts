@@ -288,6 +288,10 @@ export class BrowserUseSession {
     return session;
   }
 
+  async close(): Promise<void> {
+    await this.browser.close().catch(() => undefined);
+  }
+
   get connected(): boolean {
     return this.browser.isConnected();
   }

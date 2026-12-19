@@ -1,4 +1,5 @@
 import type { HealthResult } from "./health";
+import { spaceModeLabel, type CliSpaceMode } from "./enterprise-guard";
 import { cliTranslate } from "./localization";
 import type { ServiceState } from "./startup";
 import { TerminalReport, type TerminalOptions, type TerminalTone } from "./terminal";
@@ -8,6 +9,7 @@ export interface StatusReport {
   directory: string;
   connection: string;
   server: string;
+  spaceMode?: CliSpaceMode;
   /** The owner account the apps sign in with; absent until setup creates it. */
   username?: string;
   project?: string;
@@ -215,18 +217,26 @@ export const renderStatus = (input: StatusReport, options: TerminalOptions = {})
   if (input.health?.ok)
     view.row(
       cliTranslate("AI model"),
-      input.health.inference === "ready"
-        ? cliTranslate("Connected")
-        : input.health.inference === "missing"
-          ? cliTranslate("Not connected · connect one in the OutcomeGo app")
-          : cliTranslate("Not ready ({status}) · check it in the OutcomeGo app", {
-              status: input.health.inference ?? cliTranslate("Unknown"),
-            }),
-      { tone: input.health.inference === "ready" ? "muted" : "warning" }
+      input.spaceMode === "enterprise"
+        ? cliTranslate("Managed by OutcomeGo Hub")
+        : input.health.inference === "ready"
+          ? cliTranslate("Connected")
+          : input.health.inference === "missing"
+            ? cliTranslate("Not connected · connect one in the OutcomeGo app")
+            : cliTranslate("Not ready ({status}) · check it in the OutcomeGo app", {
+                status: input.health.inference ?? cliTranslate("Unknown"),
+              }),
+      {
+        tone:
+          input.spaceMode === "enterprise" || input.health.inference === "ready"
+            ? "muted"
+            : "warning",
+      }
     );
   view.section(cliTranslate("Connection")).row(cliTranslate("Server"), input.server, {
     tone: "info",
   });
+  if (input.spaceMode) view.row(cliTranslate("Space"), spaceModeLabel(input.spaceMode));
   if (input.username) view.row(cliTranslate("Username"), input.username);
   view
     .row(cliTranslate("Access"), input.connection)

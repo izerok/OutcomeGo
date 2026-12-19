@@ -79,10 +79,25 @@ const storedRules = (value: unknown): ComputerNetworkPolicyRule[] => {
 export class ComputerNetworkPolicyService {
   constructor(
     private readonly db: PrismaClient,
-    private readonly runtime: () => Promise<ComputerNetworkPolicyStatus | undefined> = async () => undefined
+    private readonly runtime: (computerId?: string | null) => Promise<ComputerNetworkPolicyStatus | undefined> = async () => undefined
   ) {}
 
-  private async row() {
+  private rowIdFor(computerId?: string | null): string {
+    return computerId ? `computer:${computerId}` : "global";
+  }
+
+  private async row(computerId?: string | null) {
+    if (computerId) {
+      const existing = await this.db.computerNetworkPolicy.findUnique({
+        where: { computerId },
+      });
+      if (existing) return existing;
+      return this.db.computerNetworkPolicy.upsert({
+        where: { id: this.rowIdFor(computerId) },
+        create: { id: this.rowIdFor(computerId), computerId, mode: "lan", rules: [], revision: 1 },
+        update: {},
+      });
+    }
     return this.db.computerNetworkPolicy.upsert({
       where: { id: "global" },
       create: { id: "global", mode: "lan", rules: [], revision: 1 },
@@ -90,8 +105,8 @@ export class ComputerNetworkPolicyService {
     });
   }
 
-  async snapshot(): Promise<ComputerNetworkPolicySnapshot> {
-    const row = await this.row();
+  async snapshot(computerId?: string | null): Promise<ComputerNetworkPolicySnapshot> {
+    const row = await this.row(computerId);
     return {
       mode: storedMode(row.mode),
       rules: storedRules(row.rules),
@@ -99,9 +114,9 @@ export class ComputerNetworkPolicyService {
     };
   }
 
-  async view(): Promise<ComputerNetworkPolicyView> {
-    const row = await this.row();
-    const runtime = await this.runtime();
+  async view(computerId?: string | null): Promise<ComputerNetworkPolicyView> {
+    const row = await this.row(computerId);
+    const runtime = await this.runtime(computerId);
     return {
       policy: {
         mode: storedMode(row.mode),
@@ -118,26 +133,27 @@ export class ComputerNetworkPolicyService {
     };
   }
 
-  async update(input: unknown): Promise<ComputerNetworkPolicyView> {
+  async update(input: unknown, computerId?: string | null): Promise<ComputerNetworkPolicyView> {
     const value = record(input);
     const expectedRevision = value.expectedRevision;
     if (!Number.isSafeInteger(expectedRevision) || Number(expectedRevision) < 1)
       throw new ApiError(400, "computer_network_policy_revision_invalid", "expectedRevision must be a positive integer.");
     const nextMode = mode(value.mode);
     const nextRules = rules(value.rules);
+    const current = await this.row(computerId);
     const result = await this.db.computerNetworkPolicy.updateMany({
-      where: { id: "global", revision: Number(expectedRevision) },
+      where: { id: current.id, revision: Number(expectedRevision) },
       data: { mode: nextMode, rules: nextRules as unknown as Prisma.InputJsonValue, revision: { increment: 1 } },
     });
     if (!result.count)
       throw new ApiError(409, "computer_network_policy_revision_conflict", "The computer network policy changed. Reload it and try again.");
-    return this.view();
+    return this.view(computerId);
   }
 
-  async prepareBotRequest(input: unknown): Promise<ComputerNetworkPolicyUpdate> {
+  async prepareBotRequest(input: unknown, computerId?: string | null): Promise<ComputerNetworkPolicyUpdate> {
     const value = record(input);
     const nextMode = mode(value.mode);
-    const current = await this.row();
+    const current = await this.row(computerId);
     if (nextMode !== storedMode(current.mode))
       throw new ApiError(409, "computer_network_policy_mode_change_requires_owner", "Bot firewall requests can add rules only in the current mode. Change the active mode in Settings first.");
     const requestedRules = rules(value.rules);
@@ -163,6 +179,7 @@ export class ComputerNetworkPolicyService {
     channelId: string
   ): Promise<ComputerNetworkPolicyView> {
     const now = new Date();
+    let targetComputerId: string | null = null;
     await this.db.$transaction(async (tx) => {
       const approval = await tx.computerNetworkPolicyApproval.findFirst({
         where: {
@@ -177,7 +194,10 @@ export class ComputerNetworkPolicyService {
       if (!approval)
         throw new ApiError(403, "computer_network_policy_approval_invalid", "The firewall approval is missing, expired, or already used.");
 
-      const current = await tx.computerNetworkPolicy.findUnique({ where: { id: "global" } });
+      targetComputerId = approval.computerId ?? null;
+      const current = targetComputerId
+        ? await tx.computerNetworkPolicy.findUnique({ where: { computerId: targetComputerId } })
+        : await tx.computerNetworkPolicy.findUnique({ where: { id: "global" } });
       if (!current || current.revision !== approval.expectedRevision)
         throw new ApiError(409, "computer_network_policy_revision_conflict", "The computer network policy changed. Request a new approval.");
       const approvedRules = rules(approval.rules);
@@ -189,7 +209,7 @@ export class ComputerNetworkPolicyService {
         throw new ApiError(409, "computer_network_policy_request_not_additive", "This firewall request would replace existing settings. Request a new approval to add rules.");
 
       const result = await tx.computerNetworkPolicy.updateMany({
-        where: { id: "global", revision: approval.expectedRevision },
+        where: { id: current.id, revision: approval.expectedRevision },
         data: {
           mode: approval.mode,
           rules: approval.rules as Prisma.InputJsonValue,
@@ -204,6 +224,6 @@ export class ComputerNetworkPolicyService {
         data: { consumedAt: now },
       });
     });
-    return this.view();
+    return this.view(targetComputerId);
   }
 }

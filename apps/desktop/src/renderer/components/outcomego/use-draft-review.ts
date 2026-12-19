@@ -2,15 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import type { ChannelMessageView } from "@outcomego/contracts";
 import {
   AUTH_CREDENTIALS_CHANGED_EVENT,
+  getActivePartitionHash,
   getAuthCredentialGeneration,
   getAuthSnapshot,
 } from "../../client/auth";
 import { API_BASE } from "../../client/http";
 import { DraftReviewJournal, draftReviewState } from "../../lib/draft-review-journal";
+import { spaceStorageKey } from "../../lib/space-partition";
 
 const owner = () => {
   const auth = getAuthSnapshot();
-  return JSON.stringify([API_BASE, auth.mode, auth.user?.id ?? "local"]);
+  return JSON.stringify([getActivePartitionHash(), API_BASE, auth.mode, auth.user?.id ?? "local"]);
 };
 
 const journals = new Map<string, { journal: DraftReviewJournal; restored: Promise<void>; users: number }>();
@@ -25,7 +27,7 @@ export function useDraftReview(
   const owns = () => owner() === identity.owner && getAuthCredentialGeneration() === identity.generation;
   const [shared] = useState(() => {
     const scope = `draft-review:${identity.owner}:${message.id}`;
-    const key = `outcomego:${scope}`;
+    const key = spaceStorageKey(getActivePartitionHash(), scope);
     const memoryKey = `${scope}:${identity.generation}`;
     const existing = journals.get(memoryKey);
     if (existing) return { ...existing, memoryKey };

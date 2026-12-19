@@ -36,7 +36,7 @@
   ],
   "key": "gotify-notify",
   "name": "Gotify Notifications",
-  "publisher": "OutcomeGo",
+  "publisher": "izerok",
   "schemaVersion": 1,
   "setup": {
     "connectionKey": "gotify",

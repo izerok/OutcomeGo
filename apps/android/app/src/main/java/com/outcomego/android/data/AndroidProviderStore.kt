@@ -1,6 +1,7 @@
 package com.outcomego.android.data
 
 import android.content.Context
+import android.provider.Settings
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.outcomego.mobile.network.ProviderConsentStore
@@ -9,17 +10,29 @@ import java.security.MessageDigest
 import java.util.UUID
 
 class AndroidProviderStore(context: Context) : ProviderCredentialStore, ProviderConsentStore {
+    private val appContext = context.applicationContext
     private val preferences = EncryptedSharedPreferences.create(
-        context,
+        appContext,
         "mobile-network-provider",
-        MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
+        MasterKey.Builder(appContext).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
         EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
     )
 
+    val hardwareFingerprint: String? by lazy {
+        runCatching {
+            val raw = Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ANDROID_ID)
+                ?.trim()
+                ?.lowercase()
+                ?.takeIf { it.isNotEmpty() }
+                ?: return@runCatching null
+            digest("$FINGERPRINT_NAMESPACE:$raw")
+        }.getOrNull()
+    }
+
     val machineId: String
         get() = preferences.getString(MACHINE_ID, null)
-            ?: UUID.randomUUID().toString().also {
+            ?: (hardwareFingerprint?.let(::deriveMachineIdFromFingerprint) ?: UUID.randomUUID().toString()).also {
                 preferences.edit().putString(MACHINE_ID, it).apply()
             }
 
@@ -52,7 +65,19 @@ class AndroidProviderStore(context: Context) : ProviderCredentialStore, Provider
             .digest(value.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
 
+    private fun deriveMachineIdFromFingerprint(fingerprint: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256")
+            .digest("$MACHINE_ID_NAMESPACE:${fingerprint.trim().lowercase()}".toByteArray(Charsets.UTF_8))
+            .copyOf(16)
+        bytes[6] = ((bytes[6].toInt() and 0x0f) or 0x50).toByte()
+        bytes[8] = ((bytes[8].toInt() and 0x3f) or 0x80).toByte()
+        val hex = bytes.joinToString("") { "%02x".format(it) }
+        return "${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20, 32)}"
+    }
+
     private companion object {
         const val MACHINE_ID = "machine-id"
+        const val FINGERPRINT_NAMESPACE = "outcomego:host-machine:fingerprint:v1:android"
+        const val MACHINE_ID_NAMESPACE = "outcomego:host-machine:id:v1"
     }
 }

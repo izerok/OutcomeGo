@@ -4,9 +4,9 @@ import { Cause, Option, Runtime, Schema } from "effect";
 export const corsHeaders = {
   "access-control-allow-origin": "*",
   "access-control-allow-headers":
-    "authorization,content-type,idempotency-key,last-event-id,x-file-name",
+    "authorization,content-type,idempotency-key,last-event-id,x-file-name,x-outcomego-client-type,x-outcomego-client-version,x-outcomego-client-protocol,x-outcomego-client-capabilities,x-outcomego-space-intent,x-outcomego-enterprise-id,x-outcomego-auth-version,x-outcomego-client-surface,x-trace-id",
   "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-  "access-control-expose-headers": "content-length,etag,server-timing,set-auth-token",
+  "access-control-expose-headers": "content-length,etag,server-timing,set-auth-token,x-trace-id",
   "cache-control": "no-store",
 };
 

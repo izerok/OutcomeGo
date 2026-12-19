@@ -1,4 +1,5 @@
 import type { InstallationPaths } from "./config";
+import { assertPersonalInstallationForModelMutation } from "./enterprise-guard";
 import { CliError } from "./errors";
 import { runInteractiveSession } from "./interactive-session";
 import type { CommandRunner } from "./process";
@@ -51,6 +52,7 @@ export const providerConnectionCommand = async (
   authType: "oauth" | "api_key",
   context: "model" | "provider" = "model"
 ) => {
+  assertPersonalInstallationForModelMutation(paths, "provider connect");
   const session = new ProviderConnectionSession(
     provider,
     authType,

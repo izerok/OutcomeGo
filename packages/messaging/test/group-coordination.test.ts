@@ -14,7 +14,7 @@ import {
 } from "../src/group-coordination";
 import { delegationTriggerTaskId } from "../src/group-tasks";
 
-describe("delegation fence (specs/020)", () => {
+describe("delegation fence (specs/021)", () => {
   test("done, blocked and cancelled settle; open and in_progress do not", () => {
     expect(isFenceSettledStatus("done")).toBe(true);
     expect(isFenceSettledStatus("blocked")).toBe(true);
@@ -32,7 +32,7 @@ describe("delegation fence (specs/020)", () => {
   });
 });
 
-describe("goal stages (specs/020)", () => {
+describe("goal stages (specs/021)", () => {
   const stages = normalizeGoalStages(["Design", { title: "Build" }, "Ship"]);
 
   test("normalises titles and defaults stages to pending", () => {
@@ -159,7 +159,7 @@ describe("goal stages (specs/020)", () => {
   });
 });
 
-describe("coordination ambient (specs/020)", () => {
+describe("coordination ambient (specs/021)", () => {
   const goal = {
     id: "goal-1",
     channelId: "channel-1",
@@ -231,7 +231,7 @@ describe("coordination ambient (specs/020)", () => {
   });
 });
 
-describe("delegation trigger binding (specs/020)", () => {
+describe("delegation trigger binding (specs/021)", () => {
   test("delegation and summary triggers bind their task; others do not", () => {
     expect(delegationTriggerTaskId({ kind: "group-delegation", taskId: "sub-1" })).toBe("sub-1");
     expect(delegationTriggerTaskId({ kind: "group-delegation-summary", taskId: "parent-1" })).toBe(
@@ -244,7 +244,7 @@ describe("delegation trigger binding (specs/020)", () => {
   });
 });
 
-describe("stopping a delegation settles it without a summary wake (specs/020)", () => {
+describe("stopping a delegation settles it without a summary wake (specs/021)", () => {
   type Row = Record<string, any>;
   const matches = (row: Row, where: Row): boolean =>
     Object.entries(where ?? {}).every(([key, value]: [string, any]) => {

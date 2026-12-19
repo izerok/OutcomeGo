@@ -1,9 +1,13 @@
 import type { AddInferenceProviderInput } from "@outcomego/contracts";
-import type {
-  InferenceProviderAuthSessionView,
-  InferenceTestResult,
-  PiReasoningLevel,
-  ServerSettingsView,
+import {
+  DEFAULT_COMPACTION_THRESHOLD_PERCENT,
+  MAX_COMPACTION_THRESHOLD_PERCENT,
+  MIN_COMPACTION_THRESHOLD_PERCENT,
+  MIN_CONTEXT_WINDOW_LIMIT,
+  type InferenceProviderAuthSessionView,
+  type InferenceTestResult,
+  type PiReasoningLevel,
+  type ServerSettingsView,
 } from "@outcomego/contracts/inference";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../client/outcomego-api";
@@ -26,7 +30,13 @@ export type ModelTestState =
   /** `rejected`: the provider turned the key or sign-in down. */
   | { status: "failed"; error: string; rejected?: boolean };
 
-export type ModelSelection = { providerId: string; modelId: string; reasoning: PiReasoningLevel };
+export type ModelSelection = {
+  providerId: string;
+  modelId: string;
+  reasoning: PiReasoningLevel;
+  contextWindowLimit?: number;
+  compactionThresholdPercent?: number;
+};
 
 /**
  * What a load selects for `providerId`: the saved model when it's the saved provider,
@@ -44,7 +54,22 @@ const selectionFor = (next: ServerSettingsView, providerId: string): ModelSelect
     saved && saved === modelId
       ? next.inference.reasoning
       : (details?.defaultReasoningLevel ?? next.inference.reasoning);
-  return { providerId, modelId, reasoning };
+  const savedLimit = next.inference.contextWindowLimit;
+  const contextWindowLimit =
+    saved && saved === modelId
+      ? savedLimit !== undefined && details?.contextWindow && savedLimit > details.contextWindow
+        ? details.contextWindow
+        : savedLimit
+      : undefined;
+  const compactionThresholdPercent =
+    next.inference.compactionThresholdPercent ?? DEFAULT_COMPACTION_THRESHOLD_PERCENT;
+  return {
+    providerId,
+    modelId,
+    reasoning,
+    ...(contextWindowLimit !== undefined ? { contextWindowLimit } : {}),
+    compactionThresholdPercent,
+  };
 };
 
 /** Providers people usually mean, in the order onboarding offers them. */
@@ -85,6 +110,10 @@ export function useModelSetup() {
   const [providerId, setProviderId] = useState("");
   const [modelId, setModelId] = useState("");
   const [reasoning, setReasoning] = useState<PiReasoningLevel>("medium");
+  const [contextWindowLimit, setContextWindowLimitState] = useState<number | undefined>(undefined);
+  const [compactionThresholdPercent, setCompactionThresholdPercentState] = useState<number>(
+    DEFAULT_COMPACTION_THRESHOLD_PERCENT
+  );
   const [authSession, setAuthSession] = useState<InferenceProviderAuthSessionView | null>(null);
   const [busy, setBusy] = useState<string | null>("load");
   const [error, setError] = useState<string | null>(null);
@@ -103,6 +132,10 @@ export function useModelSetup() {
     setProviderId(selection.providerId);
     setModelId(selection.modelId);
     setReasoning(selection.reasoning);
+    setContextWindowLimitState(selection.contextWindowLimit);
+    setCompactionThresholdPercentState(
+      selection.compactionThresholdPercent ?? DEFAULT_COMPACTION_THRESHOLD_PERCENT
+    );
     return next;
   }, []);
 
@@ -256,12 +289,30 @@ export function useModelSetup() {
   const effectiveReasoning = reasoningLevels.includes(reasoning)
     ? reasoning
     : (selectedModel?.defaultReasoningLevel ?? "off");
+  const modelContextWindow = selectedModel?.contextWindow ?? 0;
+  const effectiveContextWindow =
+    contextWindowLimit !== undefined && modelContextWindow > 0
+      ? Math.min(contextWindowLimit, modelContextWindow)
+      : (contextWindowLimit ?? modelContextWindow);
+  const contextWindowValid =
+    contextWindowLimit === undefined ||
+    (Number.isSafeInteger(contextWindowLimit) &&
+      contextWindowLimit >= MIN_CONTEXT_WINDOW_LIMIT &&
+      (modelContextWindow <= 0 || contextWindowLimit <= modelContextWindow));
+  const compactionPercentValid =
+    Number.isSafeInteger(compactionThresholdPercent) &&
+    compactionThresholdPercent >= MIN_COMPACTION_THRESHOLD_PERCENT &&
+    compactionThresholdPercent <= MAX_COMPACTION_THRESHOLD_PERCENT;
   const saved = data?.inference;
+  const savedCompactionPercent =
+    saved?.compactionThresholdPercent ?? DEFAULT_COMPACTION_THRESHOLD_PERCENT;
   const changed = Boolean(
     saved &&
       (saved.providerId !== providerId ||
         saved.modelId !== modelId ||
-        saved.reasoning !== effectiveReasoning)
+        saved.reasoning !== effectiveReasoning ||
+        (saved.contextWindowLimit ?? undefined) !== contextWindowLimit ||
+        savedCompactionPercent !== compactionThresholdPercent)
   );
 
   const resetSignIn = () => {
@@ -308,6 +359,14 @@ export function useModelSetup() {
     const model = data?.models.find((candidate) => candidate.modelId === nextModelId);
     if (model && !model.reasoningLevels.includes(reasoning)) {
       setReasoning(model.defaultReasoningLevel);
+    }
+    if (
+      model &&
+      contextWindowLimit !== undefined &&
+      model.contextWindow > 0 &&
+      contextWindowLimit > model.contextWindow
+    ) {
+      setContextWindowLimitState(undefined);
     }
   };
 
@@ -462,8 +521,19 @@ export function useModelSetup() {
    * real request so problems show up now.
    */
   const apply = async (selection?: ModelSelection): Promise<ModelTestState> => {
-    const chosen = selection ?? { providerId, modelId, reasoning: effectiveReasoning };
+    const includeCompactionPercent =
+      compactionThresholdPercent !== DEFAULT_COMPACTION_THRESHOLD_PERCENT ||
+      contextWindowLimit !== undefined ||
+      saved?.compactionThresholdPercent !== undefined;
+    const chosen: ModelSelection = selection ?? {
+      providerId,
+      modelId,
+      reasoning: effectiveReasoning,
+      ...(contextWindowLimit !== undefined ? { contextWindowLimit } : {}),
+      ...(includeCompactionPercent ? { compactionThresholdPercent } : {}),
+    };
     if (!chosen.providerId || !chosen.modelId) return test;
+    if (!selection && (!contextWindowValid || !compactionPercentValid)) return test;
     setBusy("save");
     setError(null);
     try {
@@ -518,6 +588,12 @@ export function useModelSetup() {
     selectedModel,
     reasoningLevels,
     effectiveReasoning,
+    modelContextWindow,
+    contextWindowLimit,
+    effectiveContextWindow,
+    compactionThresholdPercent,
+    contextWindowValid,
+    compactionPercentValid,
     authSession,
     capture,
     captureMessage,
@@ -529,6 +605,14 @@ export function useModelSetup() {
     selectModel,
     setReasoning: (value: PiReasoningLevel) => {
       setReasoning(value);
+      setTest({ status: "idle" });
+    },
+    setContextWindowLimit: (value: number | undefined) => {
+      setContextWindowLimitState(value);
+      setTest({ status: "idle" });
+    },
+    setCompactionThresholdPercent: (value: number) => {
+      setCompactionThresholdPercentState(value);
       setTest({ status: "idle" });
     },
     connect,

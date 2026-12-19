@@ -18,6 +18,14 @@ public enum ActivityStatus: String, Codable, Sendable, CaseIterable {
   case queued
   case stopped
 
+  /// Whether the owner may remove a task in this state from the panel; a live one is stopped, not removed.
+  public var isDismissable: Bool {
+    switch self {
+    case .running, .verifying, .queued: return false
+    default: return true
+    }
+  }
+
   /// Map a wire value to a reported state. Unknown values (including the
   /// legacy state an older server may still send) fold into `fallback`.
   public static func normalize(_ raw: String?, fallback: ActivityStatus = .idle) -> ActivityStatus {
@@ -290,6 +298,12 @@ public struct ActivityTaskSummary: Decodable, Sendable, Identifiable, Equatable,
     case id, botId, title, status, startedAt, updatedAt, detailLine
     case approvalId, outcomeId, waitingSince, sinceAt, waitingSinceAt
     case waitingStartedAt, blockedSince
+  }
+
+  /// A task waits for one of two reasons: an approval object is anchored to it (the owner can approve it),
+  /// or the bot is blocked on the owner's input with nothing to approve. Only the first is an approval.
+  public var statusLabelKey: String {
+    status == .waitingApproval && approvalId == nil ? "Waiting for you" : status.labelKey
   }
 
   public init(from decoder: Decoder) throws {
@@ -640,7 +654,7 @@ public struct ActivityHeadline: Equatable, Sendable {
 // MARK: - Approval kinds and refused-decision guidance
 
 private let externalApprovalKinds: Set<String> = [
-  "external_send", "external_message", "external_draft",
+  "external_send", "external_message", "external_draft", "imessage_send",
   "message_send", "send_message", "draft_send",
 ]
 
@@ -679,7 +693,12 @@ public func activityApprovalKindLabelKey(kind: String?) -> String {
   case "network_policy": return "Network policy"
   case "outcome_approval": return "Goal approval"
   case "outcome_decision": return "Goal decision"
+  case "outcome_review": return "Goal review"
   case "human_action": return "Needs you"
+  case "user_question": return "Needs your choice"
+  case "secret_request": return "Secret needed"
+  case "user_form": return "Form to fill"
+  case "computer_handoff": return "Computer handoff"
   default: return "Approval request"
   }
 }
@@ -701,8 +720,14 @@ public func activityApprovalGuidanceKey(code: String?) -> String? {
     return "This can't be rejected here. Edit or cancel it on the goal page."
   case "needs_choice":
     return "This goal needs a choice between options. Decide it on the goal page."
+  case "needs_review":
+    return "This goal is waiting for your review. Inspect and accept it on the goal page."
   case "needs_human_action":
     return "This goal is waiting on an action only you can do. Complete it on the goal page."
+  case "needs_chat_choice":
+    return "Choose an option on the card in chat."
+  case "needs_chat_action":
+    return "Handle this request on the card in chat."
   case "expired":
     return "This approval has expired. Ask the bot to request it again."
   case "already_decided":
@@ -860,7 +885,9 @@ public func activityPanelTemplateKey(text: String) -> String? {
 
 private let activityApprovalTitlePrefixes: Set<String> = [
   "Approve credential read", "Approve network policy change", "Approve goal",
-  "Goal needs a decision", "Goal needs your action", "Review message draft",
+  "Goal needs a decision", "Goal needs your review", "Goal needs your action",
+  "Review message draft", "Review text message", "Choose an option",
+  "Provide secret", "Fill out form", "Take over computer",
 ]
 
 /// Split a templated approval title ("Approve goal · <masked name>") into
@@ -880,6 +907,10 @@ public enum ActivityPanelAPI {
   }
   public static func taskPath(_ taskID: String) -> String {
     "\(overviewPath)/tasks/\(API.segment(taskID))"
+  }
+  /// Removes a finished task from the panel (POST). The server refuses a task that is still running.
+  public static func dismissPath(_ taskID: String) -> String {
+    "\(overviewPath)/tasks/\(API.segment(taskID))/dismiss"
   }
   public static func decisionPath(_ approvalID: String, approve: Bool) -> String {
     "\(overviewPath)/approvals/\(API.segment(approvalID))/\(approve ? "approve" : "reject")"

@@ -74,7 +74,7 @@ import {
   providerLogoutCommand,
   providerRemoveCommand,
 } from "./providers";
-import { modelCommand } from "./model-command";
+import { modelCommand, modelUsageCommand } from "./model-command";
 import { notificationsCommand } from "./notifications";
 import { tailscaleCommand } from "./tailscale-command";
 import { setupCommand } from "./setup";
@@ -289,6 +289,9 @@ const main = async (): Promise<void> => {
       break;
     case "model-use":
       await modelUseCommand(paths, runner, options);
+      break;
+    case "model-usage":
+      await modelUsageCommand(paths, options);
       break;
     case "notifications-configure":
     case "notifications-status":

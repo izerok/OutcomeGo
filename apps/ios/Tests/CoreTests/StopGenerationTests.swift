@@ -37,19 +37,103 @@ final class StopGenerationTests: XCTestCase {
     XCTAssertNil(StopGeneration.directChatTarget(in: []))
   }
 
+  func testRoutineRunNeverBecomesTheStopTarget() {
+    var routine = run("r", "running")
+    routine.origin = "routine"
+    XCTAssertNil(StopGeneration.directChatTarget(in: [routine]))
+    XCTAssertFalse(StopGeneration.offersStop(channelKind: "group", activeRuns: [routine]))
+    XCTAssertNil(
+      StopGeneration.plan(
+        channelKind: "group", channelId: "chan", choice: .current, activeRuns: [routine]))
+    // The generating member behind the routine is still the target.
+    XCTAssertEqual(
+      StopGeneration.directChatTarget(in: [run("a", "running"), routine])?.id, "a")
+  }
+
   func testOffersStopByChannelKind() {
     let running = [run("a", "running")]
     let queued = [run("a", "queued")]
     XCTAssertTrue(StopGeneration.offersStop(channelKind: "bot_dm", activeRuns: running))
     XCTAssertFalse(StopGeneration.offersStop(channelKind: "bot_dm", activeRuns: queued))
     XCTAssertFalse(StopGeneration.offersStop(channelKind: "bot_dm", activeRuns: []))
-    // A group round stops as a whole, queued members included.
-    XCTAssertTrue(StopGeneration.offersStop(channelKind: "group", activeRuns: queued))
+    // A group offers Stop only while a member is generating; a queued-only
+    // round is preserved work with nothing to stop yet.
+    XCTAssertFalse(StopGeneration.offersStop(channelKind: "group", activeRuns: queued))
     XCTAssertTrue(StopGeneration.offersStop(channelKind: "group", activeRuns: running))
     XCTAssertFalse(StopGeneration.offersStop(channelKind: "group", activeRuns: []))
     // Bot-to-bot and external chats never offer Stop.
     XCTAssertFalse(StopGeneration.offersStop(channelKind: "agent_dm", activeRuns: running))
     XCTAssertFalse(StopGeneration.offersStop(channelKind: "external_dm", activeRuns: running))
+  }
+
+  func testGroupStopCurrentCancelsOnlyTheGeneratingMember() {
+    let runs = [run("a", "running"), run("b", "queued")]
+    let plan = StopGeneration.plan(
+      channelKind: "group", channelId: "chan", choice: .current, activeRuns: runs)
+    XCTAssertEqual(plan?.path, "/api/v0/runs/a/cancel")
+    XCTAssertEqual(plan?.targetedRunIds, ["a"])
+    XCTAssertEqual(plan?.isRoundStop, false)
+  }
+
+  func testGroupStopAllStopsTheWholeRound() {
+    let runs = [run("a", "running"), run("b", "queued")]
+    let plan = StopGeneration.plan(
+      channelKind: "group", channelId: "chan", choice: .all, activeRuns: runs)
+    XCTAssertEqual(plan?.path, "/api/v0/channels/chan/round/stop")
+    XCTAssertEqual(
+      plan?.body, .object(["expectedRunIds": .array([.string("a"), .string("b")])]))
+    // Only the running member settles the stop: the queued follow-up is
+    // preserved by the server and must not wedge the button in
+    // "Stopping…" until the timeout.
+    XCTAssertEqual(plan?.targetedRunIds, ["a"])
+    XCTAssertEqual(plan?.isRoundStop, true)
+  }
+
+  func testGroupStopAllExcludesRoutineRuns() {
+    // A group routine's member runs carry origin "group"; the server
+    // marks the chain, and that mark keeps it out of the stop entirely.
+    var routineMember = run("r", "running")
+    routineMember.origin = "group"
+    routineMember.routine = true
+    XCTAssertFalse(
+      StopGeneration.offersStop(channelKind: "group", activeRuns: [routineMember]))
+    XCTAssertNil(
+      StopGeneration.plan(
+        channelKind: "group", channelId: "chan", choice: .all, activeRuns: [routineMember]))
+    XCTAssertNil(
+      StopGeneration.plan(
+        channelKind: "group", channelId: "chan", choice: .current,
+        activeRuns: [routineMember]))
+    // The reply generating alongside it is still stoppable, and stop-all
+    // neither names nor waits for the routine member.
+    let plan = StopGeneration.plan(
+      channelKind: "group", channelId: "chan", choice: .all,
+      activeRuns: [routineMember, run("a", "running"), run("b", "queued")])
+    XCTAssertEqual(
+      plan?.body, .object(["expectedRunIds": .array([.string("a"), .string("b")])]))
+    XCTAssertEqual(plan?.targetedRunIds, ["a"])
+  }
+
+  func testGroupStopCurrentWithNobodyGeneratingNeverEscalatesToStopAll() {
+    XCTAssertNil(
+      StopGeneration.plan(
+        channelKind: "group", channelId: "chan", choice: .current,
+        activeRuns: [run("b", "queued")]))
+    XCTAssertNil(
+      StopGeneration.plan(
+        channelKind: "group", channelId: "chan", choice: .all, activeRuns: []))
+    XCTAssertNil(
+      StopGeneration.plan(
+        channelKind: "agent_dm", channelId: "chan", choice: .all,
+        activeRuns: [run("a", "running")]))
+  }
+
+  func testDirectChatPlanIgnoresTheGroupChoice() {
+    let plan = StopGeneration.plan(
+      channelKind: "bot_dm", channelId: "chan", choice: .current,
+      activeRuns: [run("a", "running"), run("b", "queued")])
+    XCTAssertEqual(plan?.path, "/api/v0/runs/a/cancel")
+    XCTAssertEqual(plan?.isRoundStop, false)
   }
 
   func testStopRoundBodyCarriesExpectedRunIds() {

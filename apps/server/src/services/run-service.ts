@@ -6,6 +6,7 @@ import { Prisma, type PrismaClient } from "@outcomego/db";
 import { lockAgentLifecycle, stopRequestProgress, transitionWorkItem } from "@outcomego/messaging";
 import { Effect } from "effect";
 import { appendEvent, type ComputerFetch, serviceEffect } from "./service-utils";
+import type { ComputerClientPool } from "./execution-environment";
 
 const runCancellation = async <A>(effect: Effect.Effect<A, Error>): Promise<A> => {
   const result = await Effect.runPromise(Effect.either(effect));
@@ -59,7 +60,23 @@ export class RunService {
   constructor(
     private readonly prisma: PrismaClient,
     private readonly computerFetch: ComputerFetch,
+    private readonly clientPool?: ComputerClientPool,
   ) {}
+
+  private fetchForRunTarget(
+    botId: string,
+    targetComputerId: string | null | undefined,
+    path: string,
+    init: RequestInit
+  ): Promise<Response> {
+    if (this.clientPool) {
+      if (targetComputerId) {
+        return this.clientPool.fetchForComputer(targetComputerId, path, init, { allowRevoked: true });
+      }
+      return this.clientPool.fetchForBot(botId, path, init, { allowRevoked: true });
+    }
+    return this.computerFetch(path, init);
+  }
 
   /** Stop exact Outcome run groups, including delegated workers and their commands. */
   cancelOutcomeWorkItems = (workItemIds: readonly string[]) => serviceEffect(async () => {
@@ -101,6 +118,22 @@ export class RunService {
         ORDER BY r."botId", r.id`);
       for (const run of scoped) await stopRequestProgress(tx, run.botId, run.id);
       return scoped;
+    });
+    return this.cancelRunGroups(runs);
+  });
+
+  cancelVoiceTask = (botId: string, runId: string) => serviceEffect(async () => {
+    const runs = await this.prisma.$transaction(async tx => {
+      const root = await tx.inboxEvent.findFirst({ where: { botId, runId, type: "voice.background_task" } });
+      if (!root) throw new ApiError(404, "run_not_found", "Voice task not found");
+      await stopRequestProgress(tx, botId, runId);
+      return tx.run.findMany({
+        where: { botId, OR: [
+          { id: runId },
+          { inboxEvents: { some: { payload: { path: ["taskContextRunId"], equals: runId } } } },
+        ] },
+        select: { id: true, botId: true },
+      });
     });
     return this.cancelRunGroups(runs);
   });
@@ -193,9 +226,16 @@ export class RunService {
       const runIds = [...ids];
       if (!runIds.length) continue;
       await attempt(async () => {
-        const response = await this.computerFetch(COMPUTER_API_PATHS.backgroundShellRunsStop(botId), {
-          method: "POST", body: JSON.stringify({ runIds }), signal: AbortSignal.timeout(10_000),
-        });
+        const response = await this.fetchForRunTarget(
+          botId,
+          null,
+          COMPUTER_API_PATHS.backgroundShellRunsStop(botId),
+          {
+            method: "POST",
+            body: JSON.stringify({ runIds }),
+            signal: AbortSignal.timeout(10_000),
+          }
+        );
         if (!response.ok) throw new Error("Outcome shell stop was not acknowledged");
       });
     }
@@ -224,6 +264,45 @@ export class RunService {
       // itself. Unknown reads as "may still be running", never as clean.
       return true;
     }
+  }
+
+  /**
+   * Cancels one run's turn on the computer that owns it, routed by the
+   * run's target computer (or its bot's computer) exactly like the direct
+   * cancel below — never the default computer, which a member running on
+   * another computer or behind a relay would never hear. The computer
+   * having no live turn for the run (never dispatched, or already settled
+   * there) counts as stopped; any other refusal or a transport failure
+   * throws a retryable 503, so a caller finishing a durable stop fence
+   * reports the stop as incomplete instead of claiming success.
+   */
+  async cancelTurnForRun(runId: string): Promise<void> {
+    const run = await this.prisma.run.findUnique({
+      where: { id: runId },
+      select: { botId: true, targetComputerId: true },
+    });
+    if (!run)
+      throw new ApiError(503, "turn_cancel_incomplete", "The run to cancel no longer exists", {
+        retryable: true,
+      });
+    const response = await this.fetchForRunTarget(
+      run.botId,
+      run.targetComputerId,
+      COMPUTER_API_PATHS.turnCancel(runId),
+      {
+        method: "POST",
+        body: JSON.stringify({ reason: "stop" }),
+      }
+    );
+    if (response.ok) return;
+    const body = await response.text().catch(() => "");
+    if (turnNotActive(response.status, body)) return;
+    throw new ApiError(
+      503,
+      "turn_cancel_incomplete",
+      "The turn could not be cancelled on its computer. Try Stop again.",
+      { retryable: true }
+    );
   }
 
   /** Whether background shells this run started have not reported back yet. */
@@ -312,10 +391,15 @@ export class RunService {
       };
       let notActive = false;
       try {
-        const response = await this.computerFetch(COMPUTER_API_PATHS.turnCancel(runId), {
-          method: "POST",
-          body: JSON.stringify({ reason: "stop" }),
-        });
+        const response = await this.fetchForRunTarget(
+          run.botId,
+          run.targetComputerId,
+          COMPUTER_API_PATHS.turnCancel(runId),
+          {
+            method: "POST",
+            body: JSON.stringify({ reason: "stop" }),
+          }
+        );
         if (!response.ok) {
           const body = await response.text();
           if (!turnNotActive(response.status, body))
@@ -340,7 +424,7 @@ export class RunService {
         // raced ahead of this fence. One immediate retry covers that race
         // without waiting for the heartbeat.
         await fenceCancelled(true);
-        await this.computerFetch(COMPUTER_API_PATHS.turnCancel(runId), {
+        await this.fetchForRunTarget(run.botId, run.targetComputerId, COMPUTER_API_PATHS.turnCancel(runId), {
           method: "POST",
           body: JSON.stringify({ reason: "stop" }),
         }).catch(() => undefined);

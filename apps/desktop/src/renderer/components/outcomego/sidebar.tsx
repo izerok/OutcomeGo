@@ -17,9 +17,11 @@ import type {
 } from "@outcomego/contracts";
 import {
   ArrowDown,
+  ArrowRightLeft,
   ArrowUp,
   BellDot,
   BellOff,
+  Building2,
   Check,
   ChevronDown,
   ChevronRight,
@@ -27,6 +29,7 @@ import {
   Copy,
   Folder,
   FolderPlus,
+  Layers,
   LogOut,
   Pencil,
   Pin,
@@ -38,6 +41,7 @@ import {
   Smartphone,
   Trash2,
   UserRound,
+  X,
 } from "lucide-react";
 import { Collapsible } from "radix-ui";
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -45,7 +49,19 @@ import { flushSync } from "react-dom";
 import calendarLogo from "../../assets/apps/google-calendar.svg?url";
 import notionLogo from "../../assets/apps/notion.svg?url";
 import slackLogo from "../../assets/apps/slack.svg?url";
-import { signOut } from "../../client/auth";
+import {
+  ACTIVE_SPACE_CHANGED_EVENT,
+  changeServer,
+  getActiveSpace,
+  getSavedSpaces,
+  getSpaceDisplayName,
+  isEnterpriseSpace,
+  removeSavedSpace,
+  signOut,
+  switchToSpace,
+} from "../../client/auth";
+import { outcomeGoClient } from "../../client/outcomego-api";
+import { isHostedWebMode } from "../../client/runtime-url";
 import { useAuthSession } from "../../hooks/use-auth-session";
 import type {
   SidebarPreferencesController,
@@ -54,6 +70,7 @@ import type {
 import { PINNED_GROUP_ID, UNASSIGNED_GROUP_ID } from "../../hooks/use-sidebar-preferences";
 import { useVirtualWindow } from "../../hooks/use-virtual-window";
 import { accountPresentation } from "../../lib/account";
+import type { SavedSpaceRecord } from "../../lib/space-partition";
 import { channelMessageSummary } from "../../lib/channel-events";
 import { cn } from "../../lib/cn";
 import { useI18n } from "../../lib/i18n";
@@ -118,7 +135,7 @@ import {
 import { Input } from "../ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
-import { ActivityPendingEntry } from "./activity-panel";
+import { GlobalBotPendingButton } from "./activity-panel";
 import { BotName, BotRenameContext } from "./bot-name";
 import { DesktopUpdateCard } from "./desktop-update-card";
 import { SidebarCollapseMotion, SidebarMotion } from "./sidebar-motion";
@@ -133,6 +150,18 @@ const EMPTY_PINNED_IDS: ReadonlySet<string> = new Set();
 const ThreadTrigger = lazy(() => import("./work-thread-navigation").then((module) => ({
   default: module.WorkThreadAvatarTrigger,
 })));
+
+const LazyEnterpriseCollabHub = lazy(() =>
+  import("./enterprise/EnterpriseCollabHub").then((module) => ({
+    default: module.EnterpriseCollabHub,
+  }))
+);
+
+const LazyEnterpriseTemplateCenter = lazy(() =>
+  import("./enterprise/EnterpriseTemplateCenter").then((module) => ({
+    default: module.EnterpriseTemplateCenter,
+  }))
+);
 
 function WorkThreadAvatarTrigger(props: React.ComponentProps<typeof ThreadTrigger>) {
   const shown = useRef(false);
@@ -237,6 +266,24 @@ function sameUnreadJumpTargets(left: SidebarUnreadJumpTargets, right: SidebarUnr
 type SidebarVirtualJumpHandler = (id: string) => boolean;
 const VIRTUAL_SECTIONS_JUMP_KEY = "virtual-sections";
 
+function useSpaceState() {
+  const [state, setState] = useState(() => ({
+    activeSpace: getActiveSpace(),
+    savedSpaces: getSavedSpaces(),
+  }));
+  useEffect(() => {
+    const sync = () => {
+      setState({
+        activeSpace: getActiveSpace(),
+        savedSpaces: getSavedSpaces(),
+      });
+    };
+    window.addEventListener(ACTIVE_SPACE_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(ACTIVE_SPACE_CHANGED_EVENT, sync);
+  }, []);
+  return state;
+}
+
 export function AccountMenu({
   children,
   compact = false,
@@ -249,9 +296,12 @@ export function AccountMenu({
   const { t } = useI18n();
   const auth = useAuthSession();
   const [signOutOpen, setSignOutOpen] = useState(false);
+  const [removeTarget, setRemoveTarget] = useState<SavedSpaceRecord | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const openingUpdateDialog = useRef(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const [switchingSpace, setSwitchingSpace] = useState(false);
   const [update, setUpdate] = useState<OutcomeGoUpdateStatus | null>(null);
   const [startingDownload, setStartingDownload] = useState(false);
   const startingDownloadRef = useRef(false);
@@ -327,6 +377,13 @@ export function AccountMenu({
   };
   const menuItem = "h-[34px] gap-2.5 rounded-[8px] px-2.5 text-[13px] font-normal leading-[19.5px]";
   const openExternal = (url: string) => window.open(url, "_blank", "noopener,noreferrer");
+  const { activeSpace, savedSpaces } = useSpaceState();
+  const isEnterprise =
+    auth.spaceKind === "enterprise" ||
+    auth.spaceContext?.spaceKind === "enterprise" ||
+    activeSpace.spaceKind === "enterprise";
+  const enterpriseName = auth.spaceContext?.enterpriseName ?? activeSpace.enterpriseName ?? null;
+  const hostedWeb = isHostedWebMode();
 
   return (
     <>
@@ -392,6 +449,31 @@ export function AccountMenu({
           side={compact ? "right" : "top"}
           sideOffset={8}
         >
+          <div
+            className="mb-1.5 flex items-center gap-2 rounded-[10px] bg-muted/60 px-2.5 py-2"
+            data-space-identity-badge={isEnterprise ? "enterprise" : "personal"}
+          >
+            {isEnterprise ? (
+              <Building2 className="size-4 shrink-0 text-primary" />
+            ) : (
+              <UserRound className="size-4 shrink-0 text-foreground-secondary" />
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[12px] font-semibold text-foreground">
+                {getSpaceDisplayName(
+                  {
+                    spaceKind: isEnterprise ? "enterprise" : "personal",
+                    enterpriseName,
+                    customName: activeSpace.customName,
+                  },
+                  t
+                )}
+              </div>
+              <div className="truncate text-[11px] text-foreground-secondary">
+                {activeSpace.serverUrl}
+              </div>
+            </div>
+          </div>
           {hasUpdate && update ? (
             <DesktopUpdateCard
               onUpdate={() => void downloadUpdate()}
@@ -402,6 +484,11 @@ export function AccountMenu({
           {updateError ? (
             <p className="px-2 py-1 text-[12px] text-destructive" role="alert">
               {updateError}
+            </p>
+          ) : null}
+          {switchError ? (
+            <p className="px-2 py-1 text-[12px] text-destructive" role="alert">
+              {switchError}
             </p>
           ) : null}
           <DropdownMenuItem
@@ -419,6 +506,78 @@ export function AccountMenu({
             <Settings className="size-4" strokeWidth={1.85} />
             {t("Settings")}
           </DropdownMenuItem>
+          {!hostedWeb && savedSpaces.length > 1 ? (
+            <>
+              <DropdownMenuSeparator className="mx-1 my-1.5" />
+              <div className="px-2.5 py-1 text-[11px] font-medium text-foreground-secondary">
+                {t("Click to switch space")}
+              </div>
+              {savedSpaces.map((space) => {
+                const isCurrent = space.partitionHash === activeSpace.partitionHash;
+                return (
+                  <DropdownMenuItem
+                    key={space.partitionHash}
+                    className={`${menuItem} group`}
+                    disabled={switchingSpace}
+                    onSelect={(event) => {
+                      if (isCurrent || switchingSpace) return;
+                      // Keep the menu open while verifying so a refusal can be shown.
+                      event.preventDefault();
+                      setSwitchError(null);
+                      setSwitchingSpace(true);
+                      void switchToSpace(space)
+                        .catch((cause: unknown) =>
+                          setSwitchError(
+                            cause instanceof Error
+                              ? cause.message
+                              : t("Could not verify that space. Please try again.")
+                          )
+                        )
+                        .finally(() => setSwitchingSpace(false));
+                    }}
+                  >
+                    {space.spaceKind === "enterprise" ? (
+                      <Building2 className="size-3.5 shrink-0 text-primary" />
+                    ) : (
+                      <UserRound className="size-3.5 shrink-0 text-foreground-secondary" />
+                    )}
+                    <span className="min-w-0 flex-1 truncate">
+                      {getSpaceDisplayName(space, t)}
+                    </span>
+                    {isCurrent ? (
+                      <Check className="size-3.5 shrink-0 text-primary" />
+                    ) : (
+                      // Shown on hover or keyboard highlight. The pointer events are stopped so the
+                      // menu item underneath doesn't also switch to this space.
+                      <button
+                        aria-label={t("Remove saved space")}
+                        className="-mr-1 grid size-5 shrink-0 place-items-center rounded-md text-foreground-secondary opacity-0 transition-opacity hover:bg-black/10 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-data-[highlighted]:opacity-100 dark:hover:bg-white/15"
+                        onClick={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          // Close the menu first so the dialog doesn't open over it.
+                          setMenuOpen(false);
+                          setRemoveTarget(space);
+                        }}
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onPointerUp={(event) => event.stopPropagation()}
+                        title={t("Remove saved space")}
+                        type="button"
+                      >
+                        <X className="size-3.5" strokeWidth={2} />
+                      </button>
+                    )}
+                  </DropdownMenuItem>
+                );
+              })}
+            </>
+          ) : null}
+          {!hostedWeb ? (
+            <DropdownMenuItem className={menuItem} onSelect={() => changeServer()}>
+              <ArrowRightLeft className="size-4" strokeWidth={1.85} />
+              {t("Switch space")}
+            </DropdownMenuItem>
+          ) : null}
           <DropdownMenuSeparator className="mx-1 my-1.5" />
           <DropdownMenuItem className={menuItem} onSelect={() => setSignOutOpen(true)}>
             <LogOut className="size-4" strokeWidth={1.85} />
@@ -426,6 +585,39 @@ export function AccountMenu({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+
+      <AlertDialog
+        onOpenChange={(open) => {
+          if (!open) setRemoveTarget(null);
+        }}
+        open={removeTarget !== null}
+      >
+        <AlertDialogContent className="max-w-[430px] rounded-[16px]">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("Remove {name}?", {
+                name: removeTarget ? getSpaceDisplayName(removeTarget, t) : "",
+              })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t(
+                "This removes the saved space and its sign-in from this device. Your Bots and chats stay on the server, and you can connect again later."
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (removeTarget) removeSavedSpace(removeTarget);
+                setRemoveTarget(null);
+              }}
+            >
+              {t("Remove")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog onOpenChange={setSignOutOpen} open={signOutOpen}>
         <AlertDialogContent className="max-w-[430px] rounded-[16px]">
@@ -948,6 +1140,14 @@ const ChannelRow = memo(function ChannelRow({
                 data-external-platform={channel.externalPlatform ?? ""}
               >
                 {externalPlatformLabel(channel.externalPlatform, t)}
+              </span>
+            ) : null}
+            {isEnterpriseSpace() && (channel.kind as string) === "enterprise_channel" ? (
+              <span
+                className="max-w-24 shrink-0 truncate rounded-[4px] bg-primary/15 px-1.5 py-px text-[11px] font-medium leading-[15px] text-primary"
+                data-enterprise-channel-badge="true"
+              >
+                {t("Enterprise channel")}
               </span>
             ) : null}
             {pinned && (
@@ -2277,22 +2477,20 @@ function CompactSidebarContent({
   return (
     <>
       <div className="electron-drag h-11 shrink-0" />
-      <ActivityPendingEntry compact />
-      {(onOpenOutcomes || onOpenCalendar) && (
-        <div className="flex flex-col items-center gap-1">
-          {onOpenOutcomes && (
-            <OutcomeNavigation
-              compact
-              active={Boolean(outcomesActive)}
-              onOpen={onOpenOutcomes}
-              badges={outcomeBadges}
-            />
-          )}
-          {onOpenCalendar && (
-            <CalendarNavigationButton compact onOpen={onOpenCalendar} todayCount={calendarTodayCount} />
-          )}
-        </div>
-      )}
+      <div className="flex flex-col items-center gap-1">
+        {onOpenOutcomes && (
+          <OutcomeNavigation
+            compact
+            active={Boolean(outcomesActive)}
+            onOpen={onOpenOutcomes}
+            badges={outcomeBadges}
+          />
+        )}
+        <GlobalBotPendingButton botById={botById} compact />
+        {onOpenCalendar && (
+          <CalendarNavigationButton compact onOpen={onOpenCalendar} todayCount={calendarTodayCount} />
+        )}
+      </div>
       <div className="relative flex min-h-0 flex-1">
         <nav
           className="relative sidebar-roster bot-scrollbar flex min-h-0 flex-1 flex-col items-center overflow-y-auto pl-3 pr-1 pt-1"
@@ -2472,7 +2670,18 @@ export const Sidebar = memo(function Sidebar({
   preferences: SidebarPreferencesController;
 }) {
   const { t } = useI18n();
+  const { activeSpace } = useSpaceState();
   const auth = useAuthSession();
+  const isEnterprise =
+    auth.spaceKind === "enterprise" ||
+    auth.spaceContext?.spaceKind === "enterprise" ||
+    getActiveSpace().spaceKind === "enterprise";
+  const enterpriseName = auth.spaceContext?.enterpriseName ?? getActiveSpace().enterpriseName ?? null;
+  const [enterprisePanel, setEnterprisePanel] = useState<"collab" | "templates" | null>(null);
+  const ownedBotsList = useMemo(
+    () => Array.from(botById.values()).map((bot) => ({ id: bot.id, name: bot.name })),
+    [botById]
+  );
   const account = accountPresentation(auth.user, auth.mode);
   const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
   const [sectionDraft, setSectionDraft] = useState("");
@@ -3047,6 +3256,22 @@ export const Sidebar = memo(function Sidebar({
           ) : (
             <>
               <div className="electron-drag flex h-[47px] shrink-0 items-center justify-end gap-0.5 px-[13px] pt-0.5">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      aria-label={t("Search")}
+                      className="electron-no-drag size-7 rounded-[7px] text-foreground-tertiary hover:bg-subtle hover:text-foreground dark:text-foreground-secondary"
+                      onClick={onSearch}
+                      onFocus={onPreloadSearch}
+                      onPointerEnter={onPreloadSearch}
+                      size="icon-sm"
+                      variant="ghost"
+                    >
+                      <Search className="size-4" strokeWidth={1.7} />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">{t("Search")}</TooltipContent>
+                </Tooltip>
                 {onOpenCalendar && (
                   <CalendarNavigationButton onOpen={onOpenCalendar} todayCount={calendarTodayCount} />
                 )}
@@ -3065,31 +3290,46 @@ export const Sidebar = memo(function Sidebar({
                   <TooltipContent side="bottom">{t("New chat")}</TooltipContent>
                 </Tooltip>
               </div>
-              {onOpenOutcomes && (
-                <div className="px-3">
+              <div className="mb-2 flex items-center gap-1 px-3">
+                {onOpenOutcomes ? (
                   <OutcomeNavigation
                     active={outcomesActive}
+                    className="mb-0 min-w-0 flex-1"
                     onOpen={onOpenOutcomes}
                     onNewIdea={onNewIdea}
                     ideaActive={newIdeaActive}
                     badges={outcomeBadges}
                   />
+                ) : (
+                  <div className="flex-1" />
+                )}
+                <GlobalBotPendingButton botById={botById} />
+              </div>
+              {isEnterprise && (
+                <div
+                  className="grid grid-cols-2 gap-1.5 px-3 pb-2"
+                  data-enterprise-sidebar-entries="true"
+                >
+                  <button
+                    className="flex h-[30px] items-center justify-center gap-1.5 rounded-[8px] border border-border bg-background/70 px-2 text-[12px] font-medium text-foreground transition-colors hover:bg-accent"
+                    data-enterprise-entry="collab"
+                    onClick={() => setEnterprisePanel("collab")}
+                    type="button"
+                  >
+                    <ArrowRightLeft className="size-3.5 text-primary" />
+                    <span className="truncate">{t("Enterprise collaboration")}</span>
+                  </button>
+                  <button
+                    className="flex h-[30px] items-center justify-center gap-1.5 rounded-[8px] border border-border bg-background/70 px-2 text-[12px] font-medium text-foreground transition-colors hover:bg-accent"
+                    data-enterprise-entry="templates"
+                    onClick={() => setEnterprisePanel("templates")}
+                    type="button"
+                  >
+                    <Layers className="size-3.5 text-primary" />
+                    <span className="truncate">{t("Enterprise templates")}</span>
+                  </button>
                 </div>
               )}
-              <div className="relative px-[12px] pb-[9px]">
-                <Search className="pointer-events-none absolute left-5 top-[10px] z-10 size-[14px] text-foreground-secondary" />
-                <button
-                  aria-label={t("Search")}
-                  className="relative top-px flex h-[32px] w-full items-center rounded-[8px] bg-field pl-[26.5px] pr-2 text-left text-[13.5px] text-foreground-secondary shadow-[inset_0_0_0_0.5px_var(--input)] outline-none focus-visible:shadow-[inset_0_0_0_0.5px_var(--ring)]"
-                  onClick={onSearch}
-                  onFocus={onPreloadSearch}
-                  onPointerEnter={onPreloadSearch}
-                  type="button"
-                >
-                  {t("Search")}
-                </button>
-              </div>
-              <ActivityPendingEntry />
               <DragDropProvider
                 sensors={sidebarSensors}
                 onDragStart={(event) => {
@@ -3441,7 +3681,16 @@ export const Sidebar = memo(function Sidebar({
               >
                 {account.initials}
               </span>
-              <span className="sidebar-account-name">{account.name}</span>
+              <span className="sidebar-account-name flex min-w-0 flex-col items-start">
+                <span className="w-full truncate">{account.name}</span>
+                <span className="w-full truncate text-[10px] font-normal text-foreground-secondary">
+                  {activeSpace.spaceKind === "enterprise"
+                    ? `${t("Enterprise")} · ${activeSpace.enterpriseName ?? activeSpace.serverUrl}`
+                    : activeSpace.customName
+                      ? `${t("Personal")} · ${activeSpace.customName}`
+                      : t("Personal")}
+                </span>
+              </span>
             </button>
           </AccountMenu>
           <button
@@ -3574,6 +3823,53 @@ export const Sidebar = memo(function Sidebar({
             )}
           />
         </div>
+
+        {isEnterprise && enterprisePanel && (
+          <Dialog
+            onOpenChange={(open) => {
+              if (!open) setEnterprisePanel(null);
+            }}
+            open
+          >
+            <DialogContent className="max-h-[86vh] max-w-4xl overflow-y-auto">
+              <DialogTitle className="sr-only">
+                {enterprisePanel === "collab"
+                  ? t("Enterprise collaboration")
+                  : t("Enterprise templates")}
+              </DialogTitle>
+              <DialogDescription className="sr-only">
+                {enterprisePanel === "collab"
+                  ? t("Colleague directory, authorized delegations, and enterprise channels")
+                  : t("Role templates and Outcome workflow reuse managed by enterprise Hub")}
+              </DialogDescription>
+              <Suspense
+                fallback={
+                  <div className="py-8 text-center text-xs text-foreground-secondary">
+                    {t("Loading…")}
+                  </div>
+                }
+              >
+                {enterprisePanel === "collab" ? (
+                  <LazyEnterpriseCollabHub
+                    client={outcomeGoClient.enterpriseCollab}
+                    enterpriseName={enterpriseName}
+                    ownedBotIds={ownedBotsList}
+                    spaceKind="enterprise"
+                  />
+                ) : (
+                  <LazyEnterpriseTemplateCenter
+                    client={outcomeGoClient.enterpriseTemplates}
+                    currentUserId={auth.user?.id ?? ""}
+                    enterpriseName={enterpriseName}
+                    listLocalSkills={async () => (await outcomeGoClient.pluginManagement()).skills}
+                    ownedBots={ownedBotsList}
+                    spaceKind="enterprise"
+                  />
+                )}
+              </Suspense>
+            </DialogContent>
+          </Dialog>
+        )}
 
         <AlertDialog
           onOpenChange={(open) => !open && setDeleteTarget(null)}

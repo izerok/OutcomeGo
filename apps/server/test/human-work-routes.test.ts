@@ -19,6 +19,7 @@ describe.skipIf(!url)("human action card routes", () => {
   };
   beforeAll(() => prisma.$connect());
   afterAll(async () => {
+    await prisma.outcome.deleteMany({ where: { botId: { in: bots } } });
     await prisma.bot.deleteMany({ where: { id: { in: bots } } });
     await prisma.user.deleteMany({ where: { id: { in: users } } });
     await prisma.$disconnect();

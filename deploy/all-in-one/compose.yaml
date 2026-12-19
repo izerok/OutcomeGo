@@ -1,0 +1,68 @@
+# OutcomeGo all-in-one: one container, one volume, one published port.
+# Fork sync baseline (upstream head d1068ae (v0.2.2) + fork features,
+# PRs #66/#67; no fork-only features).
+#
+#   docker compose -f deploy/all-in-one/compose.yaml up -d
+#   docker logs outcomego            # first boot prints the setup code
+#   docker exec -it outcomego outcomego-create-account
+#
+# WARNING: the bot desktop supervisor needs the same privilege level as the
+# upstream computer service (cap_add ALL, unconfined seccomp/apparmor,
+# /dev/net/tun) -- cap_add ALL also provides the CAP_SYS_ADMIN the entrypoint
+# needs to bind-mount /data subdirectories over /workspace, /home/box,
+# /asset-store, /box-store and /usr/local -- and in this form the database
+# and server secrets live in the
+# same container the bots can sudo in. Single-user self-hosting only; for
+# multi-tenant isolation use deploy/compose.yaml (four containers) instead.
+
+name: outcomego-aio
+
+services:
+  outcomego:
+    image: ${OUTCOMEGO_AIO_IMAGE:-ghcr.io/izerok/outcomego-all-in-one:v0.2.2-fork-d1068ae}
+    container_name: outcomego
+    hostname: outcomego
+    restart: unless-stopped
+    # Shutdown closes bot browsers and saves profiles; the worker also waits
+    # up to 30 s for running jobs.
+    stop_grace_period: 60s
+    cgroup: private
+    mem_limit: ${OUTCOMEGO_MEMORY_LIMIT:-12g}
+    memswap_limit: ${OUTCOMEGO_MEMORY_LIMIT:-12g}
+    cap_add: ["ALL"]
+    security_opt:
+      - seccomp:unconfined
+      - apparmor:unconfined
+      - label:disable
+      - systempaths=unconfined
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      # Optional: set your LAN address so app links and (if you publish the
+      # viewer ports below) screen viewing point at the right host.
+      OUTCOMEGO_PUBLIC_URL: ${OUTCOMEGO_PUBLIC_URL:-}
+      OUTCOMEGO_AUTH_URL: ${OUTCOMEGO_AUTH_URL:-}
+      OUTCOMEGO_SCREEN_VIEWER_HOST: ${OUTCOMEGO_SCREEN_VIEWER_HOST:-127.0.0.1}
+      # Optional headless owner provisioning on first boot. The password is
+      # visible in `docker inspect` while set; remove both variables and
+      # recreate the container after the account exists.
+      OUTCOMEGO_OWNER_USERNAME: ${OUTCOMEGO_OWNER_USERNAME:-}
+      OUTCOMEGO_OWNER_PASSWORD: ${OUTCOMEGO_OWNER_PASSWORD:-}
+    ports:
+      - "${OUTCOMEGO_BIND_HOST:-127.0.0.1}:${OUTCOMEGO_API_PORT:-8787}:8787"
+      # Bot desktop screen viewing (noVNC, one port per desktop) is NOT
+      # published by default. Uncomment for LAN screen viewing and set
+      # OUTCOMEGO_SCREEN_VIEWER_HOST to this host's LAN address.
+      # - "6200-6299:6200-6299"
+    volumes:
+      - outcomego_data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  outcomego_data:

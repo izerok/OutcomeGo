@@ -5,6 +5,8 @@ export const ELECTRON_BUNDLE_ARTIFACTS = [
   "preload.cjs",
   "screenbot-preload.cjs",
   "botdock-preload.cjs",
+  "screen-control-overlay-preload.cjs",
+  "screen-control-confirm-preload.cjs",
 ] as const;
 
 export interface DevElectronEnvironment {

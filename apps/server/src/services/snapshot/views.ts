@@ -93,7 +93,8 @@ export function roundViews<
 
 export function runViews<T extends Array<{ id: string; createdAt: Date; updatedAt: Date; requestProgress?: unknown; requestStoppedAt?: Date | null; requestNextCheckAt?: Date | null; requestRevision?: number; requestReconciliations?: number }>>(
   runs: T,
-  forkRunIds?: ReadonlySet<string>
+  forkRunIds?: ReadonlySet<string>,
+  routineRunIds?: ReadonlySet<string>
 ): Snapshot["runs"] {
   return runs.map((run) => {
     const { requestProgress, requestStoppedAt, requestNextCheckAt, requestRevision: _, requestReconciliations: __, ...publicRun } = run;
@@ -101,6 +102,7 @@ export function runViews<T extends Array<{ id: string; createdAt: Date; updatedA
     return {
       ...publicRun,
       ...(forkRunIds?.has(run.id) ? { isFork: true } : {}),
+      ...(routineRunIds?.has(run.id) ? { routine: true } : {}),
       ...(!requestStoppedAt && state && ["working", "waiting", "blocked", "complete"].includes(state)
         ? { requestState: state, requestNextCheckAt: requestNextCheckAt?.toISOString() ?? null } : {}),
       createdAt: run.createdAt.toISOString(), updatedAt: run.updatedAt.toISOString(),

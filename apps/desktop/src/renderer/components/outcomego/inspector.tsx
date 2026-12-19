@@ -1,16 +1,28 @@
 import type { BotView, ChannelView, UpdateBotInput } from "@outcomego/contracts";
+import {
+  GEMINI_VOICE_DEFAULTS,
+  type VoiceRouteKind,
+  type VoiceSettingsView,
+} from "@outcomego/contracts/voice";
+import { type GroupCoordinationInput, groupMemberLimit } from "@outcomego/product-core/selection";
 import { CircleHelp, History, Plus, Share, Trash2, X } from "lucide-react";
 import {
   lazy,
   memo,
+  type ReactNode,
   Suspense,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
+import { isEnterpriseSpace } from "../../client/auth";
+import { api } from "../../client/outcomego-api";
+import { botTemplateRecipe, downloadBotTemplate } from "../../lib/bot-template";
+import { cn } from "../../lib/cn";
+import { useI18n } from "../../lib/i18n";
+import { identityDraftConflict } from "../../lib/identity-conflict";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -21,6 +33,7 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
+import { ButtonPrimitive } from "../ui/button-primitive";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -31,25 +44,13 @@ import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
-import { ButtonPrimitive } from "../ui/button-primitive";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
-import { api } from "../../client/outcomego-api";
-import { botTemplateRecipe, downloadBotTemplate } from "../../lib/bot-template";
-import { useI18n } from "../../lib/i18n";
+import { BotPendingSection } from "./activity-panel";
 import { BotAvatar } from "./avatar";
-import { BotActivityPanel, type ActivityPanelTab } from "./activity-panel";
-import { ModelOverrideSelect } from "./settings/model-override-select";
+import { CoordinatedBadge, CoordinatorBadge, GroupCoordinationFields } from "./group-coordination";
+import { BotComputerSetting } from "./settings/bot-computer-select";
 import { BotImageGenerationSetting } from "./settings/bot-image-generation-setting";
-import { identityDraftConflict } from "../../lib/identity-conflict";
-import {
-  groupMemberLimit,
-  type GroupCoordinationInput,
-} from "@outcomego/product-core/selection";
-import {
-  CoordinatedBadge,
-  CoordinatorBadge,
-  GroupCoordinationFields,
-} from "./group-coordination";
+import { ModelOverrideSelect } from "./settings/model-override-select";
 
 const AvatarPicker = lazy(() =>
   import("./avatar-picker").then((module) => ({ default: module.AvatarPicker }))
@@ -72,11 +73,39 @@ const RoutinesSummary = lazy(() =>
 const GroupAvatarEditor = lazy(() =>
   import("./group-avatar-editor").then((module) => ({ default: module.GroupAvatarEditor }))
 );
-const VolcengineVoiceSelect = lazy(() =>
+const BotProviderVoiceSelect = lazy(() =>
   import("./settings/volcengine-voice-select").then((module) => ({
-    default: module.VolcengineVoiceSelect,
+    default: module.BotProviderVoiceSelect,
   }))
 );
+
+interface BotVoicePickerState {
+  hidden: boolean;
+  ttsKind: VoiceRouteKind;
+  defaultVoiceId: string;
+}
+
+const DEFAULT_BOT_VOICE_BY_TTS_KIND: Record<VoiceRouteKind, string> = {
+  volcengine: "zh_female_vv_uranus_bigtts",
+  deepgram: "aura-2-thalia-en",
+  gemini: GEMINI_VOICE_DEFAULTS.voice,
+  managed: "zf_001",
+  compatible: "default",
+};
+
+function botVoicePickerStateFromSettings(settings: VoiceSettingsView): BotVoicePickerState {
+  if (settings.workspaceScope === "enterprise") {
+    return { hidden: true, ttsKind: settings.defaultProvider, defaultVoiceId: "" };
+  }
+  const ttsKind: VoiceRouteKind =
+    settings.effectiveRoute?.tts.kind ?? settings.routing?.tts.kind ?? settings.defaultProvider;
+  const defaultVoiceId =
+    settings.effectiveRoute?.tts.voice ||
+    settings.routing?.tts.voice ||
+    (ttsKind !== "gemini" && settings.voice) ||
+    DEFAULT_BOT_VOICE_BY_TTS_KIND[ttsKind];
+  return { hidden: false, ttsKind, defaultVoiceId };
+}
 
 type InspectorMode = "summary" | "settings" | "routine" | "activity";
 
@@ -157,17 +186,16 @@ function BotSettings({
   const [exporting, setExporting] = useState(false);
   const [exportFailed, setExportFailed] = useState(false);
   const [savingNotifications, setSavingNotifications] = useState(false);
-  // Voice IDs are provider-specific, so the picker follows the server's selected provider.
-  const [voiceProvider, setVoiceProvider] = useState<string | null>(null);
-  const [serverVoice, setServerVoice] = useState("");
+  // Voice IDs are TTS-provider-specific, so the picker follows the server's active TTS route
+  // and is hidden completely in enterprise workspaces.
+  const [voicePicker, setVoicePicker] = useState<BotVoicePickerState | null>(null);
   useEffect(() => {
     let cancelled = false;
     api.voice
       .settings()
       .then((settings) => {
         if (cancelled) return;
-        setVoiceProvider(settings.defaultProvider);
-        setServerVoice(settings.voice);
+        setVoicePicker(botVoicePickerStateFromSettings(settings));
       })
       .catch(() => undefined);
     return () => {
@@ -190,11 +218,17 @@ function BotSettings({
   const [identityDraft, setIdentityDraft] = useState<string | null>(null);
   const [identityBase, setIdentityBase] = useState(bot.instructions);
   const [identityHistory, setIdentityHistory] = useState(false);
-  const [identityRestored, setIdentityRestored] = useState<{ base: string; content: string } | null>(null);
-  const identityCurrent = identityRestored?.base === bot.instructions ? identityRestored.content : bot.instructions;
+  const [identityRestored, setIdentityRestored] = useState<{
+    base: string;
+    content: string;
+  } | null>(null);
+  const identityCurrent =
+    identityRestored?.base === bot.instructions ? identityRestored.content : bot.instructions;
   const identityConflict = identityDraftConflict(identityDraft, identityBase, identityCurrent);
   useEffect(() => {
-    setIdentityRestored((restored) => restored && restored.base !== bot.instructions ? null : restored);
+    setIdentityRestored((restored) =>
+      restored && restored.base !== bot.instructions ? null : restored
+    );
   }, [bot.instructions]);
   const [identitySaveState, setIdentitySaveState] = useState<"idle" | "saving" | "error">("idle");
   const draftRef = useRef(draft);
@@ -311,7 +345,9 @@ function BotSettings({
         )}
       </div>
       <div className="mt-3 grid gap-3">
-        <h3 className="mt-1 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold first:mt-0 first:border-t-0 first:pt-0">{t("Profile")}</h3>
+        <h3 className="mt-1 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold first:mt-0 first:border-t-0 first:pt-0">
+          {t("Profile")}
+        </h3>
         <div className="grid gap-[2px]">
           <Label
             className="pl-2 text-[12px] font-normal leading-[18px] text-muted-foreground"
@@ -408,26 +444,57 @@ function BotSettings({
           />
           {identityHistory && (
             <Suspense fallback={null}>
-              <IdentityHistoryDialog bot={{ id: bot.id, instructions: identityCurrent }} open={identityHistory} onOpenChange={setIdentityHistory} onRestored={(updated) => setIdentityRestored({ base: bot.instructions, content: updated.instructions })} />
+              <IdentityHistoryDialog
+                bot={{ id: bot.id, instructions: identityCurrent }}
+                open={identityHistory}
+                onOpenChange={setIdentityHistory}
+                onRestored={(updated) =>
+                  setIdentityRestored({ base: bot.instructions, content: updated.instructions })
+                }
+              />
             </Suspense>
           )}
-          {identityConflict ? <div className="space-y-1">
-            <p role="alert" className="text-xs text-destructive">{t("The bot just updated its identity. Keep your draft or use the latest version.")}</p>
-            <div className="flex justify-end gap-2">
-              <Button size="sm" variant="ghost" disabled={identitySaveState === "saving"} onClick={() => { setIdentityDraft(null); setIdentitySaveState("idle"); }}>{t("Discard draft")}</Button>
-              <Button size="sm" variant="outline" loading={identitySaveState === "saving"} onClick={() => void saveIdentity(true)}>{t("Overwrite")}</Button>
+          {identityConflict ? (
+            <div className="space-y-1">
+              <p role="alert" className="text-xs text-destructive">
+                {t("The bot just updated its identity. Keep your draft or use the latest version.")}
+              </p>
+              <div className="flex justify-end gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={identitySaveState === "saving"}
+                  onClick={() => {
+                    setIdentityDraft(null);
+                    setIdentitySaveState("idle");
+                  }}
+                >
+                  {t("Discard draft")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  loading={identitySaveState === "saving"}
+                  onClick={() => void saveIdentity(true)}
+                >
+                  {t("Overwrite")}
+                </Button>
+              </div>
             </div>
-          </div> : identityDraft !== null && identityDraft !== identityCurrent && (
-            <Button
-              className="justify-self-end"
-              loading={identitySaveState === "saving"}
-              onClick={() => void saveIdentity()}
-              size="sm"
-              type="button"
-              variant="outline"
-            >
-              {t("Save")}
-            </Button>
+          ) : (
+            identityDraft !== null &&
+            identityDraft !== identityCurrent && (
+              <Button
+                className="justify-self-end"
+                loading={identitySaveState === "saving"}
+                onClick={() => void saveIdentity()}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                {t("Save")}
+              </Button>
+            )
           )}
           {identitySaveState === "error" && (
             <p className="text-xs text-destructive" role="alert">
@@ -435,40 +502,47 @@ function BotSettings({
             </p>
           )}
         </div>
-        <div className="grid gap-[2px]">
-          <FieldLabel
-            htmlFor={`settings-voice-${bot.id}`}
-            tip="Overrides the server voice for this bot’s realtime replies. Applies from the next call."
-          >
-            {t("Conversation voice")}
-          </FieldLabel>
-          {voiceProvider === "volcengine" ? (
-            <Suspense
-              fallback={
-                <div aria-label={t("Loading voice options")} className="h-9" role="status" />
-              }
+        {voicePicker?.hidden ? null : (
+          <div className="grid gap-[2px]">
+            <FieldLabel
+              htmlFor={`settings-voice-${bot.id}`}
+              tip="Overrides the server voice for this bot’s realtime replies. Applies from the next call."
             >
-              <VolcengineVoiceSelect
-                automaticLabel={t("Server default")}
-                defaultVoiceId={serverVoice || "zh_female_vv_uranus_bigtts"}
-                onChange={(voice) => queue({ ...draft, voice }, true)}
-                triggerClassName="h-9 w-full rounded-[7px] border border-[#d9d9d9] px-2.5 text-[14px] shadow-none focus-visible:border-ring dark:border-[#292929]"
+              {t("Conversation voice")}
+            </FieldLabel>
+            {voicePicker &&
+            (voicePicker.ttsKind === "volcengine" ||
+              voicePicker.ttsKind === "deepgram" ||
+              voicePicker.ttsKind === "gemini" ||
+              voicePicker.ttsKind === "managed") ? (
+              <Suspense
+                fallback={
+                  <div aria-label={t("Loading voice options")} className="h-9" role="status" />
+                }
+              >
+                <BotProviderVoiceSelect
+                  automaticLabel="Server default"
+                  defaultVoiceId={voicePicker.defaultVoiceId}
+                  onChange={(voice) => queue({ ...draft, voice }, true)}
+                  triggerClassName="h-9 w-full rounded-[7px] border border-[#d9d9d9] px-2.5 text-[14px] shadow-none focus-visible:border-ring dark:border-[#292929]"
+                  ttsKind={voicePicker.ttsKind}
+                  value={draft.voice}
+                />
+              </Suspense>
+            ) : (
+              <Input
+                aria-label={t("Conversation voice")}
+                className="h-9 rounded-[7px] border-[#d9d9d9] px-2.5 text-[14px] shadow-none focus-visible:border-ring dark:focus-visible:border-ring focus-visible:ring-0 dark:border-[#292929] dark:bg-transparent"
+                id={`settings-voice-${bot.id}`}
+                maxLength={200}
+                onBlur={flush}
+                onChange={(event) => queue({ ...draft, voice: event.target.value })}
+                placeholder={t("Leave blank to use the server default")}
                 value={draft.voice}
               />
-            </Suspense>
-          ) : (
-            <Input
-              aria-label={t("Conversation voice")}
-              className="h-9 rounded-[7px] border-[#d9d9d9] px-2.5 text-[14px] shadow-none focus-visible:border-ring dark:focus-visible:border-ring focus-visible:ring-0 dark:border-[#292929] dark:bg-transparent"
-              id={`settings-voice-${bot.id}`}
-              maxLength={200}
-              onBlur={flush}
-              onChange={(event) => queue({ ...draft, voice: event.target.value })}
-              placeholder={t("Leave blank to use the server default")}
-              value={draft.voice}
-            />
-          )}
-        </div>
+            )}
+          </div>
+        )}
         <div className="flex items-center justify-between gap-3 py-2 pr-2">
           <Label
             className="pl-2 text-[12px] font-normal leading-[18px] text-muted-foreground"
@@ -492,35 +566,53 @@ function BotSettings({
             }}
           />
         </div>
-        <h3 className="mt-1 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold first:mt-0 first:border-t-0 first:pt-0">{t("Model")}</h3>
-        <div className="grid min-w-0 gap-1.5">
-          <FieldLabel tip="Choose a dedicated model suited to this bot's role, or clear to follow global settings.">
-            {t("Model")}
-          </FieldLabel>
-          <ModelOverrideSelect
-            ariaLabel={t("Bot model")}
-            className="w-full"
-            defaultLabel={t("Use global model")}
-            value={bot.model ?? null}
-            effectiveModel={bot.effectiveModel ?? null}
-            fallbackWarning={
-              bot.inferenceFallback
-                ? t("Configured model is unavailable; falling back cleanly.")
-                : null
-            }
-            onChange={async (model) => {
-              await onUpdate({ model });
-            }}
-          />
-        </div>
-        <BotImageGenerationSetting active={active} enabled={bot.imageGenerationEnabled} onUpdate={onUpdate} />
+        {!isEnterpriseSpace() && (
+          <>
+            <h3 className="mt-1 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold first:mt-0 first:border-t-0 first:pt-0">
+              {t("Model")}
+            </h3>
+            <div className="grid min-w-0 gap-1.5">
+              <FieldLabel tip="Choose a dedicated model suited to this bot's role, or clear to follow global settings.">
+                {t("Model")}
+              </FieldLabel>
+              <ModelOverrideSelect
+                ariaLabel={t("Bot model")}
+                className="w-full"
+                defaultLabel={t("Use global model")}
+                value={bot.model ?? null}
+                effectiveModel={bot.effectiveModel ?? null}
+                fallbackWarning={
+                  bot.inferenceFallback
+                    ? t("Configured model is unavailable; falling back cleanly.")
+                    : null
+                }
+                onChange={async (model) => {
+                  await onUpdate({ model });
+                }}
+              />
+            </div>
+          </>
+        )}
+        <BotComputerSetting
+          assignedComputerId={bot.assignedComputerId ?? null}
+          onChange={async (assignedComputerId) => {
+            await onUpdate({ assignedComputerId });
+          }}
+        />
+        <BotImageGenerationSetting
+          active={active}
+          enabled={bot.imageGenerationEnabled}
+          onUpdate={onUpdate}
+        />
         {saveState === "error" && (
           <p className="text-xs text-destructive">
             {t("Could not save. Your draft is still here.")}
           </p>
         )}
       </div>
-      <h3 className="mt-3 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold">{t("Automation")}</h3>
+      <h3 className="mt-3 border-t border-border/60 px-2 pt-2 text-[13px] font-semibold">
+        {t("Automation")}
+      </h3>
       <Suspense
         fallback={<div aria-label={t("Loading routines")} className="mt-6 h-16" role="status" />}
       >
@@ -898,11 +990,7 @@ export const Inspector = memo(function Inspector({
   onUpdateGroupProfile,
   onBotAction,
   routineOpenRequest,
-  activityTab = "activity",
-  onActivityTabChange,
-  onSelectBotActivity,
-  onOpenGoal,
-  onCloseActivity,
+  pendingFocusNonce,
 }: {
   channel: ChannelView;
   computerHandoff?: { botId: string; messageId: string } | null;
@@ -925,11 +1013,8 @@ export const Inspector = memo(function Inspector({
     description: string
   ) => Promise<ChannelView>;
   routineOpenRequest?: { routineId: string; nonce: number } | null;
-  activityTab?: ActivityPanelTab;
-  onActivityTabChange?: (tab: ActivityPanelTab) => void;
-  onSelectBotActivity?: (botId: string) => void;
-  onOpenGoal?: (goalId: string) => void;
-  onCloseActivity?: () => void;
+  /** Bumped when something asks to show the bot's "needs you" block. */
+  pendingFocusNonce?: number;
   onBotAction?: (bot: BotView, action: BotSettingsAction) => void;
 }) {
   const { t } = useI18n();
@@ -945,6 +1030,8 @@ export const Inspector = memo(function Inspector({
   const bot = channel.kind === "bot_dm" ? members[0] : undefined;
   const [selectedRoutineId, setSelectedRoutineId] = useState<string | null>(null);
   const [summaryTab, setSummaryTab] = useState<"summary" | "library">("summary");
+  // The run log and the pending/routines blocks take turns: open, the log folds the others away.
+  const [logOpen, setLogOpen] = useState(false);
   const [memberMutationPending, setMemberMutationPending] = useState(false);
   const [memberMutationError, setMemberMutationError] = useState<string | null>(null);
   const [removeMemberTarget, setRemoveMemberTarget] = useState<BotView | null>(null);
@@ -978,7 +1065,13 @@ export const Inspector = memo(function Inspector({
     setMemberMutationError(null);
     setRemoveMemberTarget(null);
     setSummaryTab("summary");
+    setLogOpen(false);
   }, [channel.id]);
+  useEffect(() => {
+    if (!pendingFocusNonce) return;
+    setSummaryTab("summary");
+    setLogOpen(false);
+  }, [pendingFocusNonce]);
   useEffect(() => {
     if (routineOpenRequest) setSelectedRoutineId(routineOpenRequest.routineId);
   }, [routineOpenRequest]);
@@ -1038,22 +1131,13 @@ export const Inspector = memo(function Inspector({
     );
   }
 
-  if (bot && mode === "activity") {
-    return (
-      <BotActivityPanel
-        bot={bot}
-        bots={[...botById.values()].filter((candidate) => candidate.status === "active")}
-        onClose={() => onCloseActivity?.()}
-        onOpenGoal={(goalId) => onOpenGoal?.(goalId)}
-        onSelectBot={(botId) => onSelectBotActivity?.(botId)}
-        onTabChange={(tab) => onActivityTabChange?.(tab)}
-        tab={activityTab}
-      />
-    );
-  }
-
   return (
-    <aside className="flex size-full flex-col bg-background px-4 pb-5 pt-11">
+    <aside
+      className={cn(
+        "flex size-full flex-col overflow-y-auto bg-background px-4 pt-11",
+        bot ? "pb-2" : "pb-5"
+      )}
+    >
       {bot ? (
         <Suspense
           fallback={
@@ -1089,7 +1173,7 @@ export const Inspector = memo(function Inspector({
               role="tab"
               type="button"
             >
-              {t("Overview")}
+              {t("Activity")}
             </ButtonPrimitive>
             <ButtonPrimitive
               aria-selected={summaryTab === "library"}
@@ -1111,15 +1195,19 @@ export const Inspector = memo(function Inspector({
               <ChannelLibrary active={active} channelId={channel.id} />
             </Suspense>
           ) : (
-            <RoutinesSummary
-              active={active}
-              ownerId={bot.id}
-              ownerKind="bot"
-              onOpen={(routineId) => {
-                setSelectedRoutineId(routineId);
-                onModeChange("routine");
-              }}
-            />
+            <div className="mt-3 flex min-h-[200px] flex-1 flex-col gap-1">
+              <BotPendingSection bot={bot} logOpen={logOpen} onLogOpenChange={setLogOpen} />
+              <RoutinesSummary
+                active={active}
+                ownerId={bot.id}
+                ownerKind="bot"
+                onOpen={(routineId) => {
+                  setSelectedRoutineId(routineId);
+                  onModeChange("routine");
+                }}
+                section={{ collapsed: logOpen }}
+              />
+            </div>
           )}
         </Suspense>
       ) : (

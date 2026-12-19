@@ -1,10 +1,13 @@
 import { X } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
+  isEnterpriseBlockedSettingsAnchor,
   type SettingsAnchor,
   type SettingsView,
   settingsViewForAnchor,
 } from "../../../lib/app-deep-links";
+import { isEnterpriseSpace } from "../../../client/auth";
+import { isHostedWebMode } from "../../../client/runtime-url";
 import { cn } from "../../../lib/cn";
 import { useI18n } from "../../../lib/i18n";
 import { SettingsHeading } from "./heading";
@@ -19,35 +22,32 @@ import {
 
 const loadGeneralSettings = () => import("./general");
 const loadKeyboardSettings = () => import("./keyboard");
-const loadComputerSettings = () => import("./computer");
 const loadModelSettings = () => import("./model");
 const loadGoalsSettings = () => import("./goals");
-const loadVoiceSettings = () => import("./transcription");
-const loadRealtimeVoiceSettings = () => import("./realtime-voice");
+const loadVoiceSettings = () => import("./realtime-voice");
 const loadServerSettings = () => import("./server");
+const loadCloudComputersSettings = () => import("./cloud-computers");
 const loadProvidersSettings = () => import("./providers");
 const loadUpdatesSettings = () => import("./updates");
 
 const GeneralSettings = lazy(loadGeneralSettings);
 const KeyboardSettings = lazy(loadKeyboardSettings);
-const ComputerSettings = lazy(loadComputerSettings);
 const ModelSettings = lazy(loadModelSettings);
 const GoalsSettings = lazy(loadGoalsSettings);
 const VoiceSettings = lazy(loadVoiceSettings);
-const RealtimeVoiceSettings = lazy(loadRealtimeVoiceSettings);
 const ServerSettings = lazy(loadServerSettings);
+const CloudComputersSettings = lazy(loadCloudComputersSettings);
 const ProvidersSettings = lazy(loadProvidersSettings);
 const UpdatesSettings = lazy(loadUpdatesSettings);
 
 const sectionLoaders: Record<SettingsView, () => Promise<unknown>> = {
   general: loadGeneralSettings,
   keyboard: loadKeyboardSettings,
-  computer: loadComputerSettings,
   model: loadModelSettings,
   goals: loadGoalsSettings,
   voice: loadVoiceSettings,
-  "realtime-voice": loadRealtimeVoiceSettings,
   server: loadServerSettings,
+  "cloud-computers": loadCloudComputersSettings,
   providers: loadProvidersSettings,
   updates: loadUpdatesSettings,
 };
@@ -55,12 +55,11 @@ const sectionLoaders: Record<SettingsView, () => Promise<unknown>> = {
 const sectionComponents = {
   general: GeneralSettings,
   keyboard: KeyboardSettings,
-  computer: ComputerSettings,
   model: ModelSettings,
   goals: GoalsSettings,
   voice: VoiceSettings,
-  "realtime-voice": RealtimeVoiceSettings,
   server: ServerSettings,
+  "cloud-computers": CloudComputersSettings,
   providers: ProvidersSettings,
   updates: UpdatesSettings,
 };
@@ -75,7 +74,8 @@ export function SettingsPanel({
   target?: { anchor: SettingsAnchor; nonce: number } | null;
 }) {
   const { t } = useI18n();
-  const navigation = visibleSettingsNavigation();
+  const enterprise = isEnterpriseSpace();
+  const navigation = visibleSettingsNavigation(isHostedWebMode(), enterprise);
   const [view, setView] = useState<SettingsView>("general");
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -85,6 +85,10 @@ export function SettingsPanel({
 
   useEffect(() => {
     if (!open || !target) return;
+    if (enterprise && isEnterpriseBlockedSettingsAnchor(target.anchor)) {
+      setView("general");
+      return;
+    }
     const candidateView = settingsViewForAnchor(target.anchor);
     const nextView = navigation.some((item) => item.id === candidateView)
       ? candidateView

@@ -76,6 +76,11 @@ struct SignInView: View {
       password = ""
       store.clearAuthenticationError()
     }
+    .onChange(of: store.connectToEnterprise) { _, _ in
+      username = ""
+      password = ""
+      store.clearAuthenticationError()
+    }
     // Typing clears an old error; prefilling the username must not hide "session expired".
     .onChange(of: username) { _, _ in if field == .username { store.clearAuthenticationError() } }
     .onChange(of: password) { _, _ in if field == .password { store.clearAuthenticationError() } }
@@ -171,7 +176,7 @@ struct SignInView: View {
         NativeHaptics.play(.selection, source: "auth.install")
         withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .snappy) { showingInstall.toggle() }
       }
-      Link("Privacy policy", destination: URL(string: "https://openteam.so/privacy")!)
+      Link("Privacy policy", destination: URL(string: "https://www.outcomego.cc/privacy")!)
         .font(.footnote).foregroundStyle(NativePalette.muted)
     }
   }
@@ -207,15 +212,17 @@ struct SignInView: View {
     WizardPage(
       stage: .server, active: store.authPath.last == .endpoint,
       focusAnchor: field == .server ? "endpoint-card" : nil,
-      motion: "\(store.connecting)|\(cleartext)|\(store.authError ?? "")"
+      motion: "\(store.connecting)|\(store.connectToEnterprise)|\(cleartext)|\(store.authError ?? "")"
     ) {
       WizardHeader(
-        title: L10n.text("Where's your server?"),
-        detail: L10n.text("Paste the address your terminal printed at the end of setup."))
+        title: store.connectToEnterprise ? "连接到企业空间" : L10n.text("Where's your server?"),
+        detail: store.connectToEnterprise
+          ? "请输入企业 Hub 地址（无需填写内部员工实例地址）。"
+          : L10n.text("Paste the address your terminal printed at the end of setup."))
       WizardGroup {
         HStack {
           TextField(
-            "192.168.1.20:8787",
+            store.connectToEnterprise ? "https://hub.example.com" : "192.168.1.20:8787",
             text: Binding(get: { store.server }, set: { store.server = $0 }))
           .keyboardType(.URL).textContentType(.URL).textInputAutocapitalization(.never)
           .autocorrectionDisabled().focused(focus, equals: .server).submitLabel(.go)
@@ -233,12 +240,28 @@ struct SignInView: View {
           }
         }
         .modifier(WizardFieldStyle())
+        WizardDivider()
+        Toggle(
+          "连接到企业",
+          isOn: Binding(
+            get: { store.connectToEnterprise },
+            set: { store.connectToEnterprise = $0 }
+          )
+        )
+        .disabled(store.connecting)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .accessibilityIdentifier("connect-to-enterprise-toggle")
         if let found = store.foundServer {
           WizardDivider()
-          WizardStatusLine(text: ServerAddressText.found(version: found.version), done: true)
-            .padding(.horizontal, 16).padding(.vertical, 14)
-            .accessibilityIdentifier("server-found")
-            .transition(.move(edge: .top).combined(with: .opacity))
+          WizardStatusLine(
+            text: found.enterpriseName.map { "已验证企业 Hub：\($0)" }
+              ?? ServerAddressText.found(version: found.version),
+            done: true
+          )
+          .padding(.horizontal, 16).padding(.vertical, 14)
+          .accessibilityIdentifier("server-found")
+          .transition(.move(edge: .top).combined(with: .opacity))
         } else if store.connecting, stillTrying {
           WizardDivider()
           WizardStatusLine(
@@ -256,8 +279,37 @@ struct SignInView: View {
       .id("endpoint-card")
       errorNotice
       if store.authError == nil {
-        WizardFootnote("Lost it? Run `outcomego status` on your server.")
-          .accessibilityIdentifier("server-hint")
+        WizardFootnote(
+          store.connectToEnterprise
+            ? "未勾选默认连接独立个人服务器；勾选后仅允许连接已验证的企业 Hub。"
+            : "Lost it? Run `outcomego status` on your server."
+        )
+        .accessibilityIdentifier("server-hint")
+      }
+      if !store.savedPartitions.isEmpty {
+        WizardGroup(header: "已保存的空间") {
+          ForEach(Array(store.savedPartitions.enumerated()), id: \.element.partitionHash) { index, saved in
+            if index > 0 { WizardDivider() }
+            Button {
+              store.switchToPartition(saved)
+            } label: {
+              HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(saved.spaceDisplayLabel).font(.subheadline.weight(.medium))
+                    .foregroundStyle(NativePalette.text)
+                  Text("\(saved.displayName) · \(ServerAddressText.authority(saved.server))")
+                    .font(.caption).foregroundStyle(NativePalette.muted).lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(NativePalette.muted)
+              }
+              .padding(.horizontal, 16).padding(.vertical, 12)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.connecting || store.switchingSpace)
+          }
+        }
       }
       if cleartext {
         WizardFootnote("HTTP is not encrypted. Only connect through a network or VPN you trust.")
@@ -299,8 +351,12 @@ struct SignInView: View {
       motion: "\(store.connecting)|\(store.authError ?? "")"
     ) {
       WizardHeader(
-        title: L10n.text("Sign in to your server"),
-        detail: L10n.text("Use the account you created in the terminal."))
+        title: store.connectToEnterprise
+          ? (store.validatedEnterpriseName.map { "登录到 \($0)" } ?? "登录企业空间")
+          : L10n.text("Sign in to your server"),
+        detail: store.connectToEnterprise
+          ? "请使用企业账号独立完成认证，登录后将自动关联本人企业员工实例。"
+          : L10n.text("Use the account you created in the terminal."))
       serverChip
       WizardGroup {
         TextField("Username", text: $username)
@@ -335,8 +391,12 @@ struct SignInView: View {
       .id("credentials-card")
       errorNotice
       // Word joiners keep "--password" from breaking across lines.
-      WizardFootnote("Forgot it? Run `outcomego account update -\u{2060}-\u{2060}password` on your server.")
-        .accessibilityIdentifier("sign-in-footnote")
+      WizardFootnote(
+        store.connectToEnterprise
+          ? "如忘记企业账号密码或尚未分配实例，请联系企业管理员。"
+          : "Forgot it? Run `outcomego account update -\u{2060}-\u{2060}password` on your server."
+      )
+      .accessibilityIdentifier("sign-in-footnote")
       if cleartext {
         WizardFootnote("Your password will be sent without HTTPS protection.")
       }
@@ -357,10 +417,12 @@ struct SignInView: View {
   /// middle, and VoiceOver reads the full address.
   private var serverChip: some View {
     let address = store.validatedServer ?? API.withDefaultScheme(store.server)
+    let enterpriseLabel = store.validatedEnterpriseName.map { "企业 · \($0) · " } ?? (store.connectToEnterprise ? "企业 Hub · " : "")
     return HStack(spacing: 6) {
-      Image(systemName: "server.rack").font(.caption.weight(.semibold))
+      Image(systemName: store.connectToEnterprise ? "building.2" : "server.rack")
+        .font(.caption.weight(.semibold))
         .foregroundStyle(WizardStage.server.accent)
-      Text(ServerAddressText.authority(address))
+      Text(enterpriseLabel + ServerAddressText.authority(address))
         .font(.system(.footnote, design: .monospaced))
         .lineLimit(1).truncationMode(.middle)
     }

@@ -12,11 +12,13 @@ struct LaunchContentView: View {
 
   /// Sign-in and first-run setup sit on the wizard's backdrop.
   private var wizard: Bool {
-    store.phase == .signedOut || (store.phase == .ready && store.onboarding == .showing)
+    store.enterpriseBlock == nil
+      && (store.phase == .signedOut || (store.phase == .ready && store.onboarding == .showing))
   }
-  private enum Screen: Equatable { case none, signIn, onboarding, home }
+  private enum Screen: Equatable { case none, enterpriseBlocked, signIn, onboarding, home }
   private var screen: Screen {
     guard !showingLaunch || dismissing else { return .none }
+    if store.enterpriseBlock != nil { return .enterpriseBlocked }
     switch store.phase {
     case .starting: return .none
     case .signedOut: return .signIn
@@ -33,14 +35,18 @@ struct LaunchContentView: View {
           // Screens leave under a dissolving snapshot (ScreenHandoff): navigation
           // stacks can't run SwiftUI removal transitions.
           if wizard { WizardBackdropView() }
-          switch store.phase {
-          case .starting: Color.clear
-          case .signedOut: SignInView()
-          case .ready:
-            if store.onboarding == .showing {
-              OnboardingView()
-            } else {
-              HomeView().transition(reduceMotion ? .identity : .wizardArrival)
+          if let block = store.enterpriseBlock {
+            EnterpriseUpgradeGateView(block: block)
+          } else {
+            switch store.phase {
+            case .starting: Color.clear
+            case .signedOut: SignInView()
+            case .ready:
+              if store.onboarding == .showing {
+                OnboardingView()
+              } else {
+                HomeView().transition(reduceMotion ? .identity : .wizardArrival)
+              }
             }
           }
         }

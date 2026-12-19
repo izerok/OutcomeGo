@@ -2078,7 +2078,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "添加例程"
+            "value" : "添加定时任务"
           }
         }
       }
@@ -4776,7 +4776,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "删除例程"
+            "value" : "删除定时任务"
           }
         }
       }
@@ -4836,7 +4836,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "删除此例程？"
+            "value" : "删除此定时任务？"
           }
         }
       }
@@ -6412,23 +6412,35 @@
     "Subscriptions and sync accounts for calendar apps" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "供日历应用使用的订阅和同步账号" } } }
     },
-    "Read-only subscriptions" : {
-      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "只读订阅" } } }
+    "Calendar connections" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "日历连接" } } }
     },
     "Subscribe from Apple Calendar, Google Calendar or Outlook. Changes made there do not come back." : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "可在 Apple 日历、Google 日历或 Outlook 中订阅。在那里所做的修改不会回到 OutcomeGo。" } } }
     },
-    "New subscription" : {
-      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建订阅" } } }
+    "New connection" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建连接" } } }
     },
-    "Sync accounts (CalDAV)" : {
+    "Connection type" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "连接方式" } } }
+    },
+    "Add a read-only link or a CalDAV account to a calendar app. Google Calendar cannot add CalDAV accounts." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "把只读链接或 CalDAV 账号添加到日历应用。Google 日历无法添加 CalDAV 账号。" } } }
+    },
+    "Subscription link (ICS)" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "订阅链接（ICS）" } } }
+    },
+    "Sync account (CalDAV)" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "同步账号（CalDAV）" } } }
     },
-    "Add OutcomeGo to a calendar app as a CalDAV account. With write-back on, changes made there come back. Google Calendar cannot add CalDAV accounts." : {
-      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "把 OutcomeGo 作为 CalDAV 账号添加到日历应用。开启回写后，在那里所做的修改会回到 OutcomeGo。Google 日历无法添加 CalDAV 账号。" } } }
+    "Read-only. Works with Apple Calendar, Google Calendar and Outlook." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "只读。适用于 Apple 日历、Google 日历和 Outlook。" } } }
     },
-    "New sync account" : {
-      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建同步账号" } } }
+    "Changes can be written back. Works with Apple Calendar, Thunderbird and DAVx5. Google Calendar cannot add it." : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "可回写修改。适用于 Apple 日历、Thunderbird 和 DAVx5，Google 日历无法添加。" } } }
+    },
+    "Name, for example iPhone" : {
+      "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "名称，例如 iPhone" } } }
     },
     "Allow changes from the calendar app" : {
       "localizations" : { "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "允许日历应用修改" } } }
@@ -7363,7 +7375,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在加载例程…"
+            "value" : "正在加载定时任务…"
           }
         }
       }
@@ -7978,7 +7990,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新例程"
+            "value" : "新建定时任务"
           }
         }
       }
@@ -8189,7 +8201,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "还没有例程"
+            "value" : "还没有定时任务"
           }
         }
       }
@@ -9048,7 +9060,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OutcomeGo 会跟随 iPhone 的语言和文字大小。机器人的例程使用你的时区，电脑使用其自身的时钟。"
+            "value" : "OutcomeGo 会跟随 iPhone 的语言和文字大小。机器人的定时任务使用你的时区，电脑使用其自身的时钟。"
           }
         }
       }
@@ -10675,7 +10687,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "例程"
+            "value" : "定时任务"
           }
         }
       }
@@ -10685,7 +10697,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "例程名称"
+            "value" : "定时任务名称"
           }
         }
       }
@@ -10695,7 +10707,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "例程"
+            "value" : "定时任务"
           }
         }
       }
@@ -10746,7 +10758,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "运行 OutcomeGo 例程"
+            "value" : "运行 OutcomeGo 定时任务"
           }
         }
       }
@@ -10766,7 +10778,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "运行例程"
+            "value" : "运行定时任务"
           }
         }
       }
@@ -11102,12 +11114,12 @@
         }
       }
     },
-    "Scan with the phone that has your account, or open OpenTeam on another screen." : {
+    "Scan with the phone that has your account, or open OutcomeGo on another screen." : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用已登录该账号的手机扫码，或在另一块屏幕上打开 OpenTeam。"
+            "value" : "使用已登录该账号的手机扫码，或在另一块屏幕上打开 OutcomeGo。"
           }
         }
       }
@@ -11501,6 +11513,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在向 %@ 发送测试消息。"
+          }
+        }
+      }
+    },
+    "Send didn't finish. It's still waiting." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "发送未完成，仍在等待处理。"
           }
         }
       }
@@ -12293,7 +12315,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在你的 OutcomeGo 服务器上运行一次现有的已保存例程。这会启动异步工作，不会更改其计划，也不会返回完成结果。"
+            "value" : "在你的 OutcomeGo 服务器上运行一次已保存的定时任务。这会启动异步工作，不会更改其计划，也不会返回完成结果。"
           }
         }
       }
@@ -13024,7 +13046,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "用户明确指定的现有已保存例程。"
+            "value" : "用户明确指定的已保存定时任务。"
           }
         }
       }
@@ -13687,7 +13709,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此例程在 OutcomeGo 中已不可用。"
+            "value" : "此定时任务在 OutcomeGo 中已不可用。"
           }
         }
       }
@@ -13697,7 +13719,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此例程已不可用。"
+            "value" : "此定时任务已不可用。"
           }
         }
       }
@@ -13707,7 +13729,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此例程已在其他设备上删除。"
+            "value" : "此定时任务已在其他设备上删除。"
           }
         }
       }
@@ -15150,6 +15172,36 @@
         }
       }
     },
+    "Stop" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止"
+          }
+        }
+      }
+    },
+    "Stop current bot" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止当前机器人"
+          }
+        }
+      }
+    },
+    "Stop all" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止全部"
+          }
+        }
+      }
+    },
     "Stopping…" : {
       "localizations" : {
         "zh-Hans" : {
@@ -15653,6 +15705,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "你的服务器的回应未能送达。请重试。"
+          }
+        }
+      }
+    },
+    "Your saved sign-in for that space expired. Sign in again to continue." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "该空间保存的登录状态已失效，请重新登录以继续。"
           }
         }
       }
@@ -16973,6 +17035,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "拒绝"
+          }
+        }
+      }
+    },
+    "Couldn't remove. Try again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法移除，请重试。"
+          }
+        }
+      }
+    },
+    "Remove from list" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从列表移除"
           }
         }
       }

@@ -100,7 +100,7 @@ const lockChannel = (tx: Prisma.TransactionClient, channelId: string) =>
 interface GroupInfo {
   name: string;
   members: Member[];
-  /** specs/020: coordinated groups settle subtasks only through the delegation fence. */
+  /** specs/021: coordinated groups settle subtasks only through the delegation fence. */
   coordinated: boolean;
   coordinatorBotId: string | null;
 }
@@ -289,7 +289,7 @@ export interface ListGroupTasksInput {
 }
 
 /**
- * The delegated task a round trigger binds its delivery to (specs/020): a member's
+ * The delegated task a round trigger binds its delivery to (specs/021): a member's
  * delegation round carries the subtask id, the coordinator's summary round the
  * parent id. Null for every other trigger.
  */
@@ -317,7 +317,7 @@ export class GroupTaskService {
       select: { id: true },
     });
     if (run) return;
-    // specs/020: a delegated turn is already claimed by its in-progress subtask
+    // specs/021: a delegated turn is already claimed by its in-progress subtask
     // (and the coordinator's summary turn by the in-progress parent), bound through
     // the round trigger — the member must not have to register or claim anything
     // before using work tools on the work they were handed.
@@ -412,7 +412,7 @@ export class GroupTaskService {
 
       let parent: Row | null = null;
       if (input.parent !== undefined) {
-        // specs/020: subtasks in a coordinated group are delegated work only. A
+        // specs/021: subtasks in a coordinated group are delegated work only. A
         // hand-made subtask under a delegation parent would never be woken, and
         // one under any other parent would settle outside the fence, so the
         // coordinator delegates with DelegateGroupWork and everyone else registers
@@ -480,7 +480,7 @@ export class GroupTaskService {
     this.prisma.$transaction(async (tx) => {
       const group = await openGroup(tx, channelId, { kind: "bot", botId });
       const row = await findTask(tx, channelId, number);
-      // specs/020: a delegated subtask belongs to the member it was delegated to.
+      // specs/021: a delegated subtask belongs to the member it was delegated to.
       // They may claim it to resume after reporting blocked; nobody else may take
       // it over (the coordinator re-delegates or reports on their behalf instead).
       if (group.coordinated && row.parentId && row.assigneeBotId !== botId)
@@ -526,7 +526,7 @@ export class GroupTaskService {
       const row = await findTask(tx, channelId, number);
       staleRevision(row, input.expectedRevision);
 
-      // specs/020 fence integrity: in a coordinated group a subtask settles only
+      // specs/021 fence integrity: in a coordinated group a subtask settles only
       // through ReportGroupWork (or member-removal/unreported settlement), never
       // through the legacy board update — settling it here would skip the fence
       // check and the coordinator would never be woken to summarise. The same
@@ -674,7 +674,7 @@ export interface ReleaseGroupTasksResult {
  * transaction keeps "every owner is a current member" true at all times. With no channel, releases
  * the Bot's tasks in every group.
  *
- * specs/020: a delegated subtask whose fence has not fired must not be released to
+ * specs/021: a delegated subtask whose fence has not fired must not be released to
  * open/unowned — nobody would ever settle it and the coordinator would never be
  * summarised. It settles as blocked (member left) in place, keeping its assignee
  * for the summary, and its parent's fence is checked in the same transaction.

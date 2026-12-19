@@ -596,8 +596,14 @@ const parseRootSettings = (value: Record<string, unknown>): RootSettings => {
   const parsed: RootSettings = {
     version: 1,
     inference: inference.modelId === ""
-      ? defaultServerInferenceSettings(inference.providerId, inference.reasoning)
-      : serverInferenceSettings(inference.providerId, inference.modelId, inference.reasoning),
+      ? defaultServerInferenceSettings(inference.providerId, inference.reasoning, {
+          contextWindowLimit: inference.contextWindowLimit,
+          compactionThresholdPercent: inference.compactionThresholdPercent,
+        })
+      : serverInferenceSettings(inference.providerId, inference.modelId, inference.reasoning, {
+          contextWindowLimit: inference.contextWindowLimit,
+          compactionThresholdPercent: inference.compactionThresholdPercent,
+        }),
     mcpBoxServers: uniqueStrings(value.mcpBoxServers, "settings.json mcpBoxServers", true),
     autoUpdateWhenIdleOptIn: value.autoUpdateWhenIdleOptIn as boolean,
     egressTunnelEnabled: value.egressTunnelEnabled as boolean,
@@ -899,6 +905,16 @@ export class AgentDataStore {
     return join(this.root, "workflows");
   }
 
+  enterpriseSkillsDirectory(botId?: string | null): string {
+    return botId
+      ? join(this.botDirectory(botId), "enterprise-skills")
+      : join(this.root, "enterprise-skills");
+  }
+
+  enterpriseKnowledgeDirectory(botId: string): string {
+    return join(this.botDirectory(botId), "enterprise-knowledge");
+  }
+
   managedSkillsDirectory(): string {
     return join(this.root, "managed-skills");
   }
@@ -1134,14 +1150,59 @@ export class AgentDataStore {
         // succeeds. Deterministic paths make retries after a crash idempotent.
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('root-file:workflows'))`;
         const recipe = parseBotRecipe(bot.templateRecipe);
-        const count = await tx.savedSkill.count();
+        const isEnterpriseTemplate =
+          bot.spaceType === "enterprise" || Boolean(recipe.sourceTemplateId);
+        const count = await tx.savedSkill.count(
+          isEnterpriseTemplate ? { where: { botId } } : undefined
+        );
         if (count + recipe.skills.length > MAX_SAVED_SKILLS) throw new Error(`Import would exceed the ${MAX_SAVED_SKILLS} saved-skill limit`);
         const setupFacts: string[] = [];
         for (const [index, skill] of recipe.skills.entries()) {
+          if (isEnterpriseTemplate) {
+            // Isolate enterprise template skills by botId + sourceTemplateId + sourceTemplateVersion
+            // so importing never overwrites an employee's own same-name SavedSkill or another bot's copy.
+            const templateKey = slugify(recipe.sourceTemplateId ?? "enterprise", "tpl").slice(0, 32);
+            const versionKey = slugify(recipe.sourceTemplateVersion ?? "1", "v1").slice(0, 16);
+            const slug = `tpl-${botId.slice(0, 8)}-${templateKey}-${versionKey}-${index}`;
+            const description = skill.description || `Reusable ${skill.name} workflow`;
+            const frontmatter = {
+              name: skill.name,
+              description,
+              sourceTemplateId: recipe.sourceTemplateId ?? null,
+              sourceTemplateVersion: recipe.sourceTemplateVersion ?? null,
+              botScoped: true,
+            };
+            const skillRoot = join(directory, "template-skills");
+            await writeSkillFile(skillRoot, {
+              slug,
+              name: skill.name,
+              description,
+              body: skill.content,
+              frontmatter,
+            });
+            await tx.savedSkill.upsert({
+              where: { slug },
+              create: {
+                slug,
+                name: skill.name,
+                description,
+                body: skill.content,
+                frontmatter: asInputJson(frontmatter),
+                botId,
+                sourceTemplateId: recipe.sourceTemplateId ?? null,
+                sourceTemplateVersion: recipe.sourceTemplateVersion ?? null,
+              },
+              update: {},
+            });
+            setupFacts.push(
+              `Imported enterprise template skill ${JSON.stringify(skill.name)} (template ${recipe.sourceTemplateId ?? "enterprise"}@${recipe.sourceTemplateVersion ?? "1"}) is isolated to this Bot (${slug}).`
+            );
+            continue;
+          }
           const slug = `template-${botId}-${index}`;
           const input = { slug, name: skill.name, description: skill.description || `Reusable ${skill.name} workflow`, body: skill.content };
           // Importing a template again must reuse the skill already in the shared library, not add `name-2`.
-          const library = await tx.savedSkill.findMany({ select: { id: true, slug: true, name: true } });
+          const library = await tx.savedSkill.findMany({ where: { botId: null }, select: { id: true, slug: true, name: true } });
           const taken = findSkillByName(library, skill.name);
           if (taken && taken.slug !== slug) {
             setupFacts.push(`Imported skill ${JSON.stringify(skill.name)} already exists in the shared skills library (id ${taken.slug}); the existing one is used.`);
@@ -1154,10 +1215,10 @@ export class AgentDataStore {
         for (const [index, routine] of recipe.routines.entries()) {
           const path = join(directory, "template-routines", `${index}-${slugify(routine.slug, "routine")}.md`);
           await atomicWrite(path, `# ${routine.name || routine.slug}\n\n${routine.description}\n\n${routine.content}\n`);
-          setupFacts.push(`Proposed routine ${JSON.stringify(routine.name || routine.slug)} is in this Bot's template-routines/${index}-${slugify(routine.slug, "routine")}.md. It is not scheduled; configure its destinations and trigger with the user before enabling it.`);
+          setupFacts.push(`Proposed routine ${JSON.stringify(routine.name || routine.slug)} is in this Bot's template-routines/${index}-${slugify(routine.slug, "routine")}.md. It is an unenabled draft (not scheduled); configure its destinations and trigger with the user before enabling it.`);
         }
         for (const plugin of recipe.plugins) {
-          setupFacts.push(`Template plugin requirement: ${plugin.pluginId}. Import grants no account access.`);
+          setupFacts.push(`Template plugin requirement: ${plugin.pluginId}. Pending explicit authorization by the current owner; zero credentials inherited.`);
         }
         if (recipe.gettingStarted) {
           setupFacts.push(`On the first conversation, read the imported skill ${JSON.stringify(recipe.gettingStarted.skill)} and use it to guide setup with the user.`);
@@ -1166,10 +1227,16 @@ export class AgentDataStore {
         // Keep each bounded recipe item separate so memory normalization cannot truncate later notes.
         await this.withMemoryChange(tx, botId, "agent", { source: "template" }, async (changes) => {
           const memories = [...recipe.memory, ...setupFacts.map((content) => ({ content, kind: "profile" as const, createdAt: undefined }))];
+          const visibilityClass = isEnterpriseTemplate ? ("business_approved" as const) : undefined;
           for (const memory of memories) {
             const at = memory.createdAt && Number.isFinite(Date.parse(memory.createdAt)) ? new Date(memory.createdAt) : bot.createdAt;
             const tier = memory.kind ?? "profile";
-            const saved = await this.insertMemoryFact(tx, botId, { scope: "agent", tier, fact: memory.content, at }, { source: "template" });
+            const saved = await this.insertMemoryFact(
+              tx,
+              botId,
+              { scope: "agent", tier, fact: memory.content, at, visibilityClass },
+              { source: "template", visibilityClass }
+            );
             if (saved.saved) changes.push({ op: "add", logicalId: saved.logicalId, tier: memoryTier(saved.content, tier), fact: saved.content, reason: "Imported from template" });
           }
         });
@@ -1327,7 +1394,7 @@ export class AgentDataStore {
       await mkdir(globalSkillRoot, { recursive: true, mode: 0o755 });
       const globalSkillFolders = new Set(await listDirectories(globalSkillRoot));
       const skills = await tx.savedSkill.findMany({
-        where: { botId },
+        where: { botId, sourceTemplateId: null },
         orderBy: { createdAt: "asc" },
       });
       const legacyRoots = [
@@ -2071,7 +2138,7 @@ export class AgentDataStore {
     }
     if (await this.directoryExists(root)) {
       await tx.savedSkill.deleteMany({
-        where: { slug: { notIn: [...seen] } },
+        where: { botId: null, managedByEnterprise: false, slug: { notIn: [...seen] } },
       });
     }
   }
@@ -2442,18 +2509,60 @@ export class AgentDataStore {
     }
   }
 
-  private async requireManagedMemoryBot(tx: Tx, botId: string): Promise<void> {
-    if (!UUID_FOLDER.test(botId)) throw new ApiError(404, "bot_not_found", "Bot not found");
-    const bot = await tx.bot.findFirst({
-      where: { id: botId, status: "active", subagentIdentity: { is: null } }, select: { id: true },
+  private async botMemoryContext(
+    tx: Pick<Tx, "bot">,
+    botId: string
+  ): Promise<{
+    spaceType: "personal" | "enterprise";
+    ownershipEpoch: number;
+    ownerUserId: string | null;
+    enterpriseLifecycleStatus: "active" | "frozen" | "handover_pending" | "transferred";
+  }> {
+    const bot = await tx.bot.findUnique({
+      where: { id: botId },
+      select: {
+        spaceType: true,
+        ownershipEpoch: true,
+        ownerUserId: true,
+        enterpriseLifecycleStatus: true,
+      },
     });
     if (!bot) throw new ApiError(404, "bot_not_found", "Bot not found");
+    return bot;
+  }
+
+  private async requireManagedMemoryBot(tx: Tx, botId: string) {
+    if (!UUID_FOLDER.test(botId)) throw new ApiError(404, "bot_not_found", "Bot not found");
+    const bot = await tx.bot.findFirst({
+      where: { id: botId, status: "active", subagentIdentity: { is: null } },
+      select: {
+        id: true,
+        spaceType: true,
+        ownershipEpoch: true,
+        ownerUserId: true,
+        enterpriseLifecycleStatus: true,
+      },
+    });
+    if (!bot) throw new ApiError(404, "bot_not_found", "Bot not found");
+    if (bot.spaceType === "enterprise" && bot.enterpriseLifecycleStatus !== "active") {
+      throw new ApiError(
+        403,
+        bot.enterpriseLifecycleStatus === "transferred" ? "bot_transferred" : "bot_frozen",
+        "Cannot access memories for an inactive enterprise bot"
+      );
+    }
+    return bot;
   }
 
   /** The Memories panel lists the bot's own facts, the same rows RecallMemory and the prompt read. */
   private async managedMemoryList(tx: Tx, botId: string): Promise<BotMemoryList> {
+    const ctx = await this.botMemoryContext(tx, botId);
     const facts = await tx.memoryFact.findMany({
-      where: { namespace: memoryNamespace(botId, "agent"), supersededAt: null },
+      where: {
+        namespace: memoryNamespace(botId, "agent"),
+        supersededAt: null,
+        ...(ctx.spaceType === "enterprise" ? { ownershipEpoch: ctx.ownershipEpoch } : {}),
+      },
       orderBy: [{ createdAt: "desc" }, { sourceOrdinal: "desc" }],
       select: { logicalId: true, fact: true, tier: true, createdAt: true, origin: true },
     });
@@ -2477,7 +2586,10 @@ export class AgentDataStore {
     return this.managedMemoryList(this.prisma, botId);
   }
 
-  async ownerAddMemory(botId: string, input: BotMemoryCreateInput): Promise<BotMemoryList> {
+  async ownerAddMemory(
+    botId: string,
+    input: BotMemoryCreateInput & { visibilityClass?: "personal_private" | "business_approved" }
+  ): Promise<BotMemoryList> {
     botId = canonicalMemoryBotId(botId);
     const content = normalizeMemoryContent(input.content);
     if (!content) throw new ApiError(400, "empty_memory_fact", "Memory content must not be empty");
@@ -2485,7 +2597,17 @@ export class AgentDataStore {
       await lockAgentLifecycle(tx, botId);
       await this.requireManagedMemoryBot(tx, botId);
       return this.withMemoryChange(tx, botId, "agent", { source: "owner" }, async (changes) => {
-        const result = await this.insertMemoryFact(tx, botId, { scope: "agent", tier: input.kind, fact: content }, { source: "owner" });
+        const result = await this.insertMemoryFact(
+          tx,
+          botId,
+          {
+            scope: "agent",
+            tier: input.kind,
+            fact: content,
+            visibilityClass: input.visibilityClass ?? "personal_private",
+          },
+          { source: "owner", visibilityClass: input.visibilityClass ?? "personal_private" }
+        );
         if (result.saved) {
           changes.push({
             op: "add",
@@ -2501,10 +2623,46 @@ export class AgentDataStore {
     });
   }
 
+  /** Explicitly classifies an active memory fact as `personal_private` or `business_approved`. */
+  async setMemoryVisibilityClass(
+    botId: string,
+    memoryIdOrLogicalId: string,
+    visibilityClass: "personal_private" | "business_approved"
+  ): Promise<{ updated: number; visibilityClass: "personal_private" | "business_approved" }> {
+    botId = canonicalMemoryBotId(botId);
+    return this.prisma.$transaction(async (tx) => {
+      await lockAgentLifecycle(tx, botId);
+      const bot = await this.requireManagedMemoryBot(tx, botId);
+      const namespace = memoryNamespace(botId, "agent");
+      await lockMemoryNamespace(tx, namespace);
+      const idFilter = UUID_FOLDER.test(memoryIdOrLogicalId)
+        ? { id: memoryIdOrLogicalId }
+        : { logicalId: memoryIdOrLogicalId };
+      const result = await tx.memoryFact.updateMany({
+        where: {
+          namespace,
+          supersededAt: null,
+          ...idFilter,
+          ...(bot.spaceType === "enterprise" ? { ownershipEpoch: bot.ownershipEpoch } : {}),
+        },
+        data: { visibilityClass },
+      });
+      if (result.count === 0) {
+        throw new ApiError(404, "memory_fact_not_found", "Memory fact not found in current ownership epoch");
+      }
+      return { updated: result.count, visibilityClass };
+    });
+  }
+
   async listMemory(botId: string, raw: unknown, curationRunId?: string): Promise<string> {
     botId = canonicalMemoryBotId(botId);
     const { offset = 0, limit = 50 } = decodeListMemoryInput(raw ?? {});
-    const where = { namespace: memoryNamespace(botId, "agent"), supersededAt: null };
+    const ctx = await this.botMemoryContext(this.prisma, botId);
+    const where: Prisma.MemoryFactWhereInput = {
+      namespace: memoryNamespace(botId, "agent"),
+      supersededAt: null,
+      ...(ctx.spaceType === "enterprise" ? { ownershipEpoch: ctx.ownershipEpoch } : {}),
+    };
     const total = await this.prisma.memoryFact.count({ where });
     const rows = offset >= BOT_MEMORY_LIST_LIMIT ? [] : await this.prisma.memoryFact.findMany({
       where, orderBy: [{ createdAt: "desc" }, { sourceOrdinal: "desc" }, { id: "desc" }],
@@ -2531,11 +2689,18 @@ export class AgentDataStore {
     if (!UUID_FOLDER.test(id)) return { refused: "use an active fact ID from ListMemory." };
     return this.prisma.$transaction(async (tx) => {
       await lockAgentLifecycle(tx, botId);
-      await this.requireManagedMemoryBot(tx, botId);
+      const bot = await this.requireManagedMemoryBot(tx, botId);
       const source = memorySnapshotSource(provenance.source);
       return this.withMemoryChange(tx, botId, "agent", { source, runId: provenance.turnId, pinBefore: source === "curation" }, async (changes) => {
         const namespace = memoryNamespace(botId, "agent");
-        const fact = await tx.memoryFact.findFirst({ where: { id, namespace, supersededAt: null } });
+        const fact = await tx.memoryFact.findFirst({
+          where: {
+            id,
+            namespace,
+            supersededAt: null,
+            ...(bot.spaceType === "enterprise" ? { ownershipEpoch: bot.ownershipEpoch } : {}),
+          },
+        });
         if (!fact) return { refused: "that fact is unavailable or already retired." };
         if (source === "curation" && fact.origin === "owner") return { refused: "facts written by the owner cannot be retired during curation." };
         const budget = source === "curation" ? await curationBudget(tx, botId, namespace, provenance.turnId, "retire") : null;
@@ -2549,26 +2714,43 @@ export class AgentDataStore {
     });
   }
 
-  async ownerUpdateMemory(botId: string, memoryId: string, input: BotMemoryUpdateInput): Promise<BotMemoryList> {
+  async ownerUpdateMemory(
+    botId: string,
+    memoryId: string,
+    input: BotMemoryUpdateInput & { visibilityClass?: "personal_private" | "business_approved" }
+  ): Promise<BotMemoryList> {
     botId = canonicalMemoryBotId(botId);
     if (!/^[a-f0-9]{16}$/.test(memoryId)) throw new ApiError(400, "invalid_memory_id", "Invalid memory id");
     return this.prisma.$transaction(async (tx) => {
       await lockAgentLifecycle(tx, botId);
-      await this.requireManagedMemoryBot(tx, botId);
+      const bot = await this.requireManagedMemoryBot(tx, botId);
       return this.withMemoryChange(tx, botId, "agent", { source: "owner" }, async (changes) => {
         const previous = await tx.memoryFact.findFirst({
-          where: { namespace: memoryNamespace(botId, "agent"), logicalId: memoryId, supersededAt: null },
+          where: {
+            namespace: memoryNamespace(botId, "agent"),
+            logicalId: memoryId,
+            supersededAt: null,
+            ...(bot.spaceType === "enterprise" ? { ownershipEpoch: bot.ownershipEpoch } : {}),
+          },
           orderBy: [{ tier: "asc" }, { createdAt: "desc" }, { sourceOrdinal: "desc" }],
         });
         if (!previous) throw new ApiError(409, "memory_fact_changed", "That fact changed. Reload the memory list.");
         const fact = input.content === undefined ? previous.fact : normalizeMemoryContent(input.content);
         if (!fact) throw new ApiError(400, "empty_memory_fact", "Memory content must not be empty");
         const tier = input.kind ?? (previous.tier === "profile" ? "profile" : "log");
+        const visibilityClass = input.visibilityClass ?? previous.visibilityClass;
         const saved = await this.replaceMemoryWithChange(
           tx,
           botId,
-          { scope: "agent", tier, id: previous.id, fact, reason: normalizeMemoryReason(input.reason) ?? "Updated by owner" },
-          { source: "owner" },
+          {
+            scope: "agent",
+            tier,
+            id: previous.id,
+            fact,
+            reason: normalizeMemoryReason(input.reason) ?? "Updated by owner",
+            visibilityClass,
+          },
+          { source: "owner", visibilityClass },
           changes
         );
         return { ...await this.managedMemoryList(tx, botId), saved: saved.saved, savedId: saved.logicalId };
@@ -2578,9 +2760,13 @@ export class AgentDataStore {
 
   async listMemorySnapshots(botId: string): Promise<BotMemorySnapshotSummary[]> {
     botId = canonicalMemoryBotId(botId);
-    await this.requireManagedMemoryBot(this.prisma, botId);
+    const bot = await this.requireManagedMemoryBot(this.prisma, botId);
     const snapshots = await this.prisma.botMemorySnapshot.findMany({
-      where: { botId, ...visibleMemorySnapshot() }, orderBy: { seq: "desc" },
+      where: {
+        botId,
+        ...visibleMemorySnapshot(bot.spaceType === "enterprise" ? bot.ownershipEpoch : undefined),
+      },
+      orderBy: { seq: "desc" },
       select: { id: true, seq: true, kind: true, source: true, createdAt: true, restoredFromSeq: true, factCount: true, changes: true },
     });
     return snapshots.map((snapshot) => this.memorySnapshotSummary(snapshot));
@@ -2600,9 +2786,18 @@ export class AgentDataStore {
   }
 
   private async requireMemorySnapshot(tx: Tx, botId: string, id: string) {
-    await this.requireManagedMemoryBot(tx, botId);
-    const snapshot = UUID_FOLDER.test(id) ? await tx.botMemorySnapshot.findFirst({ where: { botId, id, ...visibleMemorySnapshot() } }) : null;
+    const bot = await this.requireManagedMemoryBot(tx, botId);
+    const snapshot = UUID_FOLDER.test(id)
+      ? await tx.botMemorySnapshot.findFirst({ where: { botId, id, ...visibleMemorySnapshot() } })
+      : null;
     if (!snapshot) throw new ApiError(404, "memory_snapshot_not_found", "Memory snapshot not found");
+    if (bot.spaceType === "enterprise" && snapshot.ownershipEpoch !== bot.ownershipEpoch) {
+      throw new ApiError(
+        403,
+        "ownership_epoch_stale",
+        "Cannot access or restore a memory snapshot from a previous ownership epoch"
+      );
+    }
     return snapshot;
   }
 
@@ -2622,9 +2817,11 @@ export class AgentDataStore {
       const namespace = memoryNamespace(botId, "agent");
       await lockMemoryNamespace(tx, namespace);
       const snapshot = await this.requireMemorySnapshot(tx, botId, id);
+      const bot = await this.botMemoryContext(tx, botId);
+      const epochFilter = bot.spaceType === "enterprise" ? { ownershipEpoch: bot.ownershipEpoch } : {};
       return this.withMemoryChange(tx, botId, "agent", { source: "restore", restoredFromSeq: snapshot.seq }, async (changes) => {
         const desired = new Map((snapshot.facts as SnapshotFact[]).map((fact) => [snapshotFactKey(fact), fact]));
-        const current = await tx.memoryFact.findMany({ where: { namespace, supersededAt: null } });
+        const current = await tx.memoryFact.findMany({ where: { namespace, supersededAt: null, ...epochFilter } });
         const retired = current.filter((fact) => !desired.has(snapshotFactKey(fact)));
         const active = new Set(current.map(snapshotFactKey));
         if (retired.length) {
@@ -2636,6 +2833,9 @@ export class AgentDataStore {
           const last = await tx.memoryFact.aggregate({ where: { namespace }, _max: { sourceOrdinal: true } });
           await tx.memoryFact.createMany({ data: missing.map(({ logicalId, tier, fact, origin, createdAt }, index) => ({
             namespace, scope: "agent", logicalId, tier, fact, origin, createdAt: new Date(createdAt), writtenByBotId: botId,
+            ownershipEpoch: bot.ownershipEpoch,
+            ownerUserId: bot.ownerUserId,
+            visibilityClass: "personal_private",
             sourceOrdinal: (last._max.sourceOrdinal ?? -1) + index + 1, importance: memoryImportance(fact),
             factHash: createHash("sha256").update(fact).digest("hex"),
           })) });
@@ -2654,20 +2854,21 @@ export class AgentDataStore {
       throw new ApiError(400, "invalid_memory_id", "Invalid memory id");
     return this.prisma.$transaction(async (tx) => {
       await lockAgentLifecycle(tx, botId);
-      await this.requireManagedMemoryBot(tx, botId);
+      const bot = await this.requireManagedMemoryBot(tx, botId);
+      const epochFilter = bot.spaceType === "enterprise" ? { ownershipEpoch: bot.ownershipEpoch } : {};
       const namespace = memoryNamespace(botId, "agent");
       await lockMemoryNamespace(tx, namespace);
       if (memoryId) {
         await this.withMemoryChange(tx, botId, "agent", { source: "owner" }, async (changes) => {
-          const { count } = await tx.memoryFact.deleteMany({ where: { namespace, logicalId: memoryId } });
+          const { count } = await tx.memoryFact.deleteMany({ where: { namespace, logicalId: memoryId, ...epochFilter } });
           if (count > 0) {
             changes.push({ op: "forget", logicalId: memoryId });
             await this.invalidateMemory(tx, botId, "agent");
           }
         });
       } else {
-        const { count } = await tx.memoryFact.deleteMany({ where: { namespace } });
-        await tx.botMemorySnapshot.deleteMany({ where: { botId } });
+        const { count } = await tx.memoryFact.deleteMany({ where: { namespace, ...epochFilter } });
+        await tx.botMemorySnapshot.deleteMany({ where: { botId, ...epochFilter } });
         if (count > 0) {
           await this.invalidateMemory(tx, botId, "agent");
           await advanceCurationMemoryRevision(tx, botId);
@@ -2680,8 +2881,14 @@ export class AgentDataStore {
   }
 
   private async activeSnapshotFacts(tx: Tx, botId: string): Promise<SnapshotFact[]> {
+    const ctx = await this.botMemoryContext(tx, botId);
     const facts = await tx.memoryFact.findMany({
-      where: { namespace: memoryNamespace(botId, "agent"), scope: "agent", supersededAt: null },
+      where: {
+        namespace: memoryNamespace(botId, "agent"),
+        scope: "agent",
+        supersededAt: null,
+        ...(ctx.spaceType === "enterprise" ? { ownershipEpoch: ctx.ownershipEpoch } : {}),
+      },
       orderBy: [{ createdAt: "desc" }, { sourceOrdinal: "desc" }, { id: "desc" }],
       select: { logicalId: true, fact: true, tier: true, origin: true, createdAt: true },
     });
@@ -2698,18 +2905,20 @@ export class AgentDataStore {
     const changes: MemoryChangeOp[] = [];
     if (scope === "user") return mutate(changes);
     await lockMemoryNamespace(tx, memoryNamespace(botId, scope));
+    const botCtx = await this.botMemoryContext(tx, botId);
+    const epochWhere = botCtx.spaceType === "enterprise" ? { ownershipEpoch: botCtx.ownershipEpoch } : {};
     const runId = context.runId && UUID_FOLDER.test(context.runId) ? canonicalAgentId(context.runId) : null;
     const latest = await tx.botMemorySnapshot.findFirst({ where: { botId }, orderBy: { seq: "desc" }, select: { seq: true } });
     const rolling = await tx.botMemorySnapshot.findFirst({
-      where: { botId, kind: "rolling" }, orderBy: { seq: "desc" }, select: { id: true, runId: true, source: true },
+      where: { botId, kind: "rolling", ...epochWhere }, orderBy: { seq: "desc" }, select: { id: true, runId: true, source: true },
     });
     const matching = runId && (rolling?.runId === runId && rolling.source === context.source ? rolling
       : await tx.botMemorySnapshot.findFirst({
-        where: { botId, kind: "rolling", runId, source: context.source },
+        where: { botId, kind: "rolling", runId, source: context.source, ...epochWhere },
         select: { id: true },
       }));
     const pin = context.pinBefore && runId && !await tx.botMemorySnapshot.findFirst({
-      where: { botId, kind: "pre_curation", runId }, select: { id: true },
+      where: { botId, kind: "pre_curation", runId, ...epochWhere }, select: { id: true },
     });
     const before = !rolling || pin ? await this.activeSnapshotFacts(tx, botId) : [];
     const result = await mutate(changes);
@@ -2725,6 +2934,8 @@ export class AgentDataStore {
       tx.botMemorySnapshot.create({ data: {
         botId, seq: ++seq, kind, source, runId: source === "baseline" ? null : runId,
         restoredFromSeq: source === "restore" ? context.restoredFromSeq : undefined,
+        ownershipEpoch: botCtx.ownershipEpoch,
+        actorUserId: botCtx.ownerUserId,
         facts, factCount: facts.length, changes: ops,
       } });
     if (!rolling && before.length) await create("rolling", "baseline", before, []);
@@ -2741,7 +2952,7 @@ export class AgentDataStore {
     }
     const forgotten = new Set(changes.filter((change) => change.op === "forget").map((change) => change.logicalId));
     if (forgotten.size) {
-      const snapshots = await tx.botMemorySnapshot.findMany({ where: { botId }, select: { id: true, facts: true, changes: true } });
+      const snapshots = await tx.botMemorySnapshot.findMany({ where: { botId, ...epochWhere }, select: { id: true, facts: true, changes: true } });
       for (const snapshot of snapshots) {
         const erased = eraseSnapshotFacts(snapshot.facts as SnapshotFact[], snapshot.changes as MemoryChangeOp[], forgotten);
         if (erased) await tx.botMemorySnapshot.update({ where: { id: snapshot.id }, data: {
@@ -2750,11 +2961,11 @@ export class AgentDataStore {
       }
     }
     const oldest = await tx.botMemorySnapshot.findFirst({
-      where: { botId, kind: "rolling" }, orderBy: { seq: "desc" }, skip: MEMORY_SNAPSHOT_LIMIT - 1, select: { seq: true },
+      where: { botId, kind: "rolling", ...epochWhere }, orderBy: { seq: "desc" }, skip: MEMORY_SNAPSHOT_LIMIT - 1, select: { seq: true },
     });
-    if (oldest) await tx.botMemorySnapshot.deleteMany({ where: { botId, kind: "rolling", seq: { lt: oldest.seq } } });
+    if (oldest) await tx.botMemorySnapshot.deleteMany({ where: { botId, kind: "rolling", ...epochWhere, seq: { lt: oldest.seq } } });
     await tx.botMemorySnapshot.deleteMany({
-      where: { botId, kind: "pre_curation", createdAt: { lte: new Date(Date.now() - MEMORY_PRE_CURATION_RETENTION_MS) } },
+      where: { botId, kind: "pre_curation", ...epochWhere, createdAt: { lte: new Date(Date.now() - MEMORY_PRE_CURATION_RETENTION_MS) } },
     });
     return result;
   }
@@ -2763,7 +2974,13 @@ export class AgentDataStore {
   private async insertMemoryFact(
     tx: Tx,
     botId: string,
-    input: { scope: MemoryScope; tier: "profile" | "log"; fact: string; at?: Date },
+    input: {
+      scope: MemoryScope;
+      tier: "profile" | "log";
+      fact: string;
+      at?: Date;
+      visibilityClass?: "personal_private" | "business_approved";
+    },
     provenance: MemoryProvenance
   ): Promise<{ saved: boolean; logicalId: string; content: string; id?: string }> {
     const content = normalizeMemoryContent(input.fact);
@@ -2771,7 +2988,9 @@ export class AgentDataStore {
     const namespace = memoryNamespace(botId, input.scope);
     if (!content) return { saved: false, logicalId, content };
     await lockMemoryNamespace(tx, namespace);
-    if (await tx.memoryFact.findFirst({ where: { namespace, logicalId, supersededAt: null }, select: { id: true } }))
+    const botCtx = await this.botMemoryContext(tx, botId);
+    const epochWhere = botCtx.spaceType === "enterprise" ? { ownershipEpoch: botCtx.ownershipEpoch } : {};
+    if (await tx.memoryFact.findFirst({ where: { namespace, logicalId, supersededAt: null, ...epochWhere }, select: { id: true } }))
       return { saved: false, logicalId, content };
     const last = await tx.memoryFact.aggregate({ where: { namespace }, _max: { sourceOrdinal: true } });
     const saved = await tx.memoryFact.create({
@@ -2787,6 +3006,9 @@ export class AgentDataStore {
         origin: provenance.source,
         turnId: provenance.turnId ?? null,
         writtenByBotId: botId,
+        visibilityClass: input.visibilityClass ?? provenance.visibilityClass ?? "personal_private",
+        ownershipEpoch: botCtx.ownershipEpoch,
+        ownerUserId: botCtx.ownerUserId,
         createdAt: input.at ?? new Date(),
       },
     });
@@ -2798,7 +3020,11 @@ export class AgentDataStore {
   private async deleteMemoryFact(tx: Tx, botId: string, scope: MemoryScope, fact: string): Promise<boolean> {
     const namespace = memoryNamespace(botId, scope);
     await lockMemoryNamespace(tx, namespace);
-    const { count } = await tx.memoryFact.deleteMany({ where: { namespace, logicalId: memoryLogicalId(fact) } });
+    const botCtx = await this.botMemoryContext(tx, botId);
+    const epochWhere = botCtx.spaceType === "enterprise" ? { ownershipEpoch: botCtx.ownershipEpoch } : {};
+    const { count } = await tx.memoryFact.deleteMany({
+      where: { namespace, logicalId: memoryLogicalId(fact), ...epochWhere },
+    });
     if (count > 0) await this.invalidateMemory(tx, botId, scope);
     return count > 0;
   }
@@ -2811,6 +3037,7 @@ export class AgentDataStore {
       fact: string;
       at?: Date;
       reason?: string;
+      visibilityClass?: "personal_private" | "business_approved";
     },
     provenance: MemoryProvenance = { source: "tool" }
   ): Promise<{ saved: boolean; logicalId: string; content: string; id?: string; refused?: string }> {
@@ -2818,8 +3045,17 @@ export class AgentDataStore {
     const reason = normalizeMemoryReason(input.reason);
     return this.prisma.$transaction(async (tx) => {
       await lockAgentLifecycle(tx, botId);
-      const bot = await tx.bot.findUnique({ where: { id: botId }, select: { status: true } });
-      if (!bot || bot.status !== "active") throw new Error("Cannot write memory for an inactive bot");
+      const bot = await tx.bot.findUnique({
+        where: { id: botId },
+        select: { status: true, spaceType: true, enterpriseLifecycleStatus: true },
+      });
+      if (
+        !bot ||
+        bot.status !== "active" ||
+        (bot.spaceType === "enterprise" && bot.enterpriseLifecycleStatus !== "active")
+      ) {
+        throw new Error("Cannot write memory for an inactive bot");
+      }
       const source = memorySnapshotSource(provenance.source);
       if (source === "curation" && input.scope !== "agent") return {
         saved: false, logicalId: "", content: "", refused: "curation only writes to the bot's own memory.",
@@ -2894,8 +3130,15 @@ export class AgentDataStore {
     if (!content) throw new ApiError(400, "empty_memory_fact", "The replacement fact must not be empty");
     return this.prisma.$transaction(async (tx) => {
       await lockAgentLifecycle(tx, botId);
-      const bot = await tx.bot.findUnique({ where: { id: botId }, select: { status: true } });
-      if (!bot || bot.status !== "active") throw new Error("Cannot write memory for an inactive bot");
+      const bot = await tx.bot.findUnique({
+        where: { id: botId },
+        select: { status: true, spaceType: true, enterpriseLifecycleStatus: true },
+      });
+      if (
+        !bot ||
+        bot.status !== "active" ||
+        (bot.spaceType === "enterprise" && bot.enterpriseLifecycleStatus !== "active")
+      ) throw new Error("Cannot write memory for an inactive bot");
       return this.withMemoryChange(tx, botId, input.scope, {
         source: memorySnapshotSource(provenance.source), runId: provenance.turnId,
       }, (changes) => this.replaceMemoryWithChange(tx, botId, input, provenance, changes));
@@ -2905,12 +3148,22 @@ export class AgentDataStore {
   private async replaceMemoryWithChange(
     tx: Tx,
     botId: string,
-    input: { scope: MemoryScope; tier: "profile" | "log"; id: string; fact: string; at?: Date; reason?: string },
+    input: {
+      scope: MemoryScope;
+      tier: "profile" | "log";
+      id: string;
+      fact: string;
+      at?: Date;
+      reason?: string;
+      visibilityClass?: "personal_private" | "business_approved";
+    },
     provenance: MemoryProvenance,
     changes: MemoryChangeOp[]
   ) {
+    const botCtx = await this.botMemoryContext(tx, botId);
+    const epochWhere = botCtx.spaceType === "enterprise" ? { ownershipEpoch: botCtx.ownershipEpoch } : {};
     const previous = input.scope === "agent" ? await tx.memoryFact.findFirst({
-      where: { id: input.id, namespace: memoryNamespace(botId, input.scope), supersededAt: null },
+      where: { id: input.id, namespace: memoryNamespace(botId, input.scope), supersededAt: null, ...epochWhere },
       select: { logicalId: true, fact: true },
     }) : null;
     const saved = await this.replaceMemoryFact(tx, botId, input, provenance);
@@ -2928,7 +3181,14 @@ export class AgentDataStore {
   private async replaceMemoryFact(
     tx: Tx,
     botId: string,
-    input: { scope: MemoryScope; tier: "profile" | "log"; id: string; fact: string; at?: Date },
+    input: {
+      scope: MemoryScope;
+      tier: "profile" | "log";
+      id: string;
+      fact: string;
+      at?: Date;
+      visibilityClass?: "personal_private" | "business_approved";
+    },
     provenance: MemoryProvenance
   ) {
     const content = normalizeMemoryContent(input.fact);
@@ -2936,16 +3196,18 @@ export class AgentDataStore {
     const tier = memoryTier(content, input.tier);
     const namespace = memoryNamespace(botId, input.scope);
     await lockMemoryNamespace(tx, namespace);
-    const previous = await tx.memoryFact.findFirst({ where: { id: input.id, namespace } });
+    const botCtx = await this.botMemoryContext(tx, botId);
+    const epochWhere = botCtx.spaceType === "enterprise" ? { ownershipEpoch: botCtx.ownershipEpoch } : {};
+    const previous = await tx.memoryFact.findFirst({ where: { id: input.id, namespace, ...epochWhere } });
     if (previous?.supersededAt && previous.supersededById) {
       const applied = await tx.memoryFact.findFirst({ where: {
-        id: previous.supersededById, namespace, logicalId, tier, supersededAt: null,
+        id: previous.supersededById, namespace, logicalId, tier, supersededAt: null, ...epochWhere,
       } });
       if (applied) return { saved: true, logicalId: applied.logicalId, content: applied.fact, id: applied.id, supersededId: previous.id };
     }
     if (!previous || previous.supersededAt) throw new ApiError(409, "memory_fact_changed", "That fact is unavailable or already superseded. Call RecallMemory before correcting it.");
     const copies = await tx.memoryFact.findMany({
-      where: { namespace, logicalId: { in: [previous.logicalId, logicalId] }, supersededAt: null },
+      where: { namespace, logicalId: { in: [previous.logicalId, logicalId] }, supersededAt: null, ...epochWhere },
       select: { id: true, logicalId: true, tier: true },
     });
     const sameFact = previous.logicalId === logicalId && previous.tier === tier;
@@ -2962,8 +3224,12 @@ export class AgentDataStore {
       await tx.memoryFact.updateMany({ where: { id: { in: targetCopies.map(copy => copy.id) } },
         data: { supersededAt: retiredAt } });
     }
-    if (!existing) await this.insertMemoryFact(tx, botId, { ...input, fact: content }, provenance);
-    const replacement = await tx.memoryFact.findFirstOrThrow({ where: { namespace, logicalId, tier, supersededAt: null } });
+    if (!existing) await this.insertMemoryFact(tx, botId, {
+      ...input,
+      fact: content,
+      visibilityClass: input.visibilityClass ?? previous.visibilityClass,
+    }, provenance);
+    const replacement = await tx.memoryFact.findFirstOrThrow({ where: { namespace, logicalId, tier, supersededAt: null, ...epochWhere } });
     // Merge duplicate sources/targets into one correctly typed active revision.
     await tx.memoryFact.updateMany({ where: { id: { in: copies.filter(copy => copy.id !== replacement.id).map(copy => copy.id) } },
       data: { supersededAt: retiredAt, supersededById: replacement.id } });
@@ -3000,7 +3266,10 @@ export class AgentDataStore {
   /** The shared skill library with each skill's supporting text files, for the management UI. */
   async listSkills() {
     await this.withRootFileMutation("workflows", (tx) => this.reconcileSkills(tx, []));
-    const skills = await this.prisma.savedSkill.findMany({ orderBy: { name: "asc" } });
+    const skills = await this.prisma.savedSkill.findMany({
+      where: { managedByEnterprise: false },
+      orderBy: { name: "asc" },
+    });
     return Promise.all(
       skills.map(async (skill) => ({
         id: skill.id,
@@ -3085,11 +3354,19 @@ export class AgentDataStore {
           })
         : null;
       if (input.id && !existing) throw new Error("Skill not found");
-      if (!existing && (await tx.savedSkill.count()) >= MAX_SAVED_SKILLS) {
+      if (existing?.managedByEnterprise) {
+        throw new Error(
+          "Managed enterprise skills cannot be edited locally. Use the Enterprise Skills catalog to upgrade or uninstall."
+        );
+      }
+      if (!existing && (await tx.savedSkill.count({ where: { managedByEnterprise: false } })) >= MAX_SAVED_SKILLS) {
         throw new Error(`The global workflow library may have at most ${MAX_SAVED_SKILLS} skills`);
       }
-      // One name, one skill: creating or renaming onto a taken name would leave `name-2` copies behind.
-      const library = await tx.savedSkill.findMany({ select: { id: true, slug: true, name: true, description: true } });
+      // One name, one skill in the shared library (bot-scoped & managed enterprise skills stay isolated).
+      const library = await tx.savedSkill.findMany({
+        where: { botId: null, managedByEnterprise: false },
+        select: { id: true, slug: true, name: true, description: true },
+      });
       if (!options.allowDuplicateName) {
         const taken = findSkillByName(library, input.name, existing?.id);
         if (taken) throw new DuplicateSkillError(taken);
@@ -3160,6 +3437,7 @@ export class AgentDataStore {
       where: UUID_FOLDER.test(id) ? { OR: [{ id }, { slug: id }] } : { slug: id },
     });
     if (!skill) return false;
+    if (skill.managedByEnterprise) return false;
     await deleteSkillFolder(this.workflowsDirectory(), skill.slug);
     await tx.savedSkill.delete({ where: { id: skill.id } });
     return true;
@@ -3417,15 +3695,19 @@ export class AgentDataStore {
   async recallMemory(botId: string, input: unknown, channelId?: string | null, borrowedBotId?: string | null): Promise<string> {
     botId = canonicalMemoryBotId(botId);
     const args = parseRecallInput(input);
+    const botCtx = await this.botMemoryContext(this.prisma, botId);
+    const isEnterprise = botCtx.spaceType === "enterprise";
+    const epochWhere = isEnterprise ? { ownershipEpoch: botCtx.ownershipEpoch } : {};
+    const ownerWhere = isEnterprise && botCtx.ownerUserId ? { ownerUserId: botCtx.ownerUserId } : {};
     const userVisible = !(await this.isSharedConversation(botId, channelId));
     const borrowedNamespace = userVisible && borrowedBotId && borrowedBotId !== botId ? memoryNamespace(canonicalMemoryBotId(borrowedBotId), "agent") : null;
     const facts = await this.prisma.memoryFact.findMany({
       where: { ...(args.includeHistory ? {} : { supersededAt: null }), OR: [
-        { namespace: memoryNamespace(botId, "agent") },
-        ...(borrowedNamespace ? [{ namespace: borrowedNamespace, scope: "agent" as const }] : []),
+        { namespace: memoryNamespace(botId, "agent"), ...epochWhere },
+        ...(borrowedNamespace ? [{ namespace: borrowedNamespace, scope: "agent" as const, ...ownerWhere }] : []),
         ...(userVisible ? [
-          { namespace: { startsWith: "user:agent:" } },
-          { namespace: OUTCOME_NOTE_MEMORY_NAMESPACE, scope: "user" as const, sourceOutcomeId: { not: null } },
+          { namespace: { startsWith: "user:agent:" }, ...ownerWhere },
+          { namespace: OUTCOME_NOTE_MEMORY_NAMESPACE, scope: "user" as const, sourceOutcomeId: { not: null }, ...ownerWhere },
         ] : []),
       ] },
       orderBy: [{ createdAt: "desc" }, { sourceOrdinal: "desc" }],
@@ -3491,12 +3773,16 @@ export class AgentDataStore {
     // on the next render even when this preparation finishes after its commit.
     const revision = await this.currentMemoryRevision(this.prisma, botId);
     if (revision === null) throw new ApiError(404, "bot_not_found", "Bot not found");
+    const botCtx = await this.botMemoryContext(this.prisma, botId);
+    const isEnterprise = botCtx.spaceType === "enterprise";
+    const epochWhere = isEnterprise ? { ownershipEpoch: botCtx.ownershipEpoch } : {};
+    const ownerWhere = isEnterprise && botCtx.ownerUserId ? { ownerUserId: botCtx.ownerUserId } : {};
     const all = await this.prisma.memoryFact.findMany({
       where: {
         supersededAt: null,
         OR: [
-          { namespace: memoryNamespace(botId, "agent") },
-          ...(userVisible ? [{ namespace: { startsWith: "user:agent:" } }] : []),
+          { namespace: memoryNamespace(botId, "agent"), ...epochWhere },
+          ...(userVisible ? [{ namespace: { startsWith: "user:agent:" }, ...ownerWhere }] : []),
         ],
       },
       orderBy: [{ createdAt: "desc" }, { sourceOrdinal: "desc" }],
@@ -3621,19 +3907,25 @@ export class AgentDataStore {
   }
 
   private async renderSkills(botId: string): Promise<string> {
-    void botId;
     // Five past the cap name the folders of the first omitted skills, as the reference's notice does.
+    const scopeWhere = { OR: [{ botId: null }, { botId }] };
     const [skills, total] = await Promise.all([
       this.prisma.savedSkill.findMany({
+        where: scopeWhere,
         orderBy: { updatedAt: "desc" },
         take: MAX_SAVED_SKILLS + 5,
       }),
-      this.prisma.savedSkill.count(),
+      this.prisma.savedSkill.count({ where: scopeWhere }),
     ]);
-    const path = (slug: string) => join(this.workflowsDirectory(), slug, "SKILL.md");
-    const blocks = skills.slice(0, MAX_SAVED_SKILLS).map((skill) => agentSkillItem(path(skill.slug), skill.description, { id: skill.slug, name: skill.name }));
+    const path = (skill: { slug: string; botId: string | null; managedByEnterprise?: boolean }) =>
+      skill.managedByEnterprise
+        ? join(this.enterpriseSkillsDirectory(skill.botId), skill.slug, "SKILL.md")
+        : skill.botId
+          ? join(this.botDirectory(skill.botId), "template-skills", skill.slug, "SKILL.md")
+          : join(this.workflowsDirectory(), skill.slug, "SKILL.md");
+    const blocks = skills.slice(0, MAX_SAVED_SKILLS).map((skill) => agentSkillItem(path(skill), skill.description, { id: skill.slug, name: skill.name }));
     const omitted = Math.max(0, total - blocks.length);
-    if (omitted > 0) blocks.push(omittedSkillsNotice(omitted, omittedSkillDirectories(skills.slice(MAX_SAVED_SKILLS).map((skill) => path(skill.slug)))));
+    if (omitted > 0) blocks.push(omittedSkillsNotice(omitted, omittedSkillDirectories(skills.slice(MAX_SAVED_SKILLS).map((skill) => path(skill)))));
     return blocks.join("\n\n");
   }
 
@@ -3993,8 +4285,10 @@ export class AgentDataStore {
   ): Promise<boolean> {
     const observed = await this.currentMemoryRevision(this.prisma, botId);
     if (observed === null || (input.reviewRevision !== undefined && observed !== input.reviewRevision)) return true;
+    const botCtx = await this.botMemoryContext(this.prisma, botId);
+    const epochWhere = botCtx.spaceType === "enterprise" ? { ownershipEpoch: botCtx.ownershipEpoch } : {};
     const facts = await this.prisma.memoryFact.findMany({
-      where: { namespace: memoryNamespace(botId, "agent"), supersededAt: null },
+      where: { namespace: memoryNamespace(botId, "agent"), supersededAt: null, ...epochWhere },
       orderBy: { sourceOrdinal: "asc" },
       select: { id: true, fact: true, tier: true, createdAt: true, importance: true },
     });
@@ -4038,12 +4332,20 @@ export class AgentDataStore {
       input.signal.throwIfAborted();
       if (input.requirePendingRun && !await tx.run.count({ where: { id: input.runId, botId, status: "completed", memoryReviewPending: true,
         inboxEvents: { some: { status: "completed" } } } })) return true;
-      const bot = await tx.bot.findUnique({ where: { id: botId }, select: { status: true, memoryRevision: true } });
+      const bot = await tx.bot.findUnique({
+        where: { id: botId },
+        select: { status: true, spaceType: true, enterpriseLifecycleStatus: true, memoryRevision: true },
+      });
       // Addition-only output can be stale too: it may have been generated before
       // the fact existed and then restore a value a newer correction retired.
       // Discard the entire inference result after any intervening correction.
       const shared = await tx.memoryRevision.findUnique({ where: { scope: "user" } });
-      if (!bot || bot.status !== "active" || bot.memoryRevision + (shared?.revision ?? 0) !== observed) return true;
+      if (
+        !bot ||
+        bot.status !== "active" ||
+        (bot.spaceType === "enterprise" && bot.enterpriseLifecycleStatus !== "active") ||
+        bot.memoryRevision + (shared?.revision ?? 0) !== observed
+      ) return true;
       // Validate the whole correction batch before writing anything. Otherwise a
       // stale remove/add response (or an extra profile line next to replace) can
       // append its outdated value even when the retirement itself is skipped.

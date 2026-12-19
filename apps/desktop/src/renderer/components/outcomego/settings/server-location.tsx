@@ -1,6 +1,8 @@
+import { withDefaultScheme } from "@outcomego/client-core/http";
 import {
   ArrowRight,
   ArrowRightLeft,
+  Building2,
   Check,
   HardDrive,
   Play,
@@ -15,13 +17,17 @@ import { useCallback, useEffect, useState } from "react";
 import {
   canOpenLocalNetworkSettings,
   changeServer as forgetServer,
-  clearAuthCredentialsForServerChange,
+  getActiveSpace,
+  getSavedSpaces,
+  getSpaceDisplayName,
   isLocalNetworkDeniedError,
   openLocalNetworkSettings,
+  selectPendingSpace,
+  switchToSpace,
   testServerConnection,
 } from "../../../client/auth";
 import { API_BASE } from "../../../client/http";
-import { saveConfiguredApiBase } from "../../../client/runtime-url";
+import { isHostedWebMode, saveConfiguredApiBase } from "../../../client/runtime-url";
 import { cn } from "../../../lib/cn";
 import { useI18n } from "../../../lib/i18n";
 import type { LocalServerStatus } from "../../../lib/local-deploy-contract";
@@ -53,9 +59,25 @@ const stackDotClass = (state: LocalServerStatus["stack"]["state"] | undefined): 
   return "bg-foreground-tertiary";
 };
 
+export const canShowServerLocationSwitcher = (
+  hostedWeb: boolean = isHostedWebMode(),
+  supportsLocalServices: boolean = Boolean(
+    globalThis.window?.outcomego?.localServer?.status &&
+      ["win32", "darwin"].includes(globalThis.window?.outcomego?.platform ?? "")
+  ),
+  localStackState?: LocalServerStatus["stack"]["state"]
+): boolean =>
+  !hostedWeb &&
+  supportsLocalServices &&
+  Boolean(localStackState && localStackState !== "not-installed");
+
 export default function ServerLocationSettings() {
   const { t } = useI18n();
   const bridge = window.outcomego?.localServer;
+  const supportsLocalServices = Boolean(
+    bridge?.status && ["win32", "darwin"].includes(window.outcomego?.platform ?? "")
+  );
+  const hostedWeb = isHostedWebMode();
   const [snapshot, setSnapshot] = useState<LocalServerStatus>();
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState(false);
@@ -63,23 +85,29 @@ export default function ServerLocationSettings() {
   const [localNetworkBlocked, setLocalNetworkBlocked] = useState(false);
   const [copiedDiag, setCopiedDiag] = useState(false);
   const [address, setAddress] = useState("");
+  const [connectToEnterprise, setConnectToEnterprise] = useState(false);
   const [mode, setMode] = useState<"remove" | "switch" | null>(null);
+  const activeSpace = getActiveSpace();
+  const savedSpaces = getSavedSpaces().filter(
+    (entry) => entry.partitionHash !== activeSpace.partitionHash
+  );
   const [permanent, setPermanent] = useState(false);
   const [word, setWord] = useState("");
 
   const refreshStatus = useCallback(async () => {
-    if (!bridge?.status) return;
+    if (!supportsLocalServices || !bridge?.status) return;
     try {
       const value = await bridge.status();
       setSnapshot(value);
     } catch {
       setIssue(true);
     }
-  }, [bridge]);
+  }, [bridge, supportsLocalServices]);
 
   useEffect(() => {
+    if (!supportsLocalServices || !bridge?.status) return;
     let current = true;
-    void bridge?.status?.().then((value) => {
+    void bridge.status().then((value) => {
       if (current) setSnapshot(value);
     }).catch(() => {
       if (current) setIssue(true);
@@ -87,14 +115,16 @@ export default function ServerLocationSettings() {
     return () => {
       current = false;
     };
-  }, [bridge]);
+  }, [bridge, supportsLocalServices]);
 
-  if (!bridge?.status || !["win32", "darwin"].includes(window.outcomego?.platform ?? "")) return null;
-  const local = isLocalServer(API_BASE, snapshot?.apiPort ?? null);
-  const state = snapshot?.stack.state;
+  if (!canShowServerLocationSwitcher(hostedWeb, supportsLocalServices, snapshot?.stack.state)) {
+    return null;
+  }
+  const local = supportsLocalServices && isLocalServer(API_BASE, snapshot?.apiPort ?? null);
+  const state = supportsLocalServices ? snapshot?.stack.state : undefined;
   const working = busy || state === "starting" || state === "removing" || state === "updating";
-  const engineKind = snapshot?.engine?.engine?.kind;
-  const installed = Boolean(local && state && state !== "not-installed");
+  const engineKind = supportsLocalServices ? snapshot?.engine?.engine?.kind : undefined;
+  const installed = Boolean(supportsLocalServices && local && state && state !== "not-installed");
 
   const run = async (operation: () => Promise<LocalServerStatus>) => {
     if (working) return;
@@ -112,16 +142,23 @@ export default function ServerLocationSettings() {
     }
   };
 
-  const changeServer = async (value: string) => {
+  const changeServer = async (value: string, expectedSpaceOverride?: "personal" | "enterprise") => {
     if (working || !value.trim()) return;
     setBusy(true);
     setIssue(false);
     setIssueMessage(null);
     setLocalNetworkBlocked(false);
+    const expectedSpace = expectedSpaceOverride ?? (connectToEnterprise ? "enterprise" : "personal");
     try {
-      if (serverAddressProblem(value)) throw new Error();
-      const connection = await testServerConnection(value);
-      await clearAuthCredentialsForServerChange();
+      const problem = serverAddressProblem(value);
+      if (problem) throw new Error(problem);
+      const connection = await testServerConnection(withDefaultScheme(value), { expectedSpace });
+      await selectPendingSpace({
+        spaceKind: connection.spaceKind ?? expectedSpace,
+        serverUrl: connection.baseUrl,
+        enterpriseId: connection.space?.enterpriseId ?? null,
+        enterpriseName: connection.space?.enterpriseName ?? null,
+      });
       saveConfiguredApiBase(localStorage, connection.baseUrl);
       reloadInto(connection.baseUrl);
     } catch (cause) {
@@ -135,6 +172,8 @@ export default function ServerLocationSettings() {
                 "macOS may be blocking local network access. Turn on OutcomeGo in System Settings → Privacy & Security → Local Network, then try again."
               )
         );
+      } else if (cause instanceof Error && cause.message) {
+        setIssueMessage(cause.message);
       }
     } finally {
       setBusy(false);
@@ -142,7 +181,7 @@ export default function ServerLocationSettings() {
   };
 
   const copyDiagnostics = async () => {
-    if (!bridge.diagnostics) return;
+    if (!bridge?.diagnostics) return;
     try {
       const text = await bridge.diagnostics();
       await navigator.clipboard.writeText(text);
@@ -153,19 +192,27 @@ export default function ServerLocationSettings() {
     }
   };
 
-  const remove = (purgeData: boolean) =>
-    run(async () => {
+  const remove = (purgeData: boolean) => {
+    if (!bridge?.remove) return Promise.resolve();
+    return run(async () => {
       const next = await bridge.remove({ purgeData });
       await forgetServer();
       return next;
     });
+  };
 
-  const subtitle = [
-    state ? t(serverStateLabel(state)) : t("Checking server…"),
-    local && engineKind ? t(engineKindLabel(engineKind)) : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const subtitle = supportsLocalServices
+    ? [
+        state ? t(serverStateLabel(state)) : t("Checking server…"),
+        local && engineKind ? t(engineKindLabel(engineKind)) : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : activeSpace.serverUrl || API_BASE;
+
+  const primaryTitle = supportsLocalServices
+    ? t(local ? "On this computer" : "Remote server")
+    : getSpaceDisplayName(activeSpace, t);
 
   return (
     <section
@@ -178,9 +225,14 @@ export default function ServerLocationSettings() {
         <div className="flex min-h-[54px] items-center justify-between gap-4 py-2.5">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <span className={cn("size-2 shrink-0 rounded-full", stackDotClass(state))} />
+              <span
+                className={cn(
+                  "size-2 shrink-0 rounded-full",
+                  supportsLocalServices ? stackDotClass(state) : "bg-emerald-500"
+                )}
+              />
               <span className="truncate text-[13px] font-medium text-foreground">
-                {t(local ? "On this computer" : "Remote server")}
+                {primaryTitle}
               </span>
             </div>
             <div className="mt-0.5 truncate pl-4 text-[12px] text-foreground-secondary">
@@ -197,7 +249,7 @@ export default function ServerLocationSettings() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {installed ? (
+            {installed && bridge ? (
               <>
                 <IconActionButton
                   disabled={working}
@@ -264,39 +316,86 @@ export default function ServerLocationSettings() {
 
         {mode === "switch" ? (
           <form
-            className="flex items-center gap-2 border-t border-black/[0.065] py-2.5 dark:border-white/[0.07]"
+            className="space-y-2 border-t border-black/[0.065] py-2.5 dark:border-white/[0.07]"
             onSubmit={(event) => {
               event.preventDefault();
               void changeServer(address);
             }}
           >
-            {!local && snapshot?.apiPort && snapshot.stack.state === "running" ? (
-              <IconActionButton
+            <label className="flex cursor-pointer items-center gap-2 text-[12px] text-foreground-secondary">
+              <input
+                checked={connectToEnterprise}
+                data-enterprise-toggle=""
                 disabled={working}
-                icon={<HardDrive size={13} />}
-                label={t("Use local server")}
-                onClick={() => void changeServer(`http://127.0.0.1:${snapshot.apiPort}`)}
+                onChange={(event) => {
+                  setConnectToEnterprise(event.target.checked);
+                  setIssue(false);
+                  setIssueMessage(null);
+                }}
+                type="checkbox"
               />
+              <Building2 aria-hidden="true" className="size-3.5" />
+              <span>{t("Connect to Enterprise")}</span>
+            </label>
+            <div className="flex items-center gap-2">
+              {!connectToEnterprise && !local && snapshot?.apiPort && snapshot.stack.state === "running" ? (
+                <IconActionButton
+                  disabled={working}
+                  icon={<HardDrive size={13} />}
+                  label={t("Use local server")}
+                  onClick={() => void changeServer(`http://127.0.0.1:${snapshot.apiPort}`, "personal")}
+                />
+              ) : null}
+              <input
+                aria-label={connectToEnterprise ? t("Enterprise Hub address") : t("Server address")}
+                className={`${settingsInput} flex-1`}
+                onChange={(event) => setAddress(event.target.value)}
+                placeholder={connectToEnterprise ? "https://hub.company.example" : "https://example.com"}
+                value={address}
+              />
+              <IconActionButton
+                disabled={working || !address.trim()}
+                icon={<ArrowRight size={13} />}
+                label={t("Connect")}
+                type="submit"
+                variant="primary"
+              />
+              <IconActionButton
+                icon={<X size={13} />}
+                label={t("Cancel")}
+                onClick={() => setMode(null)}
+              />
+            </div>
+            {savedSpaces.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                {savedSpaces.slice(0, 4).map((space) => (
+                  <button
+                    className={settingsSecondaryButton}
+                    disabled={working}
+                    key={space.partitionHash}
+                    onClick={() => {
+                      if (working) return;
+                      setBusy(true);
+                      setIssue(false);
+                      setIssueMessage(null);
+                      void switchToSpace(space)
+                        .catch((cause: unknown) => {
+                          setIssue(true);
+                          setIssueMessage(
+                            cause instanceof Error
+                              ? cause.message
+                              : t("Could not verify that space. Please try again.")
+                          );
+                        })
+                        .finally(() => setBusy(false));
+                    }}
+                    type="button"
+                  >
+                    {getSpaceDisplayName(space, t)}
+                  </button>
+                ))}
+              </div>
             ) : null}
-            <input
-              aria-label={t("Server address")}
-              className={`${settingsInput} flex-1`}
-              onChange={(event) => setAddress(event.target.value)}
-              placeholder="https://example.com"
-              value={address}
-            />
-            <IconActionButton
-              disabled={working || !address.trim()}
-              icon={<ArrowRight size={13} />}
-              label={t("Connect")}
-              type="submit"
-              variant="primary"
-            />
-            <IconActionButton
-              icon={<X size={13} />}
-              label={t("Cancel")}
-              onClick={() => setMode(null)}
-            />
           </form>
         ) : null}
 
@@ -370,7 +469,7 @@ export default function ServerLocationSettings() {
         </p>
       ) : null}
 
-      {installed ? (
+      {installed && bridge ? (
         <>
           <ContainersPanel
             busy={working}

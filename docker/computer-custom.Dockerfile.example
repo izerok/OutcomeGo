@@ -1,0 +1,51 @@
+# OutcomeGo Custom Cloud Computer Derivative Image Template (Spec 017.5.1)
+#
+# Build strategy:
+# - Always start FROM an official OutcomeGo computer image (`outcomego-computer:<version>`).
+# - Order RUN layers from lowest change frequency to highest change frequency so OCI Registry
+#   layer deduplication (`og-hub-registry`) and offline OCI delta archives stay small.
+# - Do NOT bake high-churn enterprise knowledge, credentials, or scripts into image layers;
+#   distribute them via Hub templates/assets or read-only mounts instead.
+# - NEVER overwrite `/app/apps/computer` or `/usr/lib/outcomego/bin/outcomego-computer-entrypoint`.
+# - NEVER write files into `/usr/local` (it is overlaid by a persistent volume at runtime).
+
+ARG BASE_COMPUTER_IMAGE=ghcr.io/outcomego/outcomego-computer:0.2.0
+FROM ${BASE_COMPUTER_IMAGE}
+
+USER root
+
+# Layer 1 (low churn): OS / apt packages for this department role.
+# Example: uncomment packages needed by a developer or finance workstation.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    jq \
+    tree \
+  && rm -rf /var/lib/apt/lists/*
+
+# Layer 2 (medium churn): role-specific runtimes or CLIs installed under /opt or /usr/lib.
+# Example:
+# RUN mkdir -p /opt/custom-tools && curl -fsSL ... -o /opt/custom-tools/tool && chmod 0755 /opt/custom-tools/tool
+# ENV PATH=/opt/custom-tools:${PATH}
+
+# Layer 3 (metadata & mandatory OutcomeGo baseline refresh — keep last).
+ARG BASE_COMPUTER_VERSION=0.2.0
+ARG CUSTOM_PROFILE_SLUG=custom-computer
+ARG CUSTOM_IMAGE_VERSION=1.0.0
+
+LABEL org.outcomego.computer.base-version="${BASE_COMPUTER_VERSION}" \
+      org.outcomego.computer.profile="${CUSTOM_PROFILE_SLUG}" \
+      org.outcomego.computer.custom-version="${CUSTOM_IMAGE_VERSION}"
+
+RUN mkdir -p /usr/share/outcomego /usr/lib/outcomego \
+  && dpkg-query -W -f='${Package}\n' | sort > /usr/share/outcomego/apt-baseline \
+  && find /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d \
+    /etc/apt/preferences.d /usr/share/keyrings -type f 2>/dev/null | sort > /usr/share/outcomego/apt-sources-baseline \
+  && if find /usr/local -mindepth 1 ! -type d ! -path /usr/local/man | grep .; then \
+       echo "ERROR: custom computer image must not ship files in /usr/local" >&2; exit 1; \
+     fi \
+  && cat /proc/sys/kernel/random/uuid > /usr/lib/outcomego/build-id
+
+WORKDIR /workspace
+USER root:box
+ENTRYPOINT ["tini", "--", "/usr/lib/outcomego/bin/outcomego-computer-entrypoint"]
+CMD ["/usr/lib/outcomego/bin/bun", "/app/apps/computer/dist/main.js"]

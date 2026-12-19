@@ -121,6 +121,11 @@ export class ScreenVncProxy {
     for (const data of this.connections) if (data.ticket.sessionId === sessionId) this.close(data, 1008, "Computer access expired");
   }
 
+  revokeBot(botId: string, reason = "Computer environment draining or frozen") {
+    for (const [token, ticket] of this.tickets) if (ticket.botId === botId) this.tickets.delete(token);
+    for (const data of this.connections) if (data.ticket.botId === botId) this.close(data, 1008, reason);
+  }
+
   stop() {
     this.tickets.clear();
     for (const data of this.connections) this.close(data, 1001);

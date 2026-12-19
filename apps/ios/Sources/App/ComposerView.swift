@@ -34,6 +34,8 @@ struct ComposerView: View {
   @State private var pillHeight: CGFloat = 44
   @State private var pluginMentions: [JSON] = []
   @State private var resumeEditingAfterVoice = false
+  /// Group Stop asks first: current bot only, or all.
+  @State private var showStopOptions = false
   @FocusState private var focused: Bool
   /// The reference's margin from the screen edges, at the sides and the bottom.
   static let edgeInset: CGFloat = 24
@@ -487,7 +489,12 @@ struct ComposerView: View {
       let stopping = store.isStopping(channel.id)
       Button {
         NativeHaptics.play(.light, source: "composer.stop")
-        Task { await store.stopGeneration(channel) }
+        // A group chooses what Stop means; a direct chat stops at once.
+        if channel.isGroup {
+          showStopOptions = true
+        } else {
+          Task { await store.stopGeneration(channel) }
+        }
       } label: {
         Image(systemName: "square.fill").font(.system(size: 13, weight: .semibold))
           .foregroundStyle(NativePalette.onPrimary).frame(width: 36, height: 28).background(
@@ -499,8 +506,19 @@ struct ComposerView: View {
         .accessibilityLabel(
           stopping
             ? L10n.text("Stopping…")
-            : channel.isGroup ? L10n.text("Stop all replies") : L10n.text("Stop generating"))
+            : channel.isGroup ? L10n.text("Stop") : L10n.text("Stop generating"))
         .accessibilityIdentifier("stop-button")
+        .confirmationDialog(
+          L10n.text("Stop"), isPresented: $showStopOptions, titleVisibility: .visible
+        ) {
+          Button(L10n.text("Stop current bot")) {
+            Task { await store.stopGeneration(channel, choice: .current) }
+          }
+          Button(L10n.text("Stop all"), role: .destructive) {
+            Task { await store.stopGeneration(channel, choice: .all) }
+          }
+          Button(L10n.text("Cancel"), role: .cancel) {}
+        }
     } else if hasContent {
       Button {
         Task { await store.enqueue(channel, draftKey: key, threadRootID: threadRootID, replyRootID: replyRootID) }

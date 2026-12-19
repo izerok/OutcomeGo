@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { ChevronRight, LoaderCircle, MessagesSquare } from "lucide-react";
+import { isEnterpriseSpace } from "../../../../client/auth";
 import { useI18n } from "../../../../lib/i18n";
 import { useOutcomeThread } from "../../../../lib/outcome-thread";
 import type { OutcomeClient } from "../../../../client/outcome-api";
@@ -102,7 +103,7 @@ export function OutcomeThreadPanel({
         <div key={turn.id} className="space-y-1.5" data-turn-status={turn.status}>
           <div className="flex items-center justify-end gap-1.5 text-[11px] text-foreground-secondary">
             <span>{purposeLabels[turn.purpose] ?? turn.purpose}</span>
-            {turn.model && (
+            {!isEnterpriseSpace() && turn.model && (
               <span>
                 · {turn.model.providerId}/{turn.model.modelId}
                 {turn.model.fallback ? ` (${t("fallback")})` : ""}
@@ -141,7 +142,7 @@ export function OutcomeThreadPanel({
                 <span className="font-medium text-foreground">{purposeLabels[turn.purpose] ?? turn.purpose}</span>
                 <span>· {t(turn.status)}</span>
                 {turn.workItemId && <span>· {turn.workItemId.slice(0, 8)}</span>}
-                {turn.model && (
+                {!isEnterpriseSpace() && turn.model && (
                   <span>
                     · {turn.model.providerId}/{turn.model.modelId}
                     {turn.model.fallback ? ` (${t("fallback")})` : ""}

@@ -66,6 +66,9 @@ struct OutcomeGoApp: App {
       .sheet(item: $store.systemDraft) { draft in
         SystemDraftPicker(draft: draft).environment(store)
       }
+      .sheet(item: $store.pendingEnterpriseInvite) { invite in
+        EnterpriseInviteConfirmationSheet(invite: invite).environment(store)
+      }
     }
   }
   private static var systemTestHost: Bool {

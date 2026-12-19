@@ -326,36 +326,61 @@ export const isValidBotEarlyThreshold = (
 // The reference starts once fewer than 10,000 tokens or 10% of the window remain.
 export const BOT_CONTEXT_UNUSED_TOKENS = 10_000;
 
-export const botBackgroundThreshold = (maxTokens: number, earlyThreshold?: number): number =>
-  Math.min(
-    maxTokens - BOT_CONTEXT_UNUSED_TOKENS,
-    Math.ceil(maxTokens * BOT_CONTEXT_COMPACTION_RATIO),
+export const resolveBotCompactionRatio = (compactionRatio?: number): number | undefined =>
+  typeof compactionRatio === "number" &&
+  Number.isFinite(compactionRatio) &&
+  compactionRatio > 0 &&
+  compactionRatio < 1
+    ? compactionRatio
+    : undefined;
+
+export const botBackgroundThreshold = (
+  maxTokens: number,
+  earlyThreshold?: number,
+  compactionRatio?: number
+): number => {
+  const explicitRatio = resolveBotCompactionRatio(compactionRatio);
+  const ratioBound =
+    explicitRatio !== undefined
+      ? Math.min(maxTokens - 1, Math.ceil(maxTokens * explicitRatio))
+      : Math.min(
+          maxTokens - BOT_CONTEXT_UNUSED_TOKENS,
+          Math.ceil(maxTokens * BOT_CONTEXT_COMPACTION_RATIO)
+        );
+  return Math.min(
+    ratioBound,
     isValidBotEarlyThreshold(earlyThreshold, maxTokens) ? earlyThreshold : Infinity
   );
+};
 
-export const botPersistThreshold = (maxTokens: number, earlyThreshold?: number): number =>
-  botBackgroundThreshold(maxTokens, earlyThreshold);
+export const botPersistThreshold = (
+  maxTokens: number,
+  earlyThreshold?: number,
+  compactionRatio?: number
+): number => botBackgroundThreshold(maxTokens, earlyThreshold, compactionRatio);
 
 // Pi's native predicate is `used > window - reserve`; add one so the first
 // integer token at the inclusive persist boundary triggers.
-export const botPiPersistReserve = (maxTokens: number): number =>
-  Math.max(0, maxTokens - botPersistThreshold(maxTokens)) + 1;
+export const botPiPersistReserve = (maxTokens: number, compactionRatio?: number): number =>
+  Math.max(0, maxTokens - botPersistThreshold(maxTokens, undefined, compactionRatio)) + 1;
 
 export const shouldStartBotSummary = (
   usedTokens: number,
   maxTokens: number,
-  earlyThreshold?: number
+  earlyThreshold?: number,
+  compactionRatio?: number
 ): boolean =>
   Number.isFinite(maxTokens) &&
   maxTokens > 0 &&
   Number.isFinite(usedTokens) &&
-  usedTokens >= botBackgroundThreshold(maxTokens, earlyThreshold);
+  usedTokens >= botBackgroundThreshold(maxTokens, earlyThreshold, compactionRatio);
 
 export const shouldPersistBotSummary = (
   usedTokens: number,
   maxTokens: number,
-  earlyThreshold?: number
-): boolean => shouldStartBotSummary(usedTokens, maxTokens, earlyThreshold);
+  earlyThreshold?: number,
+  compactionRatio?: number
+): boolean => shouldStartBotSummary(usedTokens, maxTokens, earlyThreshold, compactionRatio);
 
 export const shouldWaitForBotSummary = (
   usedTokens: number,

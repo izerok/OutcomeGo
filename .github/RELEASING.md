@@ -37,6 +37,13 @@ The release is deliberately not marked as a pre-release. The server installer, t
 and the desktop updater all read `/releases/latest`, which GitHub only answers for
 non-pre-release releases.
 
+## 发版检查与失败处理
+
+- 静态检查、构建与四组工作区测试并行执行。各组使用独立的 PostgreSQL 容器，组内串行运行。新工作区默认进入 `remaining` 组，CI 用 Turbo 执行计划核对所有测试任务恰好运行一次。
+- 标签首次运行时，`ci / source` 只查找本仓库 `OutcomeGo` 分支同一提交的首次推送检查。检查进行中时最多轮询 60 次，每次间隔 15 秒。只有静态检查、四组测试、汇总和独立数据库检查全部通过才复用。查询异常、结果不完整或等待超限时，发版流程自行验证。复用范围不含安装包、镜像、签名和发布操作。
+- `monitor` 每 15 秒查询当前运行尝试。发现任务失败或超时后，先记录失败任务链接，再请求取消尚未完成的任务。GitHub 可能显示 `cancelled`，请查看首个失败任务和 `monitor` 日志。连续三次无法查询时，监控退出并给出警告，矩阵内快速失败和发布前置检查继续生效。
+- 写入正式镜像版本标签前，必须通过 CI 和已启用的各端打包及引擎构建。iOS 上传还需等待签名和匿名拉取检查。取消不会撤销已完成的外部操作，重试前核对镜像标签、App Store Connect 构建和 GitHub Release 状态。
+
 ## What each job produces
 
 | Job | Output |

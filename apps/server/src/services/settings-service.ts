@@ -16,6 +16,14 @@ import {
 import type { AgentDataStore } from "@outcomego/messaging";
 import { COMPUTER_API_PATHS } from "@outcomego/contracts/service-protocol";
 import { parseTaskConfiguration } from "@outcomego/contracts/task-configuration";
+import {
+  assertModelConfigWritable,
+  assertTaskSettingsWritable,
+  isEnterpriseModelManaged,
+  sanitizeRootSettingsView,
+  sanitizeServerSettingsView,
+  sanitizeTaskConfigurationView,
+} from "./model-governance";
 import { serviceEffect } from "./service-utils";
 const CONNECTION_CHECK_TIMEOUT_MS = 60_000;
 
@@ -32,7 +40,10 @@ const parseInferenceInput = (input: unknown): ServerInferenceSettings => {
     );
   }
   try {
-    return serverInferenceSettings(value.providerId, value.modelId, value.reasoning);
+    return serverInferenceSettings(value.providerId, value.modelId, value.reasoning, {
+      contextWindowLimit: value.contextWindowLimit,
+      compactionThresholdPercent: value.compactionThresholdPercent,
+    });
   } catch (error) {
     throw new ApiError(
       400,
@@ -47,17 +58,24 @@ export class SettingsService {
     private readonly agentData: AgentDataStore,
     private readonly computerJson: <T = { ok: true }>(path: string, init: RequestInit) => Promise<T>
   ) {}
-  rootSettings = () => serviceEffect(() => this.agentData.loadRootSettingsForClient());
+  rootSettings = () =>
+    serviceEffect(async () => sanitizeRootSettingsView(await this.agentData.loadRootSettingsForClient()));
 
-  taskSettings = () => serviceEffect(() => this.agentData.loadTaskConfiguration());
+  taskSettings = () =>
+    serviceEffect(async () => sanitizeTaskConfigurationView(await this.agentData.loadTaskConfiguration()));
 
   updateTaskSettings = (input: unknown) =>
     serviceEffect(async () => {
+      assertTaskSettingsWritable(input);
       let configuration;
       try {
         configuration = parseTaskConfiguration(input);
       } catch (error) {
         throw new ApiError(400, "invalid_task_settings", (error as Error).message);
+      }
+      if (isEnterpriseModelManaged()) {
+        const sanitized = sanitizeTaskConfigurationView(configuration);
+        return sanitizeTaskConfigurationView(await this.agentData.writeTaskConfiguration(sanitized));
       }
       for (const profile of configuration.executorProfiles)
         await this.computerJson("/v1/inference/settings/verify", {
@@ -69,6 +87,9 @@ export class SettingsService {
 
   serverSettings = (providerId?: string) =>
     serviceEffect(async (): Promise<ServerSettingsView> => {
+      if (isEnterpriseModelManaged()) {
+        return sanitizeServerSettingsView();
+      }
       const inference = await this.agentData.loadInferenceSettings({ allowUnconfigured: true });
       const selectedProvider = providerId ?? inference.providerId;
       const query = new URLSearchParams({ provider: selectedProvider });
@@ -80,6 +101,7 @@ export class SettingsService {
 
   updateInferenceSettings = (input: unknown) =>
     serviceEffect(async (): Promise<ServerInferenceSettings> => {
+      assertModelConfigWritable("inference_settings");
       const settings = parseInferenceInput(input);
       await this.computerJson(COMPUTER_API_PATHS.inferenceSettingsVerify, {
         method: "POST",
@@ -91,6 +113,7 @@ export class SettingsService {
   /** Sends one tiny request to the model, so a sign-in is proven rather than assumed. */
   testInference = (input: unknown) =>
     serviceEffect(async (): Promise<InferenceTestResult> => {
+      assertModelConfigWritable("inference_test");
       // No body, or an empty one, tests the saved model.
       const empty =
         input === null ||
@@ -139,40 +162,46 @@ export class SettingsService {
     });
 
   startInferenceProviderAuth = (providerId: string, authType: "api_key" | "oauth") =>
-    serviceEffect(() =>
-      this.computerJson<InferenceProviderAuthSessionView>(
+    serviceEffect(() => {
+      assertModelConfigWritable("inference_provider_auth");
+      return this.computerJson<InferenceProviderAuthSessionView>(
         `/v1/inference/providers/${encodeURIComponent(providerId)}/auth-sessions`,
         { method: "POST", body: JSON.stringify({ authType }) }
-      )
-    );
+      );
+    });
 
   inferenceProviderAuthSession = (sessionId: string) =>
-    serviceEffect(() =>
-      this.computerJson<InferenceProviderAuthSessionView>(
+    serviceEffect(() => {
+      assertModelConfigWritable("inference_provider_auth");
+      return this.computerJson<InferenceProviderAuthSessionView>(
         `/v1/inference/auth-sessions/${encodeURIComponent(sessionId)}`,
         { method: "GET" }
-      )
-    );
+      );
+    });
 
   respondToInferenceProviderAuth = (sessionId: string, promptId: string, value: string) =>
-    serviceEffect(() =>
-      this.computerJson<InferenceProviderAuthSessionView>(
+    serviceEffect(() => {
+      assertModelConfigWritable("inference_provider_auth");
+      return this.computerJson<InferenceProviderAuthSessionView>(
         `/v1/inference/auth-sessions/${encodeURIComponent(sessionId)}/respond`,
         { method: "POST", body: JSON.stringify({ promptId, value }) }
-      )
-    );
+      );
+    });
 
   cancelInferenceProviderAuth = (sessionId: string) =>
-    serviceEffect(() =>
-      this.computerJson(`/v1/inference/auth-sessions/${encodeURIComponent(sessionId)}`, {
+    serviceEffect(() => {
+      assertModelConfigWritable("inference_provider_auth");
+      return this.computerJson(`/v1/inference/auth-sessions/${encodeURIComponent(sessionId)}`, {
         method: "DELETE",
-      })
-    );
+      });
+    });
 
-  inferenceProviderPresets = () => serviceEffect(async () => INFERENCE_PROVIDER_PRESETS);
+  inferenceProviderPresets = () =>
+    serviceEffect(async () => (isEnterpriseModelManaged() ? [] : INFERENCE_PROVIDER_PRESETS));
 
   addInferenceProvider = (input: unknown) =>
     serviceEffect(async (): Promise<AddInferenceProviderResult> => {
+      assertModelConfigWritable("inference_custom_provider");
       const value = (typeof input === "object" && input !== null ? input : {}) as Record<
         string,
         unknown
@@ -217,21 +246,23 @@ export class SettingsService {
     });
 
   removeInferenceProvider = (providerId: string) =>
-    serviceEffect(() =>
-      this.computerJson(COMPUTER_API_PATHS.inferenceCustomProvider(providerId), {
+    serviceEffect(() => {
+      assertModelConfigWritable("inference_custom_provider");
+      return this.computerJson(COMPUTER_API_PATHS.inferenceCustomProvider(providerId), {
         method: "DELETE",
-      })
-    );
+      });
+    });
 
   disconnectInferenceProvider = (providerId: string) =>
-    serviceEffect(() =>
-      this.computerJson(`/v1/inference/providers/${encodeURIComponent(providerId)}`, {
+    serviceEffect(() => {
+      assertModelConfigWritable("inference_provider_disconnect");
+      return this.computerJson(`/v1/inference/providers/${encodeURIComponent(providerId)}`, {
         method: "DELETE",
-      })
-    );
+      });
+    });
 
   updateSidebarPreferences = (input: unknown) =>
-    serviceEffect(() => this.agentData.writeSidebarPreferences(input));
+    serviceEffect(async () => sanitizeRootSettingsView(await this.agentData.writeSidebarPreferences(input)));
 
   activeAgent = () => serviceEffect(() => this.agentData.loadActiveAgentId());
 

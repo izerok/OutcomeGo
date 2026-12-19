@@ -10,6 +10,7 @@ import type { InstallationManifest, InstallationPaths } from "./config";
 import { installationExists, readManifest } from "./config";
 import { PROJECT_NAME } from "./constants";
 import { type ComposeProject, requireComposeProject } from "./docker";
+import { assertPersonalInstallationForModelMutation } from "./enterprise-guard";
 import { CliError } from "./errors";
 import { providerDisplayName } from "./model-provider-options";
 import type { CommandRunner } from "./process";
@@ -91,6 +92,7 @@ const currentSelection = (project: ComposeProject) => {
 };
 
 export const providerListCommand = (paths: InstallationPaths, runner: CommandRunner): void => {
+  assertPersonalInstallationForModelMutation(paths, "provider list");
   const project = projectFor(paths, runner);
   const selected = currentSelection(project).providerId;
   const providers = jsonCommand<ProviderRow[]>(project, ["providers"]);
@@ -102,6 +104,7 @@ export const modelListCommand = (
   runner: CommandRunner,
   providerId?: string
 ): void => {
+  assertPersonalInstallationForModelMutation(paths, "model list");
   const project = projectFor(paths, runner);
   const selected = currentSelection(project);
   const catalog = jsonCommand<{ providers: ProviderRow[]; models: ModelRow[] }>(project, [
@@ -163,6 +166,7 @@ export const providerLoginCommand = async (
   options: Pick<CliOptions, "providerId" | "authType"> = {},
   suppliedPrompter?: SetupPrompter
 ): Promise<void> => {
+  assertPersonalInstallationForModelMutation(paths, "provider login");
   const project = projectFor(paths, runner);
   const providerId = options.providerId || currentSelection(project).providerId;
   const providers = jsonCommand<ProviderRow[]>(project, ["providers"]);
@@ -230,6 +234,7 @@ export const providerLogoutCommand = (
   runner: CommandRunner,
   providerId?: string
 ): void => {
+  assertPersonalInstallationForModelMutation(paths, "provider logout");
   const project = projectFor(paths, runner);
   const selected = currentSelection(project).providerId;
   const provider = providerId || selected;
@@ -243,6 +248,7 @@ export const providerAddCommand = async (
   options: CliOptions,
   suppliedPrompter?: SetupPrompter
 ): Promise<void> => {
+  assertPersonalInstallationForModelMutation(paths, "provider add");
   const project = projectFor(paths, runner);
   const input = {
     id: options.providerId,
@@ -274,6 +280,7 @@ export const providerRemoveCommand = (
   runner: CommandRunner,
   providerId: string
 ): void => {
+  assertPersonalInstallationForModelMutation(paths, "provider remove");
   const project = projectFor(paths, runner);
   if (currentSelection(project).providerId === providerId) {
     throw new CliError("Select a model from another provider before removing the active provider");
@@ -287,6 +294,7 @@ export const modelUseCommand = async (
   runner: CommandRunner,
   options: Pick<CliOptions, "providerId" | "modelId" | "thinking">
 ): Promise<void> => {
+  assertPersonalInstallationForModelMutation(paths, "model use");
   const providerId = options.providerId;
   const modelId = options.modelId;
   if (!providerId || !modelId)

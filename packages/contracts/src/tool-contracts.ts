@@ -659,6 +659,11 @@ const FIRST_PARTY_HINTS: Readonly<Record<string, string>> = {
   RequestUserForm: "Show the user an in-chat form; the host fills the box browser with their answers.",
   SearchIMessages: "Search the text of the user's Messages history.",
   SearchPlugins: "Search installable plugins/connectors when a task needs a service.",
+  SearchEnterpriseTemplates: "Enterprise mode: search Hub-approved enterprise templates and enterprise skills (use this instead of SearchPlugins for company templates).",
+  GetEnterpriseTemplate: "Enterprise mode: inspect full instructions, skills, standardized knowledge pack files, and admitted plugins of an enterprise template.",
+  InstallEnterpriseTemplate: "Enterprise mode: install an enterprise template's skills & read-only knowledge files onto this bot (apply_to_self) or create a dedicated role bot (create_bot).",
+  InstallEnterpriseSkill: "Enterprise mode: install a standalone Hub-approved enterprise skill into managed enterprise-skills storage for immediate use.",
+  InvokeEnterpriseTemplate: "Enterprise mode: execute a task immediately using a live-checked enterprise template (inline instructions/skills/knowledge, or delegate_bot).",
   SendIMessage: "Send a message from the user's Mac, as the user.",
   StopSubagent: "Abort a running background subagent.",
   // No cloud subagents in OutcomeGo.

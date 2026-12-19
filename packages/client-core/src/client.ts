@@ -123,6 +123,10 @@ import {
 import { createJsonTransport } from "./http";
 import { createLibraryClient } from "./library";
 import { createUserLocationClient, type UserLocationClientOptions } from "./user-location";
+import { createEnterpriseCollabClient } from "./enterprise-collab-client";
+import { createEnterpriseTemplateClient } from "./enterprise-template-client";
+import { createWorkspaceModelClient } from "./workspace-model-client";
+import { createExecutionEnvironmentClient } from "./execution-environment-client";
 
 /** A Mac's send settings: skip every approval card, or only for allowed recipients. */
 export interface MachineMessagesSettings { machineId: string; sendWithoutAsking: boolean; allowedRecipients: Array<{ recipient: string; recipientName: string | null }> }
@@ -157,6 +161,10 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
   const transport = createJsonTransport(options);
   const location = createUserLocationClient(options);
   const library = createLibraryClient(transport);
+  const workspaceModel = createWorkspaceModelClient(transport);
+  const executionEnvironment = createExecutionEnvironmentClient(transport);
+  const enterpriseCollab = createEnterpriseCollabClient(transport);
+  const enterpriseTemplates = createEnterpriseTemplateClient(transport);
   const createId = options.createId ?? fallbackId;
   const timeZone = options.timeZone ?? fallbackTimeZone;
 
@@ -199,6 +207,13 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
     const query = params.size > 0 ? `?${params}` : "";
     return `${transport.baseUrl}/api/v0/assets/${encodeURIComponent(assetId)}${query}`;
   }
+
+  const withComputerId = (path: string, computerId?: string | null): string => {
+    const id = computerId?.trim();
+    if (!id) return path;
+    const separator = path.includes("?") ? "&" : "?";
+    return `${path}${separator}computerId=${encodeURIComponent(id)}`;
+  };
 
   return {
     userLocation: location.userLocation,
@@ -251,28 +266,58 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
         body: audio,
         signal,
       }),
-    machines: () => transport.request<Array<{machineId:string;label:string;bridgeUrl:string|null;transport?:string;connected:boolean;enabled:boolean;lastSeenAt:string|null;messages:"ready"|"needs_permission"|"off"|"unavailable";messagesPermissions:{fullDiskAccess:boolean;automation:string;contacts:string}|null}>>("/api/v0/server-settings/machines"),
+    machines: () => transport.request<Array<{machineId:string;label:string;deviceKind?:"desktop"|"mobile";bridgeUrl:string|null;transport?:string;connected:boolean;enabled:boolean;lastSeenAt:string|null;messages:"ready"|"needs_permission"|"off"|"unavailable";messagesPermissions:{fullDiskAccess:boolean;automation:string;contacts:string}|null}>>("/api/v0/server-settings/machines"),
     machineMessages: (machineId:string) => transport.request<MachineMessagesSettings>(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}/messages`),
     updateMachineMessages: (machineId:string, input:{sendWithoutAsking?:boolean;removeRecipient?:string}) => transport.request<MachineMessagesSettings>(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}/messages`,{method:"PATCH",body:JSON.stringify(input)}),
-    browserNetwork: () => transport.request<BrowserNetworkView>("/api/v0/server-settings/browser-network"),
-    updateBrowserNetwork: (input: NetworkSettingsUpdate) => transport.request<BrowserNetworkView>("/api/v0/server-settings/browser-network", {method: "PATCH", body: JSON.stringify(input)}),
-    browserNetworkQuality: () => transport.request<NetworkQuality>("/api/v0/server-settings/browser-network/quality", {method: "POST", body: "{}"}),
-    browserNetworkEgress: () => transport.request<NetworkEgress>("/api/v0/server-settings/browser-network/egress", {method: "POST", body: "{}"}),
-    retryBrowserNetwork: () => transport.request<BrowserNetworkView>("/api/v0/server-settings/browser-network/retry", {method: "POST", body: "{}"}),
-    computerDisplay: () => transport.request<{width:number;height:number}>("/api/v0/server-settings/computer-display"),
-    saveComputerDisplay: (value:{width:number;height:number}) => transport.request<{width:number;height:number}>("/api/v0/server-settings/computer-display",{method:"PATCH",body:JSON.stringify(value)}),
-    computerNetworkPolicy: () =>
-      transport.request<import("@outcomego/contracts").ComputerNetworkPolicyView>(
-        "/api/v0/server-settings/computer-network-policy"
+    browserNetwork: (computerId?: string | null) =>
+      transport.request<BrowserNetworkView>(
+        withComputerId("/api/v0/server-settings/browser-network", computerId)
       ),
-    updateComputerNetworkPolicy: (input: import("@outcomego/contracts").ComputerNetworkPolicyUpdate) =>
+    updateBrowserNetwork: (input: NetworkSettingsUpdate, computerId?: string | null) =>
+      transport.request<BrowserNetworkView>(
+        withComputerId("/api/v0/server-settings/browser-network", computerId),
+        { method: "PATCH", body: JSON.stringify(input) }
+      ),
+    browserNetworkQuality: (computerId?: string | null) =>
+      transport.request<NetworkQuality>(
+        withComputerId("/api/v0/server-settings/browser-network/quality", computerId),
+        { method: "POST", body: "{}" }
+      ),
+    browserNetworkEgress: (computerId?: string | null) =>
+      transport.request<NetworkEgress>(
+        withComputerId("/api/v0/server-settings/browser-network/egress", computerId),
+        { method: "POST", body: "{}" }
+      ),
+    retryBrowserNetwork: (computerId?: string | null) =>
+      transport.request<BrowserNetworkView>(
+        withComputerId("/api/v0/server-settings/browser-network/retry", computerId),
+        { method: "POST", body: "{}" }
+      ),
+    computerDisplay: (computerId?: string | null) =>
+      transport.request<{ width: number; height: number }>(
+        withComputerId("/api/v0/server-settings/computer-display", computerId)
+      ),
+    saveComputerDisplay: (value: { width: number; height: number }, computerId?: string | null) =>
+      transport.request<{ width: number; height: number }>(
+        withComputerId("/api/v0/server-settings/computer-display", computerId),
+        { method: "PATCH", body: JSON.stringify(value) }
+      ),
+    computerNetworkPolicy: (computerId?: string | null) =>
       transport.request<import("@outcomego/contracts").ComputerNetworkPolicyView>(
-        "/api/v0/server-settings/computer-network-policy",
+        withComputerId("/api/v0/server-settings/computer-network-policy", computerId)
+      ),
+    updateComputerNetworkPolicy: (
+      input: import("@outcomego/contracts").ComputerNetworkPolicyUpdate,
+      computerId?: string | null
+    ) =>
+      transport.request<import("@outcomego/contracts").ComputerNetworkPolicyView>(
+        withComputerId("/api/v0/server-settings/computer-network-policy", computerId),
         { method: "PATCH", body: JSON.stringify(input) }
       ),
     registerMachine: (bridgeUrl:string) => transport.request("/api/v0/server-settings/machines",{method:"POST",body:JSON.stringify({bridgeUrl})}),
     setMachineEnabled: (machineId:string, enabled:boolean) => transport.request(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}`,{method:"PATCH",body:JSON.stringify({enabled})}),
     removeMachine: (machineId:string) => transport.request(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}`,{method:"DELETE"}),
+    cleanupMachines: (input?:{mode?:"offline"|"duplicates";excludeMachineId?:string}) => transport.request<{removedCount:number;removedMachineIds:string[]}>("/api/v0/server-settings/machines/cleanup",{method:"POST",body:JSON.stringify(input ?? {})}),
     automationWebhooks: () => transport.request<AutomationWebhookView[]>("/api/v0/server-settings/automation-webhooks"),
     saveAutomationWebhook: (input: AutomationWebhookInput) => transport.request<AutomationWebhookView>("/api/v0/server-settings/automation-webhooks",{method:"POST",body:JSON.stringify(input)}),
     removeAutomationWebhook: (id: string) => transport.request<{removed:boolean;notice:string|null}>(`/api/v0/server-settings/automation-webhooks/${encodeURIComponent(id)}`,{method:"DELETE"}),
@@ -730,7 +775,7 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
         method: "PUT",
         body: JSON.stringify({ pngBase64, clientId: createId() }),
       }),
-    /** specs/020: mode/coordinator/policy and the user-editable goal of a group. */
+    /** specs/021: mode/coordinator/policy and the user-editable goal of a group. */
     updateGroupCoordination: (
       channelId: string,
       input: Omit<UpdateGroupCoordinationInput, "clientId"> & { clientId?: string }
@@ -895,6 +940,21 @@ export const createOutcomeGoClient = (options: OutcomeGoClientOptions) => {
           ? { method: "POST", body: JSON.stringify({ expectedRunIds: [...expectedRunIds] }) }
           : { method: "POST" }
       ),
+    getWorkspaceModelPolicy: workspaceModel.getWorkspaceModelPolicy,
+    getPersonalTokenUsage: workspaceModel.getPersonalTokenUsage,
+    getPersonalTokenUsageDetails: workspaceModel.getPersonalTokenUsageDetails,
+    resolvePausedRunVerification: workspaceModel.resolvePausedRunVerification,
+    listExecutionEnvironments: executionEnvironment.listExecutionEnvironments,
+    getExecutionEnvironmentTelemetry: executionEnvironment.getExecutionEnvironmentTelemetry,
+    createPersonalComputer: executionEnvironment.createPersonalComputer,
+    updatePersonalComputer: executionEnvironment.updatePersonalComputer,
+    testPersonalComputer: executionEnvironment.testPersonalComputer,
+    deletePersonalComputer: executionEnvironment.deletePersonalComputer,
+    listEnterpriseComputerImageUpdates: executionEnvironment.listEnterpriseComputerImageUpdates,
+    triggerEnterpriseComputerImageUpgrade:
+      executionEnvironment.triggerEnterpriseComputerImageUpgrade,
+    enterpriseCollab,
+    enterpriseTemplates,
     stopBot: (botId: string) =>
       transport.request<BotStopView>(`/api/v0/bots/${encodeURIComponent(botId)}/stop`, { method: "POST" }),
     busyBots: () => transport.request<BusyBotsView>("/api/v0/system/busy-bots"),

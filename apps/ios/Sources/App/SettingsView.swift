@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Settings pages that other screens open directly.
-enum SettingsRoute: Hashable { case model, imageGeneration, voiceNotes, realtimeVoice, server, updates, devices, calendar }
+enum SettingsRoute: Hashable { case model, tokenUsage, imageGeneration, voiceNotes, realtimeVoice, server, updates, devices, calendar }
 
 struct SettingsView: View {
   @Environment(AppStore.self) private var store
@@ -39,6 +39,10 @@ struct SettingsView: View {
                   .foregroundStyle(NativePalette.muted).lineLimit(1)
                 Text(store.server).font(.system(size: 13)).foregroundStyle(NativePalette.muted)
                   .lineLimit(1)
+                Text(store.activeSpaceBadgeText)
+                  .font(.system(size: 13))
+                  .foregroundStyle(store.isEnterpriseSpace ? NativePalette.link : NativePalette.muted)
+                  .accessibilityIdentifier("settings-space-label")
               }
             }.padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading)
               .contentShape(Rectangle())
@@ -69,36 +73,48 @@ struct SettingsView: View {
           }.accessibilityIdentifier("plugins-settings")
         }
         Section {
-          NavigationLink(value: SettingsRoute.model) {
-            serverRow(
-              "Model", detail: "AI provider and model for all bots",
-              status: modelStatus)
-          }.accessibilityIdentifier("model-settings")
-          NavigationLink("Image generation", value: SettingsRoute.imageGeneration)
-            .accessibilityIdentifier("image-generation-settings")
-          NavigationLink(value: SettingsRoute.voiceNotes) {
-            serverRow(
-              "Voice notes", detail: "Transcription for recorded messages", status: voiceStatus)
-          }.accessibilityIdentifier("voice-settings")
-          NavigationLink(value: SettingsRoute.realtimeVoice) {
-            serverRow("Realtime voice", detail: "Live Bot conversations", status: nil)
-          }.accessibilityIdentifier("realtime-voice-settings")
-          NavigationLink {
-            ProvidersSettingsView()
-          } label: {
-            VStack(alignment: .leading, spacing: 3) {
-              Text("Providers").font(.body)
-              Text("Web search and page fetching").font(.system(size: 13))
-                .foregroundStyle(NativePalette.muted)
-            }.padding(.vertical, 3).frame(maxWidth: .infinity, alignment: .leading)
-              .contentShape(Rectangle())
-          }.accessibilityIdentifier("providers-settings")
+          if store.hidesModelSettings {
+            NavigationLink(value: SettingsRoute.tokenUsage) {
+              serverRow(
+                "Token 用量", detail: "查看本人在当前企业空间的只读 Token 用量",
+                status: nil)
+            }.accessibilityIdentifier("enterprise-token-usage-settings")
+            NavigationLink(value: SettingsRoute.realtimeVoice) {
+              serverRow("Realtime voice", detail: "Live Bot conversations", status: nil)
+            }.accessibilityIdentifier("realtime-voice-settings")
+          } else {
+            NavigationLink(value: SettingsRoute.model) {
+              serverRow(
+                "Model", detail: "AI provider and model for all bots",
+                status: modelStatus)
+            }.accessibilityIdentifier("model-settings")
+            NavigationLink("Image generation", value: SettingsRoute.imageGeneration)
+              .accessibilityIdentifier("image-generation-settings")
+            NavigationLink(value: SettingsRoute.voiceNotes) {
+              serverRow(
+                "Voice notes", detail: "Transcription for recorded messages", status: voiceStatus)
+            }.accessibilityIdentifier("voice-settings")
+            NavigationLink(value: SettingsRoute.realtimeVoice) {
+              serverRow("Realtime voice", detail: "Live Bot conversations", status: nil)
+            }.accessibilityIdentifier("realtime-voice-settings")
+            NavigationLink {
+              ProvidersSettingsView()
+            } label: {
+              VStack(alignment: .leading, spacing: 3) {
+                Text("Providers").font(.body)
+                Text("Web search and page fetching").font(.system(size: 13))
+                  .foregroundStyle(NativePalette.muted)
+              }.padding(.vertical, 3).frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }.accessibilityIdentifier("providers-settings")
+          }
           NavigationLink("Server", value: SettingsRoute.server)
             .accessibilityIdentifier("server-settings")
           NavigationLink("Updates", value: SettingsRoute.updates)
             .accessibilityIdentifier("updates-settings")
         } header: {
-          Text("Server").font(.system(size: 13)).foregroundStyle(NativePalette.faint)
+          Text(store.isEnterpriseSpace ? "企业空间" : "Server").font(.system(size: 13))
+            .foregroundStyle(NativePalette.faint)
         }
         Section {
           NavigationLink("Bot notifications") { notificationSettings }
@@ -168,9 +184,29 @@ struct SettingsView: View {
         .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: SettingsRoute.self) { route in
           switch route {
-          case .model: ModelSettingsView()
-          case .imageGeneration: ImageGenerationSettingsView()
-          case .voiceNotes: VoiceNotesSettingsView()
+          case .model:
+            if store.hidesModelSettings {
+              EnterpriseTokenUsageView()
+            } else {
+              ModelSettingsView()
+            }
+          case .tokenUsage: EnterpriseTokenUsageView()
+          case .imageGeneration:
+            if store.hidesModelSettings {
+              EnterpriseManagedNoticeView(
+                title: "生图能力",
+                detail: "企业空间的图像生成模型由企业 Hub 统一配置与调度，员工端不提供模型修改入口。")
+            } else {
+              ImageGenerationSettingsView()
+            }
+          case .voiceNotes:
+            if store.hidesModelSettings {
+              EnterpriseManagedNoticeView(
+                title: "语音笔记",
+                detail: "企业空间的语音笔记转写服务由企业 Hub 统一配置与计量，员工端不提供转写供应商或密钥设置。")
+            } else {
+              VoiceNotesSettingsView()
+            }
           case .realtimeVoice: RealtimeVoiceSettingsView()
           case .server: BrowserNetworkSettingsView(
             navigate: { path.append($0) }, provider: store.mobileNetworkProvider)
@@ -296,24 +332,31 @@ struct SettingsView: View {
     }.navigationTitle("Bot notifications")
   }
 }
-/// One computer: its name, a status dot, and "Computer · Online now · Messages on".
+/// One device: its name, a status dot, and "Computer/Mobile · Online now · Messages on".
 struct ManagedDeviceRow: View {
   let machine: JSON
-  private static let messagesLabels = ["ready": "Messages on", "needs_permission": "Messages needs permissions", "off": "Messages off"]
+  private static let messagesLabels: [String: LocalizedStringResource] = ["ready": "Messages on", "needs_permission": "Messages needs permissions", "off": "Messages off"]
   var body: some View {
+    let isMobile = machine["deviceKind"].string == "mobile"
     let online = machine["enabled"].bool && machine["connected"].bool
-    let status: String = !machine["enabled"].bool ? "Disabled" : online ? "Online now" : ManageDevicesView.lastOpened(machine["lastSeenAt"].string)
-    let messages: String = Self.messagesLabels[machine["messages"].string].map { " · " + $0 } ?? ""
+    let lastSeen = machine["lastSeenAt"].string
+    let status: String = !machine["enabled"].bool
+      ? L10n.text("Disabled")
+      : online
+        ? L10n.text("Online now")
+        : (isMobile && lastSeen.isEmpty ? L10n.text("Offline") : ManageDevicesView.lastOpened(lastSeen))
+    let kindLabel = isMobile ? L10n.text("Mobile") : L10n.text("Computer")
+    let messages: String = isMobile ? "" : (Self.messagesLabels[machine["messages"].string].map { " · " + L10n.text($0) } ?? "")
     HStack(spacing: 12) {
-      Image(systemName: "desktopcomputer").foregroundStyle(NativePalette.muted)
+      Image(systemName: isMobile ? "iphone" : "desktopcomputer").foregroundStyle(NativePalette.muted)
       VStack(alignment: .leading, spacing: 2) {
         Text(verbatim: machine["label"].string)
         // The dot is part of the text so it stays beside the first line when the status wraps.
         (Text(Image(systemName: "circle.fill")).font(.system(size: 6)).foregroundStyle(online ? Color.green : Color.gray.opacity(0.5))
-          + Text(verbatim: "  Computer · " + status + messages).font(.footnote).foregroundStyle(NativePalette.muted))
+          + Text(verbatim: "  " + kindLabel + " · " + status + messages).font(.footnote).foregroundStyle(NativePalette.muted))
       }
     }.accessibilityElement(children: .ignore)
-      .accessibilityLabel(machine["label"].string + ", Computer, " + status + messages.replacingOccurrences(of: " · ", with: ", "))
+      .accessibilityLabel(machine["label"].string + ", " + kindLabel + ", " + status + messages.replacingOccurrences(of: " · ", with: ", "))
   }
 }
 
@@ -353,7 +396,23 @@ struct ManageDevicesView: View {
       }
     }
   }
+  private func cleanupOffline() {
+    busy = true
+    Task {
+      defer { busy = false }
+      do {
+        _ = try await store.request(
+          "/api/v0/server-settings/machines/cleanup",
+          method: "POST",
+          body: .object(["mode": .string("offline")]))
+        await load()
+      } catch {
+        failure = UserFacingError.message(error)
+      }
+    }
+  }
   var body: some View {
+    let hasOffline = machines.contains { !$0["connected"].bool }
     NativeForm {
       if let failure { InlineFailure(message: failure) }
       Section {
@@ -375,6 +434,12 @@ struct ManageDevicesView: View {
         }
       } footer: {
         Text("Turn on Messages in the desktop app on each Mac, under Settings → Computer.")
+      }
+      if hasOffline {
+        Section {
+          Button("Remove offline devices", role: .destructive) { cleanupOffline() }
+            .disabled(busy)
+        }
       }
     }
     .navigationTitle("Manage devices")
@@ -527,34 +592,36 @@ struct ConversationDetails: View {
               }
             }.listRowBackground(NativePalette.assistant)
             if let currentBot = bot {
-              Section {
-                NavigationLink {
-                  BotModelSettingsView(botID: currentBot.id)
-                } label: {
-                  HStack(spacing: 14) {
-                    Image(systemName: "slider.horizontal.3").font(.system(size: 17))
-                      .foregroundStyle(NativePalette.muted).frame(width: 20)
-                    VStack(alignment: .leading, spacing: 2) {
-                      Text("Model")
-                      Text(botModelSummary(currentBot))
-                        .font(.footnote)
-                        .foregroundStyle(
-                          currentBot.inferenceFallback != nil ? NativePalette.warning : NativePalette.muted)
-                        .lineLimit(1)
+              if !store.hidesModelSettings {
+                Section {
+                  NavigationLink {
+                    BotModelSettingsView(botID: currentBot.id)
+                  } label: {
+                    HStack(spacing: 14) {
+                      Image(systemName: "slider.horizontal.3").font(.system(size: 17))
+                        .foregroundStyle(NativePalette.muted).frame(width: 20)
+                      VStack(alignment: .leading, spacing: 2) {
+                        Text("Model")
+                        Text(botModelSummary(currentBot))
+                          .font(.footnote)
+                          .foregroundStyle(
+                            currentBot.inferenceFallback != nil ? NativePalette.warning : NativePalette.muted)
+                          .lineLimit(1)
+                      }
                     }
                   }
-                }
-                .accessibilityIdentifier("profile-model-settings")
-              } footer: {
-                if currentBot.inferenceFallback != nil {
-                  Text("Configured model is unavailable; falling back cleanly.")
-                    .foregroundStyle(NativePalette.warning)
-                } else if let effective = currentBot.effectiveModel {
-                  Text(L10n.text("Effective model") + ": " + BotModelSettingsView.formatEffectiveModel(effective))
-                } else {
-                  Text("Choose a dedicated model suited to this bot's role, or clear to follow global settings.")
-                }
-              }.listRowBackground(NativePalette.assistant)
+                  .accessibilityIdentifier("profile-model-settings")
+                } footer: {
+                  if currentBot.inferenceFallback != nil {
+                    Text("Configured model is unavailable; falling back cleanly.")
+                      .foregroundStyle(NativePalette.warning)
+                  } else if let effective = currentBot.effectiveModel {
+                    Text(L10n.text("Effective model") + ": " + BotModelSettingsView.formatEffectiveModel(effective))
+                  } else {
+                    Text("Choose a dedicated model suited to this bot's role, or clear to follow global settings.")
+                  }
+                }.listRowBackground(NativePalette.assistant)
+              }
 
               if let imageEnabled = currentBot.imageGenerationEnabled {
                 Section {
@@ -572,7 +639,7 @@ struct ConversationDetails: View {
                   .disabled(savingImageGeneration)
                   .accessibilityIdentifier("profile-image-generation-toggle")
 
-                  if imageEnabled && imageGenerationConfigured == false {
+                  if !store.hidesModelSettings && imageEnabled && imageGenerationConfigured == false {
                     NavigationLink {
                       ImageGenerationSettingsView()
                     } label: {
@@ -582,12 +649,13 @@ struct ConversationDetails: View {
                     .accessibilityIdentifier("profile-configure-image-generation")
                   }
                 } footer: {
-                  if imageEnabled && imageGenerationConfigured == false {
+                  if !store.hidesModelSettings && imageEnabled && imageGenerationConfigured == false {
                     Text("Configure a generation model in Settings → Image generation first.")
                   }
                 }
                 .listRowBackground(NativePalette.assistant)
                 .task(id: "\(currentBot.id):\(imageEnabled)") {
+                  guard !store.hidesModelSettings else { return }
                   await refreshImageGenerationConfigured(enabled: imageEnabled)
                 }
               }

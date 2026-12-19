@@ -1,15 +1,37 @@
 import { lazy, Suspense, useEffect, useState } from "react";
+import { getActivePartitionHash, isEnterpriseSpace } from "../../client/auth";
 import { API_BASE } from "../../client/http";
+import {
+  readPartitionedStorageItem,
+  writePartitionedStorageItem,
+} from "../../lib/space-partition";
 import { timeoutMessage } from "../../lib/request-errors";
 import { useI18n } from "../../lib/i18n";
 
-/** True until setup has finished for the server (App.tsx keeps the same flag). */
+/** True until setup has finished for the active space partition (App.tsx keeps the same flag). */
 export const isFirstRun = (apiBase: string = API_BASE): boolean => {
   try {
-    return localStorage.getItem(`outcomego:onboarding-finished:${apiBase}`) !== "1";
+    return (
+      readPartitionedStorageItem(
+        globalThis.localStorage,
+        getActivePartitionHash(),
+        "onboarding-finished",
+        `outcomego:onboarding-finished:${apiBase}`,
+        !isEnterpriseSpace()
+      ) !== "1"
+    );
   } catch {
     return false;
   }
+};
+
+export const markOnboardingFinished = (): void => {
+  writePartitionedStorageItem(
+    globalThis.localStorage,
+    getActivePartitionHash(),
+    "onboarding-finished",
+    "1"
+  );
 };
 
 /**
@@ -49,10 +71,12 @@ const patienceLeft = () => PATIENCE_MS - (performance.now() - (checkingSince ?? 
 export function FirstRunShell({
   serverCheck = false,
   problem = null,
+  awaitingEnterpriseInstance = false,
   onRetry,
 }: {
   serverCheck?: boolean;
   problem?: string | null;
+  awaitingEnterpriseInstance?: boolean;
   onRetry?: () => unknown;
 }) {
   if (serverCheck) checkingSince ??= performance.now();
@@ -78,6 +102,7 @@ export function FirstRunShell({
   return (
     <Suspense fallback={<EmptyFrame />}>
       <ServerCheckPreview
+        awaitingEnterpriseInstance={awaitingEnterpriseInstance}
         onRetry={retry}
         problem={problem ?? (late ? timeoutMessage() : null)}
         retrying={retrying}

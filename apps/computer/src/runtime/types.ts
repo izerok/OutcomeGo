@@ -4,8 +4,12 @@ import type {
   PiModelRef,
   PiReasoningLevel,
   PluginDynamicNamespace,
+  RetryBudget,
+  RuntimeEngine,
   SubagentType,
 } from "@outcomego/contracts";
+import type { BrowserProfileMode, TargetComputerContext } from "@outcomego/contracts/execution-environment";
+import type { ComputerEnterprisePolicyEnvelope } from "@outcomego/contracts/service-protocol";
 import type { BotArchiveBlob, BotMessage } from "../bot-compaction";
 import type { ComputerEventQueue } from "../computer-event-queue";
 import type { DynamicToolDefinition } from "../dynamic-tool-gateway";
@@ -18,6 +22,9 @@ export interface ActiveTurn {
   taskConfiguration?: TaskConfiguration;
   /** A connected Mac had Messages turned on when the turn started, so the Messages tools are offered. */
   messagesAvailable?: boolean;
+  /** A connected Mac had screen control turned on when the turn started (personal space only). */
+  disableHostScreen?: boolean;
+  screenAvailable?: boolean;
   pluginRuntimePackages?: readonly import("@outcomego/plugin-sdk").PluginRuntimePackage[];
   pluginAbortController?: AbortController;
   closePluginSession?: () => Promise<void>;
@@ -36,6 +43,10 @@ export interface ActiveTurn {
   subagentType: SubagentType | null;
   modelRef: PiModelRef;
   reasoning: PiReasoningLevel;
+  /** Explicit context window cap in tokens configured in Model settings. */
+  contextWindowLimit?: number;
+  /** Explicit auto-compaction trigger ratio (e.g. 0.8 for 80%) configured in Model settings. */
+  compactionRatio?: number;
   cwd: string;
   instructions: string;
   userInfoMessage: BotMessage | null;
@@ -58,9 +69,9 @@ export interface ActiveTurn {
   outcomesEnabled: boolean;
   /** A member's turn in a group chat: the group task board tools are offered (specs/010). */
   groupTasksEnabled: boolean;
-  /** A member's turn in a coordinated group: the coordination tools are offered (specs/020). */
+  /** A member's turn in a coordinated group: the coordination tools are offered (specs/021). */
   groupCoordinationEnabled: boolean;
-  /** This bot coordinates the group: coordinator-only tools are offered only then (specs/020). */
+  /** This bot coordinates the group: coordinator-only tools are offered only then (specs/021). */
   isGroupCoordinator: boolean;
   /** A group room woke this bot: it owes the room the same opening acknowledgement as a private turn. */
   groupTurn?: boolean;
@@ -157,6 +168,20 @@ export interface ActiveTurn {
   cancelSource?: import("./turn-end").CancelSource;
   /** Epoch milliseconds when the turn was accepted. */
   turnStartedAt?: number;
+  /** Runtime engine executing this turn ("pi" default, "acp" reserved). */
+  runtimeEngine?: RuntimeEngine;
+  /** Enterprise model/space governance policy when running in an enterprise space. */
+  enterprisePolicy?: ComputerEnterprisePolicyEnvelope | null;
+  /** Single-layer retry budget coordinating Pi, stream deadlines, and Hub 003. */
+  retryBudget?: RetryBudget | null;
+  /** Reserved target-computer context for 017.5 multi-computer routing. */
+  targetComputerContext?: TargetComputerContext | null;
+  /** Effective browser profile isolation mode ("shared" default, "isolated" for dedicated/sensitive bots). */
+  browserProfileMode?: BrowserProfileMode;
+  /** Canonical directory scope root enforcing workspace containment for isolated bots. */
+  directoryScope?: string;
+  /** Explicit headless marker: when false, screen/browser initialization and tools are strictly forbidden. */
+  desktopRequired?: boolean;
 }
 
 export interface RuntimeDynamicTool extends DynamicToolDefinition {

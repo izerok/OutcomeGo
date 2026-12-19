@@ -7,19 +7,95 @@ import {
   type OpusEncoderHandle,
 } from "libopus-wasm";
 import { translateCurrent } from "./i18n-catalog";
-import { openMicrophone } from "./microphone";
+import { microphoneErrorMessage, openMicrophone } from "./microphone";
 import {
   decodeVoiceFrame,
   encodeVoiceFrame,
-  VOICE_FRAME_MS,
   VOICE_INPUT_SAMPLE_RATE,
   VOICE_OUTPUT_SAMPLE_RATE,
 } from "@outcomego/contracts/voice";
 
-const CAPTURE_WORKLET_URL = new URL(
-  `${import.meta.env.BASE_URL}worklets/live-voice-capture.js`,
-  document.baseURI
-);
+const resolveCaptureWorkletUrl = (): URL =>
+  new URL(
+    `${import.meta.env?.BASE_URL ?? "/"}worklets/live-voice-capture.js`,
+    typeof document !== "undefined" ? document.baseURI : "http://localhost/"
+  );
+
+export type MicrophoneCapabilityStatus = "available" | "insecure_context" | "unsupported";
+
+export interface MicrophoneCapabilityAssessment {
+  status: MicrophoneCapabilityStatus;
+  canCapture: boolean;
+  isSecureContext: boolean;
+  hasGetUserMedia: boolean;
+}
+
+/**
+ * Determines microphone capture capability from browser runtime primitives
+ * (secure context + mediaDevices.getUserMedia), never from platform strings.
+ */
+export function assessMicrophoneCapability(env?: {
+  isSecureContext?: boolean;
+  hasGetUserMedia?: boolean;
+}): MicrophoneCapabilityAssessment {
+  const isSecureContext =
+    env?.isSecureContext !== undefined
+      ? env.isSecureContext
+      : typeof window !== "undefined"
+        ? window.isSecureContext !== false
+        : true;
+  const hasGetUserMedia =
+    env?.hasGetUserMedia !== undefined
+      ? env.hasGetUserMedia
+      : typeof navigator !== "undefined" &&
+        typeof navigator.mediaDevices?.getUserMedia === "function";
+
+  if (!isSecureContext) {
+    return {
+      status: "insecure_context",
+      canCapture: false,
+      isSecureContext: false,
+      hasGetUserMedia,
+    };
+  }
+  if (!hasGetUserMedia) {
+    return {
+      status: "unsupported",
+      canCapture: false,
+      isSecureContext: true,
+      hasGetUserMedia: false,
+    };
+  }
+  return {
+    status: "available",
+    canCapture: true,
+    isSecureContext: true,
+    hasGetUserMedia: true,
+  };
+}
+
+export function formatVoiceMicrophoneError(
+  error: unknown,
+  capability: MicrophoneCapabilityAssessment = assessMicrophoneCapability()
+): string {
+  if (capability.status === "insecure_context") {
+    return translateCurrent(
+      "Microphone capture requires HTTPS or localhost. Open this workspace over HTTPS or localhost to use realtime voice; text chat continues to work."
+    );
+  }
+  if (capability.status === "unsupported") {
+    return translateCurrent(
+      "This browser does not support microphone capture. Text chat continues to work normally."
+    );
+  }
+  const name = error instanceof Error ? error.name : "";
+  if (name === "NotAllowedError" || name === "SecurityError") {
+    return translateCurrent(
+      "Microphone access was blocked. Allow microphone permission in your browser site settings and system privacy settings, then try again. Text chat continues to work."
+    );
+  }
+  return microphoneErrorMessage(error);
+}
 
 export interface LiveVoiceAudioEvents {
   onFrame?: (frame: Uint8Array) => void;
@@ -31,6 +107,268 @@ export interface LiveVoiceAudioEvents {
 
 /** Gaps between frames of one message are shorter than this; a longer silence means the speaker finished. */
 const PLAYBACK_IDLE_MS = 450;
+const PLAYBACK_START_LEAD_S = 0.02;
+
+export interface PlaybackSourceHandle {
+  stop: (when: number) => void;
+  clearOnEnded: () => void;
+}
+
+export interface PlaybackBackend {
+  currentTime: () => number;
+  schedule: (
+    samples: Float32Array,
+    startAt: number,
+    onEnded: () => void
+  ) => PlaybackSourceHandle;
+}
+
+interface ScheduledPlaybackItem {
+  generation: number;
+  sequence: number;
+  samples: Float32Array;
+  startAt: number;
+  duration: number;
+  handle: PlaybackSourceHandle;
+  acked: boolean;
+}
+
+interface HeldPlaybackItem {
+  generation: number;
+  sequence: number;
+  samples: Float32Array;
+}
+
+export interface PlaybackSchedulerEvents {
+  onPlaybackAck?: (generation: number, sequence: number) => void;
+  onPlaybackStopped?: () => void;
+  onPlaybackIdle?: () => void;
+}
+
+/**
+ * Manages ordered output frame playback with lossless hold/resume cursor freezing
+ * and generation invalidation, independent of the microphone capture graph.
+ */
+export class PlaybackOutputScheduler {
+  private playbackCursor = 0;
+  private scheduledItems = new Set<ScheduledPlaybackItem>();
+  private heldItems: HeldPlaybackItem[] = [];
+  private heldGen: number | null = null;
+  private stoppedGen = -1;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
+
+  constructor(
+    private readonly backend: PlaybackBackend,
+    private readonly events: PlaybackSchedulerEvents = {},
+    private readonly sampleRate: number = VOICE_OUTPUT_SAMPLE_RATE,
+    private readonly idleMs: number = PLAYBACK_IDLE_MS
+  ) {}
+
+  get isHeld(): boolean {
+    return this.heldGen !== null;
+  }
+
+  get heldGeneration(): number | null {
+    return this.heldGen;
+  }
+
+  get stoppedGeneration(): number {
+    return this.stoppedGen;
+  }
+
+  get scheduledCount(): number {
+    return this.scheduledItems.size;
+  }
+
+  get heldCount(): number {
+    return this.heldItems.length;
+  }
+
+  enqueueFrame(generation: number, sequence: number, samples: Float32Array): void {
+    if (this.closed || generation <= this.stoppedGen || samples.length === 0) return;
+
+    if (this.heldGen !== null) {
+      if (generation === this.heldGen) {
+        this.heldItems.push({ generation, sequence, samples });
+        return;
+      }
+      if (generation < this.heldGen) {
+        return;
+      }
+      // A strictly newer generation supersedes any older hold state.
+      this.heldGen = null;
+      this.heldItems = [];
+    }
+
+    this.scheduleItem(generation, sequence, samples);
+  }
+
+  /**
+   * Freezes playback for `generation` at the current audio clock, preserving the
+   * unplayed remainder of the active frame and all queued unplayed frames without
+   * dropping them or triggering false playback acks.
+   */
+  hold(generation: number): boolean {
+    if (this.closed || generation <= this.stoppedGen) return false;
+    if (this.heldGen === generation) return true;
+
+    this.cancelIdleTimer();
+    const now = this.backend.currentTime();
+    const ordered = [...this.scheduledItems].sort((a, b) => a.sequence - b.sequence);
+    const preserved: HeldPlaybackItem[] = [];
+
+    for (const item of ordered) {
+      item.handle.clearOnEnded();
+      try {
+        item.handle.stop(now);
+      } catch {
+        /* Source may already have ended. */
+      }
+      this.scheduledItems.delete(item);
+
+      if (item.generation !== generation) {
+        continue;
+      }
+
+      const endAt = item.startAt + item.duration;
+      if (now >= endAt) {
+        if (!item.acked) {
+          item.acked = true;
+          this.events.onPlaybackAck?.(item.generation, item.sequence);
+        }
+        continue;
+      }
+
+      if (now > item.startAt) {
+        const playedSamples = Math.min(
+          item.samples.length,
+          Math.floor((now - item.startAt) * this.sampleRate)
+        );
+        const remaining = item.samples.slice(playedSamples);
+        if (remaining.length > 0) {
+          preserved.push({
+            generation: item.generation,
+            sequence: item.sequence,
+            samples: remaining,
+          });
+        } else if (!item.acked) {
+          item.acked = true;
+          this.events.onPlaybackAck?.(item.generation, item.sequence);
+        }
+        continue;
+      }
+
+      preserved.push({
+        generation: item.generation,
+        sequence: item.sequence,
+        samples: item.samples,
+      });
+    }
+
+    // Preserve any items already buffered for this generation after the paused ones.
+    const existing = this.heldItems.filter((item) => item.generation === generation);
+    this.heldItems = [...preserved, ...existing];
+    this.heldGen = generation;
+    this.playbackCursor = now;
+    return true;
+  }
+
+  /**
+   * Resumes a previously held generation from the exact unplayed sample boundary
+   * without replaying already-played frames.
+   */
+  resume(generation: number): boolean {
+    if (this.closed || generation <= this.stoppedGen || this.heldGen !== generation) {
+      return false;
+    }
+
+    const toResume = this.heldItems.filter((item) => item.generation === generation);
+    this.heldItems = [];
+    this.heldGen = null;
+    this.playbackCursor = this.backend.currentTime();
+
+    for (const item of toResume) {
+      this.scheduleItem(item.generation, item.sequence, item.samples);
+    }
+    if (toResume.length === 0 && this.scheduledItems.size === 0) {
+      this.scheduleIdle();
+    }
+    return true;
+  }
+
+  stop(stoppedGeneration?: number): void {
+    if (stoppedGeneration !== undefined) {
+      this.stoppedGen = Math.max(this.stoppedGen, stoppedGeneration);
+    }
+    this.cancelIdleTimer();
+    const now = this.backend.currentTime();
+    for (const item of this.scheduledItems) {
+      item.handle.clearOnEnded();
+      try {
+        item.handle.stop(now);
+      } catch {
+        /* Source may already have ended. */
+      }
+    }
+    this.scheduledItems.clear();
+    this.heldItems = [];
+    this.heldGen = null;
+    this.playbackCursor = now;
+    this.events.onPlaybackStopped?.();
+  }
+
+  close(): void {
+    this.closed = true;
+    this.stop();
+  }
+
+  private scheduleItem(generation: number, sequence: number, samples: Float32Array): void {
+    const now = this.backend.currentTime();
+    this.playbackCursor = Math.max(this.playbackCursor, now + PLAYBACK_START_LEAD_S);
+    const startAt = this.playbackCursor;
+    const duration = samples.length / this.sampleRate;
+    this.playbackCursor += duration;
+    this.cancelIdleTimer();
+
+    const item: ScheduledPlaybackItem = {
+      generation,
+      sequence,
+      samples,
+      startAt,
+      duration,
+      handle: { stop: () => {}, clearOnEnded: () => {} },
+      acked: false,
+    };
+
+    item.handle = this.backend.schedule(samples, startAt, () => {
+      if (!this.scheduledItems.delete(item)) return;
+      if (!item.acked && item.generation > this.stoppedGen) {
+        item.acked = true;
+        this.events.onPlaybackAck?.(item.generation, item.sequence);
+      }
+      if (this.scheduledItems.size === 0 && this.heldGen === null) {
+        this.scheduleIdle();
+      }
+    });
+    this.scheduledItems.add(item);
+  }
+
+  private cancelIdleTimer(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+  }
+
+  private scheduleIdle(): void {
+    this.cancelIdleTimer();
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (!this.closed && this.scheduledItems.size === 0 && this.heldGen === null) {
+        this.events.onPlaybackIdle?.();
+      }
+    }, this.idleMs);
+  }
+}
 
 /**
  * Owns the renderer microphone and speaker graph for a realtime voice session.
@@ -46,16 +384,19 @@ export class LiveVoiceAudio {
   private output: GainNode | null = null;
   private encoder: OpusEncoderHandle | null = null;
   private decoder: OpusDecoderHandle | null = null;
+  private scheduler: PlaybackOutputScheduler | null = null;
   private captureSamples: Float32Array<ArrayBufferLike> = new Float32Array(0);
   private inputSequence = 0;
-  private playbackCursor = 0;
-  private playbackSources = new Set<AudioBufferSourceNode>();
   private microphoneMuted = false;
   private speakerMuted = false;
+  private captureStreaming = true;
   private closed = false;
-  private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly events: LiveVoiceAudioEvents = {}) {}
+
+  get stoppedGeneration(): number {
+    return this.scheduler?.stoppedGeneration ?? -1;
+  }
 
   static supportsNativeOpus(): boolean {
     return typeof AudioEncoder === "function" && typeof AudioDecoder === "function";
@@ -64,7 +405,16 @@ export class LiveVoiceAudio {
   async start(): Promise<{ echoCancellation: boolean; sampleRate: number }> {
     if (this.context) return { echoCancellation: true, sampleRate: this.context.sampleRate };
     this.closed = false;
-    const opened = await openMicrophone();
+    const capability = assessMicrophoneCapability();
+    if (!capability.canCapture) {
+      throw new Error(formatVoiceMicrophoneError(null, capability));
+    }
+    let opened: { stream: MediaStream; usedFallback: boolean };
+    try {
+      opened = await openMicrophone();
+    } catch (error) {
+      throw new Error(formatVoiceMicrophoneError(error, capability));
+    }
     this.stream = opened.stream;
     try {
       const context = new AudioContext({
@@ -72,9 +422,36 @@ export class LiveVoiceAudio {
         sampleRate: VOICE_INPUT_SAMPLE_RATE,
       });
       this.context = context;
-      this.output = context.createGain();
-      this.output.gain.value = 1;
-      this.output.connect(context.destination);
+      const output = context.createGain();
+      output.gain.value = this.speakerMuted ? 0 : 1;
+      output.connect(context.destination);
+      this.output = output;
+      this.scheduler = new PlaybackOutputScheduler(
+        {
+          currentTime: () => context.currentTime,
+          schedule: (samples, startAt, onEnded) => {
+            const buffer = context.createBuffer(1, samples.length, VOICE_OUTPUT_SAMPLE_RATE);
+            buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
+            const node = context.createBufferSource();
+            node.buffer = buffer;
+            node.connect(output);
+            node.onended = onEnded;
+            node.start(startAt);
+            return {
+              stop: (when) => node.stop(when),
+              clearOnEnded: () => {
+                node.onended = null;
+              },
+            };
+          },
+        },
+        {
+          onPlaybackAck: (generation, sequence) =>
+            this.events.onPlaybackAck?.(generation, sequence),
+          onPlaybackStopped: () => this.events.onPlaybackStopped?.(),
+          onPlaybackIdle: () => this.events.onPlaybackIdle?.(),
+        }
+      );
       this.captureSink = context.createGain();
       this.captureSink.gain.value = 0;
       this.captureSink.connect(context.destination);
@@ -119,64 +496,45 @@ export class LiveVoiceAudio {
     if (this.output) this.output.gain.value = muted ? 0 : 1;
   }
 
+  /**
+   * Controls whether captured microphone frames are encoded and emitted upstream.
+   * Used in Push-to-Talk mode so audio is only transmitted during an active press
+   * with zero pre-press buffered audio leakage.
+   */
+  setCaptureStreaming(enabled: boolean): void {
+    this.captureStreaming = enabled;
+    if (!enabled) {
+      this.captureSamples = new Float32Array(0);
+    }
+  }
+
   handleOutputFrame(bytes: Uint8Array): void {
-    if (this.closed || !this.context || !this.decoder || !this.output) return;
+    if (this.closed || !this.decoder || !this.scheduler) return;
     const frame = decodeVoiceFrame(bytes, "output");
+    if (frame.generation <= this.scheduler.stoppedGeneration) return;
     const pcm = this.decoder.decode(frame.payload, { frameSize: 480 });
     const samples = new Float32Array(pcm.length);
     for (let index = 0; index < pcm.length; index += 1) samples[index] = pcm[index]! / 32768;
-    const audio = this.context;
-    const buffer = audio.createBuffer(1, samples.length, VOICE_OUTPUT_SAMPLE_RATE);
-    buffer.copyToChannel(samples, 0);
-    const source = audio.createBufferSource();
-    source.buffer = buffer;
-    source.connect(this.output);
-    const now = audio.currentTime;
-    this.playbackCursor = Math.max(this.playbackCursor, now + 0.02);
-    const startAt = this.playbackCursor;
-    this.playbackCursor += samples.length / VOICE_OUTPUT_SAMPLE_RATE;
-    this.playbackSources.add(source);
-    this.cancelIdleTimer();
-    source.onended = () => {
-      this.playbackSources.delete(source);
-      this.events.onPlaybackAck?.(frame.generation, frame.sequence);
-      if (this.playbackSources.size === 0) this.scheduleIdle();
-    };
-    source.start(startAt);
+    this.scheduler.enqueueFrame(frame.generation, frame.sequence, samples);
   }
 
-  private cancelIdleTimer(): void {
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = null;
+  holdPlayback(generation: number): boolean {
+    return this.scheduler?.hold(generation) ?? false;
   }
 
-  private scheduleIdle(): void {
-    this.cancelIdleTimer();
-    this.idleTimer = setTimeout(() => {
-      this.idleTimer = null;
-      if (!this.closed && this.playbackSources.size === 0) this.events.onPlaybackIdle?.();
-    }, PLAYBACK_IDLE_MS);
+  resumePlayback(generation: number): boolean {
+    return this.scheduler?.resume(generation) ?? false;
   }
 
-  stopPlayback(): void {
-    this.cancelIdleTimer();
-    const now = this.context?.currentTime ?? 0;
-    for (const source of this.playbackSources) {
-      try {
-        source.stop(now);
-      } catch {
-        /* The source may already have ended. */
-      }
-    }
-    this.playbackSources.clear();
-    this.playbackCursor = now;
-    this.events.onPlaybackStopped?.();
+  stopPlayback(stoppedGeneration?: number): void {
+    this.scheduler?.stop(stoppedGeneration);
   }
 
   async close(): Promise<void> {
     if (this.closed && !this.context && !this.stream) return;
     this.closed = true;
-    this.stopPlayback();
+    this.scheduler?.close();
+    this.scheduler = null;
     this.processor?.disconnect();
     this.source?.disconnect();
     this.captureSink?.disconnect();
@@ -203,7 +561,7 @@ export class LiveVoiceAudio {
     const audioWorklet = audioWorkletFor(context);
     if (!source || !sink || !audioWorklet)
       throw new Error(translateCurrent("Voice capture graph is unavailable"));
-    await audioWorklet.addModule(CAPTURE_WORKLET_URL);
+    await audioWorklet.addModule(resolveCaptureWorkletUrl());
     const node = new AudioWorkletNode(context, "outcomego-voice-capture", {
       numberOfInputs: 1,
       numberOfOutputs: 1,
@@ -230,6 +588,10 @@ export class LiveVoiceAudio {
 
   private pushSamples(samples: Float32Array<ArrayBufferLike>, inputRate: number): void {
     if (this.closed || !this.encoder) return;
+    if (!this.captureStreaming) {
+      if (this.captureSamples.length > 0) this.captureSamples = new Float32Array(0);
+      return;
+    }
     const normalized =
       inputRate === VOICE_INPUT_SAMPLE_RATE
         ? samples

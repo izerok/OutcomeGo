@@ -1,5 +1,12 @@
 import { ApiError } from "@outcomego/contracts";
 import { json } from "../http";
+import {
+  assertModelConfigWritable,
+  assertTaskSettingsWritable,
+  isEnterpriseModelManaged,
+  sanitizeRootSettingsView,
+  sanitizeServerSettingsView,
+} from "../services/model-governance";
 import { readPluginWebhookBaseUrl, savePluginWebhookBaseUrl } from "../services/plugin/work-webhook-url";
 import { systemActivity } from "../system-activity";
 import { type RouteContext, run } from "./context";
@@ -11,24 +18,35 @@ export async function settingsRoutes(context: RouteContext): Promise<Response | 
     return json(await systemActivity());
   }
   if (path === "/api/server-settings/computer-network-policy") {
-    if (request.method === "GET") return json(await app.computerNetworkPolicyView());
+    const computerId = context.url.searchParams.get("computerId");
+    if (request.method === "GET") return json(await app.computerNetworkPolicyView(computerId));
     if (request.method === "PATCH")
-      return json(await app.updateComputerNetworkPolicy(await request.json().catch(() => null)));
+      return json(
+        await app.updateComputerNetworkPolicy(await request.json().catch(() => null), computerId)
+      );
   }
   if (path === "/api/server-settings/tasks") {
     if (request.method === "GET") return json(await run(app.taskSettings()));
-    if (request.method === "PATCH") return json(await run(app.updateTaskSettings(await request.json().catch(() => null))));
+    if (request.method === "PATCH") {
+      const body = await request.json().catch(() => null);
+      assertTaskSettingsWritable(body);
+      return json(await run(app.updateTaskSettings(body)));
+    }
   }
   if (path === "/api/machines/enroll" && request.method === "POST") {
     return json(await app.machines.enroll(await request.json(), context.authenticatedSessionId));
   }
   if(path === "/api/server-settings/computer-display") {
-    if(request.method==="GET")return json(await app.machines.display());
-    if(request.method==="PATCH")return json(await app.machines.saveDisplay(await request.json()));
+    const computerId = context.url.searchParams.get("computerId");
+    if(request.method==="GET")return json(await app.machines.display(computerId));
+    if(request.method==="PATCH")return json(await app.machines.saveDisplay(await request.json(), computerId));
   }
   if(path === "/api/server-settings/machines") {
     if(request.method === "GET")return json(await app.machines.list(true));
     if(request.method === "POST")return json(await app.machines.save(await request.json()));
+  }
+  if (path === "/api/server-settings/machines/cleanup" && request.method === "POST") {
+    return json(await app.machines.cleanup(await request.json().catch(() => ({}))));
   }
   const machine=path.match(/^\/api\/server-settings\/machines\/([^/]+)$/);
   if (machine?.[1] && request.method === "PATCH") {
@@ -61,36 +79,48 @@ export async function settingsRoutes(context: RouteContext): Promise<Response | 
   if(webhook?.[1] && webhook[2] && request.method === "POST")return json(await app.automationWebhooks.connect(webhook[1]));
   if (path === "/api/server-settings/web-providers") {
     if (request.method === "GET") return json(await app.webProviders.view());
-    if (request.method === "PATCH")
+    if (request.method === "PATCH") {
+      assertModelConfigWritable("web_providers_settings");
       return json(await app.webProviders.save(await request.json().catch(() => null)));
+    }
   }
-  if (path === "/api/server-settings/web-providers/check" && request.method === "POST")
+  if (path === "/api/server-settings/web-providers/check" && request.method === "POST") {
+    assertModelConfigWritable("web_providers_check");
     return json(await app.webProviders.check(await request.json().catch(() => null)));
+  }
 
   if (path === "/api/server-settings/image-generation") {
     if (request.method === "GET") {
       return json(await app.imageGeneration.view({ catalog: context.url.searchParams.get("catalog") !== "false" }));
     }
-    if (request.method === "PUT")
+    if (request.method === "PUT") {
+      assertModelConfigWritable("image_generation_settings");
       return json(await app.imageGeneration.save(await request.json().catch(() => null)));
+    }
   }
-  if (path === "/api/server-settings/image-generation/test" && request.method === "POST")
+  if (path === "/api/server-settings/image-generation/test" && request.method === "POST") {
+    assertModelConfigWritable("image_generation_test");
     return json(await app.imageGeneration.test(await request.json().catch(() => null)));
+  }
 
   if (request.method === "POST" && path === "/api/server-settings/inference/test") {
+    assertModelConfigWritable("inference_test");
     // An empty body tests the saved model; a body tests a choice before it is applied.
     return json(await run(app.testInference(await request.json().catch(() => null))));
   }
   if (request.method === "POST" && path === "/api/inference-providers") {
+    assertModelConfigWritable("inference_custom_provider");
     return json(await run(app.addInferenceProvider(await request.json().catch(() => null))), 201);
   }
   if (request.method === "PATCH" && path === "/api/server-settings/inference") {
+    assertModelConfigWritable("inference_settings");
     return json(await run(app.updateInferenceSettings(await request.json().catch(() => null))));
   }
   const inferenceProviderAuthStartMatch = path.match(
     /^\/api\/inference-providers\/([^/]+)\/auth-sessions$/
   );
   if (request.method === "POST" && inferenceProviderAuthStartMatch?.[1]) {
+    assertModelConfigWritable("inference_provider_auth");
     const input = (await request.json().catch(() => null)) as { authType?: unknown } | null;
     if (input?.authType !== "api_key" && input?.authType !== "oauth") {
       throw new ApiError(400, "invalid_provider_auth_type", "authType must be api_key or oauth");
@@ -110,6 +140,7 @@ export async function settingsRoutes(context: RouteContext): Promise<Response | 
     /^\/api\/inference-provider-auth-sessions\/([^/]+)\/respond$/
   );
   if (request.method === "POST" && inferenceAuthResponseMatch?.[1]) {
+    assertModelConfigWritable("inference_provider_auth");
     const input = (await request.json().catch(() => null)) as {
       promptId?: unknown;
       value?: unknown;
@@ -146,7 +177,7 @@ export async function settingsRoutes(context: RouteContext): Promise<Response | 
         "Sidebar preferences must be an object"
       );
     }
-    return json(await run(app.updateSidebarPreferences(input)));
+    return json(sanitizeRootSettingsView(await run(app.updateSidebarPreferences(input))));
   }
   if (request.method === "GET" && path === "/api/active-agent") {
     return json({ activeAgentId: await run(app.activeAgent()) });
@@ -159,6 +190,34 @@ export async function settingsRoutes(context: RouteContext): Promise<Response | 
       throw new ApiError(400, "invalid_active_agent", "activeAgentId must be a string");
     }
     return json(await run(app.setActiveAgent(input.activeAgentId)));
+  }
+
+  if (request.method === "GET" && path === "/api/settings") {
+    return json(sanitizeRootSettingsView(await run(app.rootSettings())));
+  }
+  if (request.method === "GET" && path === "/api/server-settings" && isEnterpriseModelManaged()) {
+    return json(sanitizeServerSettingsView());
+  }
+  if (
+    request.method === "GET" &&
+    path === "/api/inference-provider-presets" &&
+    isEnterpriseModelManaged()
+  ) {
+    return json([]);
+  }
+  if (
+    request.method === "DELETE" &&
+    (/^\/api\/inference-custom-providers\/([^/]+)$/.test(path) ||
+      /^\/api\/inference-providers\/([^/]+)$/.test(path) ||
+      /^\/api\/inference-provider-auth-sessions\/([^/]+)$/.test(path))
+  ) {
+    assertModelConfigWritable("inference_provider_mutation");
+  }
+  if (
+    request.method === "GET" &&
+    /^\/api\/inference-provider-auth-sessions\/([^/]+)$/.test(path)
+  ) {
+    assertModelConfigWritable("inference_provider_auth");
   }
 
   return dispatchRoutes(context, routes);

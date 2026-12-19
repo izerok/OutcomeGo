@@ -4,6 +4,44 @@ import { dirname } from "node:path";
 
 const MAX_TOKEN_BYTES = 16 * 1024;
 const MAX_SERVERS = 32;
+const MAX_STORE_BYTES = MAX_TOKEN_BYTES * 64;
+const PARTITION_HASH_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const FORBIDDEN_PARTITION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export const DEFAULT_PERSONAL_PARTITION = "personal";
+
+/** Space partition metadata recorded beside a partitioned token. */
+export interface AuthTokenPartitionMeta {
+  spaceKind?: "personal" | "enterprise";
+  serverUrl?: string;
+  enterpriseId?: string | null;
+  userId?: string | null;
+}
+
+export interface AuthTokenPartitionEntry extends AuthTokenPartitionMeta {
+  token: string;
+  updatedAt?: string;
+}
+
+export const normalizePartitionHash = (value: unknown): string | null => {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!PARTITION_HASH_PATTERN.test(trimmed) || FORBIDDEN_PARTITION_KEYS.has(trimmed)) return null;
+  return trimmed;
+};
+
+const sanitizePartitionMeta = (meta?: AuthTokenPartitionMeta): AuthTokenPartitionMeta => {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return {};
+  const next: AuthTokenPartitionMeta = {};
+  if (meta.spaceKind === "personal" || meta.spaceKind === "enterprise") next.spaceKind = meta.spaceKind;
+  if (typeof meta.serverUrl === "string" && meta.serverUrl.trim())
+    next.serverUrl = meta.serverUrl.trim().slice(0, 2_048);
+  if (meta.enterpriseId === null || (typeof meta.enterpriseId === "string" && meta.enterpriseId.trim()))
+    next.enterpriseId = meta.enterpriseId ? meta.enterpriseId.trim().slice(0, 256) : null;
+  if (meta.userId === null || (typeof meta.userId === "string" && meta.userId.trim()))
+    next.userId = meta.userId ? meta.userId.trim().slice(0, 256) : null;
+  return next;
+};
 
 export interface AuthTokenReadResult {
   token: string | null;
@@ -35,12 +73,19 @@ export interface SavedServerMeta {
   mode?: "required" | "disabled";
 }
 
+/**
+ * One file, two views of the same sign-ins: saved servers (server switching)
+ * and space partitions (per-space identity isolation). Both are version 2;
+ * files written by either view alone parse into the other view's empty side.
+ */
 interface StoreState {
   version: 2;
   activeServerId: string | null;
   servers: SavedServer[];
   /** Token written without server metadata (pre-multi-server sign-in). */
   legacyToken: string | null;
+  activePartitionKey: string | null;
+  partitions: Record<string, AuthTokenPartitionEntry>;
 }
 
 const emptyState = (): StoreState => ({
@@ -48,7 +93,29 @@ const emptyState = (): StoreState => ({
   activeServerId: null,
   servers: [],
   legacyToken: null,
+  activePartitionKey: null,
+  partitions: Object.create(null) as Record<string, AuthTokenPartitionEntry>,
 });
+
+const parsePartitions = (value: unknown): Record<string, AuthTokenPartitionEntry> => {
+  const partitions = Object.create(null) as Record<string, AuthTokenPartitionEntry>;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return partitions;
+  for (const [rawKey, rawEntry] of Object.entries(value as Record<string, unknown>)) {
+    const key = normalizePartitionHash(rawKey);
+    if (!key || !rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
+    const entry = rawEntry as Record<string, unknown>;
+    const token = normalizedToken(entry.token);
+    if (!token) continue;
+    partitions[key] = {
+      token,
+      ...sanitizePartitionMeta(entry as AuthTokenPartitionMeta),
+      ...(typeof entry.updatedAt === "string" && entry.updatedAt.trim()
+        ? { updatedAt: entry.updatedAt.trim() }
+        : {}),
+    };
+  }
+  return partitions;
+};
 
 const normalizedToken = (value: unknown): string | null => {
   if (typeof value !== "string") return null;
@@ -124,30 +191,40 @@ const parseServer = (value: unknown): { server: SavedServer; rawId: string } | n
 };
 
 const parseState = (bytes: Buffer): StoreState => {
-  if (bytes.byteLength > MAX_TOKEN_BYTES * (MAX_SERVERS + 1)) return emptyState();
+  if (bytes.byteLength > MAX_STORE_BYTES) return emptyState();
   try {
     const saved = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
     if (saved?.version === 1) {
       // Pre-multi-server file: one token, server unknown until the renderer
       // tells us which base URL it belongs to (see listServers migration).
-      return { ...emptyState(), legacyToken: normalizedToken(saved.token) };
+      const token = normalizedToken(saved.token);
+      const state = { ...emptyState(), legacyToken: token };
+      if (token) {
+        state.activePartitionKey = DEFAULT_PERSONAL_PARTITION;
+        state.partitions[DEFAULT_PERSONAL_PARTITION] = { token, spaceKind: "personal" };
+      }
+      return state;
     }
-    if (saved?.version !== 2 || !Array.isArray(saved.servers)) return emptyState();
+    if (saved?.version !== 2) return emptyState();
+    const partitions = parsePartitions(saved.partitions);
+    const activePartition = normalizePartitionHash(saved.activePartitionKey);
     // Normalizing on load can merge spellings of one server written before
     // canonicalization; keep the most recently used (token-bearing first).
     const byId = new Map<string, SavedServer>();
     const remappedIds = new Map<string, string>();
-    for (const parsed of saved.servers.map(parseServer)) {
-      if (!parsed) continue;
-      const { server, rawId } = parsed;
-      if (rawId) remappedIds.set(rawId, server.id);
-      const existing = byId.get(server.id);
-      const wins =
-        !existing ||
-        (server.token !== null && existing.token === null) ||
-        (Boolean(server.token) === Boolean(existing.token) &&
-          server.lastUsedAt > existing.lastUsedAt);
-      if (wins) byId.set(server.id, server);
+    if (Array.isArray(saved.servers)) {
+      for (const parsed of saved.servers.map(parseServer)) {
+        if (!parsed) continue;
+        const { server, rawId } = parsed;
+        if (rawId) remappedIds.set(rawId, server.id);
+        const existing = byId.get(server.id);
+        const wins =
+          !existing ||
+          (server.token !== null && existing.token === null) ||
+          (Boolean(server.token) === Boolean(existing.token) &&
+            server.lastUsedAt > existing.lastUsedAt);
+        if (wins) byId.set(server.id, server);
+      }
     }
     const servers = [...byId.values()]
       .sort((a, b) => b.lastUsedAt - a.lastUsedAt)
@@ -165,6 +242,8 @@ const parseState = (bytes: Buffer): StoreState => {
       activeServerId,
       servers,
       legacyToken: normalizedToken(saved.legacyToken),
+      activePartitionKey: activePartition,
+      partitions,
     };
   } catch {
     return emptyState();
@@ -200,9 +279,21 @@ export class DesktopAuthTokenStore {
   private activeToken(state: StoreState): string | null {
     const active = state.servers.find((server) => server.id === state.activeServerId);
     if (active) return active.token;
+    // No saved server is active: an explicitly selected partition is the
+    // current sign-in (e.g. switching back to an enterprise space whose
+    // saved-server mirror was never the active entry).
+    const selected = state.activePartitionKey
+      ? state.partitions[state.activePartitionKey]
+      : undefined;
+    if (selected) return selected.token;
     // A legacy token only stands in before any server is saved; once entries
-    // exist it must never be sent as some other server's sign-in.
-    return state.servers.length === 0 ? state.legacyToken : null;
+    // exist it must never be sent as some other server's sign-in. The active
+    // partition token is the same unattributed sign-in in the other view.
+    if (state.servers.length > 0) return null;
+    if (state.legacyToken) return state.legacyToken;
+    const partition =
+      state.partitions[state.activePartitionKey ?? DEFAULT_PERSONAL_PARTITION];
+    return partition?.token ?? null;
   }
 
   private async load(): Promise<StoreState> {
@@ -219,11 +310,19 @@ export class DesktopAuthTokenStore {
     }
     // Malformed files and old encrypted bytes must never become bearer tokens.
     this.state = parseState(bytes);
+    // A v1 file migrates to the v2 dual-view shape on first load, on disk.
+    try {
+      if ((JSON.parse(bytes.toString("utf8")) as { version?: unknown })?.version === 1) {
+        await this.persist(this.state);
+      }
+    } catch {
+      // Unparseable bytes already yielded the empty state above.
+    }
     return this.state;
   }
 
   private async persist(state: StoreState): Promise<void> {
-    if (state.servers.length === 0 && !state.legacyToken) {
+    if (state.servers.length === 0 && !state.legacyToken && Object.keys(state.partitions).length === 0) {
       await rm(this.path, { force: true });
       this.state = state;
       return;
@@ -239,37 +338,152 @@ export class DesktopAuthTokenStore {
     }
   }
 
-  read(): Promise<AuthTokenReadResult> {
+  activeSpaceKind(): AuthTokenPartitionMeta["spaceKind"] {
+    return this.state?.partitions[this.getActivePartitionSync()]?.spaceKind;
+  }
+
+  getActivePartitionSync(): string {
+    return this.state?.activePartitionKey ?? DEFAULT_PERSONAL_PARTITION;
+  }
+
+  read(partitionHash?: string): Promise<AuthTokenReadResult> {
+    const requested =
+      partitionHash !== undefined ? normalizePartitionHash(partitionHash) : undefined;
+    if (partitionHash !== undefined && !requested)
+      return Promise.reject(new Error("Authentication partition key is invalid"));
     const generation = this.generation;
     return this.run(async () => {
       this.checkGeneration(generation);
       const state = await this.load();
       this.checkGeneration(generation);
+      if (requested) return this.result(state.partitions[requested]?.token ?? null);
       return this.result(this.activeToken(state));
     });
   }
 
-  write(value: string, meta?: SavedServerMeta): Promise<AuthTokenReadResult> {
+  /**
+   * Writes a token in either view: `write(token, savedServerMeta)` for server
+   * switching, `write(token, partitionHash, partitionMeta)` for space
+   * partitions, or bare `write(token)` for the unattributed legacy sign-in.
+   * A write that names a server in either view is mirrored into the other
+   * view so the two never disagree about the current sign-in.
+   */
+  write(
+    value: string,
+    partitionHashOrMeta?: string | (SavedServerMeta & AuthTokenPartitionMeta),
+    meta?: SavedServerMeta & AuthTokenPartitionMeta
+  ): Promise<AuthTokenReadResult> {
     const token = normalizedToken(value);
     if (!token) return Promise.reject(new Error("Authentication token is invalid"));
+    const partitionHash =
+      typeof partitionHashOrMeta === "string"
+        ? normalizePartitionHash(partitionHashOrMeta)
+        : undefined;
+    if (typeof partitionHashOrMeta === "string" && !partitionHash)
+      return Promise.reject(new Error("Authentication partition key is invalid"));
+    const combined: (SavedServerMeta & AuthTokenPartitionMeta) | undefined =
+      typeof partitionHashOrMeta === "object" ? partitionHashOrMeta : meta;
     const generation = this.generation;
     return this.run(async () => {
       this.checkGeneration(generation);
       const state = structuredClone(await this.load());
-      if (meta) {
+      // A present-but-empty baseUrl must still reject in upsert below, so
+      // key presence (not truthiness) decides the saved-server view.
+      const hasBaseUrl =
+        combined !== undefined &&
+        "baseUrl" in (combined as unknown as Record<string, unknown>);
+      const savedMeta: SavedServerMeta | undefined = hasBaseUrl
+        ? combined
+        : combined?.serverUrl
+          ? {
+              baseUrl: combined.serverUrl,
+              username: undefined,
+              userId: combined.userId ?? undefined,
+              mode: "required",
+            }
+          : undefined;
+      if (savedMeta) {
         // Meta present but invalid rejects in upsert rather than degrading
         // into an unattributed legacy token.
-        const entry = this.upsert(state, meta, token);
+        const entry = this.upsert(state, savedMeta, token);
         state.activeServerId = entry.id;
         state.legacyToken = null;
-      } else {
+      }
+      if (partitionHash) {
+        state.partitions[partitionHash] = {
+          token,
+          ...sanitizePartitionMeta(combined),
+          updatedAt: new Date().toISOString(),
+        };
+        state.activePartitionKey = partitionHash;
+      } else if (!savedMeta) {
         state.legacyToken = token;
         state.activeServerId = null;
+        state.partitions[DEFAULT_PERSONAL_PARTITION] = {
+          token,
+          spaceKind: "personal",
+          updatedAt: new Date().toISOString(),
+        };
+        state.activePartitionKey = DEFAULT_PERSONAL_PARTITION;
+      } else {
+        // Saved-server sign-in without a partition: refresh the active
+        // partition only when it already describes this same server, so a
+        // token never lands in another space's partition.
+        const activeKey = state.activePartitionKey;
+        const active = activeKey ? state.partitions[activeKey] : undefined;
+        if (activeKey && active && (!active.serverUrl || active.serverUrl === savedMeta.baseUrl)) {
+          state.partitions[activeKey] = {
+            ...active,
+            token,
+            serverUrl: savedMeta.baseUrl,
+            userId: savedMeta.userId ?? active.userId,
+            updatedAt: new Date().toISOString(),
+          };
+        }
       }
       await this.persist(state);
       this.checkGeneration(generation);
       return this.result(token);
     });
+  }
+
+  setActivePartition(partitionHash: string | null): Promise<string | null> {
+    const normalized = partitionHash === null ? null : normalizePartitionHash(partitionHash);
+    if (partitionHash !== null && !normalized)
+      return Promise.reject(new Error("Authentication partition key is invalid"));
+    const generation = this.generation;
+    return this.run(async () => {
+      this.checkGeneration(generation);
+      const state = structuredClone(await this.load());
+      state.activePartitionKey = normalized;
+      // Keep the saved-server pointer on the same sign-in: a bare read must
+      // never return the previously active server's token for this space.
+      const partition = normalized ? state.partitions[normalized] : undefined;
+      if (partition) {
+        const match = partition.serverUrl
+          ? state.servers.find(
+              (server) =>
+                server.baseUrl === normalizeSavedServerBaseUrl(partition.serverUrl) &&
+                (!partition.userId || server.userId === partition.userId)
+            )
+          : undefined;
+        state.activeServerId = match?.id ?? null;
+      }
+      if (
+        state.servers.length > 0 ||
+        state.legacyToken ||
+        Object.keys(state.partitions).length > 0
+      ) {
+        await this.persist(state);
+      } else {
+        this.state = state;
+      }
+      return state.activePartitionKey;
+    });
+  }
+
+  listPartitions(): Promise<string[]> {
+    return this.run(async () => Object.keys((await this.load()).partitions));
   }
 
   /** Records a server without a token (auth-disabled mode) and activates it. */
@@ -361,6 +575,18 @@ export class DesktopAuthTokenStore {
       state.servers.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
       state.activeServerId = entry.id;
       state.legacyToken = null;
+      // Mirror the switch into the partition view when a partition clearly
+      // describes this same sign-in (same server, compatible user, and the
+      // same token when several spaces share one hub).
+      const candidates = Object.entries(state.partitions).filter(
+        ([, partition]) =>
+          partition.serverUrl &&
+          normalizeSavedServerBaseUrl(partition.serverUrl) === entry.baseUrl &&
+          (!partition.userId || partition.userId === entry.userId)
+      );
+      const sameToken = candidates.filter(([, partition]) => partition.token === entry.token);
+      const chosen = sameToken.length === 1 ? sameToken[0] : candidates.length === 1 ? candidates[0] : undefined;
+      if (chosen) state.activePartitionKey = chosen[0];
       await this.persist(state);
       return this.views(state).find((server) => server.id === id)!;
     });
@@ -413,17 +639,47 @@ export class DesktopAuthTokenStore {
   }
 
   /**
-   * Sign-out / expiry: drop the active token but keep the saved entry so the
-   * server stays listed for prefilled re-login. Other servers are untouched.
+   * Sign-out / expiry. With a partition hash, only that partition's token is
+   * dropped. Without one, the active sign-in is dropped in both views but
+   * the saved entry stays listed for prefilled re-login; other servers and
+   * partitions are untouched.
    */
-  clear(): Promise<AuthTokenReadResult> {
+  clear(partitionHash?: string): Promise<AuthTokenReadResult> {
+    const requested =
+      partitionHash !== undefined ? normalizePartitionHash(partitionHash) : undefined;
+    if (partitionHash !== undefined && !requested)
+      return Promise.reject(new Error("Authentication partition key is invalid"));
     this.generation += 1;
     return this.run(async () => {
       const state = structuredClone(await this.load());
-      state.legacyToken = null;
-      const active = state.servers.find((server) => server.id === state.activeServerId);
-      if (active) active.token = null;
-      state.activeServerId = null;
+      if (requested) {
+        const partition = state.partitions[requested];
+        delete state.partitions[requested];
+        // The same sign-in in the saved-server view must not keep a live
+        // token after its partition signed out.
+        if (partition?.serverUrl) {
+          const entry = state.servers.find(
+            (server) =>
+              server.baseUrl === normalizeSavedServerBaseUrl(partition.serverUrl) &&
+              (!partition.userId || server.userId === partition.userId)
+          );
+          if (entry) {
+            entry.token = null;
+            if (state.activeServerId === entry.id) state.activeServerId = null;
+          }
+        }
+        if (state.activePartitionKey === requested) state.activePartitionKey = null;
+        if (requested === DEFAULT_PERSONAL_PARTITION && state.servers.length === 0)
+          state.legacyToken = null;
+      } else {
+        state.legacyToken = null;
+        const active = state.servers.find((server) => server.id === state.activeServerId);
+        if (active) active.token = null;
+        state.activeServerId = null;
+        const activeKey = state.activePartitionKey ?? DEFAULT_PERSONAL_PARTITION;
+        delete state.partitions[activeKey];
+        if (state.activePartitionKey === activeKey) state.activePartitionKey = null;
+      }
       // Surface deletion failures rather than claiming a session was removed.
       await this.persist(state);
       return this.result(null);

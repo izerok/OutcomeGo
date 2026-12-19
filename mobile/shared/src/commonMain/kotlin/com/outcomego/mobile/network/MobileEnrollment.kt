@@ -21,6 +21,8 @@ class MobileEnrollmentClient(
         sessionToken: String,
         machineId: String,
         label: String,
+        deviceKind: String = "mobile",
+        hardwareFingerprint: String? = null,
     ): MobileEnrollment {
         require(sessionToken.isNotBlank()) { "A signed-in session is required" }
         require(machineId.isUuid()) { "Invalid machine identity" }
@@ -38,6 +40,10 @@ class MobileEnrollmentClient(
                 buildJsonObject {
                     put("machineId", machineId)
                     put("label", label.trim())
+                    put("deviceKind", deviceKind)
+                    if (!hardwareFingerprint.isNullOrBlank()) {
+                        put("hardwareFingerprint", hardwareFingerprint.trim().lowercase())
+                    }
                 },
             ),
         )

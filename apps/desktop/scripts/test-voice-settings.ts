@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "vite";
 import { chromium } from "../../computer/node_modules/playwright-core";
+import { voiceSettingsFixture } from "../test/browser/voice-settings-fixture";
 import { ServerSetupFixture } from "../../ios/scripts/server-setup-fixture";
 
 const repo = resolve(import.meta.dir, "../../..");
@@ -22,6 +23,9 @@ const fixture = Bun.serve({
     const url = new URL(request.url);
     const path = url.pathname;
     const input = request.method === "GET" ? {} : await request.json().catch(() => ({}));
+    if (path.endsWith("/server-settings/voice") && request.method === "GET") {
+      return Response.json(voiceSettingsFixture);
+    }
     if (path.endsWith("/transcription")) {
       if (request.method === "GET" && failLoad) {
         failLoad = false;
@@ -83,14 +87,14 @@ try {
     const openVoice = async () =>
       page
         .getByRole("navigation", { name: "Settings sections" })
-        .getByRole("button", { name: "Voice notes", exact: true })
+        .getByRole("button", { name: "Voice", exact: true })
         .click();
     const provider = async (name: string) => {
       await page.getByRole("combobox", { name: "Transcription provider" }).click();
       await page.getByRole("option", { name, exact: true }).click();
     };
     const save = async (message = "Saved. Voice notes are enabled on connected devices.") => {
-      await button("Save").click();
+      await button("Save transcription settings").click();
       await page.getByRole("status").filter({ hasText: message }).waitFor();
     };
     const key = page.getByLabel("Transcription API key", { exact: true });
@@ -98,14 +102,21 @@ try {
       `${vite.resolvedUrls!.local[0]}test/browser/model-onboarding.html?view=model-settings&theme=${mode === "light" ? "light" : "dark"}`
     );
     await openVoice();
+    await page.getByRole("switch", { name: "Enable realtime voice" }).waitFor();
+    assert.equal(await button("Save voice settings").isDisabled(), true);
     await page.getByRole("alert").filter({ hasText: "Voice settings unavailable." }).waitFor();
     assert.equal(
-      await button("Save").count(),
+      await button("Save transcription settings").count(),
       0,
       "A failed load must not expose a save with defaults"
     );
-    await button("Try again").click();
+    await page.locator(".transcription-settings").getByRole("button", { name: "Try again" }).click();
+    await button("Transcription service").waitFor();
+    assert.equal(await button("Transcription service").getAttribute("aria-expanded"), "false");
+    await button("Transcription service").click();
     await field("model").waitFor();
+    const transcriptionLinks = page.locator(".transcription-settings").getByRole("link");
+    assert.equal(await transcriptionLinks.getAttribute("href"), "https://platform.openai.com/api-keys");
     assert.equal(
       await field("base URL").count(),
       0,
@@ -113,30 +124,33 @@ try {
     );
     await key.fill("qa-stale-key");
     await provider("Deepgram");
+    assert.equal(await transcriptionLinks.getAttribute("href"), "https://console.deepgram.com/signup?jump=keys");
     assert.equal(await key.inputValue(), "");
     assert.equal(await field("model").inputValue(), "nova-3");
     await page.getByRole("switch", { name: "Enable voice notes" }).click();
     await key.fill("qa-voice-key");
     failSave = true;
-    await button("Save").click();
+    await button("Save transcription settings").click();
     await page.getByRole("alert").filter({ hasText: "Voice settings save refused." }).waitFor();
     assert.equal(setup.voice.enabled, false);
     assert.equal(await key.inputValue(), "qa-voice-key");
     await save();
     assert.equal(setup.voice.provider, "deepgram");
+    assert.equal(await button("Save voice settings").isDisabled(), true);
+    assert.equal(await page.getByRole("combobox", { name: "Voice provider" }).innerText(), "Volcengine");
     assert.equal(setup.voice.configured, true);
     assert.equal(await key.inputValue(), "");
     assert.equal(await key.getAttribute("placeholder"), "••••-key");
     failCheck = true;
-    await button("Test connection").click();
+    await button("Test transcription").click();
     await page
       .getByRole("alert")
       .filter({ hasText: "Transcription provider rejected the key." })
       .waitFor();
-    await button("Test connection").click();
+    await button("Test transcription").click();
     await page.getByRole("status").filter({ hasText: "Voice notes are ready." }).waitFor();
     await field("language").fill("en");
-    assert.equal(await button("Test connection").isDisabled(), true);
+    assert.equal(await button("Test transcription").isDisabled(), true);
     await save();
     assert.equal(setup.voice.hasApiKey, true, "Omitting the key preserves the server key");
     assert.equal("apiKey" in writes.at(-1)!.input, false);
@@ -153,6 +167,7 @@ try {
     await button("Close").click();
     await button("Open settings").click();
     await openVoice();
+    await button("Transcription service").click();
     await page.getByPlaceholder("••••-key").waitFor();
     assert.equal(await field("language").inputValue(), "en");
     assert.equal(
@@ -165,14 +180,33 @@ try {
     assert.equal(setup.voice.hasApiKey, false);
     assert.equal(writes.at(-1)!.input.apiKey, null);
     await provider("Custom / OpenAI-compatible");
+    assert.equal(await transcriptionLinks.count(), 0);
     await field("base URL").fill("http://audio-server:8000/v1");
     await field("model").fill("qa-whisper");
     await page.getByRole("switch", { name: "Enable voice notes" }).click();
     await save();
     assert.equal(setup.voice.configured, true, "Custom services can work without an API key");
-    await button("Test connection").click();
+    await button("Test transcription").click();
     await page.getByRole("status").filter({ hasText: "Voice notes are ready." }).waitFor();
     assert.ok(writes.every((write) => write.method === "PUT"));
+    const voiceProvider = page.getByRole("combobox", { name: "Voice provider" });
+    const keyLink = page.getByRole("link", { name: /^Get a key from / });
+    for (const [name, url] of [
+      ["Volcengine", "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default"],
+      ["Deepgram", "https://console.deepgram.com/signup?jump=keys"],
+      ["Gemini Live Voice", "https://aistudio.google.com/apikey"],
+      ["Local voice", null],
+    ] as const) {
+      await voiceProvider.click();
+      await page.getByRole("option", { name, exact: true }).click();
+      if (url) {
+        assert.equal(await keyLink.getAttribute("href"), url);
+        assert.equal(await keyLink.getAttribute("target"), "_blank");
+        assert.equal(await keyLink.getAttribute("rel"), "noopener noreferrer");
+      } else {
+        assert.equal(await keyLink.count(), 0);
+      }
+    }
     assert.deepEqual(errors, []);
     console.log(
       `${mode}: Voice notes navigation/load retry, key reset/preservation/removal, PUT save/retry, check failure/retry, custom service and reopen persistence passed; fields fit the dialog`

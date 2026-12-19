@@ -2,13 +2,21 @@ name: iOS unsigned IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the IPA as a prerelease (false = build validation only)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
 
 jobs:
   build:
-    runs-on: macos-26
+    # Intel runner: arm64 macos-26 capacity repeatedly unallocated for this
+    # repo (2026-12-16, three publish=false validation runs); the unsigned
+    # device build cross-compiles the same arm64 app here.
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -100,6 +108,26 @@ jobs:
 
           # HomeView fold band: guarded by compiler(>=6.4), but Xcode 26.6
           # already reports that while its SDK lacks reservedRegions.
+          # Upstream 0.2.0 also calls reservedRegions behind a runtime
+          # #available(iOS 27.1) check, which still needs the symbol at
+          # compile time; stub the fold probe out for this SDK.
+          import pathlib
+          home = pathlib.Path('apps/ios/Sources/App/HomeView.swift')
+          hsrc = home.read_text()
+          fold_old = """    guard #available(iOS 27.1, *) else { return nil }
+              return geometry.reservedRegions(kind: .division)
+                .first { $0.isActive && $0.frame.height > $0.frame.width }?.frame"""
+          assert fold_old in hsrc, 'HomeView fold probe not found'
+          home.write_text(hsrc.replace(fold_old, '    return nil // SDK lacks reservedRegions'))
+          print('HomeView fold probe stubbed')
+          # Xcode 26.3 (macos-15-intel image) cannot infer the numeric type
+          # in this upstream expression; spell the literals as Double.
+          preview = pathlib.Path('apps/ios/Sources/App/NativeFilePreview.swift')
+          psrc = preview.read_text()
+          ambiguous = '0.42 * (1 - min(1, drag / 400))'
+          assert ambiguous in psrc, 'NativeFilePreview opacity expression not found'
+          preview.write_text(psrc.replace(ambiguous, '0.42 * (1.0 - min(1.0, drag / 400))'))
+          print('NativeFilePreview opacity typed')
           import pathlib
           for swift in pathlib.Path('apps/ios/Sources').rglob('*.swift'):
               text = swift.read_text()
@@ -160,6 +188,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish prerelease
+        if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

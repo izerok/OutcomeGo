@@ -420,6 +420,7 @@ ${helpHint}`,
 Commands:
   list [provider]         Show available models
   use <provider> <model>  Choose the active model
+  usage                   Show read-only personal token usage
 
 Options:
 ${directoryOption}
@@ -445,6 +446,16 @@ ${helpHint}`,
 Options:
 ${directoryOption}
   --thinking <level>    off, minimal, low, medium, high, xhigh, or max
+${helpHint}`,
+
+  "model-usage": `${heading(
+    "outcomego model usage [options]",
+    "Show your personal read-only token usage summary without exposing internal model, provider, or billing details."
+  )}
+
+Options:
+  --json                Print a single JSON object
+${directoryOption}
 ${helpHint}`,
 
   account: `${heading(
@@ -899,6 +910,7 @@ ${zhHelpHint}`,
 命令:
   list [provider]         显示可用模型
   use <provider> <model>  选择当前模型
+  usage                   查看本人只读 Token 用量
 
 选项:
 ${zhDirectoryOption}
@@ -924,6 +936,16 @@ ${zhHelpHint}`,
 选项:
 ${zhDirectoryOption}
   --thinking <level>    off、minimal、low、medium、high、xhigh 或 max
+${zhHelpHint}`,
+
+  "model-usage": `${zhHeading(
+    "outcomego model usage [options]",
+    "只读查看本人的 Token 用量汇总，不展示内部模型、服务商或费用预算信息。"
+  )}
+
+选项:
+  --json                输出单行 JSON 对象
+${zhDirectoryOption}
 ${zhHelpHint}`,
 
   account: `${zhHeading(

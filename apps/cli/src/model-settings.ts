@@ -1,4 +1,5 @@
 import type { InstallationPaths } from "./config";
+import { assertPersonalInstallationForModelMutation } from "./enterprise-guard";
 import { CliError } from "./errors";
 import { type RuntimeInferenceSettings, runtimeSettingsRequest } from "./runtime-settings";
 
@@ -108,6 +109,7 @@ const transcription = (value: unknown): TranscriptionView => {
 };
 export const createModelSettingsAPI = (paths: InstallationPaths): ModelSettingsAPI => ({
   async catalog(provider, signal) {
+    assertPersonalInstallationForModelMutation(paths, "model list");
     const body = await runtimeSettingsRequest<unknown>(paths, "", { signal }, provider);
     if (
       !object(body) ||
@@ -180,9 +182,11 @@ export const createModelSettingsAPI = (paths: InstallationPaths): ModelSettingsA
     };
   },
   async transcription(signal) {
+    assertPersonalInstallationForModelMutation(paths, "model settings");
     return transcription(await runtimeSettingsRequest(paths, "/transcription", { signal }));
   },
   async saveInference(settings, signal) {
+    assertPersonalInstallationForModelMutation(paths, "model use");
     return inference(
       await runtimeSettingsRequest(paths, "/inference", {
         method: "PATCH",
@@ -193,6 +197,7 @@ export const createModelSettingsAPI = (paths: InstallationPaths): ModelSettingsA
     );
   },
   async saveTranscription(settings, signal) {
+    assertPersonalInstallationForModelMutation(paths, "model settings");
     return transcription(
       await runtimeSettingsRequest(paths, "/transcription", {
         method: "PUT",
@@ -203,6 +208,7 @@ export const createModelSettingsAPI = (paths: InstallationPaths): ModelSettingsA
     );
   },
   async transcriptionModels(settings, signal) {
+    assertPersonalInstallationForModelMutation(paths, "model settings");
     const result = await runtimeSettingsRequest<unknown>(paths, "/transcription/models", {
       method: "POST",
       signal,
@@ -218,6 +224,7 @@ export const createModelSettingsAPI = (paths: InstallationPaths): ModelSettingsA
     return result.models as string[];
   },
   async checkTranscription(signal) {
+    assertPersonalInstallationForModelMutation(paths, "model settings");
     const result = await runtimeSettingsRequest<unknown>(paths, "/transcription/check", {
       method: "POST",
       signal,

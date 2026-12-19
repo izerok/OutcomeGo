@@ -15,6 +15,8 @@ const createTempFixture = () => {
   writeFileSync(join(webRoot, "manifest.json"), '{"index.html":{}}');
   writeFileSync(join(webRoot, "screenbot.html"), "<html>screenbot</html>");
   writeFileSync(join(webRoot, "botdock.html"), "<html>botdock</html>");
+  writeFileSync(join(webRoot, "screen-control-overlay.html"), "<html>overlay</html>");
+  writeFileSync(join(webRoot, "screen-control-confirm.html"), "<html>confirm</html>");
   writeFileSync(join(webRoot, "assets", "app-abc123.js"), "console.log('ok');");
   writeFileSync(join(base, "secret.txt"), "top-secret");
   symlinkSync(join(base, "secret.txt"), join(webRoot, "assets", "escape.txt"));
@@ -105,6 +107,8 @@ describe("web static handler", () => {
       "/manifest.json",
       "/screenbot.html",
       "/botdock.html",
+      "/screen-control-overlay.html",
+      "/screen-control-confirm.html",
       "/assets/",
       "/does-not-exist",
       "/%E0%A4%A",

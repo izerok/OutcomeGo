@@ -6,7 +6,11 @@ const MAX_MEMORY_CONTENT = 500;
 export const OUTCOME_NOTE_MEMORY_NAMESPACE = "user:notes";
 
 /** How a fact was saved, stored in MemoryFact.origin with the run that saved it. */
-export type MemoryProvenance = { source: "tool" | "extract" | "template" | "owner" | "curation"; turnId?: string };
+export type MemoryProvenance = {
+  source: "tool" | "extract" | "template" | "owner" | "curation";
+  turnId?: string;
+  visibilityClass?: "personal_private" | "business_approved";
+};
 
 export const normalizeMemoryContent = (value: string): string => {
   // Match the database's UTF-8 transport even for malformed UTF-16 input. One

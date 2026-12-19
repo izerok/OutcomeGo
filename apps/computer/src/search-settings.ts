@@ -27,6 +27,14 @@ function serverWebConfiguration(
         throw new Error("Settings unavailable");
       }
       const value = await response.json();
+      if (value && typeof value === "object" && !Array.isArray(value) && value.mode === "hub_proxy") {
+        signal?.throwIfAborted();
+        return {
+          mode: "hub_proxy" as const,
+          proxyUrl: `${serverUrl.replace(/\/+$/, "")}/api/internal/web-tools/${kind}`,
+          controlToken,
+        };
+      }
       if (!value || typeof value !== "object" || Array.isArray(value) || !WEB_TOOL_STRATEGIES.includes(value.strategy) || !Array.isArray(value.providers) || !Number.isSafeInteger(value.cursor) || value.cursor < 0)
         throw new Error("Invalid settings");
       for (const entry of value.providers) {

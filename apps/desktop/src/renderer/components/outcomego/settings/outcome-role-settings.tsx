@@ -1,5 +1,6 @@
 import type { BotView } from "@outcomego/contracts";
 import { useEffect, useState } from "react";
+import { isEnterpriseSpace } from "../../../client/auth";
 import { api } from "../../../client/outcomego-api";
 import type { useFeatureSettings } from "../../../hooks/use-feature-settings";
 import { useI18n } from "../../../lib/i18n";
@@ -12,6 +13,7 @@ const UNSET_ROLE_BOT = "__unset__";
 
 export default function OutcomeRoleSettings({ features }: { features: ReturnType<typeof useFeatureSettings> }) {
   const { locale, t } = useI18n();
+  const enterprise = isEnterpriseSpace();
   const [bots, setBots] = useState<BotView[]>([]);
   const [botsLoaded, setBotsLoaded] = useState(false);
   const [envDraft, setEnvDraft] = useState(features.environmentNote ?? "");
@@ -92,21 +94,23 @@ export default function OutcomeRoleSettings({ features }: { features: ReturnType
             </div>
           }
         />
-        <SettingsRow
-          stackControl
-          title={t("Planner independent model")}
-          description={t("Used only for planning and replanning turns.")}
-          control={
-            <ModelOverrideSelect
-              ariaLabel={t("Planner independent model")}
-              className="ml-auto"
-              defaultLabel={t("Use bot or global model")}
-              value={features.plannerModel ?? null}
-              disabled={saving}
-              onChange={(model) => saveField({ plannerModel: model })}
-            />
-          }
-        />
+        {!enterprise && (
+          <SettingsRow
+            stackControl
+            title={t("Planner independent model")}
+            description={t("Used only for planning and replanning turns.")}
+            control={
+              <ModelOverrideSelect
+                ariaLabel={t("Planner independent model")}
+                className="ml-auto"
+                defaultLabel={t("Use bot or global model")}
+                value={features.plannerModel ?? null}
+                disabled={saving}
+                onChange={(model) => saveField({ plannerModel: model })}
+              />
+            }
+          />
+        )}
         <SettingsRow
           stackControl
           title={t("Reviewer bot")}
@@ -140,21 +144,23 @@ export default function OutcomeRoleSettings({ features }: { features: ReturnType
             </div>
           }
         />
-        <SettingsRow
-          stackControl
-          title={t("Reviewer independent model")}
-          description={t("Used only for task-level reviews and preliminary review turns.")}
-          control={
-            <ModelOverrideSelect
-              ariaLabel={t("Reviewer independent model")}
-              className="ml-auto"
-              defaultLabel={t("Use bot or global model")}
-              value={features.reviewerModel ?? null}
-              disabled={saving}
-              onChange={(model) => saveField({ reviewerModel: model })}
-            />
-          }
-        />
+        {!enterprise && (
+          <SettingsRow
+            stackControl
+            title={t("Reviewer independent model")}
+            description={t("Used only for task-level reviews and preliminary review turns.")}
+            control={
+              <ModelOverrideSelect
+                ariaLabel={t("Reviewer independent model")}
+                className="ml-auto"
+                defaultLabel={t("Use bot or global model")}
+                value={features.reviewerModel ?? null}
+                disabled={saving}
+                onChange={(model) => saveField({ reviewerModel: model })}
+              />
+            }
+          />
+        )}
         <SettingsRow
           stackControl
           className="flex-col items-stretch gap-2"

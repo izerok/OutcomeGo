@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,60 @@ afterEach(async () => {
 });
 
 describe("OutcomeGo-compatible box-store synchronization", () => {
+  test("snapshots and startup cleanup stop at nested filesystem boundaries", async () => {
+    root = await mkdtemp(join(tmpdir(), "outcomego-box-store-mount-"));
+    const home = join(root, "home");
+    const sandRoot = join(home, "sand-data");
+    const workspaceRoot = join(root, "workspace");
+    const storeRoot = join(root, "replica");
+    const share = join(workspaceRoot, "mnt", "data");
+    const agents = join(sandRoot, "agents");
+    const mountedFile = join(workspaceRoot, "external.txt");
+    await mkdir(share, { recursive: true });
+    await mkdir(join(agents, "one"), { recursive: true });
+    await writeFile(join(share, "movie"), "previously visible");
+    await writeFile(join(workspaceRoot, "mnt", "local.txt"), "local");
+    const sync = new BoxStoreSync({ home, sandRoot, workspaceRoot, storeRoot });
+    await sync.snapshotOut();
+    await writeFile(join(sandRoot, "local.txt"), "sand");
+    await writeFile(join(share, "movie"), "remote media");
+    await writeFile(join(share, ".box-store-part-remote"), "remote temp");
+    await writeFile(join(agents, "one", "profile.json"), "remote profile");
+    await writeFile(mountedFile, "remote file");
+
+    // Simulate different devices without requiring mount privileges.
+    const original = fs.lstat;
+    const probe = spyOn(fs, "lstat").mockImplementation((async (path, options) => {
+      const info = await original(path, options);
+      const name = String(path);
+      if (typeof info.dev === "bigint") {
+        if (name === sandRoot || name.startsWith(sandRoot + "/")) info.dev += 1n;
+        if (name === share || name === agents || name === mountedFile) info.dev += 2n;
+      }
+      return info;
+    }) as typeof fs.lstat);
+    try {
+      await sync.start();
+      expect(await readFile(join(share, ".box-store-part-remote"), "utf8")).toBe("remote temp");
+      const before = sync.diagnostics();
+      const full = await sync.snapshotOut();
+      expect(full.files.map(({ path }) => path)).toEqual([
+        "home/box/sand-data/local.txt",
+        "workspace/mnt/local.txt",
+      ]);
+      expect(full.tombstones).toEqual([]);
+      expect(sync.diagnostics().directoriesVisited - before.directoriesVisited).toBe(3);
+      await sync.snapshotOut({ agentIds: ["one"] });
+      await sync.snapshotOut({ sandPaths: ["agents/one/profile.json"] });
+      await sync.snapshotOut({ workspace: true });
+      expect(sync.diagnostics().sourceFilesRead).toBe(before.sourceFilesRead + 1);
+      expect(sync.diagnostics().sourceBytesRead).toBe(before.sourceBytesRead + 4);
+      expect(probe.mock.calls.some(([path]) => String(path).startsWith(agents + "/"))).toBeFalse();
+    } finally {
+      probe.mockRestore();
+    }
+  });
+
   test("stat reuse detects same-size content changes even when mtime is restored", async () => {
     root = await mkdtemp(join(tmpdir(), "outcomego-box-store-signature-safety-"));
     const home = join(root, "home");

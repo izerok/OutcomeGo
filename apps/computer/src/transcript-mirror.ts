@@ -1,4 +1,4 @@
-import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BotTranscriptView } from "@outcomego/contracts";
 
@@ -26,5 +26,22 @@ export class TranscriptMirror {
     await rename(temporary, path);
     await chmod(path, 0o600);
     return { path, events: transcript.events.length };
+  }
+
+  async delete(botId: string): Promise<boolean> {
+    if (!BOT_ID.test(botId)) throw new Error("Invalid transcript bot id");
+    const directory = join(this.root, botId);
+    const present = await stat(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!present) return false;
+    await rm(directory, { recursive: true, force: true });
+    return true;
+  }
+
+  /** Removes every mirrored transcript file on this computer. Throws on I/O errors. */
+  async wipeAll(): Promise<void> {
+    await rm(this.root, { recursive: true, force: true });
   }
 }

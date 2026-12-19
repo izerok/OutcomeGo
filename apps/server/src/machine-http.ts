@@ -5,6 +5,15 @@ import type { MachineService } from "./services/machine-service";
 export async function machineChannelResponse(
   machines: MachineService, request: Request, path: string,
 ) {
+  if (!machines.isEnterpriseHostMachineEnabled()) {
+    const machineId = request.headers.get("x-outcomego-machine-id");
+    if (machineId) machines.relay.disconnect(machineId);
+    throw new ApiError(
+      403,
+      "env_host_machine_unauthorized",
+      "Enterprise policy disables controlled host machine access"
+    );
+  }
   const machine = await machines.authenticate(request);
   const prefix = "/api/machines/channel";
   const connectionId = request.headers.get("x-outcomego-connection-id") ?? "";
@@ -29,7 +38,10 @@ export async function machineChannelResponse(
       throw new ApiError(400, "machine_request_invalid", "Invalid computer request");
     } finally { reader?.releaseLock(); }
   };
-  if (path === `${prefix}/connect` && request.method === "POST") return Response.json(machines.relay.connect(machine.machineId));
+  if (path === `${prefix}/connect` && request.method === "POST") {
+    await machines.noteConnected(machine.machineId);
+    return Response.json(machines.relay.connect(machine.machineId));
+  }
   if (path === `${prefix}/disconnect` && request.method === "POST") {
     machines.relay.disconnect(machine.machineId, connectionId);
     return new Response(null, { status: 204 });

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 ANDROID_DIR="$ROOT_DIR/apps/android"
 REPORT_PATH="${ANDROID_QA_REPORT_PATH:-$ROOT_DIR/output/android-qa/parity-report.md}"
 
@@ -30,11 +30,11 @@ write_report() {
 
 gradle_command() {
   if [[ -x "$ROOT_DIR/gradlew" ]]; then
-    (cd "$ROOT_DIR" && ./gradlew --no-daemon "$@")
+    (cd -P "$ROOT_DIR" && ./gradlew --no-daemon "$@")
   elif [[ -x "$ANDROID_DIR/gradlew" ]]; then
-    (cd "$ANDROID_DIR" && ./gradlew --no-daemon "$@")
+    (cd -P "$ANDROID_DIR" && ./gradlew --no-daemon "$@")
   elif command -v gradle >/dev/null 2>&1; then
-    (cd "$ANDROID_DIR" && gradle --no-daemon "$@")
+    (cd -P "$ANDROID_DIR" && gradle --no-daemon "$@")
   else
     echo "Gradle is required. Install Gradle or provide apps/android/gradlew." >&2
     return 127

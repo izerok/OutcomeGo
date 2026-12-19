@@ -8,6 +8,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import type { PiModelRef } from "@outcomego/contracts";
+import { isEnterpriseComputerMode, type ModelExecutionGateway } from "../model-execution-gateway";
 import type { BotCompactionEvent } from "../bot-compaction";
 import {
   type BotCompactionCoordinator,
@@ -68,7 +69,9 @@ export const modelVisibleSummaryTools = (
 const STREAMING_CHAT_CONTEXT_TARGET = 256_000;
 
 function compactionThreshold(active: ActiveTurn, maxTokens: number): number | undefined {
-  return active.directTextReply && maxTokens > STREAMING_CHAT_CONTEXT_TARGET
+  const hasExplicitContextPolicy =
+    active.contextWindowLimit !== undefined || active.compactionRatio !== undefined;
+  return !hasExplicitContextPolicy && active.directTextReply && maxTokens > STREAMING_CHAT_CONTEXT_TARGET
     ? Math.min(active.compactionEarlyThreshold ?? Infinity, STREAMING_CHAT_CONTEXT_TARGET)
     : active.compactionEarlyThreshold;
 }
@@ -95,6 +98,7 @@ export function compactionObservation(active: ActiveTurn): Omit<BotObservation, 
     maxTokens,
     modelKey: sha256(canonicalJson({ model: active.modelRef, reasoning: active.reasoning, tools })),
     earlyThreshold: compactionThreshold(active, maxTokens),
+    ...(active.compactionRatio !== undefined ? { compactionRatio: active.compactionRatio } : {}),
     tools,
     projectRoot: active.cwd,
     isRootProject: active.isRootProject,
@@ -456,11 +460,55 @@ export async function inferCompaction(
   customTools: RuntimeTools["customTools"],
   active: ActiveTurn,
   request: BotSummaryRequest,
-  signal: AbortSignal
+  signal: AbortSignal,
+  gateway?: ModelExecutionGateway
 ): Promise<BotSummaryResult> {
+  if (signal.aborted) throw new DOMException("Compaction aborted", "AbortError");
+  if (gateway?.isEnterpriseMode(active.enterprisePolicy) || isEnterpriseComputerMode(active.enterprisePolicy)) {
+    const activeGateway = gateway;
+    if (!activeGateway) {
+      throw new Error("hub_unreachable: ModelExecutionGateway is required for enterprise compaction");
+    }
+    const prompt = request.external
+      ? request.external.prompt
+      : `${botSummaryPrompt(request.shorter)}\n\nMessages:\n${JSON.stringify(request.messagesToSummarize)}`;
+    const instructions = request.external
+      ? request.systemPrompt
+      : botSummarySystemPrompt(request.systemPrompt);
+    const result = await activeGateway.executeText({
+      capability: "compression",
+      instructions,
+      prompt,
+      maxTokens: request.external?.maxTokens,
+      enterprisePolicy: active.enterprisePolicy,
+      retryBudget: active.retryBudget,
+      signal,
+      personalExecute: async () => {
+        throw new Error("Enterprise compaction cannot use personal execution");
+      },
+    });
+    return botSummaryResponse({
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: result.text }],
+          stopReason: "stop",
+          timestamp: Date.now(),
+        } as BotMessage,
+      ],
+      usage:
+        result.usage.usageStatus === "known"
+          ? ({
+              input: result.usage.inputTokens ?? undefined,
+              cacheRead: result.usage.cachedInputTokens ?? undefined,
+              output: result.usage.outputTokens ?? undefined,
+              reasoning: result.usage.reasoningTokens ?? undefined,
+            } as never)
+          : undefined,
+    });
+  }
   if (!modelRuntime) throw new Error("Pi model runtime is not initialized");
   const model = resolveModel(active.modelRef);
-  if (signal.aborted) throw new DOMException("Compaction aborted", "AbortError");
 
   // The summarization wrapper sends the normal model-visible schemas through
   // a stream-only session. Calling the model runtime directly gives us the same

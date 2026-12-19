@@ -1,3 +1,7 @@
+import {
+  COMPUTER_API_PATHS,
+  type ComputerStreamInferenceEvent,
+} from "@outcomego/contracts/service-protocol";
 import { PluginNotificationDispatcher } from "./services/plugin-notifications/dispatcher";
 import { PluginNotificationSubscriptionService } from "./services/plugin-notifications/subscriptions";
 import type { PluginNotificationSubscriptionUpdate } from "@outcomego/contracts";
@@ -30,6 +34,7 @@ import { createOutcomeCredentialApprovalTool } from "./services/outcome-credenti
 import { OutcomeChatTools } from "./services/outcome-chat-tools";
 import { GroupTaskTools } from "./services/group-task-tools";
 import { GroupCoordinationTools } from "./services/group-coordination-tools";
+import { EnterpriseTemplateTools } from "./services/enterprise-template-tools";
 import { OutcomeChatCards } from "./services/outcome-chat-cards";
 import { OutcomeInboxService } from "./services/outcome-inbox-service";
 import { createHumanWorkServices } from "./services/human-work-factory";
@@ -79,6 +84,10 @@ import { PgBoss } from "pg-boss";
 import { EventWakeup } from "./event-wakeup";
 import { AdministrationService } from "./services/administration-service";
 import { BotService } from "./services/bot-service";
+import { BotRevocationService } from "./services/bot-revocation-service";
+import { BotHandoverExporter } from "./services/bot-handover-exporter";
+import { BotHandoverImporter } from "./services/bot-handover-importer";
+import type { BotOwnershipActor } from "./services/bot-ownership-guard";
 import { ChannelService } from "./services/channel-service";
 import { InternalToolService } from "./services/internal-tool-service";
 import { NotificationService } from "./services/notification-service";
@@ -108,16 +117,39 @@ import { WebProviderSettingsService } from "./services/web-provider-settings";
 import { ImageGenerationSettingsService } from "./services/image-generation-settings";
 import { SettingsService } from "./services/settings-service";
 import { SnapshotService } from "./services/snapshot-service";
-import { recover } from "./services/startup-recovery";
+import { reconcileEnterpriseBotOwnership, recover } from "./services/startup-recovery";
 import { SubagentService } from "./services/subagent/service";
 import { TodoService } from "./services/todo-service";
 import { DurableStateService } from "./update-state";
 import { VoiceService } from "./services/voice-service";
+import {
+  assertFeatureSettingsWritable,
+  assertModelConfigWritable,
+  sanitizeFeatureSettingsView,
+  sanitizeRoutineView,
+  WorkspaceModelGovernanceService,
+} from "./services/model-governance";
 import { ComputerNetworkPolicyService } from "./services/computer-network-policy-service";
 import { DingTalkService } from "./services/dingtalk";
 import { OutcomeBriefService, prismaOutcomeBriefStore } from "./services/outcome-brief-service";
-
-const COMPUTER_ID = "00000000-0000-0000-0000-000000000001";
+import {
+  createEnterpriseHubCollabClient,
+  type EnterpriseHubCollabClient,
+} from "./services/enterprise-hub-collab-client";
+import { EnterpriseChannelService } from "./services/enterprise-channel-service";
+import { OutcomeHandoverManifestService } from "./services/outcome-handover-manifest-service";
+import { OutcomeDelegationService } from "./services/outcome-delegation-service";
+import {
+  createEnterpriseTemplateServices,
+  type EnterpriseTemplateServices,
+} from "./services/enterprise-template-service";
+import {
+  ComputerClientPool,
+  ComputerRegistry,
+  EnvironmentLifecycleCoordinator,
+  ExecutionEnvironmentRouter,
+  HostMachineGrantService,
+} from "./services/execution-environment";
 
 const ASSET_ID = /^[a-f0-9]{64}$/;
 
@@ -126,6 +158,7 @@ export class AppService {
   readonly apnsSettings: ApnsSettingsStore;
   readonly webProviders: WebProviderSettingsService;
   readonly imageGeneration: ImageGenerationSettingsService;
+  readonly modelGovernance: WorkspaceModelGovernanceService;
   readonly automationWebhooks: AutomationWebhooksService;
   private readonly settings: SettingsService;
 
@@ -135,6 +168,12 @@ export class AppService {
   readonly controlToken: string;
   readonly workspaceRoot: string;
   readonly screenViewerHost: string;
+  readonly computerRegistry: ComputerRegistry;
+  readonly computerClientPool: ComputerClientPool;
+  readonly hostMachineGrants: HostMachineGrantService;
+  readonly executionEnvironmentRouter: ExecutionEnvironmentRouter;
+  readonly environmentLifecycle: EnvironmentLifecycleCoordinator;
+  private vncBotRevoker: ((botId: string) => void) | null = null;
   readonly agentData: AgentDataStore;
   readonly messaging: AgentMessaging;
   readonly outcomes: OutcomeService;
@@ -163,6 +202,16 @@ export class AppService {
   readonly routines: RoutineService;
   readonly durableState: DurableStateService;
   readonly bots: BotService;
+  readonly botRevocation: BotRevocationService;
+  readonly handoverExporter: BotHandoverExporter;
+  readonly handoverImporter: BotHandoverImporter;
+  readonly enterprise: {
+    readonly hubCollabClient: EnterpriseHubCollabClient | null;
+    readonly channels: EnterpriseChannelService;
+    readonly delegations: OutcomeDelegationService;
+    readonly handoverManifests: OutcomeHandoverManifestService;
+  };
+  readonly enterpriseTemplates: EnterpriseTemplateServices;
   readonly channels: ChannelService;
   readonly userLocations: UserLocationService;
   readonly administration: AdministrationService;
@@ -187,6 +236,8 @@ export class AppService {
   readonly eventWakeup: EventWakeup;
   private queueReady = false;
   private deliveryRecoveryTimer: ReturnType<typeof setInterval> | null = null;
+  private ownershipReconcileTimer: ReturnType<typeof setInterval> | null = null;
+  private ownershipReconcileInFlight = false;
   private eventPruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly pluginEvents: PluginEventPoller;
   readonly pluginWorkSyncer: PluginWorkSyncer;
@@ -209,7 +260,12 @@ export class AppService {
     this.replyPreviews = new ReplyPreviews(this.prisma);
     this.userLocations = new UserLocationService(this.prisma, authMode);
     this.apnsSettings = new ApnsSettingsStore(this.prisma);
-    this.imageGeneration = new ImageGenerationSettingsService(this.prisma, (path, init) => this.computerFetch(path, init));
+    this.modelGovernance = new WorkspaceModelGovernanceService(this.prisma);
+    this.imageGeneration = new ImageGenerationSettingsService(
+      this.prisma,
+      (path, init) => this.computerFetch(path, init),
+      this.modelGovernance
+    );
     this.webProviders = new WebProviderSettingsService(this.prisma, async (request) => {
       // Checks run in the computer so they exercise the same code as the agent's tools.
       const response = await this.computerFetch("/v1/web-providers/check", {
@@ -233,22 +289,54 @@ export class AppService {
     this.controlToken = process.env.OUTCOMEGO_CONTROL_TOKEN ?? "local-compose-only-change-me";
     this.workspaceRoot = resolve(process.env.OUTCOMEGO_WORKSPACE_ROOT ?? "/workspace");
     this.screenViewerHost = process.env.OUTCOMEGO_SCREEN_VIEWER_HOST ?? "127.0.0.1";
+    this.computerRegistry = new ComputerRegistry(this.prisma, {
+      defaultComputerUrl: this.computerUrl,
+      defaultViewerHost: this.screenViewerHost,
+      controlToken: this.controlToken,
+    });
+    this.computerClientPool = new ComputerClientPool(this.prisma, this.computerRegistry, {
+      controlToken: this.controlToken,
+    });
+    this.hostMachineGrants = new HostMachineGrantService(this.prisma);
+    this.machines.setGrantGuard(this.hostMachineGrants);
+    this.executionEnvironmentRouter = new ExecutionEnvironmentRouter(
+      this.prisma,
+      this.computerRegistry,
+      {
+        clientPool: this.computerClientPool,
+        hostMachineAuthorizer: this.hostMachineGrants,
+      }
+    );
+    this.environmentLifecycle = new EnvironmentLifecycleCoordinator(
+      this.prisma,
+      this.computerRegistry,
+      this.computerClientPool,
+      {
+        hostMachineGrants: this.hostMachineGrants,
+        revokeBotVnc: (botId) => this.vncBotRevoker?.(botId),
+      }
+    );
     this.computerNetworkPolicy = new ComputerNetworkPolicyService(
       this.prisma,
-      () => this.computerNetworkPolicyRuntime()
+      (computerId) => this.computerNetworkPolicyRuntime(computerId)
     );
     this.agentData = new AgentDataStore(this.prisma, {
       workspaceRoot: this.workspaceRoot,
     });
     this.transcription = new TranscriptionService(
-      new TranscriptionStore(join(this.agentData.root, "transcription.json"))
+      new TranscriptionStore(join(this.agentData.root, "transcription.json")),
+      fetch,
+      this.modelGovernance,
+      () => this.voice
     );
     this.screens = new ScreenService(
       this.prisma,
       this.agentData.root,
       this.screenViewerHost,
       (path, init) => this.computerFetch(path, init),
-      this.computerUrl
+      this.computerUrl,
+      this.executionEnvironmentRouter,
+      this.computerClientPool
     );
     this.searchIndex = new SearchService(this.prisma);
     this.library = new ChannelLibraryService(this.prisma);
@@ -269,8 +357,49 @@ export class AppService {
       this.workspaceRoot,
       (path, init) => this.computerFetch(path, init),
       this.agentData,
-      this.messaging
+      this.messaging,
+      undefined,
+      this.executionEnvironmentRouter,
+      this.computerClientPool
     );
+    this.botRevocation = new BotRevocationService(
+      this.prisma,
+      (path, init) => this.computerFetch(path, init),
+      this.agentData,
+      (botId) => this.vncBotRevoker?.(botId)
+    );
+    this.handoverExporter = new BotHandoverExporter(this.prisma);
+    this.handoverImporter = new BotHandoverImporter(
+      this.prisma,
+      this.workspaceRoot,
+      (path, init) => this.computerFetch(path, init)
+    );
+    const hubCollabClient = createEnterpriseHubCollabClient();
+    const enterpriseChannels = new EnterpriseChannelService(this.prisma, hubCollabClient);
+    const handoverManifests = new OutcomeHandoverManifestService(this.prisma, hubCollabClient);
+    const enterpriseDelegations = new OutcomeDelegationService(
+      this.prisma,
+      hubCollabClient,
+      handoverManifests,
+      {
+        computerFetch: (path, init) => this.computerFetch(path, init),
+        enterpriseChannels,
+      }
+    );
+    this.enterprise = {
+      hubCollabClient,
+      channels: enterpriseChannels,
+      delegations: enterpriseDelegations,
+      handoverManifests,
+    };
+    this.enterpriseTemplates = createEnterpriseTemplateServices({
+      prisma: this.prisma,
+      bots: this.bots,
+      agentData: this.agentData,
+      delegations: enterpriseDelegations,
+    });
+    void this.enterpriseTemplates.skills.reconcileOnStartup().catch(() => {});
+    this.enterpriseTemplates.policyGuard.startPeriodicSync();
     this.snapshots = new SnapshotService(
       this.prisma,
       this.workspaceRoot,
@@ -286,17 +415,20 @@ export class AppService {
       },
       2_500,
       () => this.agentData.loadInferenceSettings({ allowUnconfigured: true }),
-      () => this.transcription.store.status(),
-      authMode
+      () => this.transcription.status(),
+      authMode,
+      this.computerRegistry
     );
     this.runs = new RunService(
       this.prisma,
-      (path, init) => this.computerFetch(path, init)
+      (path, init) => this.computerFetch(path, init),
+      this.computerClientPool
     );
     const inferOutcome = outcomeInference(
       this.agentData,
       (path, init) => this.computerJson(path, init),
-      () => readFeatureSettings(this.prisma).then((settings) => settings.utilityModel ?? null)
+      () => readFeatureSettings(this.prisma).then((settings) => settings.utilityModel ?? null),
+      this.modelGovernance
     );
     this.outcomeBriefs = new OutcomeBriefService(inferOutcome, prismaOutcomeBriefStore(this.prisma));
     this.outcomeThreads = new OutcomeThreadService(this.prisma, this.messaging);
@@ -327,6 +459,12 @@ export class AppService {
       this.agentData,
       this.agentData
     );
+    this.enterpriseTemplates.policyGuard.setAppPluginPolicyChangedHook(async () => {
+      await this.plugins.enterprisePluginPolicy.handlePolicyDirective();
+    });
+    if (this.plugins.enterprisePluginPolicy.isEnterpriseManaged()) {
+      void this.plugins.syncEnterpriseCatalog().catch(() => undefined);
+    }
     this.externalCalendar = new ExternalCalendarService(
       this.prisma,
       (connection, toolName, args) => this.plugins.callHostTool(connection, toolName, args),
@@ -387,6 +525,12 @@ export class AppService {
           Effect.runPromise(this.outcomes.approve(outcomeId, revisionNumber, input, actor)),
         mutateExternalDraft: (messageId, input) =>
           Effect.runPromise(this.richMessages.externalDrafts.mutate(messageId, input)),
+        ...(this.richMessages.messagesSends
+          ? {
+              mutateIMessageSend: (messageId: string, input: { action: "send" | "cancel" }) =>
+                Effect.runPromise(this.richMessages.messagesSends!.mutate(messageId, input)),
+            }
+          : {}),
         // Dismissing a card / discarding a draft does not wake the bot, so a
         // panel rejection enqueues the wake itself. Keyed by approval id:
         // repeating a landed rejection finds the wake already there.
@@ -419,7 +563,11 @@ export class AppService {
                   ? `[SAND_HIDDEN_PROMPT]BITWARDEN_APPROVAL:${approvalId} The user denied the credential read. Do not read that item; continue without it or ask what to do instead.`
                   : kind === "network_policy"
                     ? `[SAND_HIDDEN_PROMPT]COMPUTER_NETWORK_POLICY_APPROVAL:${approvalId} The user denied the proposed computer firewall policy. Do not apply the policy.`
-                    : "[SAND_HIDDEN_PROMPT]The user rejected your external message draft without sending. Do not send that message yourself; only draft or send again if the user explicitly asks.",
+                    : kind === "imessage_send"
+                      ? "[SAND_HIDDEN_PROMPT]The user rejected your text message without sending. Do not send it yourself; only send again if the user explicitly asks."
+                      : kind === "user_question"
+                        ? "[SAND_HIDDEN_PROMPT]The user dismissed your question card without choosing an option. Continue without repeating the same question unless you still need their decision."
+                        : "[SAND_HIDDEN_PROMPT]The user rejected your external message draft without sending. Do not send that message yourself; only draft or send again if the user explicitly asks.",
               clientId,
               priority: PRIORITY.user,
               wrapUserContent: false,
@@ -459,7 +607,69 @@ export class AppService {
         return enqueueOutcomePrereviewIfNeeded(tx, this.messaging, outcomeId, revision.id, revision.revision);
       }),
     );
-    this.voice = new VoiceService(this.prisma, this.channels, this.runs);
+    this.voice = new VoiceService(this.prisma, this.channels, this.runs, {
+      streamInfer: {
+        stream: (request, signal) => this.computerStreamInfer(request, signal),
+      },
+      settingsOptions: {
+        workspaceMode: () => (this.modelGovernance.isEnterprise() ? "enterprise" : "personal"),
+        cascadedAvailable: () => !this.modelGovernance.isEnterprise(),
+        enterpriseVoiceAuthorized: () =>
+          this.modelGovernance.isCapabilityEnabledSync("realtime_stt") &&
+          this.modelGovernance.isCapabilityEnabledSync("realtime_tts"),
+      },
+      confirmEnterpriseVoicePolicy: async () => {
+        const policy = await this.modelGovernance.getWorkspaceModelPolicy();
+        return (
+          policy.policyConfirmed &&
+          policy.enabledCapabilities.includes("realtime_stt") &&
+          policy.enabledCapabilities.includes("realtime_tts")
+        );
+      },
+      authorizeEnterpriseVoice: async ({ botId, ownerUserId, ownershipEpoch }) => {
+        const authorizeStage = (capability: "realtime_stt" | "realtime_tts", signal?: AbortSignal) =>
+          this.modelGovernance.authorizeEnterpriseCapability({
+            capability,
+            botId,
+            ownerUserId,
+            ownershipEpoch,
+            signal,
+          });
+        const [initialSttAuth, initialTtsAuth] = await Promise.all([
+          authorizeStage("realtime_stt"),
+          authorizeStage("realtime_tts"),
+        ]);
+        let pendingSttAuth: typeof initialSttAuth | null = initialSttAuth;
+        let pendingTtsAuth: typeof initialTtsAuth | null = initialTtsAuth;
+        const toHeaders = (
+          auth: typeof initialSttAuth,
+          capability: "realtime_stt" | "realtime_tts"
+        ): Record<string, string> => ({
+          Authorization: `Bearer ${auth.invocationToken}`,
+          "X-Hub-Execution-Lease": auth.handle,
+          "X-OutcomeGo-Capability-Slot": capability,
+          "X-OutcomeGo-Invocation-Id": auth.invocationId,
+          ...(auth.enterpriseId ? { "X-OutcomeGo-Enterprise-Id": auth.enterpriseId } : {}),
+          ...(auth.ownerUserId ? { "X-OutcomeGo-Member-Id": auth.ownerUserId } : {}),
+        });
+        return {
+          sttGatewayUrl: initialSttAuth.gatewayUrl,
+          sttToken: initialSttAuth.invocationToken,
+          ttsGatewayUrl: initialTtsAuth.gatewayUrl,
+          ttsToken: initialTtsAuth.invocationToken,
+          resolveSttHeaders: async (signal) => {
+            const auth = pendingSttAuth ?? (await authorizeStage("realtime_stt", signal));
+            pendingSttAuth = null;
+            return toHeaders(auth, "realtime_stt");
+          },
+          resolveTtsHeaders: async (signal) => {
+            const auth = pendingTtsAuth ?? (await authorizeStage("realtime_tts", signal));
+            pendingTtsAuth = null;
+            return toHeaders(auth, "realtime_tts");
+          },
+        };
+      },
+    });
     this.todos = new TodoService(this.prisma);
     this.administration = new AdministrationService(
       this.prisma,
@@ -478,7 +688,9 @@ export class AppService {
       this.agentData
     );
     this.memoryCuration = new MemoryCurationService(this.prisma, this.messaging, this.agentData);
-    this.routines = new RoutineService(this.prisma, this.messaging, this.agentData);
+    this.routines = new RoutineService(this.prisma, this.messaging, this.agentData, {
+      enterprisePreflightGuard: this.enterpriseTemplates.policyGuard.createRoutinePreflightGuard(),
+    });
     this.messaging.onGroupRoutineSettled = (settled) => this.routines.afterGroupExecution(settled);
     this.messaging.onGroupDeliverySettled = (settled) => this.voice.onGroupDeliverySettled(settled);
     this.automationWebhooks = new AutomationWebhooksService(
@@ -577,7 +789,13 @@ export class AppService {
       ),
       new GroupTaskTools(this.groupTasks),
       this.replyPreviews,
-      new GroupCoordinationTools(this.messaging.groupCoordination)
+      new GroupCoordinationTools(this.messaging.groupCoordination),
+      new EnterpriseTemplateTools({
+        prisma: this.prisma,
+        templates: this.enterpriseTemplates.templates,
+        skills: this.enterpriseTemplates.skills,
+        agentData: this.agentData,
+      })
     );
     this.boss.on("error", (error) => console.error("pg-boss", error));
 
@@ -590,6 +808,9 @@ export class AppService {
     serviceEffect(async () => {
       await this.prisma.$queryRaw`SELECT 1`;
       await this.voice.settings.load();
+      if (this.modelGovernance.isEnterprise()) {
+        void this.modelGovernance.getWorkspaceModelPolicy().catch(() => undefined);
+      }
       await this.automationWebhooks.loadPublicUrl();
       await this.eventWakeup.start();
       await this.voice.startGroupDeliveryWatcher(this.eventWakeup);
@@ -636,6 +857,14 @@ export class AppService {
           .catch((error) => console.error("delivery recovery", error));
       }, 30_000);
       this.deliveryRecoveryTimer.unref?.();
+      if (this.modelGovernance.isEnterprise()) {
+        // Auto-heal enterprise bots that were paused fail-closed with `authority_unverified`
+        // when Hub was momentarily unreachable or restarting during container boot.
+        this.ownershipReconcileTimer = setInterval(() => {
+          void this.reconcileUnverifiedEnterpriseBots();
+        }, 15_000);
+        this.ownershipReconcileTimer.unref?.();
+      }
       this.pluginEvents.start();
       this.pluginWorkSyncer.start();
       this.externalPoller.start();
@@ -681,27 +910,7 @@ export class AppService {
         // instead of creating a server/computer startup deadlock.
         console.error("computer directory provisioning deferred", error);
       }
-      await this.prisma.computer.upsert({
-        where: { id: COMPUTER_ID },
-        create: {
-          id: COMPUTER_ID,
-          status: "starting",
-          capabilities: {
-            headless: false,
-            graphical: true,
-            browser: "chromium",
-            fileManager: "thunar",
-          },
-        },
-        update: {
-          capabilities: {
-            headless: false,
-            graphical: true,
-            browser: "chromium",
-            fileManager: "thunar",
-          },
-        },
-      });
+      await this.computerRegistry.ensureInitialized();
       if (reconnect.length) {
         queueMicrotask(() =>
           void this.plugins.reconnect(reconnect).then(() => {
@@ -716,6 +925,10 @@ export class AppService {
       if (this.deliveryRecoveryTimer) {
         clearInterval(this.deliveryRecoveryTimer);
         this.deliveryRecoveryTimer = null;
+      }
+      if (this.ownershipReconcileTimer) {
+        clearInterval(this.ownershipReconcileTimer);
+        this.ownershipReconcileTimer = null;
       }
       if (this.eventPruneTimer) {
         clearInterval(this.eventPruneTimer);
@@ -768,7 +981,8 @@ export class AppService {
   broadcast = (input: import("@outcomego/contracts").AdminBroadcastInput) =>
     serviceEffect(() => this.messaging.broadcast(input));
 
-  listBots = (includeHidden = false) => this.bots.list(includeHidden);
+  listBots = (includeHidden = false, actor?: BotOwnershipActor) =>
+    this.bots.list(includeHidden, actor);
   listBotMemories = (botId: string) => serviceEffect(() => this.agentData.listBotMemories(botId));
   createBotMemory = (botId: string, input: import("@outcomego/contracts").BotMemoryCreateInput) =>
     serviceEffect(() => this.agentData.ownerAddMemory(botId, input));
@@ -801,9 +1015,11 @@ export class AppService {
       })
     );
 
-  featureSettings = () => readFeatureSettings(this.prisma);
+  featureSettings = () =>
+    readFeatureSettings(this.prisma).then((settings) => sanitizeFeatureSettingsView(settings));
 
   updateFeatureSettings = async (input: UpdateFeatureSettingsInput) => {
+    assertFeatureSettingsWritable(input);
     if (input.environmentNote !== undefined && input.environmentNote !== null && input.environmentNote.length > 8_000) {
       throw new ApiError(400, "invalid_request", "Environment note must be at most 8000 characters");
     }
@@ -847,17 +1063,20 @@ export class AppService {
       ...(routineModel !== undefined ? { routineModel } : {}),
     });
     if (input.streamBotReplies === false) this.replyPreviews.clear();
-    return settings;
+    return sanitizeFeatureSettingsView(settings);
   };
 
-  listRoutines = (botId: string) => serviceEffect(() => this.routines.list(botId));
+  listRoutines = (botId: string) =>
+    serviceEffect(async () => sanitizeRoutineView(await this.routines.list(botId)));
 
   listGroupRoutines = (channelId: string) =>
-    serviceEffect(() => this.routines.listOwner({ kind: "group", id: channelId }));
+    serviceEffect(async () =>
+      sanitizeRoutineView(await this.routines.listOwner({ kind: "group", id: channelId }))
+    );
 
   routineDetail = (routineId: string) =>
     serviceEffect(async () =>
-      this.routines.detailOwner(await this.routines.owner(routineId), routineId)
+      sanitizeRoutineView(await this.routines.detailOwner(await this.routines.owner(routineId), routineId))
     );
 
   private validateRoutineWebhookInput = (trigger: unknown): void => {
@@ -887,6 +1106,7 @@ export class AppService {
   private verifyRoutineModelInput = async (
     model: RoutineMutationInput["model"]
   ): Promise<RoutineMutationInput["model"]> => {
+    if (model !== undefined) assertModelConfigWritable("routine_model_override");
     if (model === undefined || model === null) return model;
     const verified = await verifyInferenceModelSelection(
       (path, init) => this.computerFetch(path, init),
@@ -912,7 +1132,7 @@ export class AppService {
         source: "ui",
       });
       await this.syncRoutineWebhook(owner, String(created.id), created.trigger);
-      return this.routines.detailOwner(owner, String(created.id));
+      return sanitizeRoutineView(await this.routines.detailOwner(owner, String(created.id)));
     });
 
   createRoutine = (botId: string, clientId: string, input: RoutineMutationInput) =>
@@ -927,7 +1147,7 @@ export class AppService {
         source: "ui",
       });
       await this.syncRoutineWebhook(owner, String(created.id), created.trigger);
-      return this.routines.detail(botId, String(created.id));
+      return sanitizeRoutineView(await this.routines.detail(botId, String(created.id)));
     });
 
   updateRoutine = (routineId: string, clientId: string, input: RoutineMutationInput) =>
@@ -945,7 +1165,7 @@ export class AppService {
       });
       const saved = await this.routines.detailOwner(owner, routineId);
       await this.syncRoutineWebhook(owner, routineId, saved.trigger, previous.trigger);
-      return saved;
+      return sanitizeRoutineView(saved);
     });
 
   routineLifecycle = (
@@ -1215,13 +1435,48 @@ export class AppService {
   }
 
   private async recover(): Promise<void> {
-    return recover(this.prisma, this.boss, this.messaging, (path, init) =>
-      this.computerFetch(path, init)
+    return recover(
+      this.prisma,
+      this.boss,
+      this.messaging,
+      (path, init) => this.computerFetch(path, init),
+      { revocation: this.botRevocation }
     );
   }
 
-  async browserNetworkQuality() {
-    const response = await this.computerFetch("/v1/browser-network/quality", { method: "POST", body: "{}", signal: AbortSignal.timeout(24_000) });
+  private async reconcileUnverifiedEnterpriseBots(): Promise<void> {
+    if (this.ownershipReconcileInFlight) return;
+    this.ownershipReconcileInFlight = true;
+    try {
+      const pendingCount = await this.prisma.bot.count({
+        where: {
+          spaceType: "enterprise",
+          subagentIdentity: { is: null },
+          enterpriseLifecycleStatus: "frozen",
+          frozenReason: "authority_unverified",
+        },
+      });
+      if (pendingCount === 0) return;
+      await reconcileEnterpriseBotOwnership(this.prisma, this.botRevocation);
+    } catch (error) {
+      console.error("ownership reconcile retry", error);
+    } finally {
+      this.ownershipReconcileInFlight = false;
+    }
+  }
+
+  async browserNetworkQuality(computerId?: string | null) {
+    const response = computerId
+      ? await this.computerClientPool.fetchForComputer(computerId, "/v1/browser-network/quality", {
+          method: "POST",
+          body: "{}",
+          signal: AbortSignal.timeout(24_000),
+        })
+      : await this.computerFetch("/v1/browser-network/quality", {
+          method: "POST",
+          body: "{}",
+          signal: AbortSignal.timeout(24_000),
+        });
     if (!response.ok) throw new ApiError(503, "network_quality_unavailable", "Could not test the active browser connection");
     return await response.json() as import("@outcomego/contracts/browser-network").NetworkQuality;
   }
@@ -1235,25 +1490,39 @@ export class AppService {
     return status.ready ? status.connectivity : undefined;
   }
 
-  async browserNetworkEgress() {
-    const response = await this.computerFetch("/v1/browser-network/egress", { method: "POST", body: "{}" });
+  async browserNetworkEgress(computerId?: string | null) {
+    const response = computerId
+      ? await this.computerClientPool.fetchForComputer(computerId, "/v1/browser-network/egress", {
+          method: "POST",
+          body: "{}",
+        })
+      : await this.computerFetch("/v1/browser-network/egress", { method: "POST", body: "{}" });
     if (!response.ok) throw new ApiError(503, "network_egress_unavailable", "Could not check browser exit connection");
     return await response.json() as import("@outcomego/contracts/browser-network").NetworkEgress;
   }
 
-  computerNetworkPolicyView() {
-    return this.computerNetworkPolicy.view();
+  setVncBotRevoker(revoker: (botId: string) => void) {
+    this.vncBotRevoker = revoker;
   }
 
-  updateComputerNetworkPolicy(input: unknown) {
-    return this.computerNetworkPolicy.update(input);
+  computerNetworkPolicyView(computerId?: string | null) {
+    return this.computerNetworkPolicy.view(computerId);
   }
 
-  computerNetworkPolicySnapshot() {
-    return this.computerNetworkPolicy.snapshot();
+  updateComputerNetworkPolicy(input: unknown, computerId?: string | null) {
+    return this.computerNetworkPolicy.update(input, computerId);
   }
 
-  private async computerNetworkPolicyRuntime(): Promise<import("@outcomego/contracts").ComputerNetworkPolicyStatus | undefined> {
+  computerNetworkPolicySnapshot(computerId?: string | null) {
+    return this.computerNetworkPolicy.snapshot(computerId);
+  }
+
+  private async computerNetworkPolicyRuntime(
+    computerId?: string | null
+  ): Promise<import("@outcomego/contracts").ComputerNetworkPolicyStatus | undefined> {
+    if (computerId) {
+      return this.computerClientPool.getNetworkPolicyStatus(computerId, 1_500);
+    }
     try {
       const response = await this.computerFetch("/v1/computer-network-policy", {
         method: "GET",
@@ -1296,5 +1565,51 @@ export class AppService {
       );
     }
     return (await response.json()) as T;
+  }
+
+  private async *computerStreamInfer(
+    request: object,
+    signal: AbortSignal
+  ): AsyncGenerator<ComputerStreamInferenceEvent, void, void> {
+    const response = await this.computerFetch(COMPUTER_API_PATHS.inferenceStream, {
+      method: "POST",
+      body: JSON.stringify(request),
+      signal,
+    });
+    if (!response.ok || !response.body) {
+      const text = await response.text().catch(() => "");
+      yield {
+        type: "error",
+        code: "inference_failed",
+        message: text || `Stream inference request failed (${response.status})`,
+      };
+      return;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl = buffer.indexOf("\n");
+        while (nl >= 0) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (line) {
+            yield JSON.parse(line) as ComputerStreamInferenceEvent;
+          }
+          nl = buffer.indexOf("\n");
+        }
+      }
+      buffer += decoder.decode();
+      const tail = buffer.trim();
+      if (tail) {
+        yield JSON.parse(tail) as ComputerStreamInferenceEvent;
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 }

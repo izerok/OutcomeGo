@@ -1,7 +1,7 @@
 import { JSONSchema, Schema } from "effect";
 
 /**
- * specs/020-统筹群模式: the coordinator/member tools of a coordinated group. The group is
+ * specs/021-统筹群模式: the coordinator/member tools of a coordinated group. The group is
  * always the run's own channel, so no input carries a channel id, and assignments name a
  * member by bot id only (never a display name, which is not unique).
  *

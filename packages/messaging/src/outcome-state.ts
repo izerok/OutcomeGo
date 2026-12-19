@@ -158,10 +158,20 @@ export function appendOutcomeEvent<T extends OutcomeEventTopic>(
     workItemId?: string;
     runId?: string;
     idempotencyKey?: string;
+    actorUserId?: string | null;
+    ownershipEpoch?: number | null;
   }
 ) {
   if (!isOutcomeEventTopic(topic)) throw new TypeError(`Unknown Outcome event topic: ${topic}`);
   const eventId = crypto.randomUUID();
+  const derivedActorUserId =
+    input.actorUserId !== undefined
+      ? input.actorUserId
+      : input.actor.startsWith("user:")
+        ? input.actor.slice(5)
+        : input.actor === "owner:local"
+          ? "local"
+          : null;
   return tx.event.create({ data: {
     topic,
     entityId: outcomeId,
@@ -173,6 +183,10 @@ export function appendOutcomeEvent<T extends OutcomeEventTopic>(
       ...(input.workItemId ? { workItemId: input.workItemId } : {}),
       ...(input.runId ? { runId: input.runId } : {}),
       actorId: input.actor,
+      ...(derivedActorUserId !== null ? { actorUserId: derivedActorUserId } : {}),
+      ...(input.ownershipEpoch !== undefined && input.ownershipEpoch !== null
+        ? { ownershipEpoch: input.ownershipEpoch }
+        : {}),
       correlationId: input.idempotencyKey ?? eventId,
       ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       payload: input.payload,

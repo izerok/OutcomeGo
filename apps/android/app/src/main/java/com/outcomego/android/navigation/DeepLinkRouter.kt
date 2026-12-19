@@ -1,5 +1,7 @@
 package com.outcomego.android.navigation
 
+import com.outcomego.mobile.core.EnterpriseInviteTarget
+import com.outcomego.mobile.core.parseEnterpriseInviteUrl
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
@@ -25,4 +27,7 @@ object DeepLinkRouter {
         }
         return ChatTarget(conversationId, message?.takeIf(String::isNotBlank))
     }
+
+    /** Parses `outcomego://app/v1/enterprise/join?hub=...&invite=...` and enterprise web join links. */
+    fun parseEnterpriseInvite(raw: String?): EnterpriseInviteTarget? = parseEnterpriseInviteUrl(raw)
 }
