@@ -64,7 +64,8 @@ export const resolveDirectoryScopeRoot = (directoryScope: string, workspaceRoot:
  * the workspace, its canonical path must still fail containment.
  */
 const scopeRootForms = (scopeRoot: string, workspaceRoot: string): string[] => {
-  const [root, canonicalRoot] = rootForms(workspaceRoot);
+  const root = resolve(workspaceRoot);
+  const canonicalRoot = rootForms(workspaceRoot)[1];
   if (!canonicalRoot) {
     return [scopeRoot];
   }
