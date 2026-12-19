@@ -112,14 +112,29 @@ class AndroidNetworkProviderController(
             ),
         )
         val enrollmentClient = MobileEnrollmentClient(AndroidProviderHttpClient())
+        val hardwareFingerprint = providerStore.hardwareFingerprint
         val storedCredential = providerStore.read(server, machineId)
         val enrollment = if (storedCredential.isNullOrBlank()) {
-            enrollmentClient.enroll(server, saved.token, machineId, savedLabel)
+            enrollmentClient.enroll(
+                serverUrl = server,
+                sessionToken = saved.token,
+                machineId = machineId,
+                label = savedLabel,
+                deviceKind = "mobile",
+                hardwareFingerprint = hardwareFingerprint,
+            )
         } else {
             runCatching { enrollmentClient.resume(server, machineId, storedCredential) }
                 .getOrElse {
                     providerStore.clear(server, machineId)
-                    enrollmentClient.enroll(server, saved.token, machineId, savedLabel)
+                    enrollmentClient.enroll(
+                        serverUrl = server,
+                        sessionToken = saved.token,
+                        machineId = machineId,
+                        label = savedLabel,
+                        deviceKind = "mobile",
+                        hardwareFingerprint = hardwareFingerprint,
+                    )
                 }
         }
         providerStore.write(server, machineId, enrollment.credential)
