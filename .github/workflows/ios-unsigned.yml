@@ -134,6 +134,15 @@ jobs:
               if '#if compiler(>=6.4)' in text:
                   swift.write_text(text.replace('#if compiler(>=6.4)', '#if false // SDK lacks iOS 27 symbols'))
                   print('compiler guard disabled in', swift)
+          # Upstream v0.2.2 SettingsView messagesLabels is [String: String]
+          # but L10n.text expects LocalizedStringResource; type it (build-time
+          # only, same fix as fork sync branch 9541c7d).
+          settings = pathlib.Path('apps/ios/Sources/App/SettingsView.swift')
+          ssrc = settings.read_text()
+          old = 'private static let messagesLabels = ['
+          assert old in ssrc
+          settings.write_text(ssrc.replace(old, 'private static let messagesLabels: [String: LocalizedStringResource] = ['))
+          print('SettingsView messagesLabels typed')
           print('patched for Xcode 26 SDK')
           PYEOF
 
