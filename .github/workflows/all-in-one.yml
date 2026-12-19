@@ -85,6 +85,13 @@ jobs:
           run_container
           wait_healthy
           echo "--- processes under supervisord"
+          # Health can answer while supervisord still reports STARTING
+          # (startsecs not yet elapsed); wait for all four to settle.
+          for i in $(seq 1 30); do
+            running=$(docker exec outcomego-aio-smoke supervisorctl -c /etc/supervisor/supervisord.conf status | grep -c RUNNING || true)
+            [ "$running" = "4" ] && break
+            sleep 2
+          done
           docker exec outcomego-aio-smoke supervisorctl -c /etc/supervisor/supervisord.conf status
           test "$(docker exec outcomego-aio-smoke supervisorctl -c /etc/supervisor/supervisord.conf status | grep -c RUNNING)" = "4"
           echo "--- computer health (internal 8790)"
