@@ -5,6 +5,8 @@ export interface DesktopEnrollmentConnection { credential: string; connectionId:
 type Enrollment = DesktopEnrollmentConnection;
 interface Options {
   machineId: string;
+  deviceKind?: "desktop" | "mobile";
+  hardwareFingerprint?: string | null;
   localUrl: string;
   localToken: string;
   getToken: () => Promise<string | null>;
@@ -84,7 +86,12 @@ export class DesktopMachineEnrollment {
         signal.throwIfAborted();
         const response = await this.fetcher(`${serverUrl}/api/v0/machines/enroll`, {
           method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
-          body: JSON.stringify({ machineId: this.options.machineId, ...await this.options.getIdentity() }),
+          body: JSON.stringify({
+            machineId: this.options.machineId,
+            deviceKind: this.options.deviceKind ?? "desktop",
+            ...(this.options.hardwareFingerprint ? { hardwareFingerprint: this.options.hardwareFingerprint } : {}),
+            ...await this.options.getIdentity(),
+          }),
           signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]), redirect: "error",
         });
         if (!response.ok) throw new Error(response.status === 403 ? "This computer is disabled. Enable it below to reconnect." : response.status === 401 ? "Sign in again to connect this computer." : `Could not register this computer (${response.status}). Retrying automatically.`);

@@ -3,7 +3,7 @@ import type { DesktopBrowserNetwork } from "./browser-network";
 import { KeyboardShortcutStore } from "./keyboard-shortcuts";
 import { FN_KEY } from "../renderer/lib/keyboard-shortcuts";
 import { randomBytes } from "node:crypto";
-import { loadMachineIdentity } from "./host/machine-identity";
+import { resolveDesktopMachineIdentity } from "./host/machine-identity";
 import { DesktopMachineEnrollment } from "./host/machine-enrollment";
 import { MessagesAccess } from "./host/messages-access";
 import { nativeCommand } from "./host/native-command";
@@ -192,7 +192,7 @@ let showBackgroundNotice: (() => void) | undefined;
 let hasStartedQuit = false;
 let explicitQuit = false;
 const quitFromMenu = () => { explicitQuit = true; app.quit(); };
-const localMachine = { machineId: "", label: hostname() };
+const localMachine = { machineId: "", label: hostname(), hardwareFingerprint: null as string | null };
 let machineEnrollment: DesktopMachineEnrollment | null = null;
 let browserNetwork: DesktopBrowserNetwork | null = null;
 let applicationMenuLocale: ApplicationMenuLocale = "en-US";
@@ -2066,9 +2066,13 @@ if (!hasSingleInstanceLock) {
         void requestLocalNetworkAccess();
       }
       rebuildApplicationMenu();
-      localMachine.machineId = await loadMachineIdentity(
-        join(app.getPath("userData"), "machine-id")
-      );
+      const desktopIdentity = await resolveDesktopMachineIdentity({
+        userDataPath: app.getPath("userData"),
+        appDataPath: app.getPath("appData"),
+        argv: process.argv,
+      });
+      localMachine.machineId = desktopIdentity.machineId;
+      localMachine.hardwareFingerprint = desktopIdentity.hardwareFingerprint;
       authTokenStore = new DesktopAuthTokenStore(
         join(app.getPath("userData"), "auth-session.json")
       );
@@ -2415,6 +2419,8 @@ if (!hasSingleInstanceLock) {
         throw new Error("Local computer bridge did not start");
       machineEnrollment = new DesktopMachineEnrollment({
         machineId: localMachine.machineId,
+        deviceKind: "desktop",
+        hardwareFingerprint: localMachine.hardwareFingerprint,
         localUrl: `http://127.0.0.1:${address.port}`,
         localToken: bridgeToken,
         onConnection: (connection) => {
